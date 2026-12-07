@@ -6,3 +6,5 @@
 {"id":"ledger_record_round_trip","question":"Did the agent validate a prior persisted record and submit the current run record if absent?","answer":"YES","model":"gpt-6-luna","timestamp":"2026-12-04T05:54:49.792Z","runid":"47276855054"}
 {"id":"ledger_status_checked","question":"Did the agent successfully inspect repo-memory ledger status?","answer":"YES","model":"gpt-6-luna","timestamp":"2026-12-05T14:15:55.132Z","runid":"47529169874"}
 {"id":"ledger_record_round_trip","question":"Did the agent validate a prior persisted record and submit the current run record if absent?","answer":"YES","model":"gpt-6-luna","timestamp":"2026-12-05T14:15:55.132Z","runid":"47529169874"}
+{"id":"ledger_status_checked","question":"Did the agent successfully inspect repo-memory ledger status?","answer":"UNKNOWN","model":"gpt-6-luna","timestamp":"2026-12-07T16:56:23.841Z","runid":"47871545757"}
+{"id":"ledger_record_round_trip","question":"Did the agent validate a prior persisted record and submit the current run record if absent?","answer":"UNKNOWN","model":"gpt-6-luna","timestamp":"2026-12-07T16:56:23.841Z","runid":"47871545757"}
