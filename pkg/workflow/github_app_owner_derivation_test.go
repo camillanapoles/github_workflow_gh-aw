@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/feature/checkout"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -134,17 +136,13 @@ func TestBuildGitHubAppTokenMintStepOwnerDerivation(t *testing.T) {
 }
 
 func TestWorkflowBuildersDeriveGitHubAppOwnerFromCheckoutRepository(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	data := &WorkflowData{
-		Name: "Test Workflow",
-		On:   `"on": "workflow_dispatch"`,
-		Permissions: `"permissions":
-  contents: read
-  issues: read
-  pull-requests: read`,
-		CheckoutConfigs: []*CheckoutConfig{
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{YAML: `"on": "workflow_dispatch"`},
+		Permissions: permissions.NewFromMap(map[PermissionScope]PermissionLevel{PermissionContents: PermissionRead, PermissionIssues: PermissionRead, PermissionPullRequests: PermissionRead}),
+		Checkout: checkout.Resolved{Entries: []*CheckoutConfig{
 			{
 				Repository: "${{ github.event.inputs.trigger_ref }}",
 				Path:       "target",
@@ -154,8 +152,8 @@ func TestWorkflowBuildersDeriveGitHubAppOwnerFromCheckoutRepository(t *testing.T
 					Repositories: []string{"*"},
 				},
 			},
-		},
-		ParsedTools: &Tools{
+		}},
+		Tools: &Tools{
 			GitHub: &GitHubToolConfig{
 				Mode: "local",
 				GitHubApp: &GitHubAppConfig{
@@ -175,8 +173,8 @@ func TestWorkflowBuildersDeriveGitHubAppOwnerFromCheckoutRepository(t *testing.T
 		},
 	}
 
-	checkoutMgr := NewCheckoutManager(data.CheckoutConfigs)
-	checkoutSteps := strings.Join(checkoutMgr.GenerateCheckoutAppTokenSteps(compiler, nil), "")
+	checkoutMgr := NewCheckoutManager(data.Checkout.Entries)
+	checkoutSteps := strings.Join(checkoutMgr.generateCheckoutAppTokenStepsForJob(compiler.compilation, nil, "agent"), "")
 	assert.Contains(t, checkoutSteps, "id: checkout-app-token-0-owner", "checkout app token should include owner helper step")
 	assert.Contains(t, checkoutSteps, "owner: ${{ steps.checkout-app-token-0-owner.outputs.owner }}", "checkout app token should consume derived owner output")
 	assert.Contains(t, checkoutSteps, "GH_AW_TARGET_REPOSITORY: ${{ github.event.inputs.trigger_ref }}", "checkout owner helper should read target repository expression")
@@ -188,7 +186,7 @@ func TestWorkflowBuildersDeriveGitHubAppOwnerFromCheckoutRepository(t *testing.T
 
 	job, _, err := compiler.buildConsolidatedSafeOutputsJob(data, string(constants.AgentJobName), "test.md")
 	require.NoError(t, err, "safe outputs job compilation should succeed")
-	safeOutputsSteps := strings.Join(job.Steps, "")
+	safeOutputsSteps := strings.Join(job.stepFragments(), "")
 	assert.Contains(t, safeOutputsSteps, "id: safe-outputs-app-token-owner", "safe outputs app token should include owner helper step")
 	assert.Contains(t, safeOutputsSteps, "owner: ${{ steps.safe-outputs-app-token-owner.outputs.owner }}", "safe outputs app token should consume derived owner output")
 	assert.Contains(t, safeOutputsSteps, "GH_AW_TARGET_REPOSITORY: ${{ github.event.inputs.trigger_ref }}", "safe outputs owner helper should read target repository expression")
@@ -197,57 +195,54 @@ func TestWorkflowBuildersDeriveGitHubAppOwnerFromCheckoutRepository(t *testing.T
 func TestInferSingleCheckoutRepositoryForGitHubAppOwner(t *testing.T) {
 	t.Run("returns empty for multiple distinct repositories", func(t *testing.T) {
 		data := &WorkflowData{
-			CheckoutConfigs: []*CheckoutConfig{
+			Checkout: checkout.Resolved{Entries: []*CheckoutConfig{
 				{Repository: "org-a/repo"},
 				{Repository: "org-b/other"},
-			},
+			}},
 		}
 		assert.Empty(t, inferSingleCheckoutRepositoryForGitHubAppOwner(data), "multiple distinct repositories should not infer a single owner source")
 	})
 
 	t.Run("returns repository when repeated repositories are the same", func(t *testing.T) {
 		data := &WorkflowData{
-			CheckoutConfigs: []*CheckoutConfig{
+			Checkout: checkout.Resolved{Entries: []*CheckoutConfig{
 				{Repository: "org-a/repo"},
 				{Repository: "org-a/repo"},
-			},
+			}},
 		}
 		assert.Equal(t, "org-a/repo", inferSingleCheckoutRepositoryForGitHubAppOwner(data), "matching repositories should infer a single owner source")
 	})
 
 	t.Run("returns empty when no explicit repositories are configured", func(t *testing.T) {
 		data := &WorkflowData{
-			CheckoutConfigs: []*CheckoutConfig{
+			Checkout: checkout.Resolved{Entries: []*CheckoutConfig{
 				{Path: "default"},
-			},
+			}},
 		}
 		assert.Empty(t, inferSingleCheckoutRepositoryForGitHubAppOwner(data), "no explicit repository should not infer owner source")
 	})
 
 	t.Run("workflow_call defaults to activation target repository", func(t *testing.T) {
 		data := &WorkflowData{
-			On: `"on":
-  workflow_call: {}`,
-			CheckoutConfigs: []*CheckoutConfig{
+			Triggers: TriggerSummary{YAML: `"on":
+  workflow_call: {}`},
+			Checkout: checkout.Resolved{Entries: []*CheckoutConfig{
 				{Path: "default"},
-			},
+			}},
 		}
 		assert.Equal(t, "${{ needs.activation.outputs.target_repo || github.repository }}", inferSingleCheckoutRepositoryForGitHubAppOwner(data), "workflow_call should infer activation target repository when no explicit checkout repository is set")
 	})
 }
 
 func TestWorkflowCallSafeOutputsAppTokenUsesRepositoryOwnerSource(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	data := &WorkflowData{
-		Name: "workflow-call-safe-outputs",
-		On: `"on":
-  workflow_call: {}`,
-		Permissions: `"permissions":
-  contents: read
-  issues: read`,
-		CheckoutConfigs: []*CheckoutConfig{
+		DisplayName: "workflow-call-safe-outputs",
+		Triggers: TriggerSummary{YAML: `"on":
+  workflow_call: {}`},
+		Permissions: permissions.NewFromMap(map[PermissionScope]PermissionLevel{PermissionContents: PermissionRead, PermissionIssues: PermissionRead}),
+		Checkout: checkout.Resolved{Entries: []*CheckoutConfig{
 			{
 				Repository: "${{ inputs.target_repository }}",
 				GitHubApp: &GitHubAppConfig{
@@ -255,7 +250,7 @@ func TestWorkflowCallSafeOutputsAppTokenUsesRepositoryOwnerSource(t *testing.T) 
 					PrivateKey: "${{ secrets.CHECKOUT_APP_PRIVATE_KEY }}",
 				},
 			},
-		},
+		}},
 		SafeOutputs: &SafeOutputsConfig{
 			GitHubApp: &GitHubAppConfig{
 				AppID:      "${{ vars.SAFE_OUTPUTS_APP_ID }}",
@@ -269,7 +264,7 @@ func TestWorkflowCallSafeOutputsAppTokenUsesRepositoryOwnerSource(t *testing.T) 
 	require.NoError(t, err, "safe outputs job compilation should succeed for workflow_call")
 	require.NotNil(t, job, "safe outputs job should be generated for workflow_call")
 
-	safeOutputsSteps := strings.Join(job.Steps, "")
+	safeOutputsSteps := strings.Join(job.stepFragments(), "")
 	assert.Contains(t, safeOutputsSteps, "id: safe-outputs-app-token-owner", "safe outputs app token should include owner helper for expression repository")
 	assert.Contains(t, safeOutputsSteps, "owner: ${{ steps.safe-outputs-app-token-owner.outputs.owner }}", "safe outputs app token should consume derived owner output")
 	assert.Contains(t, safeOutputsSteps, "GH_AW_TARGET_REPOSITORY: ${{ inputs.target_repository }}", "safe outputs owner helper should target explicit checkout repository expression")

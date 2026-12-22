@@ -6,6 +6,9 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/actionrefs"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 var compilerUnlockJobLog = logger.New("workflow:compiler_unlock_job")
@@ -17,30 +20,45 @@ var compilerUnlockJobLog = logger.New("workflow:compiler_unlock_job")
 // 2. activation.outputs.issue_locked == 'true' - only if issue was actually locked
 // 3. Event type is 'issues' or 'issue_comment' - only for applicable events
 // The job depends on agent and detection (if enabled) to ensure unlock happens after workflow execution.
-func (c *Compiler) buildUnlockJob(data *WorkflowData, threatDetectionEnabled bool) (*Job, error) {
+func (c *compilation) prepareUnlockJob(engines engineBinding, data *WorkflowData, threatDetectionEnabled bool) (*Job, error) {
 	compilerUnlockJobLog.Print("Building dedicated unlock job")
 
-	if !data.LockForAgent {
+	if !data.Triggers.ActivationFeedback.LockForAgent {
 		compilerUnlockJobLog.Print("Lock-for-agent not enabled, skipping unlock job")
 		return nil, nil
 	}
 
-	var steps []string
-
 	// Add setup step to copy scripts
 	setupActionRef := c.resolveActionReference("./actions/setup", data)
-	if setupActionRef == "" && !c.actionMode.IsScript() {
+	if setupActionRef == "" && !c.GetActionMode().IsScript() {
 		return nil, errors.New("setup action reference is required but could not be resolved")
 	}
 
-	// For dev mode (local action path), checkout the actions folder first
-	steps = append(steps, c.generateCheckoutActionsFolder(data)...)
+	checkout := c.generateCheckoutActionsFolder(data)
 
 	// Unlock job doesn't need project support
 	// Unlock job depends on activation, reuse its trace ID
 	unlockTraceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.ActivationJobName)
 	unlockParentSpanID := setupParentSpanNeedsExpr(constants.ActivationJobName)
-	steps = append(steps, c.generateSetupStepForJob("unlock", data, setupActionRef, SetupActionDestination, false, unlockTraceID, unlockParentSpanID, "")...)
+	setup := c.generateBoundSetupStep(engines, checkout, "unlock", data, setupActionRef, SetupActionDestination, false, unlockTraceID, unlockParentSpanID, "")
+	var cleanup string
+	if c.GetActionMode().IsScript() {
+		cleanup = c.generateScriptModeCleanupStep(data)
+	}
+	return buildUnlockJob(c.references().generated, unlockJobInputs{
+		setup: setup, cleanup: cleanup, runsOn: c.formatFrameworkJobRunsOn(data), detection: threatDetectionEnabled,
+	}), nil
+}
+
+type unlockJobInputs struct {
+	setup           setupResult
+	runsOn, cleanup string
+	detection       bool
+}
+
+func buildUnlockJob(refs actionrefs.References, in unlockJobInputs) *Job {
+	setup := in.setup
+	steps := setup.steps
 
 	// Add unlock step
 	// Build condition: only unlock if issue was locked by activation job
@@ -59,7 +77,7 @@ func (c *Compiler) buildUnlockJob(data *WorkflowData, threatDetectionEnabled boo
 	steps = append(steps, "      - name: Unlock issue after agentic workflow\n")
 	steps = append(steps, "        id: unlock-issue\n")
 	steps = append(steps, fmt.Sprintf("        if: %s\n", RenderCondition(unlockCondition)))
-	steps = append(steps, fmt.Sprintf("        uses: %s\n", getCachedActionPin("actions/github-script", data)))
+	steps = append(steps, fmt.Sprintf("        uses: %s\n", refs.Pin("actions/github-script")))
 	steps = append(steps, "        with:\n")
 	steps = append(steps, "          script: |\n")
 	steps = append(steps, generateGitHubScriptWithRequire("unlock-issue.cjs"))
@@ -82,42 +100,33 @@ func (c *Compiler) buildUnlockJob(data *WorkflowData, threatDetectionEnabled boo
 	// This job depends on activation (for issue_locked output) and agent (to run after workflow)
 	// When threat detection is enabled, it also depends on the detection job
 	needs := []string{string(constants.ActivationJobName), string(constants.AgentJobName)}
-	if threatDetectionEnabled {
+	if in.detection {
 		needs = append(needs, string(constants.DetectionJobName))
 		compilerUnlockJobLog.Print("Added detection job dependency to unlock job")
 	}
 
 	// Determine permissions - need contents: read for dev mode checkout, issues: write for unlocking
-	var permissions string
-	needsContentsRead := (c.actionMode.IsDev() || c.actionMode.IsScript()) && len(c.generateCheckoutActionsFolder(data)) > 0
-	if needsContentsRead {
-		perms := NewPermissionsContentsRead()
-		// Add issues write permission for unlocking
-		perms.Set(PermissionIssues, PermissionWrite)
-		permissions = perms.RenderToYAML()
-	} else {
-		// Only need issues write permission
-		perms := NewPermissions()
-		perms.Set(PermissionIssues, PermissionWrite)
-		permissions = perms.RenderToYAML()
+	permissions := tokenperms.NewIssuesWrite()
+	if setup.requirements.actionsCheckout {
+		permissions.Set(PermissionContents, PermissionRead)
 	}
 
 	compilerUnlockJobLog.Printf("Job built successfully: dependencies=%v", needs)
 
 	// In script mode, explicitly add a cleanup step (mirrors post.js in dev/release/action mode).
-	if c.actionMode.IsScript() {
-		steps = append(steps, c.generateScriptModeCleanupStep())
+	if in.cleanup != "" {
+		steps = append(steps, in.cleanup)
 	}
 
-	job := &Job{
+	return &Job{
 		Name:           "unlock",
 		Needs:          needs,
 		If:             RenderCondition(jobCondition),
-		RunsOn:         c.formatFrameworkJobRunsOn(data),
+		RunsOn:         in.runsOn,
 		Permissions:    permissions,
-		Steps:          steps,
+		steps:          jobsteps.New(steps, setup.preStepSlots()...),
+		setup:          setup.requirements,
 		TimeoutMinutes: 5, // Short timeout - unlock is a quick operation
 	}
 
-	return job, nil
 }

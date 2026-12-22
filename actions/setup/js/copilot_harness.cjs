@@ -3,7 +3,7 @@
 /**
  * Copilot Harness with Retry Logic
  *
- * Wraps the Copilot CLI command (or @github/copilot-sdk session in SDK mode) with retry logic
+ * Wraps the Copilot CLI command (or @microsoft/copilot-sdk session in SDK mode) with retry logic
  * for failures that occur after the session has been partially executed.  Passes all arguments
  * to the copilot subprocess, forwarding stdout/stderr. Small prompt files are delivered as
  * CLI arguments for compatibility; large prompt files are streamed through stdin.
@@ -11,8 +11,12 @@
  * Retry policy (shared by CLI and SDK modes):
  *   - If the process produced any output (hasOutput) and exits with a non-zero code, the
  *     session is considered partially executed and is retried.
- *     - CLI mode: retries with --continue so the Copilot CLI can continue from on-disk state.
- *     - SDK mode: retries always restart the session fresh (--continue is a CLI concept).
+ *     - CLI mode: resume an established owned session using its exact --session-id UUID;
+ *       startup interruptions retry with a new UUID, never unscoped --continue.
+ *     - SDK mode: resume durable sessions when available. An HTML failure after successful
+ *       work stops without durable state rather than replaying completed work in a fresh session.
+ *   - Independent authentication failures are terminal regardless of progress. Challenge-only
+ *     HTML API errors are transient; a separate credential diagnostic still takes precedence.
  *   - CAPIError 400 is a well-known transient failure mode and is logged explicitly, but
  *     any partial-execution failure is retried — not just CAPIError 400.
  *   - If the process produced no output (failed to start / auth error before any work), the
@@ -61,29 +65,13 @@ const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
 const { getPromptPath, renderTemplateFromFile } = require("./messages_core.cjs");
-const {
-  runProcess,
-  formatDuration,
-  sleep,
-  isCopilotSDKEnabled,
-  buildCopilotSDKEnv,
-  MIN_POST_RESULT_WATCHDOG_TIMEOUT_MS,
-  DEFAULT_POST_RESULT_WATCHDOG_IDLE_TIMEOUT_MS,
-  resolvePostResultWatchdogIdleTimeoutMs,
-} = require("./process_runner.cjs");
+const { runProcess, sleep, isCopilotSDKEnabled, buildCopilotSDKEnv } = require("./process_runner.cjs");
 const { buildCopilotSDKServerArgs, getCopilotSDKServerPort, startCopilotSDKServer, stopCopilotSDKServer, waitForCopilotSDKServer } = require("./copilot_sdk_sidecar.cjs");
 const { resolveRetryConfig: resolveSharedRetryConfig } = require("./harness_retry_config.cjs");
-const { hasCopilotResponseStatus, isGitHubRetryAfterProvider, parseCopilotRetryAfterMs } = require("./copilot_retry_after.cjs");
+const { hasCopilotResponseStatus, parseCopilotRetryAfterMs } = require("./copilot_retry_after.cjs");
 const { stopForPermissionDenied } = require("./harness_failure_handling.cjs");
-const {
-  captureExecutionEvidenceConfiguration,
-  resolveHarnessRetryTelemetryPath,
-  runHarnessRetryLoop,
-  selectedHarnessStrategy,
-  shouldSkipForNoopSafeOutputs,
-  shouldStopForNoopSafeOutputs,
-  stripExecutionEvidenceEnv,
-} = require("./harness_retry_runner.cjs");
+const { selectedHarnessStrategy, shouldStopForNoopSafeOutputs, stripExecutionEvidenceEnv } = require("./harness_retry_runner.cjs");
+const { recordFailureClasses, startEngineHarness, stopAfterUnrecoverableFailure } = require("./harness_engine.cjs");
 const {
   AWF_API_PROXY_REFLECT_URL,
   AWF_REFLECT_OUTPUT_PATH,
@@ -96,43 +84,63 @@ const {
   extractModelIds,
   fetchAWFReflect,
   fetchModelsFromUrl,
+  getCatalogModelEntry,
+  copilotModelCapabilities,
+  findCopilotModelMetadata,
   inferProviderTypeForModel,
+  inferWireApiForModel,
   resolveMultiProviderFromReflect,
+  canonicalProviderName,
   normalizeReflectProviderName,
+  reflectProviderAliases,
   REFLECT_PROVIDER_ALIASES,
 } = require("./awf_reflect.cjs");
 const { runSafeOutputsCLI, buildMissingToolAlternatives, emitMissingToolPermissionIssue, emitInfrastructureIncomplete, hasExpectedSafeOutputs, hasTerminalSafeOutput, hasNoopInSafeOutputs } = require("./safeoutputs_cli.cjs");
-const { getSafeOutputsByteOffset, hasAttemptTerminalSafeOutput } = require("./harness_safe_outputs.cjs");
 const { countPermissionDeniedIssues, hasNumerousPermissionDeniedIssues, hasWorkflowToolPermissionDenial, extractDeniedCommands, buildMissingToolPermissionIssuePayload } = require("./permission_denied_helpers.cjs");
 const {
   detectNonRetryableHarnessGuard,
   observeInvocationBudget,
   resolveRetryAfterDecision,
-  buildSoftTimeoutGuard,
   emitSoftTimeoutSignal,
   isAuthenticationFailedError: isCommonAuthenticationFailedError,
+  isHTMLResponseError,
   createOutputPatternMatcher,
   parseAICreditsExceededProxyRejection,
 } = require("./harness_retry_guard.cjs");
 const { isCrashSignalExitCode, crashSignalNameForExitCode } = require("./harness_crash_signals.cjs");
 const { isCAPIQuotaExceededError, isCAPIServerError } = require("./detect_agent_errors.cjs");
 const { applyModelFallback } = require("./model_fallback.cjs");
+const { recordRoutedBaseline } = require("./routing_analytics.cjs");
 const { parseMultiProviderJson, qualifyModelForMultiProvider, isCopilotProviderName } = require("./copilot_sdk_multi_provider.cjs");
 const { copilotSessionContext, getCopilotMessageRefusal } = require("./copilot_session.cjs");
-const { isRoutingReasoningEffort } = require("./copilot_routing_effort.cjs");
-const { resolveAWFModelRoutingSelection, isModelAvailableInReflectData, getAWFModelRoutingPolicy, getAWFModelRoutingFailureCode } = require("./awf_model_routing.cjs");
-const { recordAWFModelRoutingOutcome } = require("./awf_model_routing.cjs");
+const { isRoutingReasoningEffort, resolveRoutingReasoningEffort } = require("./copilot_routing_effort.cjs");
+const {
+  RESERVED_SUBAGENT_NAME,
+  resolveAWFModelRoutingSelection,
+  isModelAvailableInReflectData,
+  getAWFModelRoutingPolicy,
+  getAWFModelRoutingFailureCode,
+  recordAWFModelRoutingOutcome,
+  canUseAWFMainModelSelector,
+  getAWFSelectorConstraints,
+  hasAWFModelRecovery,
+  isReservedRouterModelName,
+  parseAutomaticModelSelector,
+  selectModelFromAWF,
+  selectSubagentModelFromAWF,
+} = require("./awf_model_routing.cjs");
 const COPILOT_ROUTING_POLICY = getAWFModelRoutingPolicy("copilot");
 const { loadModelsJson } = require("./model_costs.cjs");
 const { applyCopilotWireAPI: configureCopilotWireAPI, warnCopilotSubagentEndpoints, recordModelEndpointMismatch, getSupportedEndpoints, MODEL_ENDPOINT_FIX } = require("./copilot_wire_api.cjs");
-const { loadModelAliasMap, resolveEngineModel, normalizeForCopilotCLI, ModelAliasResolutionError, recordModelResolution, splitModelIdentifier } = require("./resolve_model_alias.cjs");
-const { COPILOT_MODEL_VERIFICATION_EXIT_CODE, createCopilotModelObserver, readCopilotModelSubstitution, recordCopilotModelSelection } = require("./copilot_model_selection.cjs");
-const { getEngineSubAgentTarget } = require("./extract_inline_sub_agents.cjs");
+const { isModelCatalogDisabled, loadModelAliasMap, resolveEngineModel, normalizeForCopilotCLI, ModelAliasResolutionError, recordModelResolution, splitModelIdentifier } = require("./resolve_model_alias.cjs");
+const { COPILOT_MODEL_VERIFICATION_EXIT_CODE, createCopilotModelObserver, isCopilotSessionProgress, readCopilotModelSubstitution, recordCopilotModelSelection } = require("./copilot_model_selection.cjs");
+const { copilotSDKAgentDirectories, defaultCopilotSDKAgentsBaseDir, getEngineSubAgentTarget } = require("./extract_inline_sub_agents.cjs");
 const { inlineArtifactTarget } = require("./inline_artifact_target.cjs");
 const MODEL_NOT_SUPPORTED_PATTERN = /The requested model is not supported|No model available\b[^\n]*policy enablement/i;
 const { parseAICreditsErrorInfoFromAuditLog, parseMaxAICreditsFromAuditLog, parseMaxAICreditsExceededFromAuditLog, parseAPIProxyGuardRejectionFromEventLog, formatAPIProxyGuardRejection } = require("./ai_credits_context.cjs");
 
 const AWF_CONFIG_PATH = process.env.GH_AW_AWF_CONFIG_PATH || "/tmp/gh-aw/awf-config.json";
+const COPILOT_SOFT_TIMEOUT_REASON = "Copilot execution reached its soft deadline";
 
 // Additional startup retry budget for scheduled and push-triggered runs when Copilot exits with
 // code 2 before producing any output (typically transient API interruption at startup).
@@ -158,7 +166,6 @@ function resolveLongRunTokenThreshold(env = process.env) {
   return configured;
 }
 const LONG_RUN_TOKEN_THRESHOLD = resolveLongRunTokenThreshold();
-const POST_RESULT_WATCHDOG_IDLE_TIMEOUT_MS = resolvePostResultWatchdogIdleTimeoutMs();
 const COPILOT_REQUESTS_PROXY_AUTH_403_TEMPLATE_NAME = "copilot_requests_proxy_auth_403.md";
 const NATIVE_RATE_LIMIT_ERROR_PATTERN = /\b429\b|too many requests|rate[\s_-]*limit/i;
 // Pattern to detect transient CAPIError 400 in copilot output
@@ -186,9 +193,6 @@ const MCP_POLICY_BLOCKED_PATTERN = /MCP servers were blocked by policy:/;
 // On a fresh run the token is genuinely absent — retrying will not help.
 const NO_AUTH_INFO_PATTERN = /No authentication information found|Session was not created with authentication info or custom provider/;
 // Pattern to detect authentication failures returned by Copilot API.
-// After a first-attempt auth failure, retrying is futile because the entrypoint unsets
-// COPILOT_GITHUB_TOKEN between attempts.
-//
 // This pattern covers the Copilot CAPI 400 response emitted when the supplied token is a
 // Personal Access Token (classic or fine-grained):
 //   "400 400 checking third-party user token: bad request: Personal Access Tokens
@@ -325,6 +329,18 @@ function generateCopilotConnectionToken(options) {
 }
 
 /**
+ * Reuse the host-masked AWF credential, or generate one for standalone execution.
+ * @param {NodeJS.ProcessEnv} [sourceEnv]
+ * @returns {string}
+ */
+function resolveCopilotConnectionToken(sourceEnv = process.env) {
+  const token = sourceEnv.COPILOT_CONNECTION_TOKEN;
+  if (!token) return generateCopilotConnectionToken();
+  if (!/^[a-f0-9]{64}$/i.test(token)) throw new Error("COPILOT_CONNECTION_TOKEN must be a 32-byte hexadecimal token");
+  return token;
+}
+
+/**
  * Determines if the collected output contains a transient CAPIError 400
  * @param {string} output - Collected stdout+stderr from the process
  * @returns {boolean}
@@ -373,7 +389,7 @@ function isModelNotSupportedError(output) {
 }
 
 /**
- * Resolve native command-line model overrides before alias and endpoint inference.
+ * Resolve native command-line model overrides (`--model` / `-m`) before alias and endpoint inference.
  * @param {string[]} args
  * @param {string} defaultModel
  */
@@ -385,8 +401,17 @@ function resolveCopilotInvocationModel(args, defaultModel) {
       i++;
       continue;
     }
-    if (args[i] !== "--model" && !args[i].startsWith("--model=")) continue;
-    const value = args[i] === "--model" ? args[++i] : args[i].slice("--model=".length);
+    const arg = args[i];
+    let value;
+    if (arg === "--model" || arg === "-m") {
+      value = args[++i];
+    } else if (arg.startsWith("--model=")) {
+      value = arg.slice("--model=".length);
+    } else if (arg.startsWith("-m=")) {
+      value = arg.slice("-m=".length);
+    } else {
+      continue;
+    }
     if (!value?.trim() || value.startsWith("-")) throw new Error("Copilot --model requires a non-empty model value");
     if (hasOverride && model !== value.trim()) throw new Error("Conflicting Copilot --model arguments; specify one invocation model");
     model = value.trim();
@@ -395,21 +420,58 @@ function resolveCopilotInvocationModel(args, defaultModel) {
   return { model, hasOverride };
 }
 
-/** @param {string[]} args @param {string} resolvedModel */
-function applyCopilotInvocationModel(args, resolvedModel) {
+/**
+ * Extract an explicit CLI `--reasoning-effort` value, if present before `--`.
+ * @param {string[]} args
+ * @returns {string | null}
+ */
+function extractCopilotCLIEffortFlag(args) {
+  for (let i = 0; i < args.length && args[i] !== "--"; i++) {
+    if (args[i] === "--prompt" || args[i] === "-p") {
+      i++;
+      continue;
+    }
+    if (args[i] === "--reasoning-effort" && i + 1 < args.length) {
+      return String(args[++i] || "").trim() || null;
+    }
+    if (args[i].startsWith("--reasoning-effort=")) {
+      return args[i].slice("--reasoning-effort=".length).trim() || null;
+    }
+  }
+  return null;
+}
+
+/** @param {string[]} args @param {string} resolvedModel @param {string | null} [effort] @param {{ allowAllRoutingEfforts?: boolean }} [options] */
+function applyCopilotInvocationModel(args, resolvedModel, effort = null, options = {}) {
   const result = [];
-  let options = true;
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--") options = false;
-    if (options && (args[i] === "--prompt" || args[i] === "-p")) {
+  let i = 0;
+  for (; i < args.length && args[i] !== "--"; i++) {
+    if (args[i] === "--prompt" || args[i] === "-p") {
       result.push(args[i], args[++i]);
       continue;
     }
-    if (options && args[i] === "--model") {
-      result.push("--model", resolvedModel);
+    if (args[i] === "--reasoning-effort" || args[i].startsWith("--reasoning-effort=")) effort = null;
+    if (args[i] === "--model" || args[i] === "-m") {
+      result.push(args[i], resolvedModel);
       i++;
-    } else result.push(options && args[i].startsWith("--model=") ? `--model=${resolvedModel}` : args[i]);
+    } else if (args[i].startsWith("--model=")) {
+      result.push(`--model=${resolvedModel}`);
+    } else if (args[i].startsWith("-m=")) {
+      result.push(`-m=${resolvedModel}`);
+    } else {
+      result.push(args[i]);
+    }
   }
+  if (effort !== null && effort !== "auto") {
+    if (options.allowAllRoutingEfforts) {
+      if (!isRoutingReasoningEffort(effort)) throw new Error(`Unsupported Copilot reasoning effort "${effort}"`);
+    } else if (!["low", "medium", "high"].includes(effort)) {
+      // Copilot CLI's ?effort= model suffix supports low, medium, and high.
+      throw new Error("Copilot model suffix ?effort= expects low, medium, or high");
+    }
+    result.push("--reasoning-effort", effort);
+  }
+  for (; i < args.length; i++) result.push(args[i]);
   return result;
 }
 
@@ -567,10 +629,9 @@ async function applyCopilotModelAliasResolution(options) {
 function reflectProvidersForModelPrefix(prefix) {
   const normalized = normalizeReflectProviderName(prefix);
   if (!normalized) return null;
-  if (isCopilotProviderName(normalized) || REFLECT_PROVIDER_ALIASES.github.has(normalized)) return REFLECT_PROVIDER_ALIASES.github;
+  if (isCopilotProviderName(normalized)) return REFLECT_PROVIDER_ALIASES.github;
   const unsuffixed = normalized.replace(/-\d+$/, "");
-  const known = [normalized, unsuffixed].find(name => Object.prototype.hasOwnProperty.call(REFLECT_PROVIDER_ALIASES, name));
-  return known ? REFLECT_PROVIDER_ALIASES[known] : new Set([normalized, unsuffixed]);
+  return reflectProviderAliases(normalized) || reflectProviderAliases(unsuffixed) || new Set([normalized, unsuffixed]);
 }
 
 /**
@@ -617,23 +678,238 @@ function classifyUnlistedReflectModel(model, reflectData) {
 }
 
 /**
+ * Determine the canonical AWF selector provider for Copilot CLI or SDK launches.
+ * SDK mode can run against native Anthropic or OpenAI when configured without Copilot.
+ * @param {{ copilotSDKMode: boolean, reflectData: any, env?: NodeJS.ProcessEnv }} options
+ * @returns {string}
+ */
+function resolveCopilotSelectorProvider({ copilotSDKMode, reflectData, env = process.env }) {
+  if (!copilotSDKMode) return "copilot";
+  const explicitProvider = canonicalProviderName(env.GH_AW_LLM_PROVIDER || "");
+  if (explicitProvider) return explicitProvider;
+  const configured = (Array.isArray(reflectData?.endpoints) ? reflectData.endpoints : []).filter(ep => ep?.configured === true);
+  if (configured.some(ep => canonicalProviderName(ep.provider) === "copilot")) return "copilot";
+  if (configured.length === 1) return canonicalProviderName(configured[0].provider, "copilot");
+  return "copilot";
+}
+
+/**
+ * Invoke AWF POST /select-model for non-routed automatic Copilot launches (CLI and SDK)
+ * when sandboxed, `/reflect` advertises `/select-model`, `engine.model-catalog` is enabled,
+ * and no concrete override pin is set.
+ * @param {{
+ *   args: string[],
+ *   copilotSDKMode: boolean,
+ *   awfReflectData: any,
+ *   configuredModel: string,
+ *   configuredWireAPI?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   fetchImpl?: typeof fetch,
+ *   logger?: (msg: string) => void,
+ * }} options
+ * @returns {Promise<{ selected: boolean, args: string[], selection?: any, mappedEffort?: string | null, sdkQualifiedModel?: string }>}
+ */
+async function applyCopilotTierSelector(options) {
+  const env = options.env || process.env;
+  const logger = options.logger || log;
+  if (typeof env.COPILOT_PROVIDER_WIRE_MODEL === "string" && env.COPILOT_PROVIDER_WIRE_MODEL.trim()) {
+    return { selected: false, args: options.args };
+  }
+  if (!canUseAWFMainModelSelector(options.awfReflectData, env)) {
+    return { selected: false, args: options.args };
+  }
+  const awfConfig = loadAwfConfigData();
+  const aliasMap = awfConfig?.apiProxy?.models ?? loadModelAliasMap({ reflectData: options.awfReflectData, env });
+  const selectorProvider = resolveCopilotSelectorProvider({ copilotSDKMode: options.copilotSDKMode, reflectData: options.awfReflectData, env });
+  const autoMatch = parseAutomaticModelSelector(options.configuredModel, { aliasMap, engineProvider: selectorProvider, allowEmpty: !isDetectionPhase(env.GH_AW_PHASE) });
+  if (!autoMatch) {
+    return { selected: false, args: options.args };
+  }
+  const cliEffort = options.copilotSDKMode ? null : extractCopilotCLIEffortFlag(options.args);
+  const effortOverride = cliEffort || autoMatch.effortOverride || null;
+  const result = await selectModelFromAWF({
+    engine: "copilot",
+    driver: options.copilotSDKMode ? "sdk" : "cli",
+    provider: autoMatch.providerPrefix || selectorProvider,
+    wireApi: options.configuredWireAPI,
+    effortOverride,
+    configuredModel: options.configuredModel,
+    reflectData: options.awfReflectData,
+    env,
+    logger,
+    fetchImpl: options.fetchImpl,
+  });
+  if (result.status !== "selected") {
+    return { selected: false, args: options.args };
+  }
+  const { selection, mappedEffort } = result;
+  env.COPILOT_MODEL = selection.wire_model;
+  const wireApi = selection.endpoint === "/responses" ? "responses" : selection.endpoint === "/chat/completions" ? "completions" : "";
+  if (!options.configuredWireAPI && wireApi) {
+    env.COPILOT_PROVIDER_WIRE_API = wireApi;
+  }
+  let nextArgs = options.args;
+  let sdkQualifiedModel = "";
+  if (!options.copilotSDKMode) {
+    nextArgs = applyCopilotInvocationModel(options.args, selection.wire_model, cliEffort ? null : mappedEffort, { allowAllRoutingEfforts: true });
+  } else {
+    if (mappedEffort) {
+      env.GH_AW_COPILOT_ROUTING_EFFORT = mappedEffort;
+      env.GH_AW_COPILOT_TIER_EFFORT = "1";
+    } else {
+      delete env.GH_AW_COPILOT_ROUTING_EFFORT;
+      delete env.GH_AW_COPILOT_TIER_EFFORT;
+    }
+    sdkQualifiedModel = selection.provider === "copilot" ? `${selection.endpoint === "/responses" ? "copilot-responses" : "copilot-completions"}/${selection.wire_model}` : `${selection.provider}/${selection.wire_model}`;
+  }
+  logger(`inference routing: mode=awf-tier-selector model=${selection.wire_model} effort=${selection.effort || "(unset)"} endpoint=${selection.endpoint}`);
+  return { selected: true, args: nextArgs, selection, mappedEffort, sdkQualifiedModel };
+}
+
+/**
+ * Bind an unlisted concrete pin (or verbatim/tier-selected model) to an unambiguous configured
+ * provider and wire API so AWF recovery, fallbackModels, or a fresh selector pick can proceed.
+ * Returns null if binding is ambiguous or AWF recovery is inactive.
+ * @param {{
+ *   configuredModel: string,
+ *   wireApi?: string,
+ *   reflectData: any,
+ *   multiProvider: ReturnType<typeof resolveMultiProviderFromReflect>,
+ *   modelsJson?: object | null,
+ *   awfConfig?: any,
+ *   allowWithoutRecovery?: boolean,
+ *   logger?: (msg: string) => void,
+ * }} options
+ * @returns {{ bound: ReturnType<typeof resolveMultiProviderFromReflect> | null, ambiguityError?: string }}
+ */
+function bindUnlistedCopilotSDKPin(options) {
+  const logger = options.logger || log;
+  const { configuredModel, reflectData } = options;
+  const configuredWireApi = String(options.wireApi || "")
+    .trim()
+    .toLowerCase();
+  const resolved =
+    options.multiProvider && Array.isArray(options.multiProvider.providers) && options.multiProvider.providers.length > 0
+      ? options.multiProvider
+      : options.allowWithoutRecovery
+        ? resolveMultiProviderFromReflect({ model: configuredModel, wireApi: options.wireApi, reflectData, modelsJson: options.modelsJson, allowEmptyModels: true, logger })
+        : null;
+  const baseProviders = resolved && Array.isArray(resolved.providers) ? resolved.providers : [];
+  const baseModels = resolved && Array.isArray(resolved.models) ? resolved.models : [];
+  if (!configuredModel || baseProviders.length === 0) {
+    return { bound: null };
+  }
+  const { id, prefix, providers: scopedProviders } = scopeModelToReflectProviders(configuredModel);
+  if (!id) return { bound: null };
+  const configuredEndpoints = (Array.isArray(reflectData?.endpoints) ? reflectData.endpoints : []).filter(ep => ep?.configured === true);
+  const resolveCopilotProvider = () => {
+    const wireApi = configuredWireApi === "responses" || configuredWireApi === "completions" ? configuredWireApi : inferWireApiForModel("openai", id, getCatalogModelEntry(options.modelsJson ?? null, id, "github-copilot")) || "completions";
+    return baseProviders.find(p => p.name === `copilot-${wireApi}`) || baseProviders.find(p => isCopilotProviderName(p.name));
+  };
+
+  /** @type {{ name: string, type: "openai" | "azure" | "anthropic", baseUrl: string, wireApi?: "completions" | "responses" } | undefined} */
+  let targetProvider;
+  let targetReflectProvider = "";
+
+  if (prefix) {
+    targetProvider = baseProviders.find(p => p.name.toLowerCase() === prefix.toLowerCase());
+    if (targetProvider) {
+      targetReflectProvider = isCopilotProviderName(targetProvider.name) ? "copilot" : canonicalProviderName(targetProvider.name);
+    } else if (scopedProviders === REFLECT_PROVIDER_ALIASES.github) {
+      targetProvider = resolveCopilotProvider();
+      targetReflectProvider = "copilot";
+    } else if (scopedProviders) {
+      targetProvider = baseProviders.find(p => scopedProviders.has(normalizeReflectProviderName(p.name)));
+      targetReflectProvider = canonicalProviderName(prefix);
+    }
+  } else {
+    if (configuredEndpoints.length > 1) {
+      const names = configuredEndpoints.map(ep => String(ep.provider || "unknown")).join(", ");
+      return {
+        bound: null,
+        ambiguityError: `Cannot bind unlisted model '${configuredModel}' unambiguously across multiple configured providers (${names}); specify an explicit <provider>/<model> prefix.`,
+      };
+    }
+    if (configuredEndpoints.length === 1) {
+      const singleProvider = canonicalProviderName(configuredEndpoints[0].provider);
+      if (singleProvider === "copilot") {
+        targetProvider = resolveCopilotProvider();
+        targetReflectProvider = "copilot";
+      } else {
+        targetProvider = baseProviders.find(p => canonicalProviderName(p.name) === singleProvider) || baseProviders[0];
+        targetReflectProvider = singleProvider;
+      }
+    }
+  }
+
+  if (!targetProvider || (!options.allowWithoutRecovery && !hasAWFModelRecovery(reflectData, targetReflectProvider, options.awfConfig))) {
+    return { bound: null };
+  }
+
+  // Carry the pinned model's explicit or catalog-inferred wire API into non-Copilot non-Anthropic
+  // provider entries instead of inheriting another model's protocol from the reflected inventory.
+  /** @type {"responses" | "completions" | null} */
+  let resolvedWireApi = configuredWireApi === "responses" ? "responses" : configuredWireApi === "completions" ? "completions" : null;
+  if (!targetProvider.name.startsWith("copilot-") && targetProvider.type !== "anthropic" && !resolvedWireApi && !options.allowWithoutRecovery) {
+    // Require an exact provider-and-model catalog match (do not strip suffixes like -utility).
+    /** @type {any} */
+    const modelsCatalog = options.modelsJson;
+    const providerModels = modelsCatalog?.providers?.[targetReflectProvider]?.models;
+    const exactEntry = providerModels && Object.prototype.hasOwnProperty.call(providerModels, id) ? providerModels[id] : null;
+    const rawPinWire = String(exactEntry?.wire_api || exactEntry?.wireApi || "")
+      .trim()
+      .toLowerCase();
+    if (rawPinWire === "responses" || rawPinWire === "completions") {
+      resolvedWireApi = rawPinWire;
+    } else {
+      return {
+        bound: null,
+        ambiguityError: `Cannot determine wire API for unlisted ${targetReflectProvider} model '${configuredModel}'; set COPILOT_PROVIDER_WIRE_API explicitly.`,
+      };
+    }
+  }
+  const providers = !targetProvider.name.startsWith("copilot-") && targetProvider.type !== "anthropic" && resolvedWireApi ? baseProviders.map(p => (p.name === targetProvider.name ? { ...p, wireApi: resolvedWireApi } : p)) : baseProviders;
+
+  const qualified = `${targetProvider.name}/${id}`;
+  const hasEntry = baseModels.some(m => m.provider === targetProvider.name && m.id === id);
+  const models = hasEntry
+    ? baseModels
+    : [
+        ...baseModels,
+        {
+          id,
+          provider: targetProvider.name,
+          ...copilotModelCapabilities(targetProvider.name, findCopilotModelMetadata(reflectData, targetProvider.baseUrl, id), getCatalogModelEntry(options.modelsJson ?? null, id, "github-copilot", true)),
+        },
+      ];
+  logger(
+    options.allowWithoutRecovery
+      ? `copilot-sdk driver mode: binding '${configuredModel}' directly to provider '${targetProvider.name}' as '${qualified}'`
+      : `copilot-sdk driver mode: model '${configuredModel}' is absent from /reflect, but AWF recovery/fallback is active for provider '${targetReflectProvider}'; handing off '${qualified}' to AWF`
+  );
+  return { bound: { model: qualified, providers, models } };
+}
+
+/**
  * Resolve the Copilot SDK multi-provider configuration from AWF /reflect data.
  *
  * Without a router selection, a configured model must be listed on a configured /reflect
- * endpoint (scoped to its provider when prefixed). When it is not, or no catalogue is
- * available, one bounded /reflect refresh is attempted; if the model is still absent, this
- * records the failure and stops the process before the SDK starts rather than running a
- * different model (see https://github.com/github/gh-aw/issues/70317). A `model_unavailable`
- * result from a complete initial catalogue wins over a degraded refresh, as in
- * `resolveConfiguredModelWithRefresh`.
+ * endpoint (scoped to its provider when prefixed) unless `engine.model-catalog: false`,
+ * a validated POST /select-model pick (`tierSelected`), or AWF has active recovery /
+ * fallbackModels and the driver can bind provider and wire API unambiguously. When absent
+ * from the initial snapshot, one bounded /reflect refresh is attempted before falling back
+ * to handoff or failing closed.
  *
  * @param {{
  *   configuredModel: string,
  *   requestedModel?: string,
  *   routed?: boolean,
+ *   tierSelected?: boolean,
  *   wireApi?: string,
  *   reflectData: any,
  *   modelsJson?: object | null,
+ *   awfConfig?: any,
+ *   env?: NodeJS.ProcessEnv,
  *   refetchReflectData?: () => Promise<object|null>,
  *   logger?: (msg: string) => void,
  * }} options `configuredModel` is the model after alias resolution; `requestedModel` is the
@@ -642,6 +918,8 @@ function classifyUnlistedReflectModel(model, reflectData) {
  */
 async function resolveCopilotSDKMultiProvider(options) {
   const logger = options.logger || log;
+  const env = options.env || process.env;
+  const catalogDisabled = isModelCatalogDisabled(env);
   const configuredModel = String(options.configuredModel || "").trim();
   const resolve = reflectData => resolveMultiProviderFromReflect({ model: configuredModel, wireApi: options.wireApi, reflectData, modelsJson: options.modelsJson, logger });
   const isUnavailable = (multiProvider, reflectData) => (!multiProvider || Boolean(multiProvider.configuredModelNotFound)) && !isModelListedOnConfiguredReflectEndpoint(configuredModel, reflectData);
@@ -651,10 +929,25 @@ async function resolveCopilotSDKMultiProvider(options) {
     return multiProvider;
   }
 
+  if (catalogDisabled && multiProvider) {
+    const handoff = bindUnlistedCopilotSDKPin({
+      configuredModel,
+      wireApi: options.wireApi,
+      reflectData: initialReflectData,
+      multiProvider,
+      modelsJson: options.modelsJson,
+      allowWithoutRecovery: true,
+      logger,
+    });
+    if (handoff.bound) return handoff.bound;
+  }
+
   logger(`copilot-sdk driver mode: configured model '${configuredModel}' is not listed on any configured awf-reflect endpoint; refreshing awf-reflect once`);
   const refreshed = options.refetchReflectData ? await options.refetchReflectData() : null;
+  let effectiveReflect = initialReflectData;
   if (refreshed) {
     multiProvider = resolve(refreshed);
+    effectiveReflect = refreshed;
     if (!isUnavailable(multiProvider, refreshed)) {
       return multiProvider;
     }
@@ -663,6 +956,28 @@ async function resolveCopilotSDKMultiProvider(options) {
   const initialReason = classifyUnlistedReflectModel(configuredModel, initialReflectData);
   const refreshedReason = refreshed ? classifyUnlistedReflectModel(configuredModel, refreshed) : initialReason;
   const reason = initialReason === "model_unavailable" ? initialReason : refreshedReason;
+
+  const awfConfig = options.awfConfig !== undefined ? options.awfConfig : loadAwfConfigData();
+  const allowDirect = catalogDisabled || Boolean(options.tierSelected);
+  // Only hand off an unlisted concrete pin to AWF recovery when the live catalogue is complete
+  // (model_unavailable), never when discovery itself failed (catalog_unavailable).
+  const handoff =
+    allowDirect || reason === "model_unavailable"
+      ? bindUnlistedCopilotSDKPin({
+          configuredModel,
+          wireApi: options.wireApi,
+          reflectData: effectiveReflect,
+          multiProvider,
+          modelsJson: options.modelsJson,
+          awfConfig,
+          allowWithoutRecovery: allowDirect,
+          logger,
+        })
+      : { bound: null };
+  if (handoff.bound) {
+    return handoff.bound;
+  }
+
   // Report the catalogue the failure reason came from: the latest one, unless only the initial one was complete.
   const reflectData = refreshed && (reason === "catalog_unavailable" || refreshedReason === "model_unavailable") ? refreshed : initialReflectData;
   const requestedModel = String(options.requestedModel || configuredModel).trim();
@@ -673,8 +988,9 @@ async function resolveCopilotSDKMultiProvider(options) {
     .map(endpoint => `${String(endpoint.provider || "unknown")} (${formatInferenceEndpointForLog(endpoint.base_url || endpoint.models_url)}, ${Array.isArray(endpoint.models) ? `${endpoint.models.length} models` : "no model list"})`)
     .join(", ");
   const resolvedNote = configuredModel !== requestedModel ? ` (resolved to '${configuredModel}')` : "";
+  const ambiguityNote = handoff.ambiguityError ? ` ${handoff.ambiguityError}` : "";
   logger(
-    `copilot-sdk driver mode: ${failure.message} Configured model '${requestedModel}'${resolvedNote} is not listed on the configured awf-reflect endpoints checked: ${checked || "(none)"}. Refusing to start the Copilot SDK with a different model.`
+    `copilot-sdk driver mode: ${failure.message} Configured model '${requestedModel}'${resolvedNote} is not listed on the configured awf-reflect endpoints checked: ${checked || "(none)"}.${ambiguityNote} Refusing to start the Copilot SDK with a different model.`
   );
   recordModelResolution({ engine: "copilot", role: "main", configured_model: requestedModel, resolved_model: null, provider: failure.provider || null, status: "failed", cause: failure.reason });
   if (failure.reason === "model_unavailable") {
@@ -690,9 +1006,10 @@ async function resolveCopilotSDKMultiProvider(options) {
  * `model` is the trimmed frontmatter `model` string, when declared.
  * @param {string} directory
  * @param {(msg: string) => void} [logger]
+ * @param {boolean} [sdk]
  * @returns {Array<{ name: string, model?: string, path: string }>}
  */
-function listCopilotAgentFiles(directory, logger = log) {
+function listCopilotAgentFiles(directory, logger = log, sdk = false) {
   const { readMarkdownMetadata, CompilerMetadataUnavailableError } = require("./markdown_metadata.cjs");
   let entries;
   try {
@@ -709,6 +1026,16 @@ function listCopilotAgentFiles(directory, logger = log) {
       const frontmatter = readMarkdownMetadata("agent", fs.readFileSync(agentPath, "utf8")).value;
       if (typeof frontmatter !== "object" || Array.isArray(frontmatter)) throw new Error("agent frontmatter must be a mapping");
       const name = typeof frontmatter.name === "string" && frontmatter.name.trim() ? frontmatter.name.trim() : entry.name.slice(0, -".agent.md".length);
+      if (
+        sdk &&
+        name !== RESERVED_SUBAGENT_NAME &&
+        frontmatter.tools !== undefined &&
+        frontmatter.tools !== null &&
+        typeof frontmatter.tools !== "string" &&
+        (!Array.isArray(frontmatter.tools) || !frontmatter.tools.every(tool => typeof tool === "string"))
+      ) {
+        throw new Error("agent tools must be a list of names or a comma-separated string");
+      }
       agents.push({ name, path: agentPath, ...(typeof frontmatter.model === "string" ? { model: frontmatter.model.trim() } : {}) });
     } catch (error) {
       if (error instanceof CompilerMetadataUnavailableError) throw error;
@@ -721,21 +1048,26 @@ function listCopilotAgentFiles(directory, logger = log) {
 /**
  * List the Copilot sub-agents of a run. Repository agents come from
  * `<workingDirectory>/.github/agents`; workflow-declared inline sub-agents come from the
- * directory they are staged in under `agentsBaseDir` (the one `loadCopilotSDKCustomAgents`
- * reads). An inline sub-agent overrides a repository agent with the same name and is declared.
+ * directory they are staged in under `agentsBaseDir`. In SDK mode both sources
+ * come from activation. An inline sub-agent overrides a repository agent with the same name.
  * @param {string} workingDirectory
  * @param {string} agentsBaseDir
  * @param {(msg: string) => void} [logger]
+ * @param {boolean} [sdk]
  * @returns {Array<{ name: string, model?: string, path: string, declared: boolean }>}
  */
-function listCopilotSubagents(workingDirectory, agentsBaseDir, logger = log) {
-  const declaredDir = path.resolve(agentsBaseDir, inlineArtifactTarget("SUB_AGENT", getEngineSubAgentTarget("copilot")).dir);
-  const repositoryDir = path.resolve(workingDirectory, ".github", "agents");
+function listCopilotSubagents(workingDirectory, agentsBaseDir, logger = log, sdk = false) {
+  const { repository: repositoryDir, declared: declaredDir } = sdk
+    ? copilotSDKAgentDirectories(path.resolve(agentsBaseDir))
+    : {
+        repository: path.resolve(workingDirectory, ".github", "agents"),
+        declared: path.resolve(agentsBaseDir, inlineArtifactTarget("SUB_AGENT", getEngineSubAgentTarget("copilot")).dir),
+      };
   const agents = new Map();
   if (repositoryDir !== declaredDir) {
-    for (const agent of listCopilotAgentFiles(repositoryDir, logger)) agents.set(agent.name, { ...agent, declared: false });
+    for (const agent of listCopilotAgentFiles(repositoryDir, logger, sdk)) agents.set(agent.name, { ...agent, declared: false });
   }
-  for (const agent of listCopilotAgentFiles(declaredDir, logger)) agents.set(agent.name, { ...agent, declared: true });
+  for (const agent of listCopilotAgentFiles(declaredDir, logger, sdk)) agents.set(agent.name, { ...agent, declared: true });
   return [...agents.values()];
 }
 
@@ -782,16 +1114,144 @@ function writeCopilotPersonalAgentCopy(agentPath, personalAgentsDir, model) {
   return target;
 }
 
+/** @param {string} model */
+function copilotCLIModelFamily(model) {
+  const { id } = scopeModelToReflectProviders(model);
+  return /^(claude|gpt|gemini|grok|o[134])(?:-|$)/i.exec(id)?.[1].toLowerCase() || "";
+}
+
+/** @param {string} providerName @returns {string} */
+function sdkProviderCanonicalName(providerName) {
+  if (isCopilotProviderName(providerName)) return "copilot";
+  return canonicalProviderName(String(providerName || "").replace(/-\d+$/, ""));
+}
+
+/** @param {{ type?: string, wireApi?: string }} provider @returns {string} */
+function sdkProviderEndpoint(provider) {
+  if (provider.type === "anthropic") return "/v1/messages";
+  return provider.wireApi === "responses" ? "/responses" : "/chat/completions";
+}
+
+/**
+ * Return the distinct AWF routing endpoints backed by SDK provider registrations for
+ * `canonicalProvider`. OpenAI/Azure providers without an explicit `wireApi` default to
+ * Chat Completions in the SDK runtime.
+ * @param {CopilotSDKProviderConfig | null | undefined} providerConfig
+ * @param {string} canonicalProvider
+ * @returns {string[]}
+ */
+function sdkEndpointsForProvider(providerConfig, canonicalProvider) {
+  if (!providerConfig || !Array.isArray(providerConfig.providers)) return [];
+  /** @type {string[]} */
+  const endpoints = [];
+  for (const provider of providerConfig.providers) {
+    if (sdkProviderCanonicalName(provider.name) !== canonicalProvider) continue;
+    const endpoint = sdkProviderEndpoint(provider);
+    if (!endpoints.includes(endpoint)) endpoints.push(endpoint);
+  }
+  return endpoints;
+}
+
+/**
+ * Resolve the canonical AWF provider for a Copilot SDK automatic sub-agent request.
+ * Multi-provider SDK sessions allow an explicit `<provider>/auto` prefix when that
+ * provider is registered; unrecognized or unconfigured prefixes fall back to the
+ * session default so `selectSubagentModelFromAWF` rejects the mismatch with a failed
+ * provenance record.
+ * @param {string} configuredModel
+ * @param {CopilotSDKProviderConfig} providerConfig
+ * @param {any} reflectData
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {string}
+ */
+function resolveSDKSubagentTargetProvider(configuredModel, providerConfig, reflectData, env) {
+  let defaultProvider = resolveCopilotSelectorProvider({ copilotSDKMode: true, reflectData, env });
+  if (sdkEndpointsForProvider(providerConfig, defaultProvider).length === 0) {
+    const configuredCanonical = [...new Set(providerConfig.providers.map(provider => sdkProviderCanonicalName(provider.name)).filter(Boolean))];
+    if (configuredCanonical.length === 1) defaultProvider = configuredCanonical[0];
+  }
+  const { base } = splitModelIdentifier(configuredModel);
+  const slash = base.indexOf("/");
+  if (slash > 0) {
+    const prefix = base.slice(0, slash).trim().toLowerCase();
+    const id = base
+      .slice(slash + 1)
+      .trim()
+      .toLowerCase();
+    const canonicalPrefix = canonicalProviderName(prefix);
+    if (id === "auto" && ["copilot", "openai", "anthropic"].includes(canonicalPrefix) && sdkEndpointsForProvider(providerConfig, canonicalPrefix).length > 0) {
+      return canonicalPrefix;
+    }
+  }
+  return defaultProvider;
+}
+
+/**
+ * Bind an AWF selector pick to an SDK provider registration whose canonical provider
+ * and bound wire API can actually drive the selected endpoint.
+ * @param {CopilotSubagentSelection} selection
+ * @param {CopilotSDKProviderConfig | null | undefined} providerConfig
+ * @param {object | null | undefined} modelsJson
+ * @param {any} reflectData
+ * @returns {{ providerName: string, qualifiedModel: string, modelEntry: { id: string, provider: string, capabilities?: { supports: { vision: boolean } } } } | null}
+ */
+function bindSDKSubagentSelection(selection, providerConfig, modelsJson, reflectData) {
+  if (!providerConfig || !Array.isArray(providerConfig.providers)) return null;
+  const matching = providerConfig.providers.filter(provider => sdkProviderCanonicalName(provider.name) === selection.provider && sdkProviderEndpoint(provider) === selection.endpoint);
+  if (matching.length === 0) return null;
+  const existingExact = matching.filter(provider => providerConfig.models.some(entry => entry.provider === provider.name && entry.id === selection.wire_model));
+  if (existingExact.length > 1) return null;
+  let chosen = existingExact[0] || null;
+  if (!chosen) {
+    const modelProviders = providerConfig.providers.filter(
+      provider => sdkProviderCanonicalName(provider.name) === selection.provider && providerConfig.models.some(entry => entry.provider === provider.name && entry.id === selection.wire_model)
+    );
+    const matchingByEndpoint =
+      modelProviders.length > 0
+        ? matching.filter(provider => modelProviders.some(origin => (origin.baseUrl ? origin.baseUrl === provider.baseUrl : origin.name.replace(/-(?:responses|completions)/, "") === provider.name.replace(/-(?:responses|completions)/, ""))))
+        : matching;
+    if (matchingByEndpoint.length !== 1) return null;
+    chosen = matchingByEndpoint[0];
+  }
+  const sourceEntry = providerConfig.models.find(entry => {
+    const origin = providerConfig.providers.find(provider => provider.name === entry.provider);
+    return entry.id === selection.wire_model && origin && sdkProviderCanonicalName(origin.name) === "copilot" && (origin.name === chosen.name || (origin.baseUrl && origin.baseUrl === chosen.baseUrl));
+  });
+  return {
+    providerName: chosen.name,
+    qualifiedModel: `${chosen.name}/${selection.wire_model}`,
+    modelEntry: {
+      id: selection.wire_model,
+      provider: chosen.name,
+      ...copilotModelCapabilities(
+        chosen.name,
+        sourceEntry || findCopilotModelMetadata(reflectData, chosen.baseUrl, selection.wire_model),
+        sourceEntry ? null : getCatalogModelEntry(modelsJson ?? null, selection.wire_model, "github-copilot", true)
+      ),
+    },
+  };
+}
+
+/**
+ * @typedef {import("./awf_model_routing.cjs").SelectedAWFModel["selection"]} CopilotSubagentSelection
+ * @typedef {{ model?: string, providers: Array<{ name: string, type?: string, baseUrl?: string, wireApi?: string }>, models: Array<{ id: string, provider: string, capabilities?: { supports: { vision: boolean } } }> }} CopilotSDKProviderConfig
+ * @typedef {{ name: string, configuredModel: string, resolvedModel: string, model: string, effort?: string | null, selection?: CopilotSubagentSelection, publishSelection?: () => void }} CopilotSubagentResolution
+ * @typedef {{ args: string[], wireApi: string }} CopilotCLISubagentSession
+ * @typedef {{ effort?: string | null }} CopilotSDKSubagentSession
+ */
+
 /**
  * Resolve the declared models of Copilot sub-agents before Copilot starts, in CLI and SDK
- * mode and on routed runs. Each `model:` goes through the shared resolver (Copilot provider
- * scope, the workflow alias map, `normalizeForCopilotCLI`) and the live-catalogue check that
- * the main SDK model uses. With `providerConfig` (SDK mode), the resolved id must also qualify
- * against the SDK provider models. A sub-agent without `model:` inherits the main model and is
- * not recorded.
+ * mode and on routed runs. On supported CLI and SDK runs, unshadowed automatic models use
+ * AWF tier selection constrained by the session (CLI: single provider/endpoint/family/effort;
+ * SDK: mixed families across endpoints that the registered SDK providers can bind, with
+ * per-agent `reasoningEffort`). Other declared models go through the shared alias resolver
+ * and live-catalogue check. With `providerConfig` (SDK mode), the resolved id must also
+ * qualify against the SDK provider models. A sub-agent without `model:` inherits the main
+ * model and is not recorded.
  *
- * Every sub-agent with a model gets a `model.resolution` record (role = agent name), so
- * several sub-agents sharing one dead model each get a `failed` record. Workflow-declared
+ * Model resolution is recorded per role, so several sub-agents sharing one dead model
+ * each get a `failed` record. Tier selections are recorded after application. Workflow-declared
  * sub-agents (the default) fail closed: when any of them fails, the first failure is thrown
  * as a ModelAliasResolutionError after all records are written; callers must not start
  * Copilot. A repository agent (`declared: false`) that fails gets a warning and a `failed`
@@ -802,20 +1262,32 @@ function writeCopilotPersonalAgentCopy(agentPath, personalAgentsDir, model) {
  *   agents: Array<{ name: string, model?: string, path?: string, declared?: boolean }>,
  *   reflectData: any,
  *   refetchReflectData?: () => Promise<any>,
- *   providerConfig?: { providers: Array<{name: string}>, models: Array<{id: string, provider: string}> } | null,
- *   refreshProviderConfig?: (reflectData: any) => Promise<{ providers: Array<{name: string}>, models: Array<{id: string, provider: string}> } | null>,
+ *   providerConfig?: CopilotSDKProviderConfig | null,
+ *   modelsJson?: object | null,
+ *   refreshProviderConfig?: (reflectData: any) => Promise<CopilotSDKProviderConfig | null>,
  *   aliasMap?: Record<string, string[]> | null,
+ *   cliSession?: CopilotCLISubagentSession,
+ *   sdkSession?: CopilotSDKSubagentSession,
+ *   fetchSelectModel?: typeof fetch,
  *   repositoryFallback?: string,
  *   env?: NodeJS.ProcessEnv,
  *   logger?: (msg: string) => void,
  * }} options `repositoryFallback` describes what happens to a repository agent whose model fails.
- * @returns {Promise<Array<{ name: string, configuredModel: string, resolvedModel: string, model: string }>>}
+ * @returns {Promise<CopilotSubagentResolution[]>}
  *   `resolvedModel` is the resolved Copilot id; `model` is the id to hand to Copilot (qualified in SDK mode).
  */
 async function resolveCopilotSubagentModels(options) {
   const logger = options.logger || log;
   const env = options.env || process.env;
-  const declared = options.agents.filter(agent => typeof agent.model === "string" && agent.model.trim() && agent.model.trim().toLowerCase() !== "inherited");
+  const declared = options.agents.filter(agent => {
+    if (agent.name === RESERVED_SUBAGENT_NAME) {
+      const reason = `sub-agent name '${RESERVED_SUBAGENT_NAME}' is reserved for the main agent's model resolution record`;
+      if (agent.declared !== false) throw new Error(`Copilot ${reason}`);
+      logger(`warning: repository agent '${RESERVED_SUBAGENT_NAME}' (${agent.path || "unknown file"}): ${reason}; skipping model resolution.`);
+      return false;
+    }
+    return typeof agent.model === "string" && agent.model.trim() && agent.model.trim().toLowerCase() !== "inherited";
+  });
   if (declared.length === 0) return [];
   const aliasMap = options.aliasMap !== undefined ? options.aliasMap : (loadAwfConfigData()?.apiProxy?.models ?? loadModelAliasMap({ reflectData: options.reflectData, env }));
   let reflectData = options.reflectData;
@@ -837,10 +1309,21 @@ async function resolveCopilotSubagentModels(options) {
     });
     return refresh;
   };
-  const liveCheck = env.AWF_REFLECT_ENABLED === "1" || Boolean(options.reflectData);
+  // engine.model-catalog: false passes sub-agent models through verbatim, without a catalogue check.
+  const liveCheck = !isModelCatalogDisabled(env) && (env.AWF_REFLECT_ENABLED === "1" || Boolean(options.reflectData));
+  const selectorReady = !env.COPILOT_PROVIDER_WIRE_MODEL?.trim() && canUseAWFMainModelSelector(reflectData, env);
+  const cliSession = selectorReady ? options.cliSession : undefined;
+  const sdkSelector = selectorReady && !cliSession && Boolean(providerConfig);
+  const sdkSessionEffort = options.sdkSession?.effort !== undefined ? options.sdkSession.effort : resolveRoutingReasoningEffort(env) || null;
+  const cliProvider = canonicalProviderName(env.GH_AW_LLM_PROVIDER, "copilot");
+  const cliFamily = cliSession ? copilotCLIModelFamily(env.COPILOT_MODEL || "") : "";
+  const cliEffort = cliSession ? extractCopilotCLIEffortFlag(cliSession.args) : null;
   /** @type {InstanceType<typeof ModelAliasResolutionError>[]} */
   const failures = [];
+  /** @type {CopilotSubagentResolution[]} */
   const resolutions = [];
+  /** @type {Array<{ agentName: string, configuredModel: string, selected: import("./awf_model_routing.cjs").SubagentAWFSelectionHandle, fail: (failure: InstanceType<typeof ModelAliasResolutionError>, detail: string, failOptions?: { record?: boolean }) => void }>} */
+  const pendingSDKSelections = [];
   for (const agent of declared) {
     const configuredModel = String(agent.model).trim();
     const repositoryAgent = agent.declared === false;
@@ -848,8 +1331,10 @@ async function resolveCopilotSubagentModels(options) {
     // unsupported-model failure, so its resolver failure is reported by the warning below.
     const agentLogger = repositoryAgent ? (/** @type {string} */ message) => (MODEL_NOT_SUPPORTED_PATTERN.test(message) ? undefined : logger(message)) : logger;
     const scope = scopeModelToReflectProviders(configuredModel);
-    const fail = (/** @type {InstanceType<typeof ModelAliasResolutionError>} */ failure, /** @type {string} */ detail) => {
-      recordModelResolution({ engine: "copilot", role: agent.name, configured_model: configuredModel, resolved_model: null, provider: failure.provider || null, status: "failed", cause: failure.reason }, env);
+    const fail = (/** @type {InstanceType<typeof ModelAliasResolutionError>} */ failure, /** @type {string} */ detail, /** @type {{ record?: boolean }} */ failOptions = {}) => {
+      if (failOptions.record !== false) {
+        recordModelResolution({ engine: "copilot", role: agent.name, configured_model: configuredModel, resolved_model: null, provider: failure.provider || null, status: "failed", cause: failure.reason }, env);
+      }
       if (repositoryAgent) {
         logger(
           `warning: repository agent '${agent.name}' (${agent.path || "unknown file"}) declares model '${configuredModel}', which could not be resolved (cause: ${failure.reason}); ${options.repositoryFallback || "the agent is left unchanged"}.`
@@ -859,6 +1344,95 @@ async function resolveCopilotSubagentModels(options) {
       logger(`copilot sub-agent '${agent.name}': ${failure.message}${detail ? ` ${detail}` : ""} Refusing to start Copilot with a different sub-agent model.`);
       failures.push(failure);
     };
+    const sdkProviderConfig = !cliSession && sdkSelector ? providerConfig : null;
+    const selectorAvailable = Boolean(cliSession || sdkProviderConfig);
+    if (selectorAvailable || isReservedRouterModelName(configuredModel)) {
+      const targetProvider = cliSession || !sdkProviderConfig ? cliProvider : resolveSDKSubagentTargetProvider(configuredModel, sdkProviderConfig, reflectData, env);
+      let selected;
+      try {
+        selected = await selectSubagentModelFromAWF({
+          engine: "copilot",
+          role: agent.name,
+          configuredModel,
+          provider: targetProvider,
+          aliasMap,
+          reflectData,
+          enabled: selectorAvailable,
+          env,
+          logger,
+          fetchImpl: options.fetchSelectModel,
+          buildRequest: auto => {
+            if (cliSession) {
+              // Copilot CLI 1.0.103 sends medium by default for reasoning-capable models
+              // on both wire APIs and omits effort for models without reasoning.
+              const effectiveEffort = cliEffort || "medium";
+              const failConstraint = (/** @type {string} */ detail) => {
+                const error = new ModelAliasResolutionError(configuredModel, "no_eligible_candidate", { provider: cliProvider });
+                error.message = `${error.message} ${detail}`;
+                return error;
+              };
+              if (!isRoutingReasoningEffort(effectiveEffort)) {
+                throw failConstraint(`Unsupported Copilot CLI --reasoning-effort value '${effectiveEffort}'. Omit the flag to use the CLI default.`);
+              }
+              if (auto.effortOverride && auto.effortOverride !== effectiveEffort) {
+                throw failConstraint(`The child cannot set its own reasoning effort. The CLI session uses '${effectiveEffort}'.`);
+              }
+              const selectorOptions = {
+                driver: "cli",
+                wireApi: cliSession.wireApi,
+                candidateModels: cliFamily.startsWith("o") ? [cliFamily, `${cliFamily}-*`] : cliFamily ? [`${cliFamily}-*`] : null,
+                supportedEfforts: [effectiveEffort],
+              };
+              const { endpoints } = getAWFSelectorConstraints({ engine: "copilot", provider: cliProvider, ...selectorOptions });
+              if (endpoints.length !== 1) {
+                throw failConstraint(`Cannot determine the CLI session endpoint from wire API '${cliSession.wireApi}'.`);
+              }
+              const effortOverride = cliEffort || auto.effortOverride;
+              return { ...selectorOptions, effortOverride, allowNoEffort: !effortOverride };
+            }
+            if (auto.effortOverride && !isRoutingReasoningEffort(auto.effortOverride)) {
+              const error = new ModelAliasResolutionError(configuredModel, "no_eligible_candidate", { provider: targetProvider });
+              error.message = `${error.message} Unsupported reasoning effort '${auto.effortOverride}' for Copilot SDK sub-agent.`;
+              throw error;
+            }
+            const sdkEndpoints = sdkEndpointsForProvider(providerConfig, targetProvider);
+            if (sdkEndpoints.length === 0) {
+              const error = new ModelAliasResolutionError(configuredModel, "model_unavailable", { provider: targetProvider });
+              error.message = `${error.message} No Copilot SDK provider registration is configured for '${targetProvider}'.`;
+              throw error;
+            }
+            const wireApi = sdkEndpoints.length === 1 ? (sdkEndpoints[0] === "/responses" ? "responses" : sdkEndpoints[0] === "/chat/completions" ? "completions" : undefined) : undefined;
+            const selectorOptions = { driver: "sdk", wireApi };
+            const { endpoints } = getAWFSelectorConstraints({ engine: "copilot", provider: targetProvider, ...selectorOptions });
+            if (endpoints.length === 0 || !endpoints.every(endpoint => sdkEndpoints.includes(endpoint))) {
+              const error = new ModelAliasResolutionError(configuredModel, "unsupported_endpoint", { provider: targetProvider });
+              error.message = `${error.message} Copilot SDK provider '${targetProvider}' only binds [${sdkEndpoints.join(", ")}], which cannot drive [${endpoints.join(", ")}].`;
+              throw error;
+            }
+            return { ...selectorOptions, effortOverride: auto.effortOverride, allowNoEffort: !auto.effortOverride };
+          },
+        });
+      } catch (failure) {
+        if (!(failure instanceof ModelAliasResolutionError)) throw failure;
+        fail(failure, "", { record: false });
+        continue;
+      }
+      if (selected.status === "selected") {
+        if (cliSession) {
+          resolutions.push({
+            name: agent.name,
+            configuredModel,
+            resolvedModel: selected.selection.wire_model,
+            model: selected.selection.wire_model,
+            selection: selected.selection,
+            publishSelection: () => selected.publish("resolved"),
+          });
+        } else {
+          pendingSDKSelections.push({ agentName: agent.name, configuredModel, selected, fail });
+        }
+        continue;
+      }
+    }
     let result;
     try {
       result = await resolveEngineModel({
@@ -917,7 +1491,47 @@ async function resolveCopilotSubagentModels(options) {
     logger(`copilot sub-agent '${agent.name}': model '${configuredModel}' -> '${model}'`);
     resolutions.push({ name: agent.name, configuredModel, resolvedModel, model });
   }
+  // Bind automatic SDK picks once against the final providerConfig (after all sibling pins
+  // are qualified and any catalog refresh has completed) so dual-endpoint models never create
+  // false ambiguity for sibling pins and every failure record is written before throwing.
+  /** @type {Array<{ id: string, provider: string, capabilities?: { supports: { vision: boolean } } }>} */
+  const newSDKModelEntries = [];
+  if (providerConfig && pendingSDKSelections.length > 0) {
+    for (const { agentName, configuredModel, selected, fail } of pendingSDKSelections) {
+      const bound = bindSDKSubagentSelection(selected.selection, providerConfig, options.modelsJson, reflectData);
+      if (!bound) {
+        fail(selected.recordFailure("unsupported_endpoint", `No Copilot SDK provider registration binds '${selected.selection.provider}' endpoint '${selected.selection.endpoint}'.`), "", {
+          record: false,
+        });
+        continue;
+      }
+      if (selected.selection.effort === null && sdkSessionEffort && bound.qualifiedModel === providerConfig.model) {
+        fail(selected.recordFailure("no_eligible_candidate", `Copilot SDK inherits session reasoning effort '${sdkSessionEffort}' when the sub-agent omits effort on the main model '${bound.qualifiedModel}'.`), "", {
+          record: false,
+        });
+        continue;
+      }
+      logger(`copilot sub-agent '${agentName}': model '${configuredModel}' -> '${bound.qualifiedModel}'${selected.mappedEffort ? ` (effort=${selected.mappedEffort})` : ""}`);
+      resolutions.push({
+        name: agentName,
+        configuredModel,
+        resolvedModel: selected.selection.wire_model,
+        model: bound.qualifiedModel,
+        effort: selected.mappedEffort,
+        selection: selected.selection,
+        publishSelection: () => selected.publish("resolved"),
+      });
+      newSDKModelEntries.push(bound.modelEntry);
+    }
+  }
   if (failures.length > 0) throw failures[0];
+  if (providerConfig) {
+    for (const entry of newSDKModelEntries) {
+      if (!providerConfig.models.some(existing => existing.provider === entry.provider && existing.id === entry.id)) {
+        providerConfig.models.push(entry);
+      }
+    }
+  }
   return resolutions;
 }
 
@@ -933,13 +1547,14 @@ async function resolveCopilotSubagentModels(options) {
  * @param {{
  *   reflectData: any,
  *   refetchReflectData?: () => Promise<any>,
+ *   cliSession?: CopilotCLISubagentSession,
  *   workingDirectory?: string,
  *   agentsBaseDir?: string,
  *   personalAgentsDir?: string,
  *   env?: NodeJS.ProcessEnv,
  *   logger?: (msg: string) => void,
  * }} options
- * @returns {Promise<Array<{ name: string, configuredModel: string, resolvedModel: string, model: string }>>}
+ * @returns {Promise<CopilotSubagentResolution[]>}
  */
 async function applyCopilotCLISubagentModels(options) {
   const logger = options.logger || log;
@@ -954,6 +1569,7 @@ async function applyCopilotCLISubagentModels(options) {
       agents,
       reflectData: options.reflectData,
       refetchReflectData: options.refetchReflectData,
+      cliSession: options.cliSession,
       repositoryFallback: "Copilot CLI uses the agent file unchanged",
       env,
       logger,
@@ -981,6 +1597,7 @@ async function applyCopilotCLISubagentModels(options) {
       process.exit(1);
       return []; // unreachable, keeps TypeScript control-flow analysis happy
     }
+    resolution.publishSelection?.();
   }
   return resolutions;
 }
@@ -1227,6 +1844,7 @@ function isCopilotContentFilterError(output, provider = "github") {
  *   isContentFiltered?: boolean,
  *   isAuthErr?: boolean,
  *   isAuthenticationFailed?: boolean,
+ *   isTransientHTMLResponse?: boolean,
  *   isTransientCAPIError?: boolean,
  *   isMCPGatewayShutdown?: boolean,
  *   isMCPPolicy?: boolean,
@@ -1268,6 +1886,7 @@ function classifyCopilotFailure(detection) {
   if (detection.isNullTypeToolCall) return "null_type_tool_call";
   if (detection.isAuthErr) return "no_auth_info";
   if (detection.isAuthenticationFailed) return "authentication_failed";
+  if (detection.isTransientHTMLResponse) return "transient_error";
   if (detection.isSDKSessionIdleTimeout) return "sdk_session_idle_timeout";
   if (detection.isMCPGatewayShutdown) return "mcp_gateway_shutdown";
   if (detection.hasWorkflowToolPermissionDenial) return "permission_denied";
@@ -1402,21 +2021,6 @@ function buildCopilotProxyAuthFailureDiagnostic(output, env = process.env, optio
 }
 
 /**
- * Determine whether an authentication_failed error came from the gh-aw API proxy after
- * partial execution, making a one-time fresh-run retry worthwhile.
- * @param {string} output
- * @param {boolean} hasOutput
- * @returns {boolean}
- */
-function isRetryableProxyAuthenticationFailure(output, hasOutput) {
-  if (!hasOutput || !isAuthenticationFailedError(output)) {
-    return false;
-  }
-  const authFailure = parseProviderAuthFailure(output);
-  return Boolean(authFailure && isLikelyAWFAPIProxyURL(authFailure.providerUrl));
-}
-
-/**
  * Detect known Copilot error patterns for workflow outputs.
  * @param {string} output
  * @returns {{ inferenceAccessError: boolean, mcpPolicyError: boolean, agenticEngineTimeout: boolean, modelNotSupportedError: boolean, http400ResponseError: boolean }}
@@ -1449,10 +2053,12 @@ function detectCopilotErrors(output) {
  *   routingEffort?: string|null,
  *   multiProviderJson?: string,
  *   subagentModelsJson?: string,
- * }} options `subagentModelsJson` maps custom agent names to their resolved, qualified models.
+ *   subagentEffortsJson?: string,
+ * }} options `subagentModelsJson` maps custom agent names to their resolved, qualified models;
+ *   `subagentEffortsJson` maps custom agent names to their selected reasoning efforts.
  * @returns {NodeJS.ProcessEnv}
  */
-function buildCopilotSDKChildEnv({ sdkEnv, copilotSDKMode, copilotConnectionToken, providerBaseUrl, providerType, providerWireApi, resolvedModel, routingEffort, multiProviderJson, subagentModelsJson }) {
+function buildCopilotSDKChildEnv({ sdkEnv, copilotSDKMode, copilotConnectionToken, providerBaseUrl, providerType, providerWireApi, resolvedModel, routingEffort, multiProviderJson, subagentModelsJson, subagentEffortsJson }) {
   if (!copilotSDKMode) {
     return sdkEnv;
   }
@@ -1466,6 +2072,7 @@ function buildCopilotSDKChildEnv({ sdkEnv, copilotSDKMode, copilotConnectionToke
     COPILOT_CONNECTION_TOKEN: copilotConnectionToken,
     ...(multiProviderJson ? { GH_AW_COPILOT_SDK_MULTI_PROVIDER_JSON: multiProviderJson } : {}),
     ...(subagentModelsJson ? { GH_AW_COPILOT_SDK_SUBAGENT_MODELS: subagentModelsJson } : {}),
+    ...(subagentEffortsJson ? { GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS: subagentEffortsJson } : {}),
     COPILOT_MODEL: qualifiedModel || resolvedModel,
     ...(routingEffort ? { COPILOT_REASONING_EFFORT: routingEffort } : {}),
     // Native Copilot CLI BYOK env vars — consumed by the headless sidecar for all sessions.
@@ -1545,26 +2152,32 @@ function appendSafeOutputLine(appendFileSync, safeOutputsPath, payload) {
 }
 
 /**
- * Check whether a command path is accessible and executable, logging the result.
- * Returns true if the command is usable, false otherwise.
- * @param {string} command - Absolute or relative path to the executable
- * @returns {Promise<boolean>}
+ * Check the launch location for an executable without changing the command passed to spawn.
+ * Framework POSIX steps on windows-latest run in Ubuntu WSL, so lookup there uses POSIX semantics.
+ * @param {string} command
+ * @param {string} cwd
+ * @param {NodeJS.ProcessEnv} env
  */
-async function checkCommandAccessible(command) {
-  try {
-    await fs.promises.access(command, fs.constants.F_OK);
-  } catch {
-    log(`pre-flight: command not found: ${command} (F_OK check failed — binary does not exist at this path)`);
-    return false;
-  }
-  try {
-    await fs.promises.access(command, fs.constants.X_OK);
+async function checkCommandAccessible(command, cwd, env) {
+  const explicitPath = path.isAbsolute(command) || command.includes("/") || command.includes(path.sep);
+  const candidates = explicitPath ? [command] : (env.PATH ?? "/usr/bin:/bin").split(path.delimiter).map(dir => (dir ? `${dir}${path.sep}${command}` : command));
+  let found = false;
+  for (const candidate of candidates) {
+    const location = path.isAbsolute(candidate) ? candidate : `${cwd}${path.sep}${candidate}`;
+    const stat = await fs.promises.stat(location).catch(() => undefined);
+    if (!stat) continue;
+    found = true;
+    if (!stat.isFile()) continue;
+    try {
+      await fs.promises.access(location, fs.constants.X_OK);
+    } catch {
+      continue;
+    }
     log(`pre-flight: command is accessible and executable: ${command}`);
-    return true;
-  } catch {
-    log(`pre-flight: command exists but is not executable: ${command} (X_OK check failed — permission denied)`);
-    return false;
+    return;
   }
+  const searched = explicitPath ? "at this path" : "on PATH";
+  log(found ? `pre-flight: command exists but is not executable: ${command} (${searched})` : `pre-flight: command not found: ${command} (${searched})`);
 }
 
 /**
@@ -1720,20 +2333,10 @@ function resolvePromptFileInput(args) {
  * Main entry point: run copilot with retry logic for partially-executed sessions.
  */
 async function main() {
-  const executionEvidence = captureExecutionEvidenceConfiguration(process.env);
-  stripExecutionEvidenceEnv(process.env);
-  const [, , command, ...args] = process.argv;
-  const retryConfig = resolveRetryConfig(process.env, log);
-  const { maxRetries, initialDelayMs, backoffMultiplier, maxDelayMs } = retryConfig;
-
-  if (!command) {
-    process.stderr.write("copilot-harness: Usage: node copilot_harness.cjs <command> [args...]\n");
-    process.exit(1);
-  }
-
-  log(`starting: command=${command} maxRetries=${maxRetries} initialDelayMs=${initialDelayMs}` + ` backoffMultiplier=${backoffMultiplier} maxDelayMs=${maxDelayMs}` + ` nodeVersion=${process.version} platform=${process.platform}`);
-
-  await checkCommandAccessible(command);
+  const harness = startEngineHarness({ engine: "copilot", harnessName: "Copilot harness", log, resolveRetryConfig, softDeadlineStart: "run" });
+  if (!harness) return;
+  const { command, args, safeOutputsPath, softTimeoutGuard } = harness;
+  const { maxRetries } = harness.retryConfig;
 
   // Build SDK env additions. When COPILOT_SDK_URI is set the harness will start a separate
   // headless Copilot CLI sidecar and this helper merges COPILOT_SDK_URI into the child
@@ -1743,12 +2346,12 @@ async function main() {
   const copilotSDKMode = isCopilotSDKEnabled();
   let copilotConnectionToken = "";
   if (copilotSDKMode) {
-    // The harness always generates the connection token when SDK mode is active.
+    // AWF supplies a host-masked token; standalone execution generates its own.
     // The token is injected into the driver subprocess env so the harness-managed
     // sidecar and the driver's SDK client share the same token.
-    copilotConnectionToken = generateCopilotConnectionToken();
+    copilotConnectionToken = resolveCopilotConnectionToken();
     maskSecret(copilotConnectionToken);
-    log("copilot-sdk mode active: generated per-run COPILOT_CONNECTION_TOKEN");
+    log("copilot-sdk mode active: using per-run COPILOT_CONNECTION_TOKEN");
     log(`copilot-sdk mode active: COPILOT_SDK_URI=${sdkEnv.COPILOT_SDK_URI || "(not set)"}`);
   }
 
@@ -1807,7 +2410,21 @@ async function main() {
   // Model-selection evidence records the requested identifier: `auto` for routed runs,
   // otherwise the configured model or alias (or the fallback) before alias resolution.
   let selectionConfiguredModel = configuredCopilotModel;
+  /** @type {{ selected: boolean, args: string[], selection?: any, mappedEffort?: string | null, sdkQualifiedModel?: string }} */
+  let tierSelectorResult = { selected: false, args: resolvedArgs };
   if (modelRoutingSelection) {
+    if (!harness.shouldSkipForPreexistingNoop()) {
+      await recordRoutedBaseline({
+        engine: "copilot",
+        driver: copilotSDKMode ? "sdk" : "cli",
+        provider: resolveCopilotSelectorProvider({ copilotSDKMode, reflectData: awfReflectData }),
+        wireApi: configuredWireAPI,
+        runtimeModel: process.env.COPILOT_PROVIDER_WIRE_MODEL || (invocationModel?.hasOverride ? invocationModel.model : configuredCopilotModel.trim().toLowerCase() === "auto" ? "" : configuredCopilotModel),
+        effortOverride: copilotSDKMode ? null : extractCopilotCLIEffortFlag(resolvedArgs),
+        reflectData: awfReflectData,
+        logger: log,
+      });
+    }
     selectionConfiguredModel = "auto";
     if (!copilotSDKMode) {
       resolvedArgs = applyCopilotRoutingArgs(resolvedArgs, modelRoutingSelection);
@@ -1815,22 +2432,55 @@ async function main() {
     }
   } else {
     selectionConfiguredModel = applyModelFallback(process.env, "COPILOT_MODEL", log) || configuredCopilotModel;
-    await applyCopilotModelAliasResolution({
-      awfReflectData,
-      logger: log,
-      refetchReflectData,
-    });
-    if (invocationModel?.hasOverride) resolvedArgs = applyCopilotInvocationModel(resolvedArgs, process.env.COPILOT_MODEL || "");
+    if (!harness.shouldSkipForPreexistingNoop()) {
+      try {
+        tierSelectorResult = await applyCopilotTierSelector({
+          args: resolvedArgs,
+          copilotSDKMode,
+          awfReflectData,
+          configuredModel: selectionConfiguredModel,
+          configuredWireAPI,
+          env: process.env,
+          logger: log,
+        });
+      } catch (failure) {
+        if (!(failure instanceof ModelAliasResolutionError)) throw failure;
+        log(`copilot tier model selection failed: ${failure.message} — refusing to start Copilot`);
+        process.exit(1);
+        return;
+      }
+    }
+    if (tierSelectorResult.selected) {
+      resolvedArgs = tierSelectorResult.args;
+    } else {
+      const resolvedModel = await applyCopilotModelAliasResolution({
+        awfReflectData,
+        logger: log,
+        refetchReflectData,
+      });
+      if (!copilotSDKMode) {
+        // Split after alias resolution so effort inherited from the alias is also applied.
+        const { base, params } = splitModelIdentifier(resolvedModel);
+        const effort = params.get("effort");
+        if (effort !== null && effort !== "auto") process.env.COPILOT_MODEL = base;
+        if (invocationModel?.hasOverride || effort !== null) {
+          resolvedArgs = applyCopilotInvocationModel(resolvedArgs, process.env.COPILOT_MODEL || "", effort);
+        }
+      }
+    }
   }
+  /** @type {CopilotCLISubagentSession | undefined} */
+  let cliSession;
   if (!copilotSDKMode) {
     try {
-      applyCopilotWireAPI({
+      const wireApi = applyCopilotWireAPI({
         modelsJson: loadModelsJson(),
         awfReflectData,
         configuredModel: configuredCopilotModel,
-        overrideSource: modelRoutingSelection && !configuredWireAPI ? "routing" : "override",
+        overrideSource: (modelRoutingSelection || tierSelectorResult.selected) && !configuredWireAPI ? "routing" : "override",
         logger: log,
       });
+      cliSession = { args: resolvedArgs, wireApi };
     } catch (err) {
       log(getErrorMessage(err));
       process.exit(1);
@@ -1842,11 +2492,8 @@ async function main() {
   // Pre-flight: skip the agent entirely when a noop has already been written by a prior step.
   // A noop indicates the work is complete or there is nothing to do — starting the agent
   // (and, in SDK mode, probing provider listener readiness below) would be wasteful and
-  // potentially harmful. This must run before the provider-listener readiness gate so a
-  // legitimate noop exit is never turned into an infrastructure-incomplete failure by an
-  // unrelated listener being unavailable.
-  const safeOutputsPath = process.env.GH_AW_SAFE_OUTPUTS || "";
-  if (shouldSkipForNoopSafeOutputs({ safeOutputsPath, hasNoopInSafeOutputs, log, executionEvidence })) {
+  // potentially harmful.
+  if (harness.shouldSkipForPreexistingNoop()) {
     process.exit(0);
   }
 
@@ -1854,10 +2501,11 @@ async function main() {
   // make startup depend on sub-agent model availability. Threat detection uses no
   // sub-agents, so it neither reads, resolves, records nor writes agent files.
   const resolveSubagentModels = !isDetectionPhase(process.env.GH_AW_PHASE);
-  if (!copilotSDKMode && resolveSubagentModels) {
+  if (cliSession && resolveSubagentModels) {
     await applyCopilotCLISubagentModels({
       reflectData: awfReflectData,
       refetchReflectData,
+      cliSession,
       logger: log,
     });
   }
@@ -1872,15 +2520,19 @@ async function main() {
   let resolvedModel = "";
   let multiProviderJson = "";
   let subagentModelsJson = "";
+  let subagentEffortsJson = "";
   let primaryProviderName = "";
+  /** @type {CopilotSubagentResolution[]} */
+  let sdkSubagentResolutions = [];
   if (copilotSDKMode) {
-    const configuredModel = modelRoutingSelection?.wire_model || process.env.COPILOT_MODEL || "";
+    const configuredModel = modelRoutingSelection?.wire_model || tierSelectorResult.sdkQualifiedModel || process.env.COPILOT_MODEL || "";
     const modelsJson = loadModelsJson();
 
     let multiProvider = await resolveCopilotSDKMultiProvider({
       configuredModel,
       requestedModel: selectionConfiguredModel,
       routed: Boolean(modelRoutingSelection),
+      tierSelected: tierSelectorResult.selected,
       wireApi: process.env.COPILOT_PROVIDER_WIRE_API,
       reflectData: awfReflectData,
       modelsJson,
@@ -1917,27 +2569,53 @@ async function main() {
 
     // The same custom agents the SDK driver loads: workflow definitions override repository ones.
     const sdkWorkingDirectory = path.resolve(process.env.GITHUB_WORKSPACE || process.cwd(), process.env.GH_AW_ENGINE_CWD || ".");
-    const agents = resolveSubagentModels ? listCopilotSubagents(sdkWorkingDirectory, path.join(os.tmpdir(), "gh-aw"), log) : [];
+    const agents = resolveSubagentModels ? listCopilotSubagents(sdkWorkingDirectory, defaultCopilotSDKAgentsBaseDir(), log, true) : [];
     try {
-      const resolutions = await resolveCopilotSubagentModels({
+      sdkSubagentResolutions = await resolveCopilotSubagentModels({
         agents,
         repositoryFallback: "the SDK session gives it the session model",
         reflectData: awfReflectData,
         refetchReflectData,
         providerConfig: multiProvider,
+        modelsJson,
+        sdkSession: { effort: resolveRoutingReasoningEffort(process.env) || null },
         refreshProviderConfig: async reflectData => {
-          multiProvider = resolveMultiProviderFromReflect({
+          const previous = multiProvider || { model: "", providers: [], models: [] };
+          const rebuilt = resolveMultiProviderFromReflect({
             model: configuredModel,
             wireApi: process.env.COPILOT_PROVIDER_WIRE_API,
             reflectData,
             modelsJson,
+            allowEmptyModels: true,
             logger: log,
-          }) || { model: "", providers: [], models: [] };
+          });
+          if (rebuilt && rebuilt.model) {
+            multiProvider = rebuilt;
+          } else {
+            // Re-bind the already-validated main model (and its wireApi) onto the refreshed
+            // providers; keep the prior binding intact if the refresh dropped that provider.
+            const prevSlash = previous.model.indexOf("/");
+            const prevProviderName = prevSlash > 0 ? previous.model.slice(0, prevSlash) : "";
+            const prevWireApi = previous.providers.find(p => p.name === prevProviderName)?.wireApi || process.env.COPILOT_PROVIDER_WIRE_API;
+            const rebound = previous.model
+              ? bindUnlistedCopilotSDKPin({
+                  configuredModel: previous.model,
+                  wireApi: prevWireApi,
+                  reflectData,
+                  multiProvider: rebuilt,
+                  modelsJson,
+                  allowWithoutRecovery: true,
+                  logger: log,
+                }).bound
+              : null;
+            multiProvider = rebound || previous;
+          }
           return multiProvider;
         },
         logger: log,
       });
-      subagentModelsJson = JSON.stringify(Object.fromEntries(resolutions.map(resolution => [resolution.name, resolution.model])));
+      subagentModelsJson = JSON.stringify(Object.fromEntries(sdkSubagentResolutions.map(resolution => [resolution.name, resolution.model])));
+      subagentEffortsJson = JSON.stringify(Object.fromEntries(sdkSubagentResolutions.filter(resolution => resolution.effort).map(resolution => [resolution.name, resolution.effort])));
     } catch (failure) {
       if (!(failure instanceof ModelAliasResolutionError)) throw failure;
       process.exit(1);
@@ -1979,8 +2657,6 @@ async function main() {
     });
   }
 
-  const honorRetryAfter = isGitHubRetryAfterProvider(copilotSDKMode ? primaryProviderName : process.env.GH_AW_LLM_PROVIDER || "github");
-
   // Merge SDK env additions into the child process env only when the SDK helper
   // returned at least one variable; otherwise leave the env undefined so that
   // runProcess inherits the full process.env (the common case).
@@ -2004,12 +2680,18 @@ async function main() {
     routingEffort: modelRoutingSelection?.effort ?? null,
     multiProviderJson,
     subagentModelsJson,
+    subagentEffortsJson,
   });
+  // Publish bound SDK sub-agent tier selections only after multiProviderJson, subagent env
+  // contracts, and provider listener readiness have all succeeded.
+  if (copilotSDKMode) {
+    for (const resolution of sdkSubagentResolutions) resolution.publishSelection?.();
+  }
   // The SDK driver records model-selection evidence against the requested model (`auto` when routed).
   if (copilotSDKMode) sdkChildEnv.GH_AW_COPILOT_CONFIGURED_MODEL = selectionConfiguredModel;
   const childEnv = Object.keys(sdkChildEnv).length > 0 ? buildCopilotEngineChildEnv(process.env, sdkChildEnv) : undefined;
+  await checkCommandAccessible(command, process.env.GH_AW_ENGINE_CWD || process.env.GITHUB_WORKSPACE || process.cwd(), childEnv ?? process.env);
 
-  let delay = initialDelayMs;
   let lastExitCode = 1;
   let lastHasOutput = false;
   const isScheduledRun = process.env.GITHUB_EVENT_NAME === "schedule";
@@ -2021,19 +2703,15 @@ async function main() {
   let scheduledExit2Retries = 0;
   let scheduledExit2RetryAttempted = false;
   let useContinueOnRetry = false;
+  let sessionHasProgress = false;
+  let nativeSessionEstablished = false;
   /** @type {string | undefined} */
-  let nativeModelSessionId;
+  let nativeSessionId;
   const durableSession = require("./durable_native_session.cjs").openDurableSession("copilot");
   let modelNotSupportedReflectRetryAttempted = false;
   // Once set to true, --continue is never re-enabled for the remainder of this run.
   // This prevents a broken --continue recovery from resurrecting --continue on the next attempt.
   let continueDisabledPermanently = false;
-  const driverStartTime = Date.now();
-  // Soft-timeout guard: polled at the top of the retry loop and after each backoff sleep.
-  // It does not preempt a running attempt — if a single invocation runs past the soft
-  // deadline the guard fires on the next iteration. Individual attempts are expected to
-  // complete within the SOFT_TIMEOUT_BUFFER_MS window.
-  const softTimeoutGuard = buildSoftTimeoutGuard(driverStartTime);
   const detectedCopilotErrors = {
     inferenceAccessError: false,
     mcpPolicyError: false,
@@ -2075,30 +2753,62 @@ async function main() {
     // Driver mode always enters when the sidecar started successfully.
     if (!copilotSDKMode || copilotSDKServer) {
       // Unified retry loop for CLI and driver modes.
-      // --continue is a CLI concept; in SDK mode retries always restart the session fresh.
-      const retryRun = await runHarnessRetryLoop({
-        telemetryPath: resolveHarnessRetryTelemetryPath(),
-        maxRetries,
-        initialDelayMs,
-        backoffMultiplier,
-        maxDelayMs,
-        driverStartTime,
-        harnessName: "Copilot harness",
-        log,
-        softTimeoutGuard,
-        getRetryMode: () => (!copilotSDKMode && useContinueOnRetry ? "--continue" : "fresh run"),
-        runAttempt: async (attempt, observeStrategy) => {
-          // Verified native retries resume the exact UUID; other CLI paths retain --continue.
-          let currentArgs = !copilotSDKMode && attempt > 0 && useContinueOnRetry ? [...resolvedArgs, "--continue"] : resolvedArgs;
+      // CLI retries bind exact session IDs; SDK durable state is reopened by the driver.
+      // The shared soft-timeout guard is checked at the top of the retry loop, after each
+      // backoff sleep, and inside the active execution runtime guard.
+      let attemptTerminalSafeOutputAtSoftDeadline = false;
+      let attemptNativeConnectionRefusedError = false;
+      /** @type {string[]} */
+      let attemptNativeDiagnostics = [];
+      /**
+       * Extract diagnostic text from a native error JSON event or plain-text stderr line;
+       * ignore non-error JSON transcript records (such as SDK `assistant.message` events on stderr).
+       * @param {string} line
+       * @param {{ allowPlainText: boolean }} options
+       * @returns {string}
+       */
+      const extractNativeErrorDiagnosticLine = (line, { allowPlainText }) => {
+        const trimmed = line.trim();
+        if (!trimmed) return "";
+        const json = allowPlainText ? trimmed.replace(/^Response:\s*(?=\{)/, "") : trimmed;
+        if (json.startsWith("{")) {
+          for (const event of iterateJsonl(json)) {
+            if (event && typeof event === "object" && !Array.isArray(event)) {
+              if (typeof event.type === "string") {
+                return ["error", "session.error", "turn.failed", "model.call_failure"].includes(event.type) ? JSON.stringify(event) : "";
+              }
+              return allowPlainText ? json : "";
+            }
+          }
+          return "";
+        }
+        if (!allowPlainText) return "";
+        const diagnostic = trimmed.replace(/^(?:\[copilot-sdk-driver\]\s*)?(?:\[sdk-driver\]\s*)?Error:\s*/i, "");
+        if (isCAPIServerError(diagnostic) && !/^Failed to get response from the AI model;/i.test(diagnostic)) return "";
+        if (isSDKSessionIdleTimeoutError(diagnostic) && !/^Timeout after \d+ms waiting for session\.idle/.test(diagnostic)) return "";
+        if (isMCPGatewayShutdownError(diagnostic)) return "";
+        return line;
+      };
+      const retryRun = await harness.run({
+        getRetryMode: () => (!copilotSDKMode && useContinueOnRetry ? "exact-session continuation" : "fresh run"),
+        runAttempt: async (attempt, observeStrategy, { safeOutputsByteOffset }) => {
+          attemptTerminalSafeOutputAtSoftDeadline = false;
+          attemptNativeConnectionRefusedError = false;
+          attemptNativeDiagnostics = [];
+          const postResultWatchdog = harness.postResultWatchdog(safeOutputsByteOffset);
+          // Every native invocation owns an exact UUID, even without model verification.
+          // Startup failures retry fresh; only established sessions can be resumed.
+          let currentArgs = resolvedArgs;
           if (!copilotSDKMode && durableSession?.id && attempt > 0 && !useContinueOnRetry) throw new Error("Durable Copilot continuation cannot restart a recorded session as a fresh conversation");
           const verifyModel = !copilotSDKMode && (!process.env.GH_AW_PHASE || process.env.GH_AW_PHASE === "agent") && Boolean(process.env.COPILOT_MODEL);
           let sessionId;
-          if (!copilotSDKMode && (verifyModel || durableSession)) {
-            const continuedId = attempt === 0 ? durableSession?.id || undefined : useContinueOnRetry ? nativeModelSessionId : undefined;
+          if (!copilotSDKMode) {
+            const continuedId = attempt === 0 ? durableSession?.id || undefined : useContinueOnRetry ? nativeSessionId : undefined;
             const session = prepareCopilotModelSession(resolvedArgs, continuedId);
             currentArgs = session.args;
             sessionId = session.sessionId;
-            nativeModelSessionId = sessionId;
+            nativeSessionId = sessionId;
+            if (!useContinueOnRetry) nativeSessionEstablished = false;
             if (durableSession) {
               durableSession.copilotSession(sessionId);
               durableSession.save(sessionId);
@@ -2106,20 +2816,53 @@ async function main() {
           }
 
           // Redact --prompt / -p value from logs to avoid leaking prompt content
-          const strategy = copilotSDKMode ? "restart" : attempt > 0 && useContinueOnRetry ? "resume" : selectedHarnessStrategy(currentArgs, "copilot");
+          const strategy = copilotSDKMode ? (require("./durable_native_session.cjs").openDurableSession("copilot")?.id ? "resume" : "restart") : attempt > 0 && useContinueOnRetry ? "resume" : selectedHarnessStrategy(currentArgs, "copilot");
           observeStrategy(strategy);
-          const safeOutputsByteOffset = getSafeOutputsByteOffset(safeOutputsPath);
           const safeArgs = currentArgs.map((arg, i) => (currentArgs[i - 1] === "--prompt" || currentArgs[i - 1] === "-p" ? "<redacted>" : arg));
-          const modelObserver = !verifyModel ? { check: () => "" } : createCopilotModelObserver({ configuredModel: selectionConfiguredModel, resolvedModel: process.env.COPILOT_MODEL || "", sessionId, logger: log });
+          const markSessionProgress = () => {
+            sessionHasProgress = true;
+            if (!copilotSDKMode) nativeSessionEstablished = true;
+          };
+          // Progress is successful main-session model/tool work, not startup or error
+          // diagnostics. Read native session JSONL even when CLI stdout is plain text;
+          // SDK main-session events arrive on stderr. Neither depends on model verification.
+          const modelObserver = copilotSDKMode
+            ? { check: () => "" }
+            : createCopilotModelObserver({ configuredModel: selectionConfiguredModel, resolvedModel: process.env.COPILOT_MODEL || "", sessionId, logger: log, onSessionProgress: markSessionProgress, verifyModel });
+          /** @param {string} line */
+          const observeSessionEvent = line => {
+            let event;
+            try {
+              event = JSON.parse(line);
+            } catch {
+              return;
+            }
+            if (isCopilotSessionProgress(event, sessionId)) markSessionProgress();
+            const context = copilotSessionContext(event);
+            if (!copilotSDKMode && context.agentId === undefined && !context.parentToolUseId && sessionId && context.sessionId === sessionId && ["session.start", "session.resume"].includes(event?.type)) {
+              nativeSessionEstablished = true;
+            }
+            if (!copilotSDKMode && durableSession && sessionId && nativeSessionEstablished) durableSession.started(sessionId);
+          };
           let nativeTerminalRateLimitError = false;
+          /** @param {string} diagnostic */
+          const observeNativeDiagnostic = diagnostic => {
+            if (softTimeoutGuard) attemptNativeDiagnostics.push(diagnostic);
+            if (NATIVE_RATE_LIMIT_ERROR_PATTERN.test(diagnostic)) nativeTerminalRateLimitError = true;
+            if (CONNECTION_REFUSED_ERROR_PATTERN.test(diagnostic)) attemptNativeConnectionRefusedError = true;
+          };
           /** @type {number | null} */
           let retryAfterMs = null;
           let pendingStderrResponse = "";
           let pendingStderrHeaderLines = 0;
+          /** @param {number | null} delay */
+          const keepLongestRetryAfter = delay => {
+            if (delay !== null) retryAfterMs = Math.max(retryAfterMs ?? 0, delay);
+          };
           /** @param {string} line */
           const observeRetryAfter = line => {
             if (!hasCopilotResponseStatus(line)) return;
-            retryAfterMs = parseCopilotRetryAfterMs(line);
+            keepLongestRetryAfter(parseCopilotRetryAfterMs(line));
           };
           /** @param {string} line */
           const observeStderrRetryAfter = line => {
@@ -2134,7 +2877,7 @@ async function main() {
             if (hasCopilotResponseStatus(line)) {
               pendingStderrResponse = line;
               pendingStderrHeaderLines = 0;
-              retryAfterMs = parseCopilotRetryAfterMs(line);
+              keepLongestRetryAfter(parseCopilotRetryAfterMs(line));
               return;
             }
             if (!pendingStderrResponse) return;
@@ -2147,8 +2890,7 @@ async function main() {
             }
             pendingStderrResponse += `\n${line}`;
             pendingStderrHeaderLines += 1;
-            const delay = parseCopilotRetryAfterMs(pendingStderrResponse);
-            if (delay !== null) retryAfterMs = delay;
+            keepLongestRetryAfter(parseCopilotRetryAfterMs(pendingStderrResponse));
           };
           // Driver mode: run copilot_sdk_driver.cjs as a normal subprocess. The harness has
           // already started the sidecar; the driver only opens an SDK client connection.
@@ -2161,31 +2903,32 @@ async function main() {
             env: childEnv,
             stdin: promptStdin,
             onStdoutLine: line => {
-              let event;
-              try {
-                event = JSON.parse(line);
-              } catch {
-                return;
-              }
-              if (!copilotSDKMode && durableSession && sessionId && ["session.start", "session.resume", "assistant.message", "tool.execution_start"].includes(event?.type)) {
-                durableSession.started(sessionId);
-              }
-              if (["error", "session.error", "turn.failed"].includes(event?.type)) {
-                if (honorRetryAfter) observeRetryAfter(line);
-                if (NATIVE_RATE_LIMIT_ERROR_PATTERN.test(JSON.stringify(event))) nativeTerminalRateLimitError = true;
+              observeSessionEvent(line);
+              const diagnostic = extractNativeErrorDiagnosticLine(line, { allowPlainText: false });
+              if (diagnostic) {
+                observeRetryAfter(line);
+                observeNativeDiagnostic(diagnostic);
               }
             },
             onStderrLine: line => {
-              if (honorRetryAfter) observeStderrRetryAfter(line);
-              if (NATIVE_RATE_LIMIT_ERROR_PATTERN.test(line)) nativeTerminalRateLimitError = true;
+              observeSessionEvent(line);
+              observeStderrRetryAfter(line);
+              const diagnostic = extractNativeErrorDiagnosticLine(line, { allowPlainText: true });
+              if (diagnostic) observeNativeDiagnostic(diagnostic);
             },
-            runtimeGuard: { shouldTerminate: () => ({ terminate: Boolean(modelObserver.check()), reason: "copilot_model_verification" }) },
-            postResultWatchdog: safeOutputsPath
-              ? {
-                  shouldArm: () => hasAttemptTerminalSafeOutput(safeOutputsPath, safeOutputsByteOffset, { logger: log }),
-                  inactivityTimeoutMs: POST_RESULT_WATCHDOG_IDLE_TIMEOUT_MS,
+            runtimeGuard: {
+              shouldTerminate: () => {
+                if (modelObserver.check()) {
+                  return { terminate: true, reason: "copilot_model_verification" };
                 }
-              : undefined,
+                if (softTimeoutGuard && Date.now() >= softTimeoutGuard.softDeadlineMs) {
+                  attemptTerminalSafeOutputAtSoftDeadline = Boolean(postResultWatchdog?.shouldArm());
+                  return { terminate: true, reason: COPILOT_SOFT_TIMEOUT_REASON };
+                }
+                return false;
+              },
+            },
+            postResultWatchdog,
           });
           // The SDK driver observes its main session, records any substitution it refused and
           // exits with COPILOT_MODEL_VERIFICATION_EXIT_CODE on any verification failure.
@@ -2202,7 +2945,7 @@ async function main() {
           detectedCopilotErrors.agenticEngineTimeout ||= attemptDetections.agenticEngineTimeout;
           detectedCopilotErrors.modelNotSupportedError ||= attemptDetections.modelNotSupportedError;
           detectedCopilotErrors.http400ResponseError ||= attemptDetections.http400ResponseError;
-          return { ...result, safeOutputsByteOffset, strategy, nativeTerminalRateLimitError, retryAfterMs };
+          return { ...result, strategy, nativeTerminalRateLimitError, retryAfterMs };
         },
         handleFailure: async ({ attempt, result }) => {
           /**
@@ -2216,47 +2959,50 @@ async function main() {
             result.failureClasses = ["copilot_model_verification"];
             return { action: "stop" };
           }
+          const isSoftTimeoutGuard = Boolean(softTimeoutGuard && result.runtimeGuardFired && result.runtimeGuardReason === COPILOT_SOFT_TIMEOUT_REASON);
+          // A soft deadline can stop a healthy attempt. Only native diagnostics can veto its terminal output.
+          const failureOutput = isSoftTimeoutGuard ? attemptNativeDiagnostics.join("\n") : result.output;
           // Determine whether to retry.
           // Retry whenever the session was partially executed (hasOutput).
-          //   - CLI mode: retry with --continue so the Copilot CLI can continue from on-disk state.
-          //   - SDK mode: retry always restarts fresh — there is no CLI on-disk state to resume.
+          //   - CLI mode: resume established native state by exact --session-id.
+          //   - SDK mode: a progressed HTML failure must have durable state to resume.
           // CAPIError 400 is the well-known transient case, but any partial-execution failure is
           // eligible for a retry.
           // Exceptions:
           //   - MCP policy errors and model-not-supported errors cannot be fixed by continuing the same session.
-          //   - Auth errors trigger a one-time fallback to a fresh run; after that --continue is
-          //     permanently disabled.
+          //   - Independent credential errors are terminal; HTML challenges are transient.
           //   - Null-type tool_call 400 errors poison conversation history — always restart fresh and
           //     permanently disable --continue so the corrupt state is never reloaded.
-          const isCAPIError = isTransientCAPIError(result.output);
+          const isCAPIError = isTransientCAPIError(failureOutput);
           const isModelRoutingFailure = modelRoutingRequired && result.exitCode === 78;
-          const isQuotaExceeded = isCAPIQuotaExceededError(result.output);
-          const hasCAPIServerError = isCAPIServerError(result.output);
-          const isMCPPolicy = isMCPPolicyError(result.output);
-          const isModelNotSupported = isModelNotSupportedError(result.output);
-          const hasHTTP400ResponseError = isHTTP400ResponseError(result.output);
-          const hasToolCallIdSchemaError = isToolCallIdSchemaError(result.output);
-          const hasIncompleteToolCallStream = isIncompleteToolCallStreamError(result.output);
-          const isAuthErr = isNoAuthInfoError(result.output);
-          const isAuthenticationFailed = isAuthenticationFailedError(result.output);
+          const isQuotaExceeded = isCAPIQuotaExceededError(failureOutput);
+          const hasCAPIServerError = isCAPIServerError(failureOutput);
+          const isMCPPolicy = isMCPPolicyError(failureOutput);
+          const isModelNotSupported = isModelNotSupportedError(failureOutput);
+          const hasHTTP400ResponseError = isHTTP400ResponseError(failureOutput);
+          const hasToolCallIdSchemaError = isToolCallIdSchemaError(failureOutput);
+          const hasIncompleteToolCallStream = isIncompleteToolCallStreamError(failureOutput);
+          const isAuthErr = isNoAuthInfoError(failureOutput);
+          const isAuthenticationFailed = isAuthenticationFailedError(failureOutput);
+          const isTransientHTMLResponse = isHTMLResponseError(failureOutput);
           const proxyAuthDiagnostic = buildCopilotProxyAuthFailureDiagnostic(result.output, process.env);
-          const retryableProxyAuthenticationFailure = isRetryableProxyAuthenticationFailure(result.output, result.hasOutput);
-          const isNullTypeToolCall = isNullTypeToolCallError(result.output);
-          const isSDKSessionIdleTimeout = isSDKSessionIdleTimeoutError(result.output);
-          const isMCPGatewayShutdown = isMCPGatewayShutdownError(result.output);
+          const isNullTypeToolCall = isNullTypeToolCallError(failureOutput);
+          const isSDKSessionIdleTimeout = isSDKSessionIdleTimeoutError(failureOutput);
+          const isMCPGatewayShutdown = isMCPGatewayShutdownError(failureOutput);
           const isConnectionRefused = isConnectionRefusedError(result.output);
           // Combined output includes untrusted assistant text; counts are diagnostic only.
           const permissionDeniedCount = countPermissionDeniedIssues(result.output);
           const hasNumerousPermissionDenied = hasNumerousPermissionDeniedIssues(result.output);
           const isWorkflowToolPermissionDenied = hasWorkflowToolPermissionDenial(result.exitCode);
-          const nonRetryableGuard = detectNonRetryableHarnessGuard(result.output);
+          const nonRetryableGuard = detectNonRetryableHarnessGuard(failureOutput);
           const isContentFiltered = isCopilotContentFilterError(result.output, copilotSDKMode ? primaryProviderName : process.env.GH_AW_LLM_PROVIDER || "github");
+          // No `result`: classifyCopilotFailure derives invocation_cap_exceeded from the guard and sets failureClasses below.
           await observeInvocationBudget({ guard: nonRetryableGuard, nativeTerminalRateLimitError: result.nativeTerminalRateLimitError === true, attempt, log });
           const isInvocationCapExceeded = nonRetryableGuard.maxRunsExceeded;
           const tokenCount = extractTokenCountFromOutput(result.output);
           const attemptDurationMs = result.durationMs ?? 0;
-          const proxyAICreditsRejection = parseAICreditsExceededProxyRejection(result.output);
-          const providerAuthFailure = parseProviderAuthFailure(result.output);
+          const proxyAICreditsRejection = parseAICreditsExceededProxyRejection(failureOutput);
+          const providerAuthFailure = parseProviderAuthFailure(failureOutput);
           const isProxyHTTP403AuthFailure = !!providerAuthFailure && providerAuthFailure.statusCode === "403" && isLikelyAWFAPIProxyURL(providerAuthFailure.providerUrl);
           const shouldCheckAuditForAICreditsExceeded = nonRetryableGuard.aiCreditsExceeded || isAuthenticationFailed || isProxyHTTP403AuthFailure;
           const auditAICreditsExceeded = shouldCheckAuditForAICreditsExceeded ? parseMaxAICreditsExceededFromAuditLog() : false;
@@ -2276,6 +3022,7 @@ async function main() {
             isModelEndpointMismatch: !!nonRetryableGuard.modelEndpointMismatch,
             isAuthErr,
             isAuthenticationFailed,
+            isTransientHTMLResponse,
             isTransientCAPIError: isCAPIError,
             isMCPGatewayShutdown,
             isMCPPolicy,
@@ -2341,9 +3088,28 @@ async function main() {
             );
           }
 
+          const softTimeoutPlatformClasses = {
+            watchdog: result.watchdogFired === true,
+            model_endpoint_mismatch: Boolean(nonRetryableGuard.modelEndpointMismatch),
+            model_routing_failed: isModelRoutingFailure,
+            api_proxy_guard_rejected: Boolean(apiProxyGuardRejection),
+            capi_quota_exceeded: isQuotaExceeded,
+            rate_limit_error: result.nativeTerminalRateLimitError === true || result.retryAfterMs != null,
+            capi_server_error: hasCAPIServerError,
+            mcp_policy_blocked: isMCPPolicy,
+            model_not_supported: isModelNotSupported,
+            no_auth_info: isAuthErr,
+            authentication_failed: isAuthenticationFailed && !isTrustedAICreditsBudgetExhausted && !apiProxyGuardRejection,
+            sdk_session_idle_timeout: isSDKSessionIdleTimeout,
+            mcp_gateway_shutdown: isMCPGatewayShutdown,
+            connection_refused: attemptNativeConnectionRefusedError,
+            sandbox_runtime_crash: isCrashSignalExitCode(result.exitCode),
+          };
+          const hasSoftTimeoutPlatformVeto = Object.values(softTimeoutPlatformClasses).some(Boolean);
+
           if (isContentFiltered) {
             log(`attempt ${attempt + 1}: model response blocked by content filtering — not retrying; task completion could not be confirmed`);
-            return { action: "stop" };
+            if (!isSoftTimeoutGuard) return { action: "stop" };
           }
 
           if (nonRetryableGuard.modelEndpointMismatch) {
@@ -2358,9 +3124,9 @@ async function main() {
               supported_endpoints: getSupportedEndpoints(awfReflectData, mismatch.model || childEnv?.COPILOT_MODEL || process.env.COPILOT_MODEL) || [],
             });
             log(`model endpoint mismatch — not retrying: ${mismatch.detail} ${MODEL_ENDPOINT_FIX}`);
-            return { action: "stop" };
+            if (!isSoftTimeoutGuard) return { action: "stop" };
           }
-          if (shouldStopForNoopSafeOutputs({ attempt, safeOutputsPath, hasNoopInSafeOutputs, log })) {
+          if (!isSoftTimeoutGuard && shouldStopForNoopSafeOutputs({ attempt, safeOutputsPath, hasNoopInSafeOutputs, log })) {
             return { action: "stop", exitCode: 0 };
           }
 
@@ -2375,11 +3141,36 @@ async function main() {
           // only armed after hasTerminalSafeOutput is true, so watchdogFired on a no-stdio-output
           // run means the agent completed its task (wrote safe-output) but produced no console
           // output before the watchdog terminated the idle process.
-          const isExpectedLateExit = failureClass === "partial_execution" || failureClass === "long_run_exit" || (failureClass === "no_output" && result.watchdogFired) || (failureClass === "authentication_failed" && result.watchdogFired);
-          if (isExpectedLateExit && hasAttemptTerminalSafeOutput(safeOutputsPath, result.safeOutputsByteOffset ?? 0, { logger: log })) {
-            const lateExitReason = result.watchdogFired ? "post-result watchdog fired after terminal safe-output was emitted" : "partial execution after terminal safe-output was already produced";
+          const canAcceptSoftTimeoutSuccess = !isSoftTimeoutGuard || (attemptTerminalSafeOutputAtSoftDeadline && !hasSoftTimeoutPlatformVeto && !isContentFiltered);
+          const isExpectedLateExit =
+            failureClass === "partial_execution" ||
+            failureClass === "transient_error" ||
+            failureClass === "long_run_exit" ||
+            (failureClass === "no_output" && (result.watchdogFired || isSoftTimeoutGuard)) ||
+            (failureClass === "authentication_failed" && result.watchdogFired);
+          if (canAcceptSoftTimeoutSuccess && isExpectedLateExit && harness.attemptWroteTerminalSafeOutput(result)) {
+            const lateExitReason = result.watchdogFired
+              ? "post-result watchdog fired after terminal safe-output was emitted"
+              : isSoftTimeoutGuard
+                ? "soft-timeout guard stopped process after terminal safe-output was emitted"
+                : "partial execution after terminal safe-output was already produced";
             log(`attempt ${attempt + 1}: ${lateExitReason} — treating as success (late-activity exit suppressed)`);
             return { action: "stop", exitCode: 0 };
+          }
+
+          if (isSoftTimeoutGuard && softTimeoutGuard) {
+            recordFailureClasses(result, {
+              runtime_guard: true,
+              agent_time_limit_exceeded: true,
+              content_filter: isContentFiltered,
+              invocation_cap_exceeded: isInvocationCapExceeded,
+              ai_credits_exhausted: isTrustedAICreditsBudgetExhausted,
+              transient_error: isTransientHTMLResponse,
+              ...softTimeoutPlatformClasses,
+              [failureClass]: true,
+            });
+            emitSoftTimeoutSignal(softTimeoutGuard, "during execution", "Copilot harness", log);
+            return { action: "stop", exitCode: 1 };
           }
 
           if (proxyAICreditsRejection) {
@@ -2445,20 +3236,20 @@ async function main() {
             return { action: "stop" };
           }
 
-          // attempt === 0 makes this a one-time fresh-run recovery path.
-          if (attempt === 0 && retryableProxyAuthenticationFailure) {
-            useContinueOnRetry = false;
-            continueDisabledPermanently = true;
-            log(`attempt ${attempt + 1}: provider authentication failed after partial execution - will retry once as fresh run to avoid losing completed agent work`);
-            return retryDecision();
-          }
-
+          // Genuine credential failures remain terminal at every attempt, even after
+          // progress or alongside a separate HTML challenge. Missing or invalid credentials
+          // cannot be repaired by restarting; challenge-only errors are transient.
           if (isAuthenticationFailed) {
             if (proxyAuthDiagnostic) {
               log(`attempt ${attempt + 1}: ${proxyAuthDiagnostic} — not retrying`);
             } else {
               log(`attempt ${attempt + 1}: authentication failed — not retrying`);
             }
+            return { action: "stop" };
+          }
+
+          if (copilotSDKMode && isTransientHTMLResponse && sessionHasProgress && !require("./durable_native_session.cjs").openDurableSession("copilot")?.id) {
+            log(`attempt ${attempt + 1}: HTML response after SDK session progress without resumable durable state — not retrying to avoid replaying completed work`);
             return { action: "stop" };
           }
 
@@ -2569,48 +3360,53 @@ async function main() {
           if (result.retryAfterMs != null) {
             if (attempt >= maxRetries) {
               // No runner retry decision remains: retain the terminal wait-cap diagnostic here.
-              const decision = resolveRetryAfterDecision({ attempt, result, maxDelayMs, softTimeoutGuard, harnessName: "Copilot harness", log, terminal: true });
+              const decision = resolveRetryAfterDecision({ attempt, result, softTimeoutGuard, harnessName: "Copilot harness", log, terminal: true });
               if (decision?.action === "stop") return decision;
               log(`all ${maxRetries} retries exhausted after HTTP 429 — not retrying`);
               return { action: "stop" };
             }
-            useContinueOnRetry = shouldContinueCopilotSessionAfterFailure({
-              copilotSDKMode,
-              continueDisabledPermanently,
-              hasOutput: result.hasOutput,
-              hasCAPIServerError,
-            });
+            useContinueOnRetry =
+              nativeSessionEstablished &&
+              shouldContinueCopilotSessionAfterFailure({
+                copilotSDKMode,
+                continueDisabledPermanently,
+                hasOutput: result.hasOutput,
+                hasCAPIServerError,
+              });
             return retryDecision();
           }
 
           if (shouldRetryFailedExecution({ ...result, isModelRoutingFailure, attempt, maxRetries })) {
-            const reason = hasCAPIServerError ? "CAPI server error (transient)" : isCAPIError ? "CAPIError 400 (transient)" : "partial execution";
+            const reason = isTransientHTMLResponse ? "HTML API response (transient)" : hasCAPIServerError ? "CAPI server error (transient)" : isCAPIError ? "CAPIError 400 (transient)" : "partial execution";
             const isCrashSignal = isCrashSignalExitCode(result.exitCode);
             const crashSignalName = crashSignalNameForExitCode(result.exitCode);
             if (isCrashSignal) {
               continueDisabledPermanently = true;
             }
-            // --continue is only meaningful in CLI mode; SDK mode always restarts fresh.
-            useContinueOnRetry = shouldContinueCopilotSessionAfterFailure({
-              copilotSDKMode,
-              continueDisabledPermanently,
-              hasOutput: result.hasOutput,
-              hasCAPIServerError,
-            });
-            const retryMode = useContinueOnRetry ? "--continue" : copilotSDKMode ? "fresh run" : "fresh run (--continue permanently disabled)";
+            // CLI continuation requires an established owned session. SDK durable
+            // continuation is handled by the driver; unsafe HTML restarts stopped above.
+            useContinueOnRetry =
+              nativeSessionEstablished &&
+              shouldContinueCopilotSessionAfterFailure({
+                copilotSDKMode,
+                continueDisabledPermanently,
+                hasOutput: result.hasOutput,
+                hasCAPIServerError,
+              });
+            const retryMode = useContinueOnRetry
+              ? "exact-session continuation"
+              : copilotSDKMode && require("./durable_native_session.cjs").openDurableSession("copilot")?.id
+                ? "durable-session continuation"
+                : continueDisabledPermanently
+                  ? "fresh run (continuation permanently disabled)"
+                  : "fresh run";
             const crashSuffix = isCrashSignal ? ` crashSignal=${crashSignalName}` : "";
             log(`attempt ${attempt + 1}: ${reason} — will retry with ${retryMode} (attempt ${attempt + 2}/${maxRetries + 1})${crashSuffix}`);
             return retryDecision();
           }
 
-          if (attempt >= maxRetries) {
-            log(`all ${maxRetries} retries exhausted — giving up (exitCode=${result.exitCode})`);
-          } else {
-            log(`attempt ${attempt + 1}: no output produced — not retrying` + ` (possible causes: binary not found, permission denied, auth failure, or silent startup crash)`);
-          }
-
           // Non-retryable error or retries exhausted — propagate exit code
-          return { action: "stop" };
+          return stopAfterUnrecoverableFailure({ attempt, maxRetries, exitCode: result.exitCode, log });
         },
       });
       lastExitCode = retryRun.exitCode;
@@ -2632,8 +3428,7 @@ async function main() {
   } finally {
     await stopCopilotSDKServer(copilotSDKServer, { logger: log });
   }
-  log(`done: exitCode=${lastExitCode} totalDuration=${formatDuration(Date.now() - driverStartTime)}`);
-  process.exit(lastExitCode);
+  process.exit(harness.finish(lastExitCode));
 }
 
 if (typeof module !== "undefined" && module.exports) {
@@ -2659,6 +3454,7 @@ if (typeof module !== "undefined" && module.exports) {
     buildCopilotEngineChildEnv,
     envFlagEnabled,
     generateCopilotConnectionToken,
+    resolveCopilotConnectionToken,
     buildCopilotSDKServerArgs,
     getCopilotSDKServerPort,
     hasNoopInSafeOutputs,
@@ -2666,7 +3462,11 @@ if (typeof module !== "undefined" && module.exports) {
     isDetectionPhase,
     isModelNotSupportedError,
     resolveCopilotInvocationModel,
+    extractCopilotCLIEffortFlag,
     applyCopilotInvocationModel,
+    resolveCopilotSelectorProvider,
+    applyCopilotTierSelector,
+    bindUnlistedCopilotSDKPin,
     prepareCopilotModelSession,
     computeStartupRetryEligible,
     isHTTP400ResponseError,
@@ -2686,7 +3486,6 @@ if (typeof module !== "undefined" && module.exports) {
     isCrashSignalExitCode,
     crashSignalNameForExitCode,
     extractOutputTail,
-    isRetryableProxyAuthenticationFailure,
     hasNumerousPermissionDeniedIssues,
     INFERENCE_ACCESS_ERROR_PATTERN,
     AGENTIC_ENGINE_TIMEOUT_PATTERN,

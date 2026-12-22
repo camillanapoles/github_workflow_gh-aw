@@ -1,6 +1,6 @@
 // This file provides container image vulnerability scanning for workflow compilation.
 //
-// It uses the grype vulnerability scanner (via Docker) to scan container images
+// It uses a compatible local grype binary or Docker to scan container images
 // referenced in compiled lock files. Images are extracted from the gh-aw-manifest
 // header embedded in each lock file, deduplicated by pinned image reference, and
 // scanned once per unique image per compile run (results are cached in memory).
@@ -22,6 +22,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -32,12 +33,13 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/scanfindings"
-	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var grypeLog = logger.New("cli:grype")
@@ -119,13 +121,13 @@ var grypeScanResultCache = &grypeCache{
 // the gh-aw-manifest embedded in each lock file's comment header.
 // Images are deduplicated using the pinned image reference (image@digest) as the key
 // when available, falling back to the bare image tag.
-func collectContainerImagesFromLockFiles(lockFiles []string) []workflow.GHAWManifestContainer {
+func collectContainerImagesFromLockFiles(lockFiles []string) []lockmanifest.Container {
 	if len(lockFiles) == 0 {
 		return nil
 	}
 
 	seen := make(map[string]struct{})
-	var images []workflow.GHAWManifestContainer
+	var images []lockmanifest.Container
 
 	for _, lockFile := range lockFiles {
 		// #nosec G304 -- lockFile is a path produced by the compiler from trusted markdown
@@ -136,7 +138,7 @@ func collectContainerImagesFromLockFiles(lockFiles []string) []workflow.GHAWMani
 			continue
 		}
 
-		manifest, err := workflow.ExtractGHAWManifestFromLockFile(string(content))
+		manifest, err := lockmanifest.Extract(string(content))
 		if err != nil {
 			grypeLog.Printf("Skipping %s: failed to extract manifest: %v", lockFile, err)
 			continue
@@ -167,8 +169,7 @@ func collectContainerImagesFromLockFiles(lockFiles []string) []workflow.GHAWMani
 }
 
 // runGrypeOnLockFiles extracts container image references from the gh-aw-manifest
-// headers in the provided lock files, deduplicates them, and runs the grype
-// vulnerability scanner on each unique image via Docker.
+// headers in the provided lock files, deduplicates them, and scans each unique image.
 func runGrypeOnLockFiles(lockFiles []string, verbose bool, strict bool) error {
 	if len(lockFiles) == 0 {
 		return nil
@@ -177,14 +178,14 @@ func runGrypeOnLockFiles(lockFiles []string, verbose bool, strict bool) error {
 	images := collectContainerImagesFromLockFiles(lockFiles)
 	if len(images) == 0 {
 		grypeLog.Print("No container images found in lock files")
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Running grype vulnerability scanner (0 container images found in lock files)"))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Running grype vulnerability scanner (0 container images found in lock files)"))
 		return nil
 	}
 
 	if len(images) == 1 {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Running grype vulnerability scanner on 1 container image"))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Running grype vulnerability scanner on 1 container image"))
 	} else {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage(
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(
 			fmt.Sprintf("Running grype vulnerability scanner on %d container images", len(images))))
 	}
 
@@ -232,13 +233,13 @@ func runGrypeOnLockFiles(lockFiles []string, verbose bool, strict bool) error {
 	return nil
 }
 
-func grypePlanImageScans(images []workflow.GHAWManifestContainer) {
+func grypePlanImageScans(images []lockmanifest.Container) {
 	for _, img := range images {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Grype scan planned for "+grypeImageReference(img)))
 	}
 }
 
-func grypeImageReference(img workflow.GHAWManifestContainer) string {
+func grypeImageReference(img lockmanifest.Container) string {
 	if img.PinnedImage != "" {
 		return img.PinnedImage
 	}
@@ -337,10 +338,8 @@ func validateExecArgument(arg string) error {
 	return nil
 }
 
-// grypeRunOnImage runs grype on a single container image reference via Docker,
-// using the result cache to avoid re-scanning images already checked in this run.
-// When configFile is non-empty it is mounted read-only into the scanner container
-// and passed to grype via --config.
+// grypeRunOnImage scans a single image, caching results within the compile run.
+// The repository config is restricted to ignore policy for local scans or mounted in Docker.
 func grypeRunOnImage(imageRef, configFile string, verbose bool) (*grypeOutput, error) { //nolint:largefunc
 	cacheKey, err := grypeCacheKey(imageRef, configFile)
 	if err != nil {
@@ -363,24 +362,31 @@ func grypeRunOnImage(imageRef, configFile string, verbose bool) (*grypeOutput, e
 		return nil, err
 	}
 
-	dockerPath, err := fileutil.ResolveExecutablePath("docker")
-	if err != nil {
-		return nil, fmt.Errorf("docker command not found: %w", err)
+	var cmd *exec.Cmd
+	if localPath := localScannerPath(context.Background(), "grype"); localPath != "" {
+		policyPath, err := writeLocalGrypeConfig(configFile)
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(policyPath)
+		args := []string{"--config", policyPath, "registry:" + validatedImageRef, "-o", "json"}
+		// #nosec G204 -- the executable is resolved from PATH and all arguments are validated.
+		cmd = exec.Command(localPath, args...)
+	} else {
+		dockerArgs, err := grypeDockerArgs(validatedImageRef, configFile)
+		if err != nil {
+			return nil, err
+		}
+		dockerPath, err := fileutil.ResolveExecutablePath("docker")
+		if err != nil {
+			return nil, fmt.Errorf("no compatible local grype (>= %s) and docker command not found: %w", minGrypeVersion, err)
+		}
+		// #nosec G204 -- the executable and Docker arguments are validated above.
+		cmd = exec.Command(dockerPath, dockerArgs...)
 	}
-
-	dockerArgs, err := grypeDockerArgs(validatedImageRef, configFile)
-	if err != nil {
-		return nil, err
-	}
-
-	// #nosec G204 -- dockerPath is resolved from the fixed executable name "docker" and
-	// validatedImageRef is allow-list validated above. exec.Command passes args directly to
-	// the OS without shell interpretation, preventing command injection.
-	cmd := exec.Command(dockerPath, dockerArgs...)
 
 	if verbose {
-		dockerCmd := shellJoinArgs(append([]string{"docker"}, dockerArgs...))
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Run grype directly: "+dockerCmd))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Run grype directly: "+shellJoinArgs(cmd.Args)))
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -414,6 +420,9 @@ func grypeRunOnImage(imageRef, configFile string, verbose bool) (*grypeOutput, e
 				grypeLog.Printf("grype stderr for %s: %s", imageRef, stderrStr)
 			}
 			scanErr := fmt.Errorf("grype failed with exit code %d on %s", exitCode, imageRef)
+			if stderrStr != "" {
+				scanErr = fmt.Errorf("%w: %s", scanErr, stderrStr)
+			}
 			grypeScanResultCache.setError(cacheKey, scanErr)
 			return nil, scanErr
 		}
@@ -422,6 +431,9 @@ func grypeRunOnImage(imageRef, configFile string, verbose bool) (*grypeOutput, e
 
 	if parseErr != nil {
 		scanErr := fmt.Errorf("failed to parse grype JSON output for %s: %w", imageRef, parseErr)
+		if stderrStr := strings.TrimSpace(stderr.String()); stderrStr != "" {
+			scanErr = fmt.Errorf("%w: %s", scanErr, stderrStr)
+		}
 		grypeScanResultCache.setError(cacheKey, scanErr)
 		return nil, scanErr
 	}

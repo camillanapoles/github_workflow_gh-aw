@@ -10,6 +10,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/ambientfolders"
+	checkoutslice "github.com/github/gh-aw/pkg/workflow/feature/checkout"
+	"github.com/github/gh-aw/pkg/workflow/feature/triggeraccess"
+	"github.com/github/gh-aw/pkg/workflow/feature/workflowpolicy"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -73,7 +78,7 @@ pull-requests: read`,
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			data := &WorkflowData{
-				Permissions: tt.permissions,
+				Permissions: tokenperms.NewParser(tt.permissions).ToPermissions(),
 			}
 			result := ShouldGeneratePRCheckoutStep(data)
 			assert.Equal(t, tt.expected, result, "ShouldGeneratePRCheckoutStep() result mismatch")
@@ -84,8 +89,8 @@ pull-requests: read`,
 func TestShouldGeneratePRCheckoutStep_CheckoutDisabled(t *testing.T) {
 	t.Run("returns false when CheckoutDisabled is true even with contents read", func(t *testing.T) {
 		data := &WorkflowData{
-			Permissions:      "contents: read",
-			CheckoutDisabled: true,
+			Permissions: tokenperms.NewContentsRead(),
+			Checkout:    checkoutslice.Resolved{Disabled: true},
 		}
 		result := ShouldGeneratePRCheckoutStep(data)
 		assert.False(t, result, "ShouldGeneratePRCheckoutStep() should return false when CheckoutDisabled is true")
@@ -93,8 +98,8 @@ func TestShouldGeneratePRCheckoutStep_CheckoutDisabled(t *testing.T) {
 
 	t.Run("returns true when CheckoutDisabled is false with contents read", func(t *testing.T) {
 		data := &WorkflowData{
-			Permissions:      "contents: read",
-			CheckoutDisabled: false,
+			Permissions: tokenperms.NewContentsRead(),
+			Checkout:    checkoutslice.Resolved{Disabled: false},
 		}
 		result := ShouldGeneratePRCheckoutStep(data)
 		assert.True(t, result, "ShouldGeneratePRCheckoutStep() should return true when CheckoutDisabled is false and permissions allow")
@@ -102,9 +107,9 @@ func TestShouldGeneratePRCheckoutStep_CheckoutDisabled(t *testing.T) {
 
 	t.Run("returns false when IsPullRequestTarget is true even with contents read and explicit checkout", func(t *testing.T) {
 		data := &WorkflowData{
-			Permissions:         "contents: read",
-			CheckoutDisabled:    false,
-			IsPullRequestTarget: true,
+			Permissions: tokenperms.NewContentsRead(),
+			Checkout:    checkoutslice.Resolved{Disabled: false},
+			Triggers:    TriggerSummary{HasPullRequestTarget: true},
 		}
 		result := ShouldGeneratePRCheckoutStep(data)
 		assert.False(t, result, "ShouldGeneratePRCheckoutStep() should return false for pull_request_target workflows to prevent refs/pull/<n>/head checkout")
@@ -114,10 +119,10 @@ func TestShouldGeneratePRCheckoutStep_CheckoutDisabled(t *testing.T) {
 func TestShouldGeneratePRCheckoutStep_PullRequestDisabled(t *testing.T) {
 	disabled := false
 	data := &WorkflowData{
-		Permissions: "contents: read",
-		CheckoutConfigs: []*CheckoutConfig{
+		Permissions: tokenperms.NewContentsRead(),
+		Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{
 			{PullRequest: &disabled},
-		},
+		}},
 	}
 
 	assert.False(t, ShouldGeneratePRCheckoutStep(data))
@@ -173,7 +178,7 @@ func TestShouldGeneratePRCheckoutStep_MultiCheckout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			data := &WorkflowData{Permissions: "contents: read", CheckoutConfigs: tt.checkouts}
+			data := &WorkflowData{Permissions: tokenperms.NewContentsRead(), Checkout: checkoutslice.Resolved{Entries: tt.checkouts}}
 			assert.Equal(t, tt.want, ShouldGeneratePRCheckoutStep(data))
 		})
 	}
@@ -368,7 +373,7 @@ func TestRestoreEngineConfigFoldersForDynamicWorkflows(t *testing.T) {
 					output, err := cmd.CombinedOutput()
 					require.NoError(t, err, string(output))
 				}
-				data := &WorkflowData{EngineConfig: &EngineConfig{ID: engine.id}}
+				data := &WorkflowData{Engine: &EngineConfig{ID: engine.id}}
 				folders, files := resolveAgentManifestPaths(NewEngineRegistry(), data)
 				var yaml strings.Builder
 				generateRestoreBaseGitHubFoldersStep(&yaml, folders, files, tt.afterPRCheckout)
@@ -415,11 +420,15 @@ func TestCanRestoreAgentConfigFolders(t *testing.T) {
 		want bool
 	}{
 		{name: "default checkout", data: &WorkflowData{}, want: true},
-		{name: "checkout disabled", data: &WorkflowData{CheckoutDisabled: true}, want: true},
-		{name: "same repository root", data: &WorkflowData{CheckoutConfigs: []*CheckoutConfig{{Repository: "${{ github.repository }}"}}}, want: true},
-		{name: "different repository root", data: &WorkflowData{CheckoutConfigs: []*CheckoutConfig{{Repository: "example/other"}}}},
-		{name: "different repository subdirectory", data: &WorkflowData{CheckoutConfigs: []*CheckoutConfig{{Repository: "example/other", Path: "other"}}}, want: true},
-		{name: "custom checkout", data: &WorkflowData{CustomSteps: "      - uses: actions/checkout@v4\n"}},
+		{name: "checkout disabled", data: &WorkflowData{Checkout: checkoutslice.Resolved{Disabled: true}}, want: true},
+		{name: "same repository root", data: &WorkflowData{
+			Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{Repository: "${{ github.repository }}"}}},
+		}, want: true},
+		{name: "different repository root", data: &WorkflowData{Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{Repository: "example/other"}}}}},
+		{name: "different repository subdirectory", data: &WorkflowData{
+			Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{Repository: "example/other", Path: "other"}}},
+		}, want: true},
+		{name: "custom checkout", data: &WorkflowData{Steps: testSteps(t, "      - uses: actions/checkout@v4\n")}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -437,27 +446,32 @@ func TestEngineConfigRestorePrecedesAgentSteps(t *testing.T) {
 			want            bool
 			afterPRCheckout bool
 		}{
-			{name: "default", data: &WorkflowData{Permissions: "contents: read"}, want: true, afterPRCheckout: true},
-			{name: "PR checkout with no activation checkout", data: &WorkflowData{Permissions: "contents: read", Features: map[string]any{"action-tag": "v1.0.0"}}, want: true, afterPRCheckout: true},
-			{name: "PR checkout disabled", data: &WorkflowData{CheckoutConfigs: []*CheckoutConfig{{PullRequest: &disabled}}}},
-			{name: "checkout disabled", data: &WorkflowData{CheckoutDisabled: true}},
-			{name: "opt-in with PR checkout disabled", data: &WorkflowData{EngineConfig: &EngineConfig{DynamicWorkflows: &enabled}, CheckoutConfigs: []*CheckoutConfig{{PullRequest: &disabled}}}, want: true},
-			{name: "opt-in with checkout disabled", data: &WorkflowData{EngineConfig: &EngineConfig{DynamicWorkflows: &enabled}, CheckoutDisabled: true}, want: true},
-			{name: "dynamic workflows disabled", data: &WorkflowData{EngineConfig: &EngineConfig{DynamicWorkflows: &disabled}}},
-			{name: "PR checkout still restores without dynamic workflows", data: &WorkflowData{Permissions: "contents: read", EngineConfig: &EngineConfig{DynamicWorkflows: &disabled}}, want: true, afterPRCheckout: true},
-			{name: "other repository at root", data: &WorkflowData{CheckoutConfigs: []*CheckoutConfig{{Repository: "example/other"}}}},
-			{name: "custom checkout", data: &WorkflowData{CustomSteps: "      - uses: actions/checkout@v4\n"}},
+			{name: "default", data: &WorkflowData{Permissions: tokenperms.NewContentsRead()}, want: true, afterPRCheckout: true},
+			{name: "PR checkout with no activation checkout", data: &WorkflowData{
+				Permissions:    tokenperms.NewContentsRead(),
+				WorkflowPolicy: workflowpolicy.Resolved{Features: map[string]any{"action-tag": "v1.0.0"}},
+			}, want: true, afterPRCheckout: true},
+			{name: "PR checkout disabled", data: &WorkflowData{Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{PullRequest: &disabled}}}}},
+			{name: "checkout disabled", data: &WorkflowData{Checkout: checkoutslice.Resolved{Disabled: true}}},
+			{name: "opt-in with PR checkout disabled", data: &WorkflowData{
+				Engine:   &EngineConfig{DynamicWorkflows: &enabled},
+				Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{PullRequest: &disabled}}},
+			}, want: true},
+			{name: "opt-in with checkout disabled", data: &WorkflowData{Engine: &EngineConfig{DynamicWorkflows: &enabled}, Checkout: checkoutslice.Resolved{Disabled: true}}, want: true},
+			{name: "dynamic workflows disabled", data: &WorkflowData{Engine: &EngineConfig{DynamicWorkflows: &disabled}}},
+			{name: "PR checkout still restores without dynamic workflows", data: &WorkflowData{Permissions: tokenperms.NewContentsRead(), Engine: &EngineConfig{DynamicWorkflows: &disabled}}, want: true, afterPRCheckout: true},
+			{name: "other repository at root", data: &WorkflowData{Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{Repository: "example/other"}}}}},
+			{name: "custom checkout", data: &WorkflowData{Steps: testSteps(t, "      - uses: actions/checkout@v4\n")}},
 		} {
 			t.Run(engineID+"/"+tt.name, func(t *testing.T) {
-				tt.data.AI = engineID
-				if tt.data.EngineConfig == nil {
-					tt.data.EngineConfig = &EngineConfig{}
+				if tt.data.Engine == nil {
+					tt.data.Engine = &EngineConfig{}
 				}
-				tt.data.EngineConfig.ID = engineID
-				tt.data.PreAgentSteps = "pre-agent-steps:\n  - name: Prepare extensions\n    run: echo prepare\n"
+				tt.data.Engine.ID = engineID
+				tt.data.PreAgentSteps = stepList{{"name": "Prepare extensions", "run": "echo prepare"}}
 				var yaml strings.Builder
-				compiler := NewCompiler()
-				_, err := compiler.generateEngineInstallAndPreAgentSteps(&yaml, tt.data, false)
+				compiler := newJobBuilderCompiler()
+				_, err := compiler.generateEngineInstallAndPreAgentSteps(compiler.builderInputs(), &yaml, tt.data, tt.data.Steps, tt.data.PreAgentSteps, false, nil)
 				require.NoError(t, err)
 				steps := yaml.String()
 				const restoreStepName = "Restore agent config folders from base branch"
@@ -485,14 +499,13 @@ func TestEngineConfigRestoreUsesRegisteredEngineManifestFolders(t *testing.T) {
 	enabled := true
 	engine := NewClaudeEngine()
 	engine.id = "dynamic-manifest-test"
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	require.NoError(t, compiler.engineRegistry.Register(engine))
 	data := &WorkflowData{
-		AI:           engine.GetID(),
-		EngineConfig: &EngineConfig{ID: engine.GetID(), DynamicWorkflows: &enabled},
+		Engine: &EngineConfig{ID: engine.GetID(), DynamicWorkflows: &enabled},
 	}
 	var yaml strings.Builder
-	_, err := compiler.generateEngineInstallAndPreAgentSteps(&yaml, data, false)
+	_, err := compiler.generateEngineInstallAndPreAgentSteps(compiler.builderInputs(), &yaml, data, data.Steps, data.PreAgentSteps, false, nil)
 	require.NoError(t, err)
 	restoreStep := extractWorkflowStepByName(t, yaml.String(), "Restore agent config folders from base branch")
 	assert.Contains(t, restoreStep, `GH_AW_AGENT_FOLDERS: ".agents .claude .github"`)
@@ -504,7 +517,7 @@ func TestEngineConfigRestoreUsesRegisteredEngineManifestFolders(t *testing.T) {
 func TestResolveAgentManifestPaths(t *testing.T) {
 	t.Run("includes defaults and only the selected engine", func(t *testing.T) {
 		folders, files := resolveAgentManifestPaths(NewEngineRegistry(), &WorkflowData{
-			EngineConfig: &EngineConfig{ID: "claude"},
+			Engine: &EngineConfig{ID: "claude"},
 		})
 
 		assert.Equal(t, []string{".agents", ".claude", ".github"}, folders)
@@ -513,7 +526,7 @@ func TestResolveAgentManifestPaths(t *testing.T) {
 
 	t.Run("Copilot manifest folders include the extensions parent", func(t *testing.T) {
 		folders, files := resolveAgentManifestPaths(NewEngineRegistry(), &WorkflowData{
-			EngineConfig: &EngineConfig{ID: "copilot"},
+			Engine: &EngineConfig{ID: "copilot"},
 		})
 
 		assert.Equal(t, []string{".agents", ".github"}, folders)
@@ -522,8 +535,8 @@ func TestResolveAgentManifestPaths(t *testing.T) {
 
 	t.Run("includes ambient folders without duplicates", func(t *testing.T) {
 		folders, files := resolveAgentManifestPaths(NewEngineRegistry(), &WorkflowData{
-			EngineConfig:   &EngineConfig{ID: "codex"},
-			AmbientFolders: []string{".squad", ".agents"},
+			Engine:         &EngineConfig{ID: "codex"},
+			AmbientFolders: ambientfolders.Config{Folders: []string{".squad", ".agents"}},
 		})
 
 		assert.Equal(t, []string{".agents", ".codex", ".github", ".squad"}, folders)
@@ -532,7 +545,7 @@ func TestResolveAgentManifestPaths(t *testing.T) {
 
 	t.Run("resolves engine via prefix alias", func(t *testing.T) {
 		folders, files := resolveAgentManifestPaths(NewEngineRegistry(), &WorkflowData{
-			EngineConfig: &EngineConfig{ID: "codex-experimental"},
+			Engine: &EngineConfig{ID: "codex-experimental"},
 		})
 
 		assert.Equal(t, []string{".agents", ".codex", ".github"}, folders)
@@ -541,10 +554,10 @@ func TestResolveAgentManifestPaths(t *testing.T) {
 }
 
 func TestGeneratePRReadyForReviewCheckout_IncludesWorkflowDispatchIssueCommentContext(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	var yaml strings.Builder
 	data := &WorkflowData{
-		Permissions: "contents: read",
+		Permissions: tokenperms.NewContentsRead(),
 	}
 
 	compiler.generatePRReadyForReviewCheckout(&yaml, data)
@@ -559,13 +572,75 @@ func TestGeneratePRReadyForReviewCheckout_IncludesWorkflowDispatchIssueCommentCo
 }
 
 func TestGeneratePRReadyForReviewCheckout_PassesAllowedBots(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	var yaml strings.Builder
 	compiler.generatePRReadyForReviewCheckout(&yaml, &WorkflowData{
-		Permissions: "contents: read",
-		Bots:        []string{"my-app[bot]", "other-app"},
+		Permissions: tokenperms.NewContentsRead(),
+		Triggers:    TriggerSummary{TriggerAccess: triggeraccess.Config{Bots: []string{"my-app[bot]", "other-app"}}},
 	})
 	assert.Contains(t, yaml.String(), `GH_AW_ALLOWED_BOTS: "my-app[bot],other-app"`)
+}
+
+func TestGeneratePRReadyForReviewCheckout_DirectTargetBinding(t *testing.T) {
+	var yaml strings.Builder
+	writePRReadyForReviewCheckoutAction(&yaml, &WorkflowData{
+		Permissions: tokenperms.NewContentsRead(),
+		SafeOutputs: &SafeOutputsConfig{PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+			Target: "${{ inputs.pull_request_number }}", TargetRepoSlug: "${{ inputs.target_repo }}",
+		}},
+		Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{Repository: "owner/root"}}},
+	}, true)
+	assert.Contains(t, yaml.String(), `GH_AW_DIRECT_PR_TARGET: "${{ inputs.pull_request_number }}"`)
+	assert.Contains(t, yaml.String(), `GH_AW_DIRECT_PR_TARGET_REPO: "${{ inputs.target_repo }}"`)
+	assert.Contains(t, yaml.String(), `GH_AW_DIRECT_PR_CHECKOUT_REPO: "owner/root"`)
+}
+
+func TestGeneratePRReadyForReviewCheckout_DoesNotForwardUnrelatedTargetExpressions(t *testing.T) {
+	var yaml strings.Builder
+	writePRReadyForReviewCheckoutAction(&yaml, &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{PushToPullRequestBranch: &PushToPullRequestBranchConfig{Target: "${{ needs.preflight.outputs.pr_number }}"}},
+	}, true)
+	assert.NotContains(t, yaml.String(), "GH_AW_DIRECT_PR_TARGET:")
+}
+
+func TestGeneratePRReadyForReviewCheckout_BindsAlternativeDirectTargets(t *testing.T) {
+	for _, target := range []string{"${{inputs['pull_request_number']}}", "${{ github.event.inputs.pull_request_number }}", "${{ github.event.inputs['pull_request_number'] }}", "#123"} {
+		var yaml strings.Builder
+		writePRReadyForReviewCheckoutAction(&yaml, &WorkflowData{
+			SafeOutputs: &SafeOutputsConfig{PushToPullRequestBranch: &PushToPullRequestBranchConfig{Target: target}},
+		}, true)
+		assert.Contains(t, yaml.String(), "GH_AW_DIRECT_PR_TARGET:")
+	}
+}
+
+func TestGeneratePRReadyForReviewCheckout_BindsBracketRepoInput(t *testing.T) {
+	var yaml strings.Builder
+	writePRReadyForReviewCheckoutAction(&yaml, &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+			Target: "${{ inputs.pull_request_number }}", TargetRepoSlug: "${{ inputs['target_repo'] }}",
+		}},
+	}, true)
+	assert.Contains(t, yaml.String(), `GH_AW_DIRECT_PR_TARGET_REPO: "${{ inputs['target_repo'] }}"`)
+}
+
+func TestGeneratePRReadyForReviewCheckout_BindsTrialRepository(t *testing.T) {
+	var yaml strings.Builder
+	writePRReadyForReviewCheckoutAction(&yaml, &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{PushToPullRequestBranch: &PushToPullRequestBranchConfig{Target: "${{ inputs.pull_request_number }}"}},
+	}, true, actionPinServices{trial: trialPolicy{Enabled: true, LogicalRepo: "owner/trial"}})
+	assert.Contains(t, yaml.String(), `GH_AW_DIRECT_PR_TARGET_REPO: "owner/trial"`)
+	assert.Contains(t, yaml.String(), `GH_AW_DIRECT_PR_CHECKOUT_REPO: "owner/trial"`)
+}
+
+func TestGeneratePRReadyForReviewCheckout_DoesNotForwardUnrelatedRepoExpressions(t *testing.T) {
+	var yaml strings.Builder
+	writePRReadyForReviewCheckoutAction(&yaml, &WorkflowData{
+		SafeOutputs: &SafeOutputsConfig{PushToPullRequestBranch: &PushToPullRequestBranchConfig{
+			Target: "${{ inputs.pull_request_number }}", TargetRepoSlug: "${{ needs.preflight.outputs.repo }}",
+		}},
+	}, true)
+	assert.Contains(t, yaml.String(), `GH_AW_DIRECT_PR_TARGET_REPO: "unresolved"`)
+	assert.NotContains(t, yaml.String(), "needs.preflight")
 }
 
 func TestFrontmatterHasTrigger(t *testing.T) {
@@ -591,7 +666,7 @@ func TestFrontmatterHasTrigger(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := frontmatterHasTrigger(tt.onVal, tt.trigger)
+			got := containsTrigger(tt.onVal, tt.trigger)
 			assert.Equal(t, tt.expected, got)
 		})
 	}

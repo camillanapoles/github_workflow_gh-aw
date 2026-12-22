@@ -4,6 +4,12 @@ engine:
   detection-engine: copilot
   version: "0.2.0-rc.2"
   display-name: DeepSeek Harness
+  options:
+    model-selection:
+      endpoints: ["/v1/messages", "/responses", "/chat/completions"]
+      allow-endpoint-override: false
+      supported-efforts: [minimal, low, medium, high, xhigh, max]
+      selector-providers: [copilot]
   description: DeepSeek Harness (dsh) with headless execution and multi-provider LLM support
   experimental: true
   mcp: false
@@ -11,6 +17,8 @@ engine:
     name: github
   behaviors:
     secret-strategy: universal-llm-consumer
+    capabilities:
+      task-model-routing: true
     manifest:
       files:
         - AGENTS.md
@@ -21,11 +29,7 @@ engine:
         - .dsh/
     network:
       defaults:
-        - host.docker.internal
-        - github.com
-        - raw.githubusercontent.com
-        - api.github.com
-        - objects.githubusercontent.com
+        - gh-aw-native-engine
       provider-domains:
         copilot: api.githubcopilot.com
         anthropic: api.anthropic.com
@@ -69,6 +73,7 @@ engine:
       const { spawnSync } = require("child_process");
       const { constants } = require("os");
       const { fetchAWFReflect, deriveBaseUrlFromModelsURL, normalizeReflectProviderName, REFLECT_PROVIDER_ALIASES } = require("./awf_reflect.cjs");
+      const { PI_ROUTING_ENDPOINT_APIS, resolveDeclarativeModelRouting, selectDeclarativeModelFromAWF } = require("./awf_model_routing.cjs");
 
       const [command, ...commandArgs] = process.argv.slice(2);
       const log = message => process.stderr.write(`[deepseek-harness] ${message}\n`);
@@ -87,19 +92,26 @@ engine:
         const workspace = process.env.GITHUB_WORKSPACE;
         if (!workspace) throw new Error("GITHUB_WORKSPACE is required");
 
+        const routingRequired = process.env.GH_AW_MODEL_ROUTING === "1";
         const selectedModel = process.env.DSH_MODEL;
         const separator = selectedModel?.indexOf("/") ?? -1;
-        if (separator <= 0 || separator === selectedModel.length - 1) {
+        if (!routingRequired && (separator <= 0 || separator === selectedModel.length - 1)) {
           throw new Error("DSH_MODEL must use provider/model format");
         }
-        const model = selectedModel.slice(separator + 1);
+        let model = routingRequired ? "" : selectedModel.slice(separator + 1);
 
         const provider = process.env.GH_AW_LLM_PROVIDER;
         if (!["github", "anthropic", "openai"].includes(provider)) {
           throw new Error("GH_AW_LLM_PROVIDER must be github, anthropic, or openai");
         }
+        if (routingRequired && (provider !== "github" || process.env.AWF_REFLECT_ENABLED !== "1")) {
+          throw new Error("DeepSeek Harness task-level routing requires GitHub Copilot inference in the AWF sandbox");
+        }
         const isAnthropic = provider === "anthropic";
         const apiKeyEnv = isAnthropic ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY";
+        let api = isAnthropic ? "anthropic-messages" : "openai-completions";
+        let reasoningEffort = null;
+        let selection = null;
 
         let baseURL;
         let apiKey;
@@ -118,6 +130,26 @@ engine:
           baseURL = deriveBaseUrlFromModelsURL(endpoint.models_url);
           // AWF supplies the real credentials; dsh only needs a nonempty key.
           apiKey = "awf-proxy";
+          const selectionResult = routingRequired
+            ? resolveDeclarativeModelRouting("deepseek-harness", result.reflectData)
+            : await selectDeclarativeModelFromAWF({
+                engine: "deepseek-harness",
+                configuredModel: selectedModel,
+                provider,
+                reflectData: result.reflectData,
+                logger: log,
+              });
+          if (selectionResult.status === "selected") {
+            const selectedApi = PI_ROUTING_ENDPOINT_APIS[selectionResult.selection.endpoint];
+            if (!selectedApi) {
+              throw new Error(`Unsupported DeepSeek Harness endpoint ${selectionResult.selection.endpoint}`);
+            }
+            selection = selectionResult;
+            model = selectionResult.selection.wire_model;
+            api = selectedApi;
+            reasoningEffort = selectionResult.mappedEffort;
+            log(`inference routing: mode=${routingRequired ? "awf-router" : "awf-tier-selector"} model=${model} effort=${selectionResult.selection.effort || "(unset)"} endpoint=${selectionResult.selection.endpoint}`);
+          }
         } else {
           if (provider === "github") throw new Error("DeepSeek Harness Copilot routing requires the AWF sandbox");
           baseURL = isAnthropic ? process.env.ANTHROPIC_BASE_URL || "https://api.anthropic.com" : process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
@@ -125,7 +157,7 @@ engine:
           if (!apiKey) throw new Error(`${apiKeyEnv} is required without AWF`);
         }
         // The Anthropic SDK appends /v1/messages itself.
-        if (isAnthropic) baseURL = baseURL.replace(/\/+$/, "").replace(/\/v1$/, "");
+        if (api === "anthropic-messages") baseURL = baseURL.replace(/\/+$/, "").replace(/\/v1$/, "");
 
         const promptPath = process.env.GH_AW_PROMPT;
         if (!promptPath) throw new Error("GH_AW_PROMPT is required");
@@ -134,8 +166,25 @@ engine:
         mkdirSync(homeRoot, { recursive: true, mode: 0o700 });
         const dshHome = mkdtempSync(join(homeRoot, "gh-aw-"));
         const patchPath = join(dshHome, "cordis.patch.yml");
+        const modelEntry = {
+          id: model,
+          name: model,
+          ...(reasoningEffort
+            ? {
+                reasoningEfforts: { [reasoningEffort]: reasoningEffort },
+                ...(api === "anthropic-messages" ? { compat: { forceAdaptiveThinking: true } } : {}),
+              }
+            : {}),
+        };
         const patch = [
-          { id: "agent-default-model", config: { provider: "awf-proxy", model } },
+          {
+            id: "agent-default-model",
+            config: {
+              provider: "awf-proxy",
+              model,
+              ...(reasoningEffort ? { reasoningEffort } : {}),
+            },
+          },
           {
             id: "llm-pi-ai",
             config: {
@@ -143,15 +192,16 @@ engine:
                 "awf-proxy": {
                   displayName: "GitHub Agentic Workflows",
                   apiKeyEnv,
-                  api: isAnthropic ? "anthropic-messages" : "openai-completions",
+                  api,
                   baseURL,
-                  models: [{ id: model, name: model }],
+                  models: [modelEntry],
                 },
               },
             },
           },
         ];
         writeFileSync(patchPath, JSON.stringify(patch, null, 2) + "\n", { mode: 0o600 });
+        selection?.publish();
         const env = { ...process.env, DSH_HOME: dshHome, [apiKeyEnv]: apiKey };
         log(`configured provider=${provider} model=${model}`);
         fail(
@@ -181,7 +231,7 @@ the open-source `dsh` coding agent. Import this file and set
 ```yaml
 engine:
   id: deepseek-harness
-model: copilot/auto
+model: copilot/claude-haiku-5.5
 imports:
   - shared/deepseek-harness.md
 ```
@@ -192,10 +242,30 @@ process arguments. Each run uses a fresh private `$DSH_HOME` under `.dsh`;
 `cordis.patch.yml` selects the model and provider endpoint without overwriting
 repository settings. The patch contains credential environment-variable names,
 never keys. AWF routing requires a configured endpoint matching the selected
-provider; Copilot requires AWF. With AWF disabled, Anthropic and OpenAI/Codex use
-their API-key and base-URL environment variables. Telemetry is disabled and the harness
+provider; Copilot requires AWF. On GitHub Copilot inside AWF v0.29.22+ with
+the model catalogue enabled, an unshadowed automatic model such as
+`copilot/auto` (or `copilot/auto?effort=...`) uses the shared
+`selectDeclarativeModelFromAWF` helper (`POST /select-model`) with the
+model-selection capabilities declared above. It writes the selected
+concrete model and matching `llm-pi-ai` protocol (`anthropic-messages`,
+`openai-responses`, or `openai-completions`) into `cordis.patch.yml`, and
+records `model.resolution` in `usage/aw_session.jsonl`. Reasoning efforts
+`minimal` through `max` are applied through `agent-default-model.reasoningEffort`
+and the model's `reasoningEfforts` map; omitted effort leaves reasoning unset;
+explicit `none` is excluded because `dsh` v0.2.0-rc.2's `llm-pi-ai` adapter
+cannot declare an `off`-only model or send `reasoning_effort: "none"`. Concrete
+pins, shadowed `models.auto` aliases, non-Copilot providers,
+`engine.model-catalog: false`, and older AWF proxies without `/select-model`
+keep their existing passthrough behavior. With AWF disabled, Anthropic and
+OpenAI/Codex use their API-key and base-URL environment variables. Telemetry is disabled and the harness
 runs with `DSH_TOOLS_MODE: native`, which selects how dsh's own tools are
 presented to the model (every tool schema, rather than Code Mode's single
 `run_code` entry point). Native MCP configuration is intentionally disabled for
 this initial integration; gh-aw exposes configured tools through its CLI proxy.
+
+Use `model: router` instead to opt the main agent into task routing on GitHub
+Copilot. This requires AWF and its API proxy at v0.29.22 or newer and an enabled
+model catalogue. The harness binds the model, protocol, and optional effort
+chosen by AWF, including on router fallback, without calling `/select-model`.
+Missing or incompatible routes stop launch.
 -->

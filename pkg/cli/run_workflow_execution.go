@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,7 +17,7 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/stringutil"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 var executionLog = logger.New("cli:run_workflow_execution")
@@ -47,17 +48,19 @@ type RunOptions struct {
 	RepeatCount       int      // Number of times to repeat (0 = run once)
 	Inputs            []string // Workflow inputs in key=value format
 	JSON              bool     // Output results in JSON format
-	ExpectedRevision  string   // Require the returned native run to match this verified SHA without latest-run fallback.
+	onDispatch        func(*WorkflowRunInfo)
+	onResult          func(int, *WorkflowRunInfo)
 }
 
 // WorkflowRunResult contains the result of a single workflow run trigger for JSON output
 type WorkflowRunResult struct {
-	Workflow string `json:"workflow"`
-	LockFile string `json:"lock_file"`
-	Status   string `json:"status"` // "triggered", "dry_run", "error"
-	RunID    int64  `json:"run_id,omitempty"`
-	RunURL   string `json:"run_url,omitempty"`
-	Error    string `json:"error,omitempty"`
+	Workflow    string `json:"workflow"`
+	LockFile    string `json:"lock_file"`
+	Status      string `json:"status"`       // "triggered", "dry_run", "error"
+	RunIdentity string `json:"run_identity"` // "known" or "unknown"
+	RunID       int64  `json:"run_id,omitempty"`
+	RunURL      string `json:"run_url,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
 
 type workflowEnableState struct {
@@ -106,7 +109,13 @@ func RunWorkflowOnGitHub(ctx context.Context, workflowIdOrName string, opts RunO
 	if err != nil {
 		return err
 	}
+	if opts.onDispatch != nil {
+		opts.onDispatch(runResult.runInfo)
+	}
 	handleWorkflowRunInfo(runResult.runInfo, runResult.runInfoErr, opts)
+	if opts.JSON && opts.RepeatCount > 0 && runResult.runInfo == nil {
+		return errors.New("workflow was dispatched, but its identity is unknown; cannot safely repeat without waiting for it")
+	}
 	return waitForWorkflowRunCompletion(ctx, opts, runResult.runInfo, runResult.runInfoErr, workflowStartTime, ref)
 }
 
@@ -254,7 +263,7 @@ func enableWorkflowForRun(workflowID int64, repoOverride string) error {
 	if repoOverride != "" {
 		args = append(args, "--repo", repoOverride)
 	}
-	return workflow.ExecGH(args...).Run()
+	return ghcli.ExecGH(args...).Run()
 }
 
 func resolveWorkflowLockFile(normalizedID, lockFileName, repoOverride string) (string, error) {
@@ -294,7 +303,7 @@ func applyLocalWorkflowOverrides(ctx context.Context, workflowIdOrName string, p
 func maybeRecompileWorkflowOverride(ctx context.Context, lockFilePath string, opts RunOptions) error {
 	if opts.EngineOverride == "" || opts.RepoOverride != "" {
 		if opts.EngineOverride != "" && opts.RepoOverride != "" && opts.Verbose {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Note: Engine override ignored for remote repository workflows"))
+			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Engine override ignored for remote repository workflows"))
 		}
 		return nil
 	}
@@ -388,7 +397,7 @@ func resolveWorkflowRunRef(opts RunOptions) string {
 		return currentBranch
 	}
 	if opts.Verbose {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Note: Could not determine current branch: %v", err)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Could not determine current branch: %v", err)))
 	}
 	return ""
 }
@@ -406,39 +415,33 @@ func executeWorkflowRun(ctx context.Context, lockFileName string, args []string,
 	if opts.Verbose {
 		fmt.Fprintln(os.Stderr, console.FormatCommandMessage("gh "+strings.Join(args, " ")))
 	}
-	stdout, err := workflow.ExecGHContext(ctx, args...).Output()
+	stdout, err := ghcli.ExecGHContext(ctx, args...).Output()
 	if err != nil {
-		return nil, formatWorkflowRunError(err)
+		var stderr []byte
+		var exitError *exec.ExitError
+		if errors.As(err, &exitError) {
+			stderr = exitError.Stderr
+		}
+		return nil, formatWorkflowRunError(err, stderr)
 	}
-	output := strings.TrimSpace(string(stdout))
+	output := string(bytes.TrimSpace(stdout))
 	if output != "" {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(output))
 	}
 	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Triggered workflow: "+lockFileName))
 	executionLog.Printf("Workflow triggered successfully: %s", lockFileName)
 	runInfo, runErr := resolveWorkflowRunInfo(lockFileName, output, opts)
-	if opts.ExpectedRevision != "" {
-		if runErr != nil {
-			return nil, fmt.Errorf("workflow activation was accepted but its run identity is unresolved; do not redispatch: %w", runErr)
-		}
-		if err := verifyExpectedWorkflowRun(ctx, lockFileName, runInfo, opts); err != nil {
-			return nil, fmt.Errorf("workflow activation was accepted but run verification failed; do not redispatch: %w", err)
-		}
-	}
 	return &workflowRunExecutionResult{
 		runInfo:    runInfo,
 		runInfoErr: runErr,
 	}, nil
 }
 
-func formatWorkflowRunError(err error) error {
-	var stderrOutput string
-	var exitError *exec.ExitError
-	if errors.As(err, &exitError) {
-		stderrOutput = string(exitError.Stderr)
-		fmt.Fprintf(os.Stderr, "%s", exitError.Stderr)
-	}
-	errorMsg := err.Error() + " " + stderrOutput
+// formatWorkflowRunError echoes gh's stderr and wraps err with a remediation hint
+// recognized from err and that stderr.
+func formatWorkflowRunError(err error, stderr []byte) error {
+	fmt.Fprintf(os.Stderr, "%s", stderr)
+	errorMsg := err.Error() + " " + string(stderr)
 	if isRunningInCodespace() && is403PermissionError(errorMsg) {
 		fmt.Fprint(os.Stderr, getCodespacePermissionErrorMessage())
 		return errors.New("failed to run workflow on GitHub Actions: permission denied (403)")
@@ -454,12 +457,26 @@ func formatWorkflowRunError(err error) error {
 }
 
 func resolveWorkflowRunInfo(lockFileName, output string, opts RunOptions) (*WorkflowRunInfo, error) {
+	if opts.JSON {
+		var runInfo *WorkflowRunInfo
+		for line := range strings.SplitSeq(output, "\n") {
+			line = strings.TrimSpace(line)
+			parsed := parseRunInfoFromOutput(line)
+			if parsed != nil && parsed.DatabaseID > 0 && line == parsed.URL {
+				if runInfo != nil && (runInfo.DatabaseID != parsed.DatabaseID || runInfo.URL != parsed.URL) {
+					return nil, errors.New("dispatch returned multiple workflow run identities")
+				}
+				runInfo = parsed
+			}
+		}
+		if runInfo != nil {
+			return runInfo, nil
+		}
+		return nil, errors.New("dispatch did not return a workflow run identity")
+	}
 	if parsedRunInfo := parseRunInfoFromOutput(output); parsedRunInfo != nil {
 		executionLog.Printf("Parsed run info from gh output: id=%d, url=%s", parsedRunInfo.DatabaseID, parsedRunInfo.URL)
 		return parsedRunInfo, nil
-	}
-	if opts.ExpectedRevision != "" {
-		return nil, errors.New("GitHub CLI did not return the activated run URL; refusing to select the latest workflow run")
 	}
 	return getLatestWorkflowRunWithRetry(lockFileName, opts.RepoOverride, opts.Verbose)
 }
@@ -472,7 +489,7 @@ func handleWorkflowRunInfo(runInfo *WorkflowRunInfo, runErr error, opts RunOptio
 		return
 	}
 	if opts.Verbose && runErr != nil {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Note: Could not get workflow run URL: %v", runErr)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Could not get workflow run URL: %v", runErr)))
 	}
 }
 
@@ -481,26 +498,20 @@ func waitForWorkflowRunCompletion(ctx context.Context, opts RunOptions, runInfo 
 		return nil
 	}
 	if runErr != nil {
-		if opts.ExpectedRevision != "" {
-			return runErr
-		}
 		printWorkflowRunInfoWarning(opts, runErr)
 		return nil
 	}
-	if opts.ExpectedRevision != "" && (opts.RepoOverride == "" || runInfo == nil || runInfo.DatabaseID <= 0) {
-		return errors.New("cannot wait without an exact verified dispatcher run identity and repository")
-	}
 	targetRepo := resolveWorkflowTargetRepo(opts)
 	if targetRepo == "" || runInfo == nil {
+		if opts.JSON && opts.RepeatCount > 0 {
+			return errors.New("cannot track dispatched workflow run for repeat")
+		}
 		return nil
 	}
 	printWorkflowWaitMessage(opts.AutoMergePRs)
 	runIDStr := strconv.FormatInt(runInfo.DatabaseID, 10)
 	if err := WaitForWorkflowCompletion(ctx, targetRepo, runIDStr, workflowCompletionWaitTimeoutMinutes, opts.Verbose); err != nil {
-		if opts.ExpectedRevision != "" {
-			return fmt.Errorf("dispatcher wait failed; inspect the accepted activation before redispatching: %w", err)
-		}
-		if ctx.Err() != nil || errors.Is(err, ErrInterrupted) {
+		if ctx.Err() != nil || errors.Is(err, ErrInterrupted) || (opts.JSON && opts.RepeatCount > 0) {
 			return err
 		}
 		printWorkflowCompletionWarning(opts.AutoMergePRs, err)
@@ -599,6 +610,9 @@ func executeAllWorkflowsOnce(ctx context.Context, workflowNames []string, opts R
 			fmt.Fprintln(os.Stderr, console.FormatProgressMessage(fmt.Sprintf("Running workflow %d/%d: %s", i+1, len(workflowNames), workflowName)))
 		}
 		workflowOpts := opts
+		if opts.onResult != nil {
+			workflowOpts.onDispatch = func(info *WorkflowRunInfo) { opts.onResult(i, info) }
+		}
 		if opts.RepeatCount > 0 {
 			workflowOpts.WaitForCompletion = true
 		}
@@ -621,7 +635,7 @@ func executeAllWorkflowsOnce(ctx context.Context, workflowNames []string, opts R
 }
 
 // wrapRunWithJSONOutput wraps a run-all function to emit a JSON summary to stdout.
-func wrapRunWithJSONOutput(inner func() error, workflowNames []string, opts RunOptions) func() error {
+func wrapRunWithJSONOutput(inner func(RunOptions) error, workflowNames []string, opts RunOptions) func() error {
 	return func() error {
 		var results []WorkflowRunResult
 		for _, workflowName := range workflowNames {
@@ -630,9 +644,16 @@ func wrapRunWithJSONOutput(inner func() error, workflowNames []string, opts RunO
 			if opts.DryRun {
 				status = "dry_run"
 			}
-			results = append(results, WorkflowRunResult{Workflow: normalizedID, LockFile: normalizedID + ".lock.yml", Status: status})
+			results = append(results, WorkflowRunResult{Workflow: normalizedID, LockFile: normalizedID + ".lock.yml", Status: status, RunIdentity: "unknown"})
 		}
-		runErr := inner()
+		opts.onResult = func(index int, info *WorkflowRunInfo) {
+			if info != nil && index >= 0 && index < len(results) {
+				results[index].RunIdentity = "known"
+				results[index].RunID = info.DatabaseID
+				results[index].RunURL = info.URL
+			}
+		}
+		runErr := inner(opts)
 		if runErr != nil {
 			for i := range results {
 				results[i].Status = "error"
@@ -662,18 +683,19 @@ func RunWorkflowsOnGitHub(ctx context.Context, workflowNames []string, opts RunO
 	if err := validateWorkflowsForRun(ctx, workflowNames, opts); err != nil {
 		return err
 	}
-	runAllWorkflows := func() error {
-		return executeAllWorkflowsOnce(ctx, workflowNames, opts)
-	}
+	runAllWorkflows := func() error { return executeAllWorkflowsOnce(ctx, workflowNames, opts) }
 	if opts.JSON {
-		runAllWorkflows = wrapRunWithJSONOutput(runAllWorkflows, workflowNames, opts)
+		runAllWorkflows = wrapRunWithJSONOutput(func(runOpts RunOptions) error {
+			return executeAllWorkflowsOnce(ctx, workflowNames, runOpts)
+		}, workflowNames, opts)
 	}
 	return ExecuteWithRepeat(RepeatOptions{
 		Ctx:           ctx,
 		RepeatCount:   opts.RepeatCount,
 		RepeatMessage: "Repeating workflow run",
 		ExecuteFunc:   runAllWorkflows,
-		UseStderr:     false,
+		UseStderr:     opts.JSON,
+		StopOnError:   opts.JSON,
 	})
 }
 

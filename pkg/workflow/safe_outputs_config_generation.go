@@ -3,12 +3,12 @@ package workflow
 import (
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
-	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 // ========================================
@@ -18,30 +18,31 @@ import (
 // This file generates the GH_AW_SAFE_OUTPUTS_CONFIG_PATH (config.json) consumed
 // by the safe-outputs MCP server at startup and by the output ingestion step.
 //
-// Standard handler configuration is derived from the handlerRegistry defined in
-// compiler_safe_outputs_config.go (the single source of truth for handler keys and
-// field contracts). Non-handler global configuration (mentions, max_bot_mentions,
+// Standard handler configuration is derived from the typed built-in handler
+// table. Non-handler global configuration (mentions, max_bot_mentions,
 // safe_jobs, safe_scripts, push_repo_memory) is generated here because it is
-// specific to config.json and not part of the handler registry.
+// specific to config.json and not part of the handler table.
 
 // generateSafeOutputsConfig generates the JSON configuration for the safe-outputs
-// MCP server. Standard handler configs are sourced from handlerRegistry to ensure
+// MCP server. Standard handler configs use the same builders as the manager so
 // they stay in sync with GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG.
-func generateSafeOutputsConfig(data *WorkflowData) (string, error) {
+func generateSafeOutputsConfig(data *WorkflowData, exclusions []string, agentJobNeeds ...string) (string, error) {
 	if data.SafeOutputs == nil {
-		if data.CommentMemoryConfig == nil && (data.LedgerConfig == nil || !data.LedgerConfig.Enabled()) {
+		if data.EffectiveTools().Memory.Comment == nil && (data.EffectiveTools().Memory.Ledger == nil || !data.EffectiveTools().Memory.Ledger.Enabled()) {
 			safeOutputsConfigLog.Print("No safe outputs configuration found, returning empty config")
 			return "", nil
 		}
-		data.SafeOutputs = &SafeOutputsConfig{}
+		copied := *data
+		copied.SafeOutputs = &SafeOutputsConfig{}
+		data = &copied
 	}
 	safeOutputsConfigLog.Print("Generating safe outputs configuration for workflow")
 
 	safeOutputsConfig := make(map[string]any)
-	addStandardHandlerConfigs(safeOutputsConfig, data)
-	if handlerConfig := buildCommentMemoryHandlerConfig(data.CommentMemoryConfig, data.SafeOutputs.Footer, data.SafeOutputs.BodyFooter); handlerConfig != nil {
+	addStandardHandlerConfigs(safeOutputsConfig, data, exclusions)
+	if handlerConfig := buildCommentMemoryHandlerConfig(data.EffectiveTools().Memory.Comment, data.SafeOutputs.Footer, data.SafeOutputs.BodyFooter); handlerConfig != nil {
 		delete(handlerConfig, "github-token")
-		safeOutputsConfig[commentMemoryHandlerKey] = handlerConfig
+		safeOutputsConfig[safeoutputs.CommentMemoryHandlerKey] = handlerConfig
 	}
 
 	addSafeJobsConfig(safeOutputsConfig, data.SafeOutputs.Jobs)
@@ -53,13 +54,13 @@ func generateSafeOutputsConfig(data *WorkflowData) (string, error) {
 		return "", err
 	}
 	addMentionsConfig(safeOutputsConfig, data.SafeOutputs)
-	addPushRepoMemoryConfig(safeOutputsConfig, data.RepoMemoryConfig)
-	if ledgerConfig := buildLedgerMutationHandlerConfig(data.RepoMemoryConfig); ledgerConfig != nil {
-		safeOutputsConfig[ledgerMutationHandlerKey] = ledgerConfig
+	addPushRepoMemoryConfig(safeOutputsConfig, data.EffectiveTools().Memory.Repo)
+	if ledgerConfig := buildLedgerMutationHandlerConfig(data.EffectiveTools().Memory.Repo); ledgerConfig != nil {
+		safeOutputsConfig[safeoutputs.LedgerMutationHandlerKey] = ledgerConfig
 		safeOutputsConfigLog.Print("Added ledger_mutation config so ledger audit entries are ingested")
 	}
-	addStandaloneLedgerConfigs(safeOutputsConfig, data.LedgerConfig)
-	addSafeOutputAuthorizationRuntimeConfig(safeOutputsConfig, data.SafeOutputs)
+	addStandaloneLedgerConfigs(safeOutputsConfig, data.EffectiveTools().Memory.Ledger)
+	safeoutputs.AddSafeOutputAuthorizationRuntimeConfig(safeOutputsConfig, data.SafeOutputs)
 	// Global authority is handler-manager metadata, not an agent-callable tool.
 	delete(safeOutputsConfig, "authorization")
 
@@ -71,12 +72,12 @@ func generateSafeOutputsConfig(data *WorkflowData) (string, error) {
 	// agent already directly depends on them; the handler job's own config is unaffected.
 	unresolvableJobs := make([]string, 0, len(data.SafeOutputs.Needs))
 	for _, job := range data.SafeOutputs.Needs {
-		if !slices.Contains(data.AgentJobNeeds, job) {
+		if !slices.Contains(agentJobNeeds, job) {
 			unresolvableJobs = append(unresolvableJobs, job)
 		}
 	}
-	sanitizeAgentSafeOutputsConfig(safeOutputsConfig, unresolvableJobs)
-	configJSON, err := marshalSafeOutputsConfig(safeOutputsConfig)
+	safeoutputs.SanitizeAgentConfig(safeOutputsConfig, unresolvableJobs)
+	configJSON, err := safeoutputs.MarshalSafeOutputsConfig(safeOutputsConfig)
 	if err != nil {
 		return "", fmt.Errorf("marshaling safe-outputs config: %w", err)
 	}
@@ -104,78 +105,23 @@ func addStandaloneLedgerConfigs(safeOutputsConfig map[string]any, config *Ledger
 		safeOutputsConfig["ledger_append"] = map[string]any{"max": 100, "ledgers": ledgerConfigs}
 	}
 	if handlerConfig := buildLedgerRequestCompactionHandlerConfig(config); handlerConfig != nil {
-		safeOutputsConfig[ledgerRequestCompactionHandlerKey] = handlerConfig
+		safeOutputsConfig[safeoutputs.LedgerRequestCompactionHandlerKey] = handlerConfig
 	}
 }
 
 // addStandardHandlerConfigs adds config for every registered standard safe-output
 // handler (same source as GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG) to safeOutputsConfig.
-func addStandardHandlerConfigs(safeOutputsConfig map[string]any, data *WorkflowData) {
+func addStandardHandlerConfigs(safeOutputsConfig map[string]any, data *WorkflowData, exclusions []string) {
 	engineManifestFiles, engineManifestPathPrefixes := getEngineAgentFileInfoFromWorkflowData(data)
 
-	for handlerName, builder := range handlerRegistry {
-		handlerCfg := builder(data.SafeOutputs)
-		if handlerCfg == nil {
-			continue
-		}
-		// Credentials are only needed by the safe_outputs job, never by the agent.
-		delete(handlerCfg, "github-token")
-		delete(handlerCfg, "head-github-token")
-		if tools, ok := handlerCfg["tools"].(map[string]any); ok {
-			for _, tool := range tools {
-				if toolConfig, ok := tool.(map[string]any); ok {
-					delete(toolConfig, "github-token")
-				}
-			}
-		}
-		injectCurrentCheckoutPatchWorkspacePath(handlerName, handlerCfg, data)
+	protection := safeoutputs.ProtectedFiles{
+		Files: getAllManifestFiles(engineManifestFiles...), Prefixes: getProtectedPathPrefixes(engineManifestPathPrefixes...), Exclusions: exclusions,
+	}
+	for handlerName, settings := range safeoutputs.RuntimeSettings(data.SafeOutputs) {
+		handlerCfg := protection.AgentHandler(handlerName, settings, data.SafeOutputs)
 		injectCheckoutMapping(handlerName, handlerCfg, data)
-		excludeFiles := ParseStringArrayFromConfig(handlerCfg, "_protected_files_exclude", nil)
-		// Strip the internal sentinel key used by the handler manager for compile-time
-		// exclusion processing — it must not be forwarded to the runtime config.json.
-		delete(handlerCfg, "_protected_files_exclude")
-		if _, hasProtectedFiles := handlerCfg["protected_files"]; hasProtectedFiles {
-			excludeNames, excludePaths := splitProtectedFilesExcludes(excludeFiles)
-			excludePaths = append(excludePaths, data.RepoProtectedFilesExclude...)
-			fullManifestFiles := getAllManifestFiles(engineManifestFiles...)
-			fullPathPrefixes := getProtectedPathPrefixes(engineManifestPathPrefixes...)
-			handlerCfg["protected_files"] = sliceutil.Exclude(fullManifestFiles, excludeNames...)
-			if len(excludePaths) > 0 {
-				handlerCfg["protected_files_path_exclude"] = excludePaths
-			}
-			filteredPrefixes := sliceutil.Exclude(fullPathPrefixes, excludeNames...)
-			if len(filteredPrefixes) > 0 {
-				handlerCfg["protected_path_prefixes"] = filteredPrefixes
-			} else {
-				delete(handlerCfg, "protected_path_prefixes")
-			}
-			// Compute which top-level dot-folder prefixes are excluded so the runtime
-			// dot-folder check can skip them.
-			if dotFolderExcludes := getDotFolderExcludes(excludeNames); len(dotFolderExcludes) > 0 {
-				handlerCfg["protected_dot_folder_excludes"] = dotFolderExcludes
-			}
-		}
-		if data.SafeOutputs != nil && data.SafeOutputs.DataEnabled && isDataSchemaEnabledType(handlerName) {
-			handlerCfg["data_enabled"] = true
-			if data.SafeOutputs.NormalizedDataSchema != nil {
-				handlerCfg["data_schema"] = data.SafeOutputs.NormalizedDataSchema
-			} else if strings.TrimSpace(data.SafeOutputs.DataSchemaExpression) != "" {
-				handlerCfg["data_schema"] = data.SafeOutputs.DataSchemaExpression
-			}
-		}
 		safeOutputsConfig[handlerName] = handlerCfg
 	}
-}
-
-func splitProtectedFilesExcludes(excludes []string) (names, paths []string) {
-	for _, exclude := range excludes {
-		if path, ok := strings.CutPrefix(exclude, "/"); ok {
-			paths = append(paths, path)
-		} else {
-			names = append(names, exclude)
-		}
-	}
-	return names, paths
 }
 
 // addMentionsConfig adds mentions and max-bot-mentions configuration (consumed by the
@@ -193,7 +139,7 @@ func addMentionsConfig(safeOutputsConfig map[string]any, safeOutputs *SafeOutput
 	// Store as integer when possible (matching original behavior), or as expression string.
 	if safeOutputs.MaxBotMentions != nil {
 		v := *safeOutputs.MaxBotMentions
-		if n := templatableIntValue(safeOutputs.MaxBotMentions); n > 0 {
+		if n := safeoutputs.TemplatableIntValue(safeOutputs.MaxBotMentions); n > 0 {
 			safeOutputsConfig["max_bot_mentions"] = n
 		} else if strings.HasPrefix(v, "${{") {
 			safeOutputsConfig["max_bot_mentions"] = v
@@ -237,7 +183,7 @@ func addSafeScriptsConfig(safeOutputsConfig map[string]any, scripts map[string]*
 
 func addConnectorThreatWarningPolicies(config map[string]any, scripts map[string]*SafeScriptConfig) {
 	for name, script := range scripts {
-		if script.connectorInputSchema == nil {
+		if script.ConnectorInputSchema == nil {
 			continue
 		}
 		normalizedName := stringutil.NormalizeSafeOutputIdentifier(name)
@@ -246,23 +192,23 @@ func addConnectorThreatWarningPolicies(config map[string]any, scripts map[string
 			handler = map[string]any{}
 		}
 		handler["threat_warning_policy"] = "abort"
-		if field, ok := script.connectorInputSchema["x-gh-aw-temporary-id"].(string); ok {
+		if field, ok := script.ConnectorInputSchema["x-gh-aw-temporary-id"].(string); ok {
 			handler["temporary_id_field"] = field
 		}
-		if files := connectorStagedFilePolicies(script.connectorInputSchema); len(files) != 0 {
+		if files := connectorStagedFilePolicies(script.ConnectorInputSchema); len(files) != 0 {
 			handler["staged_files"] = files
 		}
-		if script.connectorOptions != nil {
+		if script.ConnectorOptions != nil {
 			handler["connector_operation"] = true
-			handler["max"] = script.connectorOptions.Max
-			if script.connectorOptions.Staged != nil {
-				staged := script.connectorOptions.Staged
-				if isExpression(staged.String()) {
+			handler["max"] = script.ConnectorOptions.Max
+			if script.ConnectorOptions.Staged != nil {
+				staged := script.ConnectorOptions.Staged
+				if conditions.IsExpression(staged.String()) {
 					// Only interpolate a canonical boolean into the JSON config.
 					// An arbitrary expression result must not inject policy fields.
-					handler["staged"] = "${{ format('{0}', " + stripExpressionWrapper(staged.String()) + ") == 'true' }}"
+					handler["staged"] = "${{ format('{0}', " + conditions.StripExpressionWrapper(staged.String()) + ") == 'true' }}"
 				} else {
-					handler["staged"] = templatableBoolIsTrue(staged)
+					handler["staged"] = safeoutputs.TemplatableBoolIsTrue(staged)
 				}
 			}
 		}
@@ -401,14 +347,15 @@ func addPushRepoMemoryConfig(safeOutputsConfig map[string]any, repoMemoryConfig 
 }
 
 func getEngineAgentFileInfoFromWorkflowData(data *WorkflowData) (manifestFiles []string, pathPrefixes []string) {
-	if data == nil || data.EngineConfig == nil {
+	if data == nil || data.Engine == nil {
 		return nil, nil
 	}
 
-	engineRegistry := GetGlobalEngineRegistry()
-	engine, err := engineRegistry.GetEngine(data.EngineConfig.ID)
+	// This static configuration only includes built-in manifest paths.
+	// The runtime configuration separately handles workflow-local engines.
+	engine, err := builtinRegistry().GetEngine(data.Engine.ID)
 	if err != nil {
-		safeOutputsConfigLog.Printf("Engine lookup failed for %q: %v — skipping agent manifest file injection", data.EngineConfig.ID, err)
+		safeOutputsConfigLog.Printf("Engine lookup failed for %q: %v — skipping agent manifest file injection", data.Engine.ID, err)
 		return nil, nil
 	}
 	if engine == nil {
@@ -489,7 +436,7 @@ func generateCustomJobToolDefinition(jobName string, jobConfig *SafeJobConfig) m
 	requiredFields := populateCustomJobToolProperties(properties, jobConfig.Inputs)
 
 	if len(requiredFields) > 0 {
-		sort.Strings(requiredFields)
+		slices.Sort(requiredFields)
 		inputSchema["required"] = requiredFields
 	}
 

@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"slices"
 	"strconv"
+
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
 
 // awInfoModelRouting is the configured routing policy recorded in aw_info.model_config.
@@ -48,24 +51,24 @@ func copilotEngineHarness(engineID string, data *WorkflowData) string {
 	return "copilot-cli"
 }
 
-// buildAwInfoModelConfig returns the JSON model configuration and the budget value
+// buildAwInfoModelConfigWithCache returns the JSON model configuration and the budget value
 // (a literal or a GitHub Actions expression) for the aw_info step.
-func buildAwInfoModelConfig(data *WorkflowData) (string, string) {
+func buildAwInfoModelConfigWithCache(data *WorkflowData, cache *actioncache.ActionCache) (string, string) {
 	config := awInfoModelConfig{}
 	if isModelRoutingEnabled(data) {
-		routing := data.EngineConfig.ModelRouting
+		routing := data.Engine.ModelRouting
 		config.Routing = awInfoModelRouting{
 			Enabled:   true,
 			Goal:      routing.Goal,
 			Mode:      routing.Mode,
-			Requested: routing.requested,
-			Provider:  modelRoutingNativeProvider(data.EngineConfig.ID, data),
+			Requested: routing.Requested,
+			Provider:  modelRoutingNativeProvider(data.Engine.ID, data),
 		}
-		if groups, err := resolveModelRoutingCandidateGroups(data, data.EngineConfig.ID); err == nil {
+		if groups, err := resolveModelRoutingCandidateGroups(data, data.Engine.ID); err == nil {
 			allowed := make([]string, 0, len(groups))
 			for _, group := range groups {
 				// Expression candidates resolve at runtime; omit the list rather than record a partial one.
-				if containsExpression(group.Name) {
+				if conditions.ContainsExpression(group.Name) {
 					allowed = nil
 					break
 				}
@@ -76,28 +79,29 @@ func buildAwInfoModelConfig(data *WorkflowData) (string, string) {
 			}
 		}
 		policyAllowed, policyBlocked := resolveModelPolicyForAWFConfig(data)
-		if candidates, err := modelRoutingAWFCandidates(data, data.EngineConfig.ID, policyAllowed, policyBlocked); err == nil &&
-			!slices.ContainsFunc(candidates, containsExpression) {
+		if candidates, err := modelRoutingAWFCandidatesWithCache(data, data.Engine.ID, policyAllowed, policyBlocked, cache); err == nil &&
+			!slices.ContainsFunc(candidates, conditions.ContainsExpression) {
 			config.Routing.CandidateModels = candidates
 		}
 	}
 	budget := ""
-	if isFirewallEnabled(data) {
+	if workflowFirewallEnabled(data) {
 		allowed, blocked := resolveModelPolicyForAWFConfig(data)
 		// Expression rules resolve at runtime; omit the policy rather than record a partial one.
-		if !slices.ContainsFunc(allowed, containsExpression) && !slices.ContainsFunc(blocked, containsExpression) {
+		if !slices.ContainsFunc(allowed, conditions.ContainsExpression) && !slices.ContainsFunc(blocked, conditions.ContainsExpression) {
 			config.Models = &awInfoModelPolicy{Allowed: append([]string{}, allowed...), Blocked: append([]string{}, blocked...)}
 		}
+		creditLimit := data.Budgets.MaxAICredits
 		switch {
-		case data.EngineConfig != nil && data.EngineConfig.MaxAICredits > 0:
-			budget = strconv.FormatInt(data.EngineConfig.MaxAICredits, 10)
+		case creditLimit.Numeric > 0:
+			budget = strconv.FormatInt(creditLimit.Numeric, 10)
 			config.MaxAICreditsSource = "frontmatter"
-		case data.EngineConfig == nil || data.EngineConfig.MaxAICredits == 0:
+		case creditLimit.Numeric == 0:
 			env := map[string]string{}
 			applyDefaultMaxAICreditsEnvToMap(env, data)
 			budget = env[awfMaxAICreditsVarName]
 			config.MaxAICreditsSource = "default"
-			if raw, ok := data.RawFrontmatter["max-ai-credits"].(string); ok && data.DryRun && raw == budget {
+			if expr := data.Budgets.EffectiveCreditExpression(); expr != "" && expr == budget {
 				config.MaxAICreditsSource = "frontmatter"
 			}
 		}

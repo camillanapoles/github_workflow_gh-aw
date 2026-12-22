@@ -23,13 +23,16 @@ type connectorDevelopmentReadHost struct {
 }
 
 func testDevelopmentConnector(ctx context.Context, output io.Writer, declaration *workflow.DevelopmentConnector, options *connectorDevelopmentOptions, getenv func(string) string, client *http.Client) error {
+	if options.phase == "inference" {
+		return errors.New("inference profiles configure the workflow engine, not connector test operations; validate a consumer with gh aw compile --strict --no-emit (no live inference)")
+	}
 	args, err := decodeDevelopmentConnectorArguments(options)
 	if err != nil {
 		return err
 	}
 	plan, capability, err := selectDevelopmentConnector(declaration, options)
 	if err != nil {
-		return fmt.Errorf("select connector capability: %w; supply exact --grant resource='[\"approved-id\"]' where required", err)
+		return fmt.Errorf("select connector capability: %w; supply exact --resource-grant resource='[\"approved-id\"]' where required", err)
 	}
 	encoded, err := plan.Encode()
 	if err != nil {
@@ -225,6 +228,9 @@ func developmentConnectorSecrets(output io.Writer, declaration *workflow.Develop
 		}
 		if registration.OIDCTokens[name] != nil {
 			return nil, fmt.Errorf("credential %s uses GitHub Actions OIDC identity; local OIDC acquisition and token fallback are not supported; run gh aw connector <id> setup for audience/trust configuration", name)
+		}
+		if registration.AzureOIDC[name] != nil {
+			return nil, fmt.Errorf("credential %s uses Azure OIDC identity; local token exchange and token fallback are not supported; run gh aw connector <id> setup for federation configuration", name)
 		}
 	}
 	secrets := map[string]string{}

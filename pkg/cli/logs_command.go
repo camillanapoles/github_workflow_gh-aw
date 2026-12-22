@@ -101,7 +101,7 @@ const logsCommandExampleTemplate = `  # Basic usage
   %[1]s logs --format tsv              # Tab-separated (minimal, raw data)
   %[1]s logs --format console          # Decorated console tables (human-friendly)
   %[1]s logs --format markdown         # Cross-run security audit report (Markdown)
-  %[1]s logs --format pretty           # Cross-run security audit report (console)
+  %[1]s logs --format pretty           # Cross-run security audit report (styled console)
   %[1]s logs weekly-research --format markdown --last 10  # Cross-run report for last 10 runs
   %[1]s logs --train                   # Train log pattern weights from last 10 runs
   %[1]s logs my-workflow --train -c 50 # Train log pattern weights from up to 50 runs of a specific workflow
@@ -135,6 +135,7 @@ func NewLogsCommand() *cobra.Command {
 			return runLogsCommand(cmd, args)
 		},
 	}
+	logsCmd.SetOut(os.Stdout)
 	addLogsCommandFlags(logsCmd, validArtifactSets)
 	registerLogsCommandCompletions(logsCmd)
 	logsCmd.AddCommand(newLogsEpisodeCommand())
@@ -208,6 +209,9 @@ func buildLogsCommandExample() string {
 
 func runLogsCommand(cmd *cobra.Command, args []string) error {
 	logsCommandLog.Printf("Starting logs command: args=%d", len(args))
+	if cmd.Flags().Changed(detectorFlag) {
+		return runLogsHistoricalDetector(cmd, args)
+	}
 	if getBoolFlag(cmd, "retained") {
 		return runRetainedAdoptionCommand(cmd, args)
 	}
@@ -457,7 +461,7 @@ func loadCommonLogsOptions(cmd *cobra.Command) (LogsDownloadOptions, error) { //
 		Verbose:               getBoolFlag(cmd, "verbose"),
 		ToolGraph:             getBoolFlag(cmd, "tool-graph"),
 		NoStaged:              getBoolFlag(cmd, "exclude-staged"),
-		DryRun:                getBoolFlag(cmd, "dry-run"),
+		DryRun:                getBoolFlag(cmd, "only-dry-run") || getBoolFlag(cmd, "dry-run"),
 		NoDryRun:              getBoolFlag(cmd, "no-dry-run"),
 		FirewallOnly:          getBoolFlag(cmd, "firewall"),
 		NoFirewall:            getBoolFlag(cmd, "no-firewall"),
@@ -551,6 +555,11 @@ func resolveLogsDateRange(startDate, endDate string, now time.Time) (string, str
 }
 
 func validateLogsOptions(options LogsDownloadOptions) error {
+	switch options.Format {
+	case "", "jsonl", "console", "tsv", "pretty", "markdown":
+	default:
+		return fmt.Errorf("invalid --format value %q: must be one of jsonl, console, tsv, pretty, markdown", options.Format)
+	}
 	if options.Format == "jsonl" && options.JSONOutput {
 		return errors.New("--format jsonl cannot be combined with --json. Use --format jsonl for streaming events or --json for a single JSON document")
 	}
@@ -683,13 +692,14 @@ func resolveLogsWorkflowNameLocally(arg string) (string, error) {
 }
 
 func addLogsCommandFlags(logsCmd *cobra.Command, validArtifactSets string) {
+	addHistoricalDetectorFlag(logsCmd)
 	logsCmd.Flags().IntP("count", "c", 10, "Maximum matching workflow runs to return across all targets (after applying filters)")
 	addLogsOutcomeFlags(logsCmd)
 	logsCmd.Flags().Bool("episodes", false, "Include recorded episode membership and hops; combine with --adoption for episode adoption summaries")
 	logsCmd.Flags().Bool("harbor", false, "Export downloaded runs as a Harbor job in the output directory using recorded results and available sessions")
 	logsCmd.Flags().StringSlice("additional-grader", nil, "Additional in-memory grader WORKFLOW:GRADER to execute before --harbor export (repeatable)")
-	logsCmd.Flags().String("start-date", "", "Filter runs created after this date (YYYY-MM-DD or delta like -1d, -1w, -1mo)")
-	logsCmd.Flags().String("end-date", "", "Filter runs created before this date (YYYY-MM-DD or delta like -1d, -1w, -1mo)")
+	logsCmd.Flags().String("start-date", "", "Filter runs created on or after this date (YYYY-MM-DD or delta like -1d, -1w, -1mo)")
+	logsCmd.Flags().String("end-date", "", "Filter runs created on or before this date (YYYY-MM-DD or delta like -1d, -1w, -1mo)")
 	addOutputFlag(logsCmd, defaultLogsOutputDir)
 	addEngineFilterFlag(logsCmd)
 	logsCmd.Flags().String("runtime", "", "Filter to runs using a specific sandbox agent runtime (e.g., cloud-hypervisor)")
@@ -700,8 +710,11 @@ func addLogsCommandFlags(logsCmd *cobra.Command, validArtifactSets string) {
 	addRepoFlag(logsCmd)
 	logsCmd.Flags().Bool("tool-graph", false, "Generate Mermaid tool sequence graph from agent logs")
 	logsCmd.Flags().Bool("exclude-staged", false, "Exclude workflow runs that executed in staged mode (safe outputs previewed but not applied)")
-	logsCmd.Flags().Bool("dry-run", false, "Filter to only dry-run workflow runs")
+	logsCmd.Flags().Bool("only-dry-run", false, "Filter to only dry-run workflow runs; does not preview log collection")
+	logsCmd.Flags().Bool("dry-run", false, "Deprecated alias for --only-dry-run")
+	_ = logsCmd.Flags().MarkDeprecated("dry-run", "use --only-dry-run to filter workflow runs")
 	logsCmd.Flags().Bool("no-dry-run", false, "Exclude dry-run workflow runs (legacy metadata without dry_run counts as a normal run)")
+	logsCmd.MarkFlagsMutuallyExclusive("only-dry-run", "no-dry-run")
 	logsCmd.MarkFlagsMutuallyExclusive("dry-run", "no-dry-run")
 	logsCmd.Flags().Bool("firewall", false, "Filter to only runs with firewall enabled")
 	logsCmd.Flags().Bool("no-firewall", false, "Filter to only runs without firewall enabled")
@@ -712,7 +725,7 @@ func addLogsCommandFlags(logsCmd *cobra.Command, validArtifactSets string) {
 	logsCmd.Flags().Bool("parse", false, "Run JavaScript parsers on agent logs and firewall logs, writing Markdown to log.md and firewall.md")
 	logsCmd.Flags().Bool("audit", false, "Generate audit.json in each workflow run cache directory (comparisons use downloaded runs only)")
 	addJSONFlag(logsCmd)
-	logsCmd.Flags().Int("timeout", 0, "Total download timeout in integer minutes across all targets (use a plain number such as 10; 0 = no timeout)")
+	addMinuteTimeoutFlag(logsCmd, 0, "Total download timeout across all targets in minutes or a whole-minute duration (e.g. 10 or 10m; 0 = no timeout)")
 	logsCmd.Flags().Int("timeout-seconds", 0, "Download timeout in seconds (0 = use --timeout)")
 	_ = logsCmd.Flags().MarkHidden("timeout-seconds")
 	logsCmd.Flags().Int("max-github-api-rate-limit", 0, "Maximum used GitHub core API requests before pausing one target or stopping multiple targets (positive = absolute, negative = reserve from API limit; e.g. 12000 or -2000)")
@@ -725,8 +738,8 @@ func addLogsCommandFlags(logsCmd *cobra.Command, validArtifactSets string) {
 	logsCmd.Flags().String("report-file", "", "Write --format markdown output directly to this file path instead of stdout (creates parent directories as needed)")
 	logsCmd.Flags().String("cached-jsonl", "", "Path to cached logs JSONL to reuse, append new results, and retain runs in the requested date range")
 	logsCmd.Flags().Int("last", 0, "Alias for --count/-c: number of recent runs to download")
-	logsCmd.Flags().StringSlice("artifacts", []string{"usage"}, "Artifact sets to download (default: usage — compact workflow metadata and usage data). Use 'all' for everything, or comma-separate sets. Valid sets: "+validArtifactSets)
-	logsCmd.Flags().String("cache-before", "", "(Cache eviction) Evict locally cached run folders for runs before this date, prior to downloading. Accepts deltas like -1d, -1w, -1mo (or explicit day counts like -30d), or an absolute date YYYY-MM-DD. Unlike --start-date, this only clears local cache and does not filter which runs are fetched.")
+	logsCmd.Flags().StringSlice("artifacts", []string{"usage"}, "Artifact sets to download (usage provides compact workflow metadata and usage data). Use 'all' for everything, or comma-separate sets. Valid sets: "+validArtifactSets)
+	logsCmd.Flags().String("cache-before", "", "(Cache eviction) Evict locally cached run folders for runs before this date, prior to downloading. Accepts deltas like -1d, -1w, -1mo (or explicit day counts like -30d), or an absolute date YYYY-MM-DD. Unlike --start-date, this only clears local cache and does not filter which runs are fetched")
 	logsCmd.Flags().String("after", "", "Alias for --cache-before")
 	_ = logsCmd.Flags().MarkHidden("after")
 	_ = logsCmd.Flags().MarkDeprecated("after", "use --cache-before")

@@ -12,18 +12,40 @@ import (
 
 var runtimeStepGeneratorLog = logger.New("workflow:runtime_step_generator")
 
-// GenerateRuntimeSetupSteps creates GitHub Actions steps for runtime setup.
-// data is the WorkflowData for the workflow being compiled; it is forwarded to
-// generateSetupStep so that setup actions can use lock-file-aware pin resolution
-// rather than the static embedded-pins fallback.
-// Pass nil only when WorkflowData is unavailable.
+// GenerateRuntimeSetupSteps creates standalone GitHub Actions steps for runtime setup.
+// Pass data for lock-file-aware pin resolution, or nil when it is unavailable.
+// This function does not record generated references for compiler linting.
 func GenerateRuntimeSetupSteps(requirements []RuntimeRequirement, data *WorkflowData) []GitHubActionStep {
+	return generateRuntimeSetupStepsWithPins(requirements, data, actionPinServices{})
+}
+
+// GenerateRuntimeSetupSteps generates setup steps using the compiler's shared action pins.
+func (c *Compiler) GenerateRuntimeSetupSteps(requirements []RuntimeRequirement, data *WorkflowData) []GitHubActionStep {
+	c.ensureSharedActionCacheAndResolver()
+	return generateRuntimeSetupStepsWithPins(requirements, data, c.pinServices())
+}
+
+func generateRuntimeSetupStepsWithPins(requirements []RuntimeRequirement, data *WorkflowData, pins actionPinServices) []GitHubActionStep {
+	return runtimeInstallation(requirements, data, pins, "").actions()
+}
+
+func runtimeInstallation(requirements []RuntimeRequirement, data *WorkflowData, pins actionPinServices, gate string) installation {
 	runtimeStepGeneratorLog.Printf("Generating runtime setup steps: requirement_count=%d", len(requirements))
 	runtimeSetupLog.Printf("Generating runtime setup steps for %d requirements", len(requirements))
-	var steps []GitHubActionStep
+	var steps installation
 
 	for _, req := range requirements {
-		steps = append(steps, generateSetupStep(&req, data))
+		// Preserve key order: a new gate follows the name, an existing
+		// runtime condition keeps its position after uses.
+		earlyGate := gate != "" && req.IfCondition == ""
+		if gate != "" {
+			req.IfCondition = combineInstallCondition(gate, req.IfCondition)
+		}
+		step := installStep{lines: generateSetupStepWithPins(&req, data, pins, earlyGate), condition: req.IfCondition}
+		if req.Runtime.ID == "node" {
+			step.kind = installNode
+		}
+		steps = append(steps, step)
 
 		// Add environment variable capture steps after setup actions for AWF chroot mode.
 		// Most env vars are inherited via AWF_HOST_PATH, but some runtimes need explicit capture.
@@ -34,7 +56,7 @@ func GenerateRuntimeSetupSteps(requirements []RuntimeRequirement, data *Workflow
 			// for /proc/self/exe resolution. actions/setup-go does NOT export GOROOT to the
 			// environment, so we must capture it explicitly.
 			runtimeStepGeneratorLog.Print("Adding GOROOT capture step for chroot mode compatibility")
-			steps = append(steps, generateGoRootCaptureStep())
+			steps = steps.appendActions(generateGoRootCaptureStep(gate))
 		case "elixir":
 			// erlef/setup-beam installs OTP to ${RUNNER_TEMP}/.setup-beam/otp/ via core.addPath(),
 			// not to RUNNER_TOOL_CACHE. GetNpmBinPathSetup() only scans RUNNER_TOOL_CACHE, so
@@ -42,7 +64,7 @@ func GenerateRuntimeSetupSteps(requirements []RuntimeRequirement, data *Workflow
 			// Capture ERLANG_HOME (the OTP root) so GetNpmBinPathSetup() can add ERLANG_HOME/bin
 			// to PATH inside the AWF container, making erl accessible to mix and elixir.
 			runtimeStepGeneratorLog.Print("Adding ERLANG_HOME capture step for AWF chroot mode compatibility")
-			steps = append(steps, generateEnvCaptureStep("ERLANG_HOME", `erl -noshell -eval 'io:format("~s", [code:root_dir()]), halt().'`))
+			steps = steps.appendActions(generateEnvCaptureStep("ERLANG_HOME", `erl -noshell -eval 'io:format("~s", [code:root_dir()]), halt().'`, gate))
 		}
 		// Note: Java and .NET don't need capture steps because:
 		// - AWF_HOST_PATH captures the complete host PATH including $JAVA_HOME/bin and $DOTNET_ROOT
@@ -53,9 +75,16 @@ func GenerateRuntimeSetupSteps(requirements []RuntimeRequirement, data *Workflow
 	return steps
 }
 
-func generateGoRootCaptureStep() GitHubActionStep {
-	return GitHubActionStep{
-		"      - name: Capture GOROOT for AWF chroot mode",
+func installHeader(name, condition string) GitHubActionStep {
+	step := GitHubActionStep{"      - name: " + name}
+	if condition != "" {
+		step = append(step, "        if: "+condition)
+	}
+	return step
+}
+
+func generateGoRootCaptureStep(gate string) GitHubActionStep {
+	return append(installHeader("Capture GOROOT for AWF chroot mode", gate),
 		"        shell: bash",
 		"        run: |",
 		"          set -euo pipefail",
@@ -66,17 +95,16 @@ func generateGoRootCaptureStep() GitHubActionStep {
 		"            exit 1",
 		"          fi",
 		`          printf 'GOROOT=%s\n' "$go_root" >> "$GITHUB_ENV"`,
-	}
+	)
 }
 
 // generateEnvCaptureStep creates a step to capture an environment variable and export it.
 // This is required because some setup actions don't export env vars, but AWF chroot mode
 // needs them to be set in the environment to pass them to the container.
-func generateEnvCaptureStep(envVar string, captureCmd string) GitHubActionStep {
-	return GitHubActionStep{
-		fmt.Sprintf("      - name: Capture %s for AWF chroot mode", envVar),
+func generateEnvCaptureStep(envVar string, captureCmd string, gate string) GitHubActionStep {
+	return append(installHeader(fmt.Sprintf("Capture %s for AWF chroot mode", envVar), gate),
 		fmt.Sprintf("        run: echo \"%s=$(%s)\" >> \"$GITHUB_ENV\"", envVar, captureCmd),
-	}
+	)
 }
 
 // mergeRuntimeWithFields combines pre-formatted runtime defaults with user
@@ -109,15 +137,15 @@ func appendSortedWithFieldEntries(step GitHubActionStep, withFields map[string]s
 	return step
 }
 
-// generateSetupStep creates a setup step for a given runtime requirement
-func generateSetupStep(req *RuntimeRequirement, data *WorkflowData) GitHubActionStep {
+// generateSetupStepWithPins creates a setup step for a given runtime requirement
+func generateSetupStepWithPins(req *RuntimeRequirement, data *WorkflowData, pins actionPinServices, earlyGate bool) GitHubActionStep {
 	runtime := req.Runtime
 	version := req.Version
 	runtimeStepGeneratorLog.Printf("Generating setup step for runtime: %s, version=%s, if=%s", runtime.ID, version, req.IfCondition)
 	runtimeSetupLog.Printf("Generating setup step for runtime: %s, version=%s, if=%s", runtime.ID, version, req.IfCondition)
 
 	if runtime.ID == "gh-aw" {
-		return generateGhAWRuntimeSetupStep(req, data)
+		return generateGhAWRuntimeSetupStepWithPins(req, data, pins)
 	}
 
 	// Use default version if none specified.
@@ -126,11 +154,13 @@ func generateSetupStep(req *RuntimeRequirement, data *WorkflowData) GitHubAction
 	}
 
 	// Use SHA-pinned action reference for security if available
-	actionRef := resolveRuntimeSetupActionRef(runtime, data)
+	actionRef := resolveRuntimeSetupActionRefWithPins(runtime, data, pins)
 
-	step := GitHubActionStep{
-		"      - name: Setup " + runtime.Name,
+	var gate string
+	if earlyGate {
+		gate = req.IfCondition
 	}
+	step := installHeader("Setup "+runtime.Name, gate)
 
 	// Add zizmor suppression for actions from creators not GitHub-verified on the Marketplace.
 	// SHA-pinning mitigates mutable-ref risk, but publisher-identity risk remains; suppress
@@ -142,7 +172,7 @@ func generateSetupStep(req *RuntimeRequirement, data *WorkflowData) GitHubAction
 	step = append(step, "        uses: "+actionRef)
 
 	// Add if condition if specified
-	if req.IfCondition != "" {
+	if !earlyGate && req.IfCondition != "" {
 		step = append(step, "        if: "+req.IfCondition)
 	}
 
@@ -172,14 +202,14 @@ func generateSetupStep(req *RuntimeRequirement, data *WorkflowData) GitHubAction
 	return appendSortedWithFieldEntries(step, withFields)
 }
 
-func resolveRuntimeSetupActionRef(runtime *Runtime, data *WorkflowData) string {
+func resolveRuntimeSetupActionRefWithPins(runtime *Runtime, input engineInput, pins actionPinServices) string {
 	if runtime.actionVersionExplicit {
-		if ref, err := getActionPinWithData(runtime.ActionRepo, runtime.ActionVersion, data); err == nil && ref != "" && actionRefMatchesVersion(ref, runtime.ActionVersion) {
+		if ref, err := resolveActionPinWithPins(runtime.ActionRepo, runtime.ActionVersion, input, false, pins); err == nil && ref != "" && actionRefMatchesVersion(ref, runtime.ActionVersion) {
 			return ref
 		}
 		return fmt.Sprintf("%s@%s", runtime.ActionRepo, runtime.ActionVersion)
 	}
-	if ref := getActionPinForData(runtime.ActionRepo, data); ref != "" {
+	if ref := getCachedActionPinWithPins(runtime.ActionRepo, input, pins); ref != "" {
 		return ref
 	}
 	if runtime.ActionVersion != "" {
@@ -196,19 +226,25 @@ func actionRefMatchesVersion(ref, version string) bool {
 	return resolvedVersion == version || semverutil.IsActionVersionTag(version) && strings.HasPrefix(resolvedVersion, version+".")
 }
 
-func generateGhAWRuntimeSetupStep(req *RuntimeRequirement, data *WorkflowData) GitHubActionStep {
+func generateGhAWRuntimeSetupStepWithPins(req *RuntimeRequirement, data *WorkflowData, pins actionPinServices) GitHubActionStep {
+	build := pins.build
+	if build == nil {
+		defaults := defaultCompilerBuild()
+		build = &defaults
+	}
 	version := req.Version
 	if version == "" {
-		version = getDefaultGhAWRuntimeVersion()
+		version = getDefaultGhAWRuntimeVersion(build.version)
 	}
 	step, err := generateGhAwSetupStep(ghAwSetupStepConfig{
-		actionMode:           actionModeForRuntimeSetup(IsRelease()),
+		actionMode:           actionModeForRuntimeSetup(build.release),
 		ifCondition:          req.IfCondition,
 		cliVersion:           version,
 		actionRepo:           req.Runtime.ActionRepo,
 		fallbackActionRefTag: version,
 		workflowData:         data,
 		withFields:           mergeRuntimeWithFields(req),
+		actionPins:           pins,
 	})
 	if err != nil {
 		runtimeStepGeneratorLog.Printf("Failed to resolve pinned setup-cli action reference for %s@%s: %v", req.Runtime.ActionRepo, version, err)

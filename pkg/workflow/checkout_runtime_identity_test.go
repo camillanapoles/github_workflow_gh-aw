@@ -9,8 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/checkout"
 	"github.com/stretchr/testify/require"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 func TestRuntimeCheckoutRootCredentials(t *testing.T) {
@@ -97,10 +98,13 @@ func TestRuntimeCheckoutRootCredentials(t *testing.T) {
 				c := NewCompiler()
 				c.trialMode = tc.trial
 				c.trialLogicalRepoSlug = "org/trial"
-				data := &WorkflowData{CheckoutConfigs: configs, SafeOutputs: &SafeOutputsConfig{CreatePullRequests: &CreatePullRequestsConfig{}}}
+				data := &WorkflowData{
+					Checkout:    checkout.Resolved{Entries: configs},
+					SafeOutputs: &SafeOutputsConfig{CreatePullRequests: &CreatePullRequestsConfig{}},
+				}
 				steps := c.generateGitConfigurationStepsForData(data)
 				if job == "safe outputs" {
-					steps = c.buildSharedPRCheckoutSteps(data)
+					steps = c.standaloneSteps().buildSharedPRCheckoutSteps(data)
 				}
 				step := runtimeCredentialStep(t, steps)
 				replacer := strings.NewReplacer(

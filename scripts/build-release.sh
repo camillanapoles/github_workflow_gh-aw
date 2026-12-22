@@ -1,8 +1,8 @@
 #!/bin/bash
 set +o histexpand
 
-# Custom build script for gh-extension-precompile to set version correctly
-# This script is called during the release process to build binaries with proper version info
+# Build versioned release assets without publishing them. Native binary names
+# follow gh-extension-precompile's {os}-{arch}[.exe] convention for gh extension install.
 set -e
 
 VERSION="$1"
@@ -32,6 +32,9 @@ echo "Building binaries with version: $VERSION"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_TOOLCHAIN="$(bash "${SCRIPT_DIR}/check-go-toolchain.sh")"
+
+# Release binaries and the setup action must use the same checked-in data.
+GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" go test ./scripts/generate_model_routing_engines
 
 # Create dist directory if it doesn't exist
 mkdir -p dist

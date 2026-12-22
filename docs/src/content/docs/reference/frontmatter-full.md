@@ -16,6 +16,8 @@ JSON Schema for validating agentic workflow frontmatter configuration
 
 ## Complete Frontmatter Reference
 
+Configure LSP under [`tools.lsp`](/gh-aw/reference/tools/#language-server-protocol-lsp). Run `gh aw fix` to migrate the legacy top-level `lsp` map to `tools.lsp.servers`.
+
 ```yaml wrap
 ---
 # Experimental. Declare third-party endpoints, credential secret names, resource
@@ -919,6 +921,19 @@ on:
   # managed
   # (optional)
   issues:
+    # Match captured event.status.id on status_changed before activation. Requires
+    # explicit types including status_changed. Values are ORed; combined with
+    # status-categories using AND. Other activity types are unaffected.
+    # (optional)
+    status-ids: []
+
+    # Match captured event.status.category on status_changed before activation, not
+    # issue.status. Requires explicit types including status_changed. Values are ORed;
+    # combined with status-ids using AND. Other activity types are unaffected.
+    # (optional)
+    status-categories: []
+      # Array of strings
+
     # Types of issue events
     # (optional)
     types: []
@@ -989,6 +1004,8 @@ on:
   # distribute execution times to prevent load spikes; day, week, and month
   # intervals scatter execution times, and month intervals also scatter the day of
   # month. For fixed times, use standard cron syntax. Minimum interval is 5 minutes.
+  # Fuzzy minute intervals must divide 60 evenly; fuzzy hour intervals must divide
+  # 24 evenly. Day-of-month steps reset each month.
   schedule: "example-value"
 
   # Format 2: Array of schedule objects with cron expressions (standard cron or
@@ -1383,8 +1400,11 @@ on:
 
   # Format 1: GitHub search query string to check before running workflow (implies
   # max=1). If the search returns any results, the workflow will be skipped. Query
-  # is automatically scoped to the current repository. Example: 'is:issue is:open
-  # label:bug'
+  # is automatically scoped to the current repository. Simple queries using only
+  # is:/type:/state:, label:, author:, assignee:, mentions:, and sort: qualifiers
+  # are evaluated via GraphQL/REST instead of the rate-limited search API; free
+  # text, in:, negation, and comma label lists require search. Example: 'is:issue
+  # is:open label:bug'
   skip-if-match: "example-value"
 
   # Format 2: Skip-if-match configuration object with query, maximum match count,
@@ -1421,8 +1441,11 @@ on:
 
   # Format 1: GitHub search query string to check before running workflow (implies
   # min=1). If the search returns no results, the workflow will be skipped. Query is
-  # automatically scoped to the current repository. Example: 'is:pr is:open
-  # label:ready-to-deploy'
+  # automatically scoped to the current repository. Simple queries using only
+  # is:/type:/state:, label:, author:, assignee:, mentions:, and sort: qualifiers
+  # are evaluated via GraphQL/REST instead of the rate-limited search API; free
+  # text, in:, negation, and comma label lists require search. Example: 'is:pr
+  # is:open label:ready-to-deploy'
   skip-if-no-match: "example-value"
 
   # Format 2: Skip-if-no-match configuration object with query, minimum match count,
@@ -1549,8 +1572,9 @@ on:
     # (issue management), 'read' (read-only access)
 
   # Allow list of bot identifiers that can trigger the workflow even if they don't
-  # meet the required role permissions. When the actor is in this list, the bot must
-  # be active (installed) on the repository to trigger the workflow.
+  # meet the required role permissions. Only actors whose GitHub account type is Bot
+  # are matched against this list. When the actor is in this list, the bot must be
+  # active (installed) on the repository to trigger the workflow.
   # (optional)
   bots: []
     # Array of Bot identifier/name (e.g., 'dependabot[bot]', 'renovate[bot]',
@@ -1640,19 +1664,23 @@ on:
     # (optional)
     discussions: true
 
-  # Whether to post status comments (started/completed) on the triggering item.
-  # Boolean form enables/disables status comments globally. Object form implies
-  # enabled status comments and supports optional `issues`, `pull-requests`, and
-  # `discussions` fields to control trigger groups independently. Automatically
-  # enabled for slash_command and label_command triggers when not explicitly
-  # configured.
+  # Whether to post status comments on the triggering item. Boolean form
+  # enables/disables started/completed status comments. The `failure-only` mode
+  # posts a run link only when a slash_command or label_command workflow fails.
+  # Object form enables started/completed comments and supports optional `issues`,
+  # `pull-requests`, and `discussions` fields to control trigger groups
+  # independently. Automatically enabled for slash_command and label_command
+  # triggers when not explicitly configured.
   # (optional)
   # Accepted formats:
 
   # Format 1: boolean
   status-comment: true
 
-  # Format 2: object
+  # Format 2: string
+  status-comment: "failure-only"
+
+  # Format 3: object
   status-comment:
     # Whether status comments are allowed for issue triggers (issues, issue_comment).
     # (optional)
@@ -1942,6 +1970,10 @@ on:
     # (optional)
     actions: "read"
 
+    # Permission for storage and deployment records for build artifacts
+    # (optional)
+    artifact-metadata: "read"
+
     # Permission for artifact attestations (read: view attestations, write: create
     # attestations, none: no access)
     # (optional)
@@ -2096,6 +2128,19 @@ on:
   # (optional)
   report-blocked-version: true
 
+  # Selects the commit the activation job checks out to load the workflow prompt,
+  # runtime imports, skills, and agent configuration on pull_request,
+  # pull_request_review, and pull_request_review_comment events. 'base' (default)
+  # pins the checkout to the pull request base SHA so pull request authors cannot
+  # change the instructions used to process their own pull request. 'current' uses
+  # the run's own commit (the pull request merge commit), matching where GitHub
+  # Actions loads the workflow file; use it when the workflow or its configuration
+  # is introduced by the pull request, such as in stacked pull requests. 'current'
+  # lets pull request authors supply the agent's instructions and the base
+  # configuration restored in the agent job. Other events are unaffected.
+  # (optional)
+  activation-context: "base"
+
 # ⚠️ Experimental. Agent Plugins to install after the agentic engine. Each GitHub
 # repository reference must include a ref that the compiler resolves to a commit
 # SHA. Using this field emits a compile-time warning. Entries may also be objects
@@ -2121,6 +2166,10 @@ permissions:
   # manage workflows, none: no access)
   # (optional)
   actions: "read"
+
+  # Permission for storage and deployment records for build artifacts
+  # (optional)
+  artifact-metadata: "read"
 
   # Permission for artifact attestations (read: view attestations, write: create
   # attestations, none: no access)
@@ -2292,13 +2341,15 @@ runs-on:
   labels: []
     # Array of strings
 
-# Runner for all framework/generated jobs (activation, pre-activation,
-# safe-outputs, unlock, APM, etc.). Provides a compile-stable override for
-# generated job runners without requiring a safe-outputs section. Supports the
-# same string, array, and runner-group object forms as runs-on. Overridden by
-# safe-outputs.runs-on when both are set. Defaults to 'ubuntu-slim'. Use this when
-# your infrastructure does not provide the default runner or when you need
-# consistent runner selection across all jobs.
+# Runner for supported framework jobs (activation, pre-activation, safe-outputs,
+# unlock, APM, etc.). Supports the same string, array, and runner-group object
+# forms as runs-on. Overridden by safe-outputs.runs-on for safe-output jobs.
+# Defaults to 'ubuntu-slim'. Does not apply to detection (use
+# safe-outputs.threat-detection.runs-on) or the main evals job (use
+# evals.runs-on), which default to 'ubuntu-latest'. Custom graders and
+# drive-memory update jobs use fixed 'ubuntu-latest' runners without an override.
+# Drive memory also requires the agent job to use 'ubuntu-latest' during the
+# private preview.
 # (optional)
 # Accepted formats:
 
@@ -2339,9 +2390,9 @@ runner:
   # (optional)
   topology: "arc-dind"
 
-  # Installation privilege for Copilot CLI and threat-detect in the agent and
-  # detection jobs. Rootless installs to ~/.local/bin without sudo. Defaults to
-  # rootless for arc-dind and privileged (/usr/local/bin via sudo) otherwise.
+  # Installation privilege for Copilot CLI in the agent and detection jobs. Rootless
+  # installs to the job-scoped $RUNNER_TEMP/gh-aw/bin without sudo. Defaults to
+  # rootless for arc-dind or when sudo is unavailable to a non-root runner.
   # Privileged is not supported with arc-dind. Does not change AWF runtime
   # privileges or enable split-filesystem handling.
   # (optional)
@@ -2433,7 +2484,9 @@ env: "example-value"
 # actions/setup in compiled workflows (for testing purposes only). The
 # 'intentional-failure' feature (boolean) marks the workflow as one that is
 # intentionally expected to fail (e.g., guardrail stress-tests); such workflows
-# are excluded from fleet-health and prod-main success-rate rollups.
+# are excluded from fleet-health and prod-main success-rate rollups. The
+# 'gh-aw-detection' flag is deprecated and ignored; remove it. Omitted, true, and
+# false all select bundled threat detection after recompilation.
 # (optional)
 features:
   # Mark the workflow as one that is intentionally expected to fail (e.g., guardrail
@@ -2442,6 +2495,11 @@ features:
   # depress real-regression baselines.
   # (optional)
   intentional-failure: true
+
+  # Enable the experimental Draft repository issue status for create-issue and
+  # set-issue-status. Set this flag in the main workflow, not an import.
+  # (optional)
+  draft-issues: true
 
   # Internal hidden feature. Replace the agentic step with the deterministic
   # safe-outputs samples replay driver for this workflow, exactly as the hidden `gh
@@ -2549,26 +2607,32 @@ models:
 # array of two or more variant strings (bare-array form) or an object with a
 # 'variants' field plus optional metadata fields (description, metric, weight,
 # issue, start_date, end_date, hypothesis, secondary_metrics, guardrail_metrics,
-# min_samples, analysis_type, decision). The reserved 'storage' key controls how
-# experiment state is persisted: 'repo' (default) commits state to a git branch
-# named 'experiments/{sanitizedWorkflowID}' (workflow ID lowercased with hyphens
-# removed) for durability; 'cache' uses GitHub Actions cache. At runtime the
-# activation job picks a variant and persists the updated counters. Use ${{
-# experiments.<name> }} in the workflow prompt to reference the selected variant.
-# When multiple experiments are declared, assignments are statistically balanced
-# using a least-used counter that round-robins across variants (or weighted when
-# 'weight' is provided); ties are broken randomly so no variant is systematically
-# favoured on the first run.
+# min_samples, analysis_type, decision). The reserved 'storage' key controls
+# persistence: 'repo' (default) commits state to
+# 'experiments/{sanitizedWorkflowID}'; 'cache' uses GitHub Actions cache; opt-in
+# 'broker' delegates variant selection and aggregate result reporting to an
+# OIDC-authenticated API. The optional 'broker-url' configures its HTTPS endpoint.
+# Broker dry-runs use local ephemeral selection without broker calls or broker
+# OIDC grants. Use ${{ experiments.<name> }} in the workflow prompt to reference
+# the selected variant. Repo and cache modes use local least-used counters
+# (weighted when 'weight' is provided), with random tie-breaking; in broker mode
+# the API owns selection and cumulative counts.
 # (optional)
 experiments:
   # Storage backend for experiment state. 'repo' (default) persists state to a git
   # branch named 'experiments/{sanitizedWorkflowID}' (workflow ID lowercased with
   # hyphens removed, e.g. 'my-workflow' -> 'experiments/myworkflow') for durability
   # across cache evictions. 'cache' uses GitHub Actions cache (legacy behavior).
-  # Repo storage is recommended because experiment data is valuable and more durable
-  # than cache.
+  # 'broker' delegates assignment and aggregate reporting to an OIDC-authenticated
+  # service without git or cache persistence. Broker dry-runs use local ephemeral
+  # assignments and never contact the broker.
   # (optional)
   storage: "cache"
+
+  # Literal HTTPS broker endpoint without credentials or expressions. Defaults to
+  # the GH_AW_EXPERIMENTS_BROKER_URL secret.
+  # (optional)
+  broker-url: "example-value"
 
 # Secret values passed to workflow execution. Secrets can be defined as simple
 # strings (GitHub Actions expressions) or objects with 'value' and 'description'
@@ -3032,6 +3096,10 @@ sandbox:
         # (optional)
         auth-header: "example-value"
 
+        # Optional HTTP authentication scheme for static credentials, for example Bearer.
+        # (optional)
+        auth-scheme: "example-value"
+
       # AWF API proxy target configuration for a single LLM provider.
       # (optional)
       anthropic:
@@ -3040,6 +3108,10 @@ sandbox:
         # "x-api-key" for Anthropic). Example: "api-key" for Azure OpenAI gateways.
         # (optional)
         auth-header: "example-value"
+
+        # Optional HTTP authentication scheme for static credentials, for example Bearer.
+        # (optional)
+        auth-scheme: "example-value"
 
       # AWF API proxy target configuration for the Copilot BYOK provider. Supports
       # injecting additional headers, body fields, and an optional session ID on
@@ -3252,7 +3324,7 @@ engine:
   checksums-sha256: "example-value"
 
   # Minimum release age in days for compiler-managed engine installs. Zero disables
-  # the cooldown only outside strict mode.
+  # the cooldown, including in strict mode.
   # (optional)
   cooldown: 1
 
@@ -3274,8 +3346,7 @@ engine:
     # Array of strings
 
   # Deprecated. Use a router model value for cost routing, or top-level
-  # model-routing: false to opt out. The cost-speed objective requires an AWF pin
-  # older than v0.29.17 and has no equivalent cost selector. See
+  # model-routing: false to opt out. See
   # https://github.github.com/gh-aw/reference/model-routing/.
   # (optional)
   # Accepted formats:
@@ -3283,8 +3354,7 @@ engine:
   # Format 1: object
   model-routing:
     # Routing objective: cost prefers the cheapest model and effort that meet the
-    # mode's target; cost-speed prefers the fastest model and effort that meet it, but
-    # requires an AWF pin older than v0.29.17.
+    # mode's target.
     goal: "cost"
 
     # Routing quality profile: economy, balanced, and robust set increasing quality
@@ -3451,6 +3521,17 @@ engine:
   env:
     {}
 
+  # Explicit workflow inference selection. Model is an exact granted wire alias,
+  # separate from engine.model metadata. Initially supports Copilot
+  # OpenAI-compatible BYOK only.
+  # (optional)
+  inference:
+    connector: "example-value"
+
+    profile: "example-value"
+
+    model: "example-value"
+
   # Engine-level authentication configuration for AWF API proxy sidecar integration
   # (for example, Azure OpenAI via GitHub OIDC). Values are mapped to AWF_AUTH_*
   # environment variables.
@@ -3481,9 +3562,19 @@ engine:
     azure-cloud: "example-value"
 
     # Optional WIF provider discriminator. Recognized values are 'azure', 'anthropic',
-    # 'gcp', and 'openai'.
+    # 'databricks' (experimental), 'gcp', and 'openai'.
     # (optional)
     provider: "azure"
+
+    # Databricks workspace HTTPS origin, without credentials, path, query, or
+    # fragment.
+    # (optional)
+    databricks-host: "example-value"
+
+    # Optional Databricks service principal client ID; omit for account-wide
+    # federation policies.
+    # (optional)
+    databricks-client-id: "example-value"
 
     # Anthropic WIF federation rule ID (e.g., fdrl_...).
     # (optional)
@@ -3557,6 +3648,17 @@ engine:
   # (optional)
   bare: true
 
+  # Whether the engine harness resolves the configured model against the live model
+  # catalogue (/models). Defaults to true: gh-aw model aliases, including built-in
+  # aliases that look like model ids such as gpt-5-mini, are resolved and the run
+  # stops if no catalogue is available. Set to false for BYOK providers without a
+  # /models route (for example Azure AI Gateway): configured models are then passed
+  # to the engine verbatim, without alias resolution, and model routing (implicit or
+  # model: router) is disabled because it selects models from the catalogue. Not
+  # supported with engine.copilot-sdk: true, which needs the catalogue at startup.
+  # (optional)
+  model-catalog: true
+
   # Whether dynamic workflows are enabled for engines that support them. Defaults to
   # false. Copilot dynamic workflows are experimental.
   # (optional)
@@ -3581,11 +3683,21 @@ engine:
     # (optional)
     tool-timeout: "example-value"
 
-  # Enables the experimental GitHub Copilot SDK integration (copilot engine only).
-  # When true, the harness starts a separate headless Copilot CLI sidecar on the
-  # configured localhost port and sets COPILOT_SDK_URI on child processes.
+  # Enables Copilot SDK integration. An object pins a checked-in npm project for a
+  # Node.js or TypeScript driver.
   # (optional)
+  # Accepted formats:
+
+  # Format 1: boolean
   copilot-sdk: true
+
+  # Format 2: object
+  copilot-sdk:
+    # Exact stable version of @microsoft/copilot-sdk, independent of engine.version.
+    version: "example-value"
+
+    # Lowercase SHA-256 of the checked-in manifest, a NUL byte, and the npm lockfile.
+    sha256: "example-value"
 
   # Custom driver script, command, or inline source for the engine. String values
   # accept a workspace-relative path or bare name. Inline object values are
@@ -3649,7 +3761,7 @@ engine:
 # named catalog entry
 engine:
   # Minimum release age in days for compiler-managed engine installs. Zero disables
-  # the cooldown only outside strict mode.
+  # the cooldown, including in strict mode.
   # (optional)
   cooldown: 1
 
@@ -3736,6 +3848,17 @@ engine:
   # (optional)
   bare: true
 
+  # Whether the engine harness resolves the configured model against the live model
+  # catalogue (/models). Defaults to true: gh-aw model aliases, including built-in
+  # aliases that look like model ids such as gpt-5-mini, are resolved and the run
+  # stops if no catalogue is available. Set to false for BYOK providers without a
+  # /models route (for example Azure AI Gateway): configured models are then passed
+  # to the engine verbatim, without alias resolution, and model routing (implicit or
+  # model: router) is disabled because it selects models from the catalogue. Not
+  # supported with engine.copilot-sdk: true, which needs the catalogue at startup.
+  # (optional)
+  model-catalog: true
+
   # Whether dynamic workflows are enabled for engines that support them. Defaults to
   # false. Copilot dynamic workflows are experimental.
   # (optional)
@@ -3787,11 +3910,10 @@ engine:
   # (optional)
   runtime-id: "example-value"
 
-  # Built-in engine used to run threat detection for workflows using this engine.
-  # Required for custom engines because the threat detection analyzer only supports
-  # built-in engines; defaults to 'copilot' when omitted.
+  # Deprecated compatibility field; ignored. Bundled detection uses the main engine
+  # unless safe-outputs.threat-detection.engine explicitly selects a replacement.
   # (optional)
-  detection-engine: "copilot"
+  detection-engine: "example-value"
 
   # Optional engine-specific secret bindings for behavior-defined engines.
   # (optional)
@@ -3961,14 +4083,35 @@ engine:
 
     # (optional)
     capabilities:
+      # The Aider harness can bind AWF's routed main-agent model, endpoint, and effort
+      # on GitHub Copilot.
+      # (optional)
+      task-model-routing: true
+
       # (optional)
       tools-allowlist: true
+
+      # Include the GitHub CLI bridge when tools.cli-proxy is enabled, excluding it from
+      # native MCP configuration.
+      # (optional)
+      github-cli-proxy: true
+
+      # Augment active CLI mounts with configured GitHub, work-queue and custom MCP
+      # servers.
+      # (optional)
+      auto-mcp-cli: true
 
       # (optional)
       max-turns: true
 
       # (optional)
       web-search: true
+
+      # Use the built-in sandboxed web-fetch MCP server when the workflow enables
+      # tools.web-fetch. Requires MCP support and a config adapter that registers the
+      # stdio server.
+      # (optional)
+      web-fetch-fallback: true
 
       # (optional)
       max-continuations: true
@@ -4029,8 +4172,8 @@ engine:
       version: "example-value"
 
       # pip only. Complete hash-locked dependency list, including 'package-name' at the
-      # engine version. The runtime installs binary wheels with pip --require-hashes
-      # into /tmp/gh-aw/agent/<engine-id>-python/site-packages, verifies the installed
+      # engine version. The runtime installs binary wheels with --require-hashes into
+      # /tmp/gh-aw/agent/<engine-id>-python/site-packages, verifies the installed
       # version, and exposes the directory to execution as GH_AW_PYTHON_PACKAGES.
       # (optional)
       requirements: []
@@ -4043,6 +4186,13 @@ engine:
 
           # SHA-256 of the wheel to install.
           sha256: "example-value"
+
+      # With hash-locked pip requirements, omit these transitive distributions from
+      # resolution and installation. Requires runtimes.uv with uv 0.13.14 or newer.
+      # Excluded distributions must not appear in requirements.
+      # (optional)
+      exclude-dependencies: []
+        # Array of strings
 
       # (optional)
       step-name: "example-value"
@@ -4337,8 +4487,19 @@ engine:
     # (optional)
     bare: true
 
+    # Whether the engine harness resolves the configured model against the live model
+    # catalogue (/models). Defaults to true: gh-aw model aliases, including built-in
+    # aliases that look like model ids such as gpt-5-mini, are resolved and the run
+    # stops if no catalogue is available. Set to false for BYOK providers without a
+    # /models route (for example Azure AI Gateway): configured models are then passed
+    # to the engine verbatim, without alias resolution, and model routing (implicit or
+    # model: router) is disabled because it selects models from the catalogue. Not
+    # supported with engine.copilot-sdk: true, which needs the catalogue at startup.
+    # (optional)
+    model-catalog: true
+
     # Minimum release age in days for compiler-managed engine installs. Zero disables
-    # the cooldown only outside strict mode.
+    # the cooldown, including in strict mode.
     # (optional)
     cooldown: 1
 
@@ -4350,8 +4511,7 @@ engine:
     cwd: "example-value"
 
     # Deprecated. Use a router model value for cost routing, or top-level
-    # model-routing: false to opt out. The cost-speed objective requires an AWF pin
-    # older than v0.29.17 and has no equivalent cost selector. See
+    # model-routing: false to opt out. See
     # https://github.github.com/gh-aw/reference/model-routing/.
     # (optional)
     # Accepted formats:
@@ -4359,8 +4519,7 @@ engine:
     # Format 1: object
     model-routing:
       # Routing objective: cost prefers the cheapest model and effort that meet the
-      # mode's target; cost-speed prefers the fastest model and effort that meet it, but
-      # requires an AWF pin older than v0.29.17.
+      # mode's target.
       goal: "cost"
 
       # Routing quality profile: economy, balanced, and robust set increasing quality
@@ -5195,6 +5354,87 @@ tools:
   edit:
     {}
 
+  # Language Server Protocol (LSP) settings for the agent, MCP, and structural diffs
+  # (optional)
+  lsp:
+    # Language identifiers from the built-in LSP registry
+    # (optional)
+    languages: []
+      # Array of strings
+
+    # Set to false to disable native agent LSP. Explicit true is deprecated; omit this
+    # field to keep native agent LSP enabled by default.
+    # (optional)
+    agent: false
+
+    # Expose bounded symbol navigation tools through a separate MCP server
+    # (optional)
+    mcp: true
+
+    # Opt in to guarded semantic refactoring. Does not enable MCP by itself. A
+    # configured sandbox filesystem policy or the Cloud Hypervisor runtime keeps MCP
+    # read-only.
+    # (optional)
+    refactor: true
+
+    # Use the configured language servers to generate structural diffs
+    # (optional)
+    structural-diffs: true
+
+    # Enable structural diffs with optional checkout-relative path filters and
+    # cross-run fingerprints
+    # (optional)
+    structural-diff:
+      # Capture only matching files. An empty or omitted list includes all eligible
+      # files.
+      # (optional)
+      includes: []
+        # Array of strings
+
+      # Skip matching files even when included.
+      # (optional)
+      excludes: []
+        # Array of strings
+
+      # Publish unkeyed structural edit fingerprints that can be correlated across
+      # runs and repositories.
+      # (optional)
+      cross-run-fingerprints: true
+
+    # Literal version and SHA-256 overrides for built-in language-server assets and
+    # the isolated Node image
+    # (optional)
+    pins:
+      # (optional)
+      image:
+        version: "example-value"
+
+        sha256: "example-value"
+
+      # (optional)
+      java:
+        version: "example-value"
+
+        sha256: "example-value"
+
+      # (optional)
+      typescript:
+        version: "example-value"
+
+        sha256: "example-value"
+
+      # (optional)
+      markdown:
+        version: "example-value"
+
+        sha256:
+          {}
+
+    # Advanced language server overrides and custom server definitions
+    # (optional)
+    servers:
+      {}
+
   # Playwright CLI browser automation tool for web scraping, testing, and UI
   # interactions
   # (optional)
@@ -5256,10 +5496,10 @@ tools:
     # (optional)
     allow-write-tools: true
 
-  # Read the immutable version-3 activation snapshot. Nonworkers without approved
-  # dispatch targets are read-only observers; workers and approved dispatchers may
-  # stage scoped queue intents. The installed ledger Policy is authoritative. Only
-  # Git storage is supported.
+  # Read the version-6 activation snapshot of the Git-backed work queue. Observers
+  # have read-only access. Workers and dispatchers can stage queue intents for
+  # trusted steps to publish. Pool limits come from work_queue in aw.json at compile
+  # time.
   # (optional)
   # Accepted formats:
 
@@ -5277,13 +5517,39 @@ tools:
     # (optional)
     require-assignment: true
 
-    # Declare this workflow as a work-queue worker eligible to receive trusted queue
-    # claims.
+    # Declare this workflow as a work-queue worker. Any pool can dispatch it with a
+    # work_queue_assignment containing the protocol version and dispatch_id. The
+    # activation snapshot contains its Claim.
     # (optional)
     worker: true
 
-    # Mirror only this run's admitted Work and original authenticated Claims to GitHub
-    # Issues. Git remains authoritative; requires installed projector rules.
+    # Allow a worker to submit child Work. Set to false for a leaf worker that can
+    # read the queue and finish its Claim but cannot submit Work. Requires worker:
+    # true.
+    # (optional)
+    allow-submit: true
+
+    # Pool that receives the Work a scheduled run of this worker submits. Requires
+    # worker: true and on.schedule; the pool must be configured in aw.json
+    # work_queue.pools.
+    # (optional)
+    schedule-pool: "example-value"
+
+    # Producer backoff threshold. While this workflow has at least this many pending
+    # (available or claimed) Work items it submitted in the queue, its scheduled runs
+    # produce on the schedule with twice the interval. Requires exactly one fuzzy
+    # on.schedule entry and a scheduled worker or dispatcher.
+    # (optional)
+    backoff-size: 1
+
+    # Pending Work beyond backoff-size per further doubling of the schedule interval.
+    # Requires backoff-size; without it the interval doubles once.
+    # (optional)
+    backoff-step: 1
+
+    # Workflow-level Issue projection setting; conflicts with aw.json
+    # work_queue.issues, which is preferred. Git remains authoritative; projection is
+    # best-effort.
     # (optional)
     # Accepted formats:
 
@@ -5292,9 +5558,8 @@ tools:
 
     # Format 2: object
     issues:
-      # Repository label prefix; GitHub labels are limited to 50 characters, leaving at
-      # most 33 bytes for the prefix before the longest status suffix, ': Needs
-      # attention'.
+      # Base label for projected Issues (at most 33 UTF-8 bytes); project-mode task
+      # Issues also carry <label>:<pool>.
       # (optional)
       label: "example-value"
 
@@ -5308,9 +5573,11 @@ tools:
       # Fixed relative JSON file path in the snapshot tree.
       path: "example-value"
 
-      # Fixed repository also authorized by the installed immutable Work scope.
+      # Fixed repository that receives the memory snapshot; it must equal the worker
+      # profile's effect scope.
       target-repo: "example-value"
 
+      # (optional)
       base-revision: "example-value"
 
       branch-prefix: "example-value"
@@ -5363,8 +5630,8 @@ tools:
     # (optional)
     scope: "workflow"
 
-    # List of allowed file extensions (e.g., [".json", ".txt"]). Default: [".json",
-    # ".jsonl", ".txt", ".md", ".csv"]
+    # List of allowed file extensions (e.g., [".json", ".txt"]). By default, all
+    # extensions are allowed.
     # (optional)
     allowed-extensions: []
       # Array of strings
@@ -5527,8 +5794,9 @@ tools:
     # Format 2: GitHub Actions expression that resolves to a boolean at runtime
     staged: "example-value"
 
-    # Enable issue-intent metadata support (rationale/confidence/suggest) for this
-    # output type.
+    # Experimental: Enable issue-intent metadata support
+    # (rationale/confidence/suggest) for this output type. Disabled by default; set to
+    # true to opt in (makes rationale and confidence required).
     # (optional)
     issue-intent: true
 
@@ -5848,14 +6116,6 @@ tools:
   repo-memory: [{"id":"default","branch-name":"memory/default"},{"id":"session","branch-name":"memory/session"}]
     # Array items: object
 
-# ⚠️ Experimental. Top-level Language Server Protocol (LSP) configuration for
-# Copilot CLI. Each key is a language identifier and each value defines the server
-# command, args, and file extension mappings. Using this field emits a
-# compile-time warning.
-# (optional)
-lsp:
-  {}
-
 # Cache configuration for workflow (uses actions/cache syntax)
 # (optional)
 # Accepted formats:
@@ -6015,6 +6275,29 @@ safe-outputs:
     allowed-fields: []
       # Array of strings
 
+    # Enforce creation with the native Draft issue status when true, or disallow
+    # that status when false. True requires features.draft-issues: true in the main
+    # workflow. When omitted, planning-status and allowed-statuses control status
+    # selection.
+    # (optional)
+    draft: true
+
+    # Default native planning status for newly created issues. Only open-category
+    # statuses (backlog, planned, started) are accepted.
+    # (optional)
+    # Accepted formats:
+
+    # Format 1: string
+    planning-status: "example-value"
+
+    # Format 2: integer
+    planning-status: 1
+
+    # Allowed native planning status names or integer IDs for created issues,
+    # including the configured default.
+    # (optional)
+    allowed-statuses: []
+
     # Maximum number of artifacts attached per created issue (default: 10). Zero or a
     # negative value disables issue artifacts.
     # (optional)
@@ -6153,8 +6436,9 @@ safe-outputs:
     # Format 2: GitHub Actions expression that resolves to a boolean at runtime
     staged: "example-value"
 
-    # Enable issue-intent metadata support (rationale/confidence/suggest) for this
-    # output type.
+    # Experimental: Enable issue-intent metadata support
+    # (rationale/confidence/suggest) for this output type. Disabled by default; set to
+    # true to opt in (makes rationale and confidence required).
     # (optional)
     issue-intent: true
 
@@ -6450,8 +6734,9 @@ safe-outputs:
     # Format 2: GitHub Actions expression that resolves to a boolean at runtime
     staged: "example-value"
 
-    # Enable issue-intent metadata support (rationale/confidence/suggest) for this
-    # output type.
+    # Experimental: Enable issue-intent metadata support
+    # (rationale/confidence/suggest) for this output type. Disabled by default; set to
+    # true to opt in (makes rationale and confidence required).
     # (optional)
     issue-intent: true
 
@@ -7673,9 +7958,9 @@ safe-outputs:
     github-token: "${{ secrets.GITHUB_TOKEN }}"
 
     # Target project URL for status update operations. This is required in the
-    # configuration for documentation purposes. Agent messages MUST explicitly include
-    # the project field in their output - the configured value is not used as a
-    # fallback. Must be a valid GitHub Projects v2 URL.
+    # configuration and selects project/token setup, but is not a fallback for agent
+    # messages, which MUST explicitly include the project field. Must be a valid
+    # GitHub Projects v2 URL.
     project: "example-value"
 
     # When true, emit step summary messages instead of making GitHub API calls for
@@ -9149,8 +9434,9 @@ safe-outputs:
     # Format 2: GitHub Actions expression that resolves to a boolean at runtime
     staged: "example-value"
 
-    # Enable issue-intent metadata support (rationale/confidence/suggest) for this
-    # output type.
+    # Experimental: Enable issue-intent metadata support
+    # (rationale/confidence/suggest) for this output type. Disabled by default; set to
+    # true to opt in (makes rationale and confidence required).
     # (optional)
     issue-intent: true
 
@@ -10955,6 +11241,13 @@ safe-outputs:
     # (optional)
     max-patch-files: 1
 
+    # Maximum number of pull request artifacts the agent can publish on each created
+    # pull request through the create_pull_request artifacts field (default: 3). Set
+    # to 0 to disable pull request artifacts. Artifacts are published on GitHub.com
+    # only, in the workflow repository, after threat detection succeeds.
+    # (optional)
+    max-artifacts: 1
+
     # Controls whether AI-generated footer is added to the pull request. When false,
     # the visible footer content is omitted but XML markers (workflow-id, tracker-id,
     # metadata) are still included for searchability. Defaults to true.
@@ -11068,12 +11361,10 @@ safe-outputs:
     # (optional)
     preserve-branch-name: true
 
-    # When true (and preserve-branch-name is true), allows the handler to force-delete
-    # an existing remote branch ref and recreate it from the agent's local HEAD. When
-    # false (default), if the agent-specified branch already exists on the remote with
-    # preserve-branch-name enabled, the handler falls back (e.g. opens an issue)
-    # rather than overwriting the remote ref. Useful for long-lived reusable branches
-    # whose previous PR was merged.
+    # When true (and preserve-branch-name is true), allows the handler to replace an
+    # existing remote branch in place without deleting it. The replacement is refused
+    # if the remote head has changed. When false (default), a branch collision with
+    # preserve-branch-name enabled invokes the configured fallback instead.
     # (optional)
     recreate-ref: true
 
@@ -11109,6 +11400,12 @@ safe-outputs:
     # runtime. Use in reusable workflow_call workflows to parameterize the transport
     # format per caller.
     patch-format: "example-value"
+
+    # API used for the initial signed commit on a new pull request branch. "graphql"
+    # (default) creates the branch before committing with GraphQL. "rest" creates the
+    # commit with REST before creating the branch ref.
+    # (optional)
+    initial-commit: "graphql"
 
     # When true (default), signed commits are required and pushes use GitHub's
     # createCommitOnBranch GraphQL mutation so GitHub signs them. Set to false to use
@@ -13736,6 +14033,11 @@ safe-outputs:
   # 10)
   autofix-code-scanning-alert: null
 
+  # Experimental: Publish an artifact for the evaluated PR head in this repository
+  # after AI threat detection.
+  # (optional)
+  create-pull-request-artifact: null
+
   # Enable AI agents to create GitHub Check Runs that surface analysis results in
   # the PR checks UI. Requires checks: write permission.
   # (optional)
@@ -14125,8 +14427,9 @@ safe-outputs:
     # (optional)
     required-title-prefix: "example-value"
 
-    # Enable issue-intent metadata support (rationale/confidence/suggest) for this
-    # output type.
+    # Experimental: Enable issue-intent metadata support
+    # (rationale/confidence/suggest) for this output type. Disabled by default; set to
+    # true to opt in (makes rationale and confidence required).
     # (optional)
     issue-intent: true
 
@@ -15433,8 +15736,9 @@ safe-outputs:
     # Format 2: GitHub Actions expression that resolves to a boolean at runtime
     staged: "example-value"
 
-    # Enable issue-intent metadata support (rationale/confidence/suggest) for this
-    # output type.
+    # Experimental: Enable issue-intent metadata support
+    # (rationale/confidence/suggest) for this output type. Disabled by default; set to
+    # true to opt in (makes rationale and confidence required).
     # (optional)
     issue-intent: true
 
@@ -15737,8 +16041,9 @@ safe-outputs:
     # Format 2: GitHub Actions expression that resolves to a boolean at runtime
     staged: "example-value"
 
-    # Enable issue-intent metadata support (rationale/confidence/suggest) for this
-    # output type.
+    # Experimental: Enable issue-intent metadata support
+    # (rationale/confidence/suggest) for this output type. Disabled by default; set to
+    # true to opt in (makes rationale and confidence required).
     # (optional)
     issue-intent: true
 
@@ -16587,6 +16892,12 @@ safe-outputs:
         # (optional)
         workflows: "read"
 
+  # Experimental. Create an artifact on a GitHub issue after AI threat detection.
+  # Configure max (1–5, default 1), max-size (default 1 MiB), and allowed-types
+  # (default all supported types).
+  # (optional)
+  create-issue-artifact: null
+
   # Enable AI agents to edit and update existing GitHub issue content, titles,
   # labels, assignees, and metadata.
   # (optional)
@@ -16942,6 +17253,11 @@ safe-outputs:
     # Target for updates: 'triggering' (default), '*' (any PR), or explicit PR number
     # (optional)
     target: "example-value"
+
+    # Only update pull requests opened by this GitHub login, or app/<slug> for a
+    # GitHub App bot
+    # (optional)
+    required-author: "example-value"
 
     # Allow updating pull request title - defaults to true, set to false to disable
     # (optional)
@@ -17653,6 +17969,11 @@ safe-outputs:
     # be accepted.
     # (optional)
     required-title-prefix: "example-value"
+
+    # Only push to pull requests opened by this GitHub login, or app/<slug> for a
+    # GitHub App bot
+    # (optional)
+    required-author: "example-value"
 
     # Required labels for pull request validation. Only pull requests with all these
     # labels will be accepted. Accepts an array of label names or a GitHub Actions
@@ -18399,6 +18720,309 @@ safe-outputs:
     samples:
       {}
 
+  # Change native issue planning status, separately from legacy update-issue.status
+  # open/closed state.
+  # (optional)
+  # Accepted formats:
+
+  # Format 1: null
+  set-issue-status: null
+
+  # Format 2: object
+  set-issue-status:
+    # (optional)
+    authorization:
+      endpoint: "example-value"
+
+      audience: "example-value"
+
+    # Allowed native planning status names or integer IDs. Omit to allow any status,
+    # subject to allow-close and allow-reopen.
+    # (optional)
+    allowed: []
+
+    # Allow transitions from open to closed status categories.
+    # (optional)
+    allow-close: true
+
+    # Allow transitions from closed to open status categories.
+    # (optional)
+    allow-reopen: true
+
+    # Maximum operations (default: 5).
+    # (optional)
+    # Accepted formats:
+
+    # Format 1: integer
+    max: 1
+
+    # Format 2: string
+    max: "example-value"
+
+    # Target issue: 'triggering' (default), '*' (any issue), or an explicit issue
+    # number.
+    # (optional)
+    target: "example-value"
+
+    # Target repository in owner/repo format.
+    # (optional)
+    target-repo: "example-value"
+
+    # (optional)
+    allowed-repos: []
+      # Array of strings
+
+    # (optional)
+    required-labels: []
+      # Array of strings
+
+    # (optional)
+    required-title-prefix: "example-value"
+
+    # GitHub token expression for same-job contexts. Accepts a secrets expression
+    # (e.g., `${{ secrets.NAME }}` or `${{ secrets.NAME1 || secrets.NAME2 }}`), a
+    # cross-job output expression (e.g., `${{ needs.auth.outputs.token }}`), or a
+    # same-job step output expression with optional secret fallbacks (e.g., `${{
+    # steps.fetch-token.outputs.my-token || secrets.GITHUB_TOKEN }}`). Pattern
+    # details: secret names and job IDs match `[A-Za-z_][A-Za-z0-9_]*`; same-job step
+    # IDs and output names match `[A-Za-z_][A-Za-z0-9_-]*`.
+    # (optional)
+    github-token: "${{ secrets.GITHUB_TOKEN }}"
+
+    # GitHub token expression for same-job contexts. Accepts a secrets expression
+    # (e.g., `${{ secrets.NAME }}` or `${{ secrets.NAME1 || secrets.NAME2 }}`), a
+    # cross-job output expression (e.g., `${{ needs.auth.outputs.token }}`), or a
+    # same-job step output expression with optional secret fallbacks (e.g., `${{
+    # steps.fetch-token.outputs.my-token || secrets.GITHUB_TOKEN }}`). Pattern
+    # details: secret names and job IDs match `[A-Za-z_][A-Za-z0-9_]*`; same-job step
+    # IDs and output names match `[A-Za-z_][A-Za-z0-9_-]*`.
+    # (optional)
+    head-github-token: "example-value"
+
+    # GitHub App credentials for minting installation access tokens.
+    # (optional)
+    github-app:
+      # Deprecated alias for client-id. GitHub App ID/client ID (e.g., '${{ vars.APP_ID
+      # }}').
+      # (optional)
+      app-id: "example-value"
+
+      # GitHub App client ID (e.g., '${{ vars.APP_ID }}'). Required to mint a GitHub App
+      # token.
+      # (optional)
+      client-id: "example-value"
+
+      # GitHub App private key (e.g., '${{ secrets.APP_PRIVATE_KEY }}'). Required to
+      # mint a GitHub App token.
+      # (optional)
+      private-key: "example-value"
+
+      # If true, skip token minting when client-id/private-key resolve to empty strings
+      # at runtime. Defaults to false.
+      # (optional)
+      ignore-if-missing: true
+
+      # Optional owner of the GitHub App installation (defaults to current repository
+      # owner if not specified)
+      # (optional)
+      owner: "example-value"
+
+      # Optional list of repositories to grant access to (defaults to current repository
+      # if not specified)
+      # (optional)
+      repositories: []
+        # Array of strings
+
+      # Optional extra GitHub App-only permissions to merge into the minted token. Takes
+      # effect for tools.github.github-app and safe-outputs.github-app; ignored in
+      # on.github-app and the top-level github-app fallback. Use to add GitHub App-only
+      # scopes (e.g. members, organization-administration) not expressible via standard
+      # handler declarations.
+      # (optional)
+      permissions:
+        # Permission level for repository administration (read/none; "write" is rejected
+        # by the compiler). GitHub App-only permission for repository administration.
+        # (optional)
+        administration: "read"
+
+        # Permission level for Codespaces (read/none; "write" is rejected by the
+        # compiler). GitHub App-only permission.
+        # (optional)
+        codespaces: "read"
+
+        # Permission level for Codespaces lifecycle administration (read/none; "write" is
+        # rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        codespaces-lifecycle-admin: "read"
+
+        # Permission level for Codespaces metadata (read/none; "write" is rejected by the
+        # compiler). GitHub App-only permission.
+        # (optional)
+        codespaces-metadata: "read"
+
+        # Permission level for user email addresses (read/none; "write" is rejected by the
+        # compiler). GitHub App-only permission.
+        # (optional)
+        email-addresses: "read"
+
+        # Permission level for repository environments (read/none; "write" is rejected by
+        # the compiler). GitHub App-only permission.
+        # (optional)
+        environments: "read"
+
+        # Permission level for git signing (read/none; "write" is rejected by the
+        # compiler). GitHub App-only permission.
+        # (optional)
+        git-signing: "read"
+
+        # Permission level for organization members (read/none; "write" is rejected by the
+        # compiler). Required for org team membership API calls.
+        # (optional)
+        members: "read"
+
+        # Permission level for organization administration (read/none; "write" is rejected
+        # by the compiler). GitHub App-only permission.
+        # (optional)
+        organization-administration: "read"
+
+        # Permission level for organization announcement banners (read/none; "write" is
+        # rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        organization-announcement-banners: "read"
+
+        # Permission level for organization Codespaces (read/none; "write" is rejected by
+        # the compiler). GitHub App-only permission.
+        # (optional)
+        organization-codespaces: "read"
+
+        # Permission level for organization Copilot (read/none; "write" is rejected by the
+        # compiler). GitHub App-only permission.
+        # (optional)
+        organization-copilot: "read"
+
+        # Permission level for organization custom org roles (read/none; "write" is
+        # rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        organization-custom-org-roles: "read"
+
+        # Permission level for organization custom properties (read/none; "write" is
+        # rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        organization-custom-properties: "read"
+
+        # Permission level for organization custom repository roles (read/none; "write" is
+        # rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        organization-custom-repository-roles: "read"
+
+        # Permission level for organization events (read/none; "write" is rejected by the
+        # compiler). GitHub App-only permission.
+        # (optional)
+        organization-events: "read"
+
+        # Permission level for organization webhooks (read/none; "write" is rejected by
+        # the compiler). GitHub App-only permission.
+        # (optional)
+        organization-hooks: "read"
+
+        # Permission level for organization members management (read/none; "write" is
+        # rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        organization-members: "read"
+
+        # Permission level for organization packages (read/none; "write" is rejected by
+        # the compiler). GitHub App-only permission.
+        # (optional)
+        organization-packages: "read"
+
+        # Permission level for organization personal access token requests (read/none;
+        # "write" is rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        organization-personal-access-token-requests: "read"
+
+        # Permission level for organization personal access tokens (read/none; "write" is
+        # rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        organization-personal-access-tokens: "read"
+
+        # Permission level for organization plan (read/none; "write" is rejected by the
+        # compiler). GitHub App-only permission.
+        # (optional)
+        organization-plan: "read"
+
+        # Permission level for organization self-hosted runners (read/none; "write" is
+        # rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        organization-self-hosted-runners: "read"
+
+        # Permission level for organization user blocking (read/none; "write" is rejected
+        # by the compiler). GitHub App-only permission.
+        # (optional)
+        organization-user-blocking: "read"
+
+        # Permission level for repository custom properties (read/none; "write" is
+        # rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        repository-custom-properties: "read"
+
+        # Permission level for secret scanning alerts (read/none). Forwarded as
+        # permission-secret-scanning-alerts input for actions/create-github-app-token.
+        # (optional)
+        secret-scanning-alerts: "read"
+
+        # Repository security advisories permission. GitHub App-only; forwarded as
+        # permission-repository-advisories when minting a token.
+        # (optional)
+        repository-advisories: "read"
+
+        # Permission level for repository webhooks (read/none; "write" is rejected by the
+        # compiler). GitHub App-only permission.
+        # (optional)
+        repository-hooks: "read"
+
+        # Permission level for single file access (read/none; "write" is rejected by the
+        # compiler). GitHub App-only permission.
+        # (optional)
+        single-file: "read"
+
+        # Permission level for team discussions (read/none; "write" is rejected by the
+        # compiler). GitHub App-only permission.
+        # (optional)
+        team-discussions: "read"
+
+        # Permission level for Dependabot vulnerability alerts (read/none; "write" is
+        # rejected by the compiler). Also available as a GITHUB_TOKEN scope. When used
+        # with a GitHub App, forwarded as permission-vulnerability-alerts input.
+        # (optional)
+        vulnerability-alerts: "read"
+
+        # Permission level for GitHub Actions workflow files (read/none; "write" is
+        # rejected by the compiler). GitHub App-only permission.
+        # (optional)
+        workflows: "read"
+
+    # A boolean value that may also be specified as a GitHub Actions expression string
+    # that resolves to a boolean at runtime (e.g. '${{ inputs.my-flag }}').
+    # (optional)
+    # Accepted formats:
+
+    # Format 1: boolean
+    staged: true
+
+    # Format 2: GitHub Actions expression that resolves to a boolean at runtime
+    staged: "example-value"
+
+    # (optional)
+    # Accepted formats:
+
+    # Format 1: array
+    samples: []
+      # Array items: object
+
+    # Format 2: object
+    samples:
+      {}
+
   # Enable AI agents to set or clear the type of GitHub issues. Use an empty string
   # to clear the current type.
   # (optional)
@@ -18462,8 +19086,9 @@ safe-outputs:
     # (optional)
     head-github-token: "example-value"
 
-    # Enable issue-intent metadata support (rationale/confidence/suggest) for this
-    # output type.
+    # Experimental: Enable issue-intent metadata support
+    # (rationale/confidence/suggest) for this output type. Disabled by default; set to
+    # true to opt in (makes rationale and confidence required).
     # (optional)
     issue-intent: true
 
@@ -18766,8 +19391,9 @@ safe-outputs:
     # (optional)
     github-token: "${{ secrets.GITHUB_TOKEN }}"
 
-    # Enable issue-intent metadata support (rationale/confidence/suggest) for this
-    # output type.
+    # Experimental: Enable issue-intent metadata support
+    # (rationale/confidence/suggest) for this output type. Disabled by default; set to
+    # true to opt in (makes rationale and confidence required).
     # (optional)
     issue-intent: true
 
@@ -22270,7 +22896,7 @@ safe-outputs:
       checksums-sha256: "example-value"
 
       # Minimum release age in days for compiler-managed engine installs. Zero disables
-      # the cooldown only outside strict mode.
+      # the cooldown, including in strict mode.
       # (optional)
       cooldown: 1
 
@@ -22292,8 +22918,7 @@ safe-outputs:
         # Array of strings
 
       # Deprecated. Use a router model value for cost routing, or top-level
-      # model-routing: false to opt out. The cost-speed objective requires an AWF pin
-      # older than v0.29.17 and has no equivalent cost selector. See
+      # model-routing: false to opt out. See
       # https://github.github.com/gh-aw/reference/model-routing/.
       # (optional)
       # Accepted formats:
@@ -22301,8 +22926,7 @@ safe-outputs:
       # Format 1: object
       model-routing:
         # Routing objective: cost prefers the cheapest model and effort that meet the
-        # mode's target; cost-speed prefers the fastest model and effort that meet it, but
-        # requires an AWF pin older than v0.29.17.
+        # mode's target.
         goal: "cost"
 
         # Routing quality profile: economy, balanced, and robust set increasing quality
@@ -22469,6 +23093,17 @@ safe-outputs:
       env:
         {}
 
+      # Explicit workflow inference selection. Model is an exact granted wire alias,
+      # separate from engine.model metadata. Initially supports Copilot
+      # OpenAI-compatible BYOK only.
+      # (optional)
+      inference:
+        connector: "example-value"
+
+        profile: "example-value"
+
+        model: "example-value"
+
       # Engine-level authentication configuration for AWF API proxy sidecar integration
       # (for example, Azure OpenAI via GitHub OIDC). Values are mapped to AWF_AUTH_*
       # environment variables.
@@ -22499,9 +23134,19 @@ safe-outputs:
         azure-cloud: "example-value"
 
         # Optional WIF provider discriminator. Recognized values are 'azure', 'anthropic',
-        # 'gcp', and 'openai'.
+        # 'databricks' (experimental), 'gcp', and 'openai'.
         # (optional)
         provider: "azure"
+
+        # Databricks workspace HTTPS origin, without credentials, path, query, or
+        # fragment.
+        # (optional)
+        databricks-host: "example-value"
+
+        # Optional Databricks service principal client ID; omit for account-wide
+        # federation policies.
+        # (optional)
+        databricks-client-id: "example-value"
 
         # Anthropic WIF federation rule ID (e.g., fdrl_...).
         # (optional)
@@ -22575,6 +23220,17 @@ safe-outputs:
       # (optional)
       bare: true
 
+      # Whether the engine harness resolves the configured model against the live model
+      # catalogue (/models). Defaults to true: gh-aw model aliases, including built-in
+      # aliases that look like model ids such as gpt-5-mini, are resolved and the run
+      # stops if no catalogue is available. Set to false for BYOK providers without a
+      # /models route (for example Azure AI Gateway): configured models are then passed
+      # to the engine verbatim, without alias resolution, and model routing (implicit or
+      # model: router) is disabled because it selects models from the catalogue. Not
+      # supported with engine.copilot-sdk: true, which needs the catalogue at startup.
+      # (optional)
+      model-catalog: true
+
       # Whether dynamic workflows are enabled for engines that support them. Defaults to
       # false. Copilot dynamic workflows are experimental.
       # (optional)
@@ -22599,11 +23255,21 @@ safe-outputs:
         # (optional)
         tool-timeout: "example-value"
 
-      # Enables the experimental GitHub Copilot SDK integration (copilot engine only).
-      # When true, the harness starts a separate headless Copilot CLI sidecar on the
-      # configured localhost port and sets COPILOT_SDK_URI on child processes.
+      # Enables Copilot SDK integration. An object pins a checked-in npm project for a
+      # Node.js or TypeScript driver.
       # (optional)
+      # Accepted formats:
+
+      # Format 1: boolean
       copilot-sdk: true
+
+      # Format 2: object
+      copilot-sdk:
+        # Exact stable version of @microsoft/copilot-sdk, independent of engine.version.
+        version: "example-value"
+
+        # Lowercase SHA-256 of the checked-in manifest, a NUL byte, and the npm lockfile.
+        sha256: "example-value"
 
       # Custom driver script, command, or inline source for the engine. String values
       # accept a workspace-relative path or bare name. Inline object values are
@@ -22667,7 +23333,7 @@ safe-outputs:
     # named catalog entry
     engine-config:
       # Minimum release age in days for compiler-managed engine installs. Zero disables
-      # the cooldown only outside strict mode.
+      # the cooldown, including in strict mode.
       # (optional)
       cooldown: 1
 
@@ -22754,6 +23420,17 @@ safe-outputs:
       # (optional)
       bare: true
 
+      # Whether the engine harness resolves the configured model against the live model
+      # catalogue (/models). Defaults to true: gh-aw model aliases, including built-in
+      # aliases that look like model ids such as gpt-5-mini, are resolved and the run
+      # stops if no catalogue is available. Set to false for BYOK providers without a
+      # /models route (for example Azure AI Gateway): configured models are then passed
+      # to the engine verbatim, without alias resolution, and model routing (implicit or
+      # model: router) is disabled because it selects models from the catalogue. Not
+      # supported with engine.copilot-sdk: true, which needs the catalogue at startup.
+      # (optional)
+      model-catalog: true
+
       # Whether dynamic workflows are enabled for engines that support them. Defaults to
       # false. Copilot dynamic workflows are experimental.
       # (optional)
@@ -22805,11 +23482,10 @@ safe-outputs:
       # (optional)
       runtime-id: "example-value"
 
-      # Built-in engine used to run threat detection for workflows using this engine.
-      # Required for custom engines because the threat detection analyzer only supports
-      # built-in engines; defaults to 'copilot' when omitted.
+      # Deprecated compatibility field; ignored. Bundled detection uses the main engine
+      # unless safe-outputs.threat-detection.engine explicitly selects a replacement.
       # (optional)
-      detection-engine: "copilot"
+      detection-engine: "example-value"
 
       # Optional engine-specific secret bindings for behavior-defined engines.
       # (optional)
@@ -22979,14 +23655,35 @@ safe-outputs:
 
         # (optional)
         capabilities:
+          # The Aider harness can bind AWF's routed main-agent model, endpoint, and effort
+          # on GitHub Copilot.
+          # (optional)
+          task-model-routing: true
+
           # (optional)
           tools-allowlist: true
+
+          # Include the GitHub CLI bridge when tools.cli-proxy is enabled, excluding it from
+          # native MCP configuration.
+          # (optional)
+          github-cli-proxy: true
+
+          # Augment active CLI mounts with configured GitHub, work-queue and custom MCP
+          # servers.
+          # (optional)
+          auto-mcp-cli: true
 
           # (optional)
           max-turns: true
 
           # (optional)
           web-search: true
+
+          # Use the built-in sandboxed web-fetch MCP server when the workflow enables
+          # tools.web-fetch. Requires MCP support and a config adapter that registers the
+          # stdio server.
+          # (optional)
+          web-fetch-fallback: true
 
           # (optional)
           max-continuations: true
@@ -23047,8 +23744,8 @@ safe-outputs:
           version: "example-value"
 
           # pip only. Complete hash-locked dependency list, including 'package-name' at the
-          # engine version. The runtime installs binary wheels with pip --require-hashes
-          # into /tmp/gh-aw/agent/<engine-id>-python/site-packages, verifies the installed
+          # engine version. The runtime installs binary wheels with --require-hashes into
+          # /tmp/gh-aw/agent/<engine-id>-python/site-packages, verifies the installed
           # version, and exposes the directory to execution as GH_AW_PYTHON_PACKAGES.
           # (optional)
           requirements: []
@@ -23061,6 +23758,13 @@ safe-outputs:
 
               # SHA-256 of the wheel to install.
               sha256: "example-value"
+
+          # With hash-locked pip requirements, omit these transitive distributions from
+          # resolution and installation. Requires runtimes.uv with uv 0.13.14 or newer.
+          # Excluded distributions must not appear in requirements.
+          # (optional)
+          exclude-dependencies: []
+            # Array of strings
 
           # (optional)
           step-name: "example-value"
@@ -23355,8 +24059,19 @@ safe-outputs:
         # (optional)
         bare: true
 
+        # Whether the engine harness resolves the configured model against the live model
+        # catalogue (/models). Defaults to true: gh-aw model aliases, including built-in
+        # aliases that look like model ids such as gpt-5-mini, are resolved and the run
+        # stops if no catalogue is available. Set to false for BYOK providers without a
+        # /models route (for example Azure AI Gateway): configured models are then passed
+        # to the engine verbatim, without alias resolution, and model routing (implicit or
+        # model: router) is disabled because it selects models from the catalogue. Not
+        # supported with engine.copilot-sdk: true, which needs the catalogue at startup.
+        # (optional)
+        model-catalog: true
+
         # Minimum release age in days for compiler-managed engine installs. Zero disables
-        # the cooldown only outside strict mode.
+        # the cooldown, including in strict mode.
         # (optional)
         cooldown: 1
 
@@ -23368,8 +24083,7 @@ safe-outputs:
         cwd: "example-value"
 
         # Deprecated. Use a router model value for cost routing, or top-level
-        # model-routing: false to opt out. The cost-speed objective requires an AWF pin
-        # older than v0.29.17 and has no equivalent cost selector. See
+        # model-routing: false to opt out. See
         # https://github.github.com/gh-aw/reference/model-routing/.
         # (optional)
         # Accepted formats:
@@ -23377,8 +24091,7 @@ safe-outputs:
         # Format 1: object
         model-routing:
           # Routing objective: cost prefers the cheapest model and effort that meet the
-          # mode's target; cost-speed prefers the fastest model and effort that meet it, but
-          # requires an AWF pin older than v0.29.17.
+          # mode's target.
           goal: "cost"
 
           # Routing quality profile: economy, balanced, and robust set increasing quality
@@ -23460,9 +24173,9 @@ safe-outputs:
     # Format 3: string
     max-ai-credits: "example-value"
 
-    # Runner specification for the detection job. Overrides agent.runs-on for the
-    # detection job only. Supports string, array, or runner-group object forms.
-    # Defaults to agent.runs-on.
+    # Runner specification for the detection job. Applies only to the detection job
+    # and does not inherit `agent.runs-on`. Supports string, array, or runner-group
+    # object forms. Defaults to GitHub-hosted `ubuntu-latest`.
     # (optional)
     # Accepted formats:
 
@@ -23495,6 +24208,13 @@ safe-outputs:
     # (optional)
     environment: "example-value"
 
+    # Public npm packages whose lockfile updates the bundled detector should compare
+    # with registry metadata. Requires explicit network.allowed access to node or
+    # registry.npmjs.org.
+    # (optional)
+    npm-lockfile-packages: []
+      # Array of strings
+
     # Absolute host path to an additional CA certificate for the detection job's API
     # proxy upstream TLS verification. Defaults to sandbox.agent.ca-cert when unset or
     # empty and the detection engine matches the agent engine; set to false to disable
@@ -23506,12 +24226,6 @@ safe-outputs:
 
     # Format 1: string
     ca-cert: "example-value"
-
-    # Optional HTTPS base URL for a mirror of pinned threat-detect release assets. The
-    # compiler appends the pinned release tag and asset name; compiler-supplied
-    # SHA-256 digests remain authoritative.
-    # (optional)
-    artifact-base-url: "example-value"
 
     # When true (default), detection failures produce warnings and allow safe outputs
     # to proceed with a caution notice and 'needs-review' label. When false, detection
@@ -23976,6 +24690,12 @@ safe-outputs:
   # (optional)
   group-reports: true
 
+  # Set to false to disable issue reporting and issues: write in the conclusion job,
+  # overriding other reporting settings. Incompatible conclusion features must be
+  # disabled.
+  # (optional)
+  report-issues: true
+
   # (optional)
   # Accepted formats:
 
@@ -24132,6 +24852,55 @@ safe-outputs:
   # (optional)
   actions:
     {}
+
+  # Opt-in request for follow-up work. Without route it is metadata only and does
+  # not resume work or dispatch a workflow. With route, one accepted request starts
+  # one new task: a dependent queue successor (workqueue), a queue successor gated
+  # on operator approval of a new issue (issue), or a dispatch of another workflow
+  # in this repository (dispatch).
+  # (optional)
+  # Accepted formats:
+
+  # Format 1: object
+  request-continuation:
+    # (optional)
+    authorization:
+      endpoint: "example-value"
+
+      audience: "example-value"
+
+    # Maximum number of continuation requests (default: 1). A routed continuation
+    # accepts exactly one request: omit max or set max: 1.
+    # (optional)
+    # Accepted formats:
+
+    # Format 1: integer
+    max: 1
+
+    # Format 2: string
+    max: "example-value"
+
+    # Hand an accepted request to a new task. workqueue and issue require a work-queue
+    # worker (tools.work-queue.worker: true); dispatch requires an ordinary workflow.
+    # (optional)
+    route: "workqueue"
+
+    # Workflow ID (file basename without extension) in this repository to dispatch.
+    # Required for route: dispatch only. The target must declare a workflow_dispatch
+    # string input named gh_aw_continuation.
+    # (optional)
+    workflow: "example-value"
+
+    # Maximum number of automatic continuation hops in one chain (default: 1). Valid
+    # for route: workqueue or dispatch.
+    # (optional)
+    max-depth: 1
+
+  # Format 2: null
+  request-continuation: null
+
+  # Format 3: boolean
+  request-continuation: true
 
   # Enable AI agents to signal that a task could not be completed due to
   # infrastructure or tool failures (e.g., MCP crash, missing auth, inaccessible
@@ -24760,8 +25529,10 @@ secret-masking:
 # Optional observability output settings for workflow runs.
 # (optional)
 observability:
-  # OTLP (OpenTelemetry Protocol) trace export configuration.
   # (optional)
+  # Accepted formats:
+
+  # Format 1: OTLP (OpenTelemetry Protocol) trace export configuration.
   otlp:
     # OTLP endpoint configuration. Accepts a plain URL string (backward-compat), a
     # single {url, headers} object, or an array of {url, headers} objects for
@@ -24783,6 +25554,11 @@ observability:
       # allowlist.
       url: "example-value"
 
+      # Optional provider-independent OTLP metrics URL for this endpoint. Metrics are
+      # sent here instead of deriving the metrics signal URL from url.
+      # (optional)
+      metrics-url: "example-value"
+
       # (optional)
       # Accepted formats:
 
@@ -24801,6 +25577,12 @@ observability:
     endpoint: []
       # Array items: A single OTLP endpoint with a URL and optional per-endpoint
       # headers.
+
+    # Optional provider-independent OTLP metrics collector URL. Supports GitHub
+    # Actions expressions. When omitted, metrics continue to use each endpoint's
+    # metrics-url or the legacy trace endpoint.
+    # (optional)
+    metrics-endpoint: "example-value"
 
     # HTTP headers for the backward-compat string endpoint form. Only used when
     # endpoint is a plain string; object/array endpoint entries carry their own
@@ -24876,7 +25658,7 @@ observability:
       audience: "example-value"
 
     # Exchange a GitHub Actions OIDC token for a cloud access token before OTLP
-    # export. Google Workload Identity Federation is currently supported.
+    # export.
     # (optional)
     workload-identity:
       # Cloud workload identity provider.
@@ -24887,11 +25669,35 @@ observability:
       # The GitHub OIDC audience (https://iam.googleapis.com/...) and Google STS
       # audience (//iam.googleapis.com/...) are derived from it; either fully-qualified
       # form is also accepted.
+      # (optional)
       audience: "example-value"
 
       # Optional Google service account email to impersonate after STS token exchange.
       # (optional)
       service-account: "example-value"
+
+      # Azure tenant ID used for workload identity token exchange.
+      # (optional)
+      azure-tenant-id: "example-value"
+
+      # Azure application client ID used for workload identity token exchange.
+      # (optional)
+      azure-client-id: "example-value"
+
+      # Azure cloud environment. Accepts public, usgovernment, or china; supports GitHub
+      # Actions expressions. Defaults to public Azure.
+      # (optional)
+      # Accepted formats:
+
+      # Format 1: string
+      azure-cloud: "public"
+
+      # Format 2: string
+      azure-cloud: "example-value"
+
+  # Format 2: Disable compiler-managed OTLP configuration, including defaults and
+  # imported settings, when set in the main workflow.
+  otlp: false
 
 # Rate limiting configuration to restrict how frequently users can trigger the
 # workflow. Helps prevent abuse and resource exhaustion from programmatically
@@ -25832,8 +26638,8 @@ import-schema:
 model: "example-value"
 
 # Set false to disable implicit main-agent routing without pinning a model, or
-# give a shortlist for an explicit router model value. The shortlist changes no
-# other model requests.
+# configure the router shortlist and adaptive routing. Adaptive routing does not
+# itself enable model routing.
 # (optional)
 # Accepted formats:
 
@@ -25843,11 +26649,19 @@ model-routing: false
 
 # Format 2: object
 model-routing:
-  # Specify at least one exact model name or gh-aw alias. Declare one list across
-  # the workflow and its imports. The engine's capabilities and
-  # models.allowed/blocked still apply.
+  # For a literal router model value, specify at least one exact model name or gh-aw
+  # alias. Declare one list across the workflow and its imports. The engine's
+  # capabilities and models.allowed/blocked still apply.
+  # (optional)
   allowed-models: []
     # Array of strings
+
+  # Set true to record outcomes and use the workflow's history to adapt model
+  # selection. Requires a routed main agent on Copilot, Claude, Codex, or Pi and AWF
+  # v0.29.24 or newer with a compatible apiProxy image. Set false to override an
+  # import or repository default without disabling model routing.
+  # (optional)
+  adaptive: true
 
 # Graders over the unified session, including reserved operational-value
 # JavaScript. Fast built-ins run in conclusion; executable custom graders run only

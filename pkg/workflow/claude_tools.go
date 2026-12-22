@@ -3,7 +3,6 @@ package workflow
 import (
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/typeutil"
+	"github.com/github/gh-aw/pkg/workflow/toolconfig"
 )
 
 var claudeToolsLog = logger.New("workflow:claude_tools")
@@ -111,19 +111,23 @@ func isExplicitlyDisabledTool(tool any) bool {
 // --permission-mode acceptEdits is in use, because acceptEdits actually enforces the
 // allowlist (unlike bypassPermissions which silently ignores it).
 // Panics if callers pass a Claude-specific tools section instead of neutral tools.
-func (e *ClaudeEngine) computeAllowedClaudeToolsStringWithDynamicWorkflows(tools map[string]any, safeOutputs *SafeOutputsConfig, cacheMemoryConfig *CacheMemoryConfig, driveMemoryConfig *DriveMemoryConfig, mcpScripts *MCPScriptsConfig, sandboxConfig *SandboxConfig, dynamicWorkflows bool) string {
+func (e *ClaudeEngine) computeAllowedClaudeToolsStringWithDynamicWorkflows(tools map[string]any, safeOutputsConfigured bool, cacheMemoryConfig *CacheMemoryConfig, driveMemoryConfig *DriveMemoryConfig, mcpScripts *MCPScriptsConfig, sandboxConfig *SandboxConfig, dynamicWorkflows bool) string {
 	claudeToolsLog.Print("Computing allowed Claude tools string")
 
 	tools = e.prepareClaudeToolsForAllowedList(tools, dynamicWorkflows)
 	allowedTools := collectClaudeAllowedTools(tools)
-	allowedTools = appendTopLevelClaudeTools(allowedTools, tools, cacheMemoryConfig, driveMemoryConfig)
+	allowedTools = appendTopLevelClaudeTools(allowedTools, tools)
+	allowedTools = appendCacheMemoryTools(allowedTools, cacheMemoryConfig)
+	allowedTools = appendDriveMemoryTools(allowedTools, driveMemoryConfig)
 	allowedTools = appendSandboxWritableTools(allowedTools, sandboxConfig)
-	allowedTools = appendSafeOutputsTools(allowedTools, safeOutputs)
+	if safeOutputsConfigured {
+		allowedTools = append(allowedTools, "mcp__"+string(constants.SafeOutputsMCPServerID))
+	}
 	allowedTools = appendMCPScriptsTools(allowedTools, mcpScripts)
 	allowedTools = dedupeAllowedTools(allowedTools)
 
 	// Sort the allowed tools alphabetically for consistent output
-	sort.Strings(allowedTools)
+	slices.Sort(allowedTools)
 
 	claudeToolsLog.Printf("Generated allowed tools string with %d tools", len(allowedTools))
 
@@ -241,16 +245,12 @@ func isClaudeToolName(toolName string) bool {
 	return first >= 'A' && first <= 'Z'
 }
 
-func appendTopLevelClaudeTools(allowedTools []string, tools map[string]any, cacheMemoryConfig *CacheMemoryConfig, driveMemoryConfig *DriveMemoryConfig) []string {
+func appendTopLevelClaudeTools(allowedTools []string, tools map[string]any) []string {
 	for toolName, toolValue := range tools {
 		if toolName == "claude" {
 			continue
 		}
 		switch toolName {
-		case "cache-memory":
-			allowedTools = appendCacheMemoryTools(allowedTools, cacheMemoryConfig)
-		case "drive-memory":
-			allowedTools = appendDriveMemoryTools(allowedTools, driveMemoryConfig)
 		case "agentic-workflows":
 			allowedTools = append(allowedTools, "mcp__"+string(constants.AgenticWorkflowsMCPServerID))
 		case "work-queue":
@@ -337,7 +337,7 @@ func appendMCPToolPermissions(allowedTools []string, toolName string, toolValue 
 }
 
 func appendGitHubMCPTools(allowedTools []string, toolName string, toolValue any, mcpConfig map[string]any) []string {
-	githubConfig := parseGitHubTool(toolValue)
+	githubConfig := toolconfig.GitHub(toolValue)
 	if githubConfig != nil && len(githubConfig.Allowed) > 0 {
 		for _, tool := range githubConfig.Allowed {
 			if string(tool) == "*" {
@@ -383,7 +383,7 @@ func appendGenericMCPTools(allowedTools []string, toolName string, mcpConfig map
 }
 
 func appendSandboxWritableTools(allowedTools []string, sandboxConfig *SandboxConfig) []string {
-	if sandboxConfig == nil {
+	if sandboxConfig == nil || !sandboxConfig.Configured() {
 		return allowedTools
 	}
 	writablePaths := []string{defaultClaudeTmpWritePath}
@@ -424,14 +424,6 @@ func normalizeSandboxWritablePattern(writablePath string) (string, bool) {
 		return "//**", true
 	}
 	return "//" + strings.Trim(path, "/") + "/**", true //nolint:manualpathconcat // Claude absolute permission patterns start with two slashes.
-}
-
-func appendSafeOutputsTools(allowedTools []string, safeOutputs *SafeOutputsConfig) []string {
-	if safeOutputs == nil {
-		return allowedTools
-	}
-	allowedTools = append(allowedTools, "mcp__"+string(constants.SafeOutputsMCPServerID))
-	return allowedTools
 }
 
 func appendMCPScriptsTools(allowedTools []string, mcpScripts *MCPScriptsConfig) []string {

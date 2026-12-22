@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/feature/tokenbroker"
 )
 
 const tokenBrokerURLEnv = "GH_AW_TOKEN_BROKER_URL"
@@ -19,12 +19,31 @@ var (
 	errTokenBrokerRequestPermissionConflict = errors.New("token-broker.copilot-request is incompatible with permissions.copilot-requests: write")
 )
 
-func sectionTokenBrokerEnabled(config map[string]any) bool {
-	value, present := config["token-broker"]
-	return present && (value == nil || value == true)
+func (c *Compiler) resolveTokenBroker(frontmatter map[string]any, workflowData *WorkflowData) error {
+	cfg, err := decodeSection(frontmatter, "token-broker", tokenbroker.Decode)
+	if err != nil {
+		return err
+	}
+	workflowData.TokenBroker = tokenbroker.Resolve(
+		cfg,
+		usesTokenBrokerGitHubTool(workflowData),
+		usesTokenBrokerSafeOutputs(workflowData),
+	)
+	return nil
 }
 
-func usesTokenBrokerInference(data *WorkflowData) bool {
+func isTokenBrokerEnabled(data *EngineRun) bool {
+	if data == nil {
+		return false
+	}
+	return data.TokenBroker().WithExternalUsage(
+		usesTokenBrokerGitHubTool(data),
+		data.BrokerSafeOutputs(),
+	).Enabled()
+}
+
+func usesTokenBrokerInference(input engineInput) bool {
+	data := engineSettings(input)
 	if !tokenBrokerRequestEnabled(data) {
 		return false
 	}
@@ -32,7 +51,7 @@ func usesTokenBrokerInference(data *WorkflowData) bool {
 		return true
 	}
 	engineID := ResolveEngineID(data)
-	if engineID == "copilot" && isCopilotBYOKMode(data, isFirewallEnabled(data)) {
+	if engineID == "copilot" && isCopilotBYOKMode(data, runFirewallEnabled(data)) {
 		return false
 	}
 	if provider, known := resolveWorkflowEngineProvider(data, engineID); known {
@@ -44,12 +63,13 @@ func usesTokenBrokerInference(data *WorkflowData) bool {
 	return false
 }
 
-func tokenBrokerRequestEnabled(data *WorkflowData) bool {
-	return data != nil && data.TokenBrokerCopilotRequest
+func tokenBrokerRequestEnabled(input engineInput) bool {
+	data := engineSettings(input)
+	return data != nil && data.TokenBroker().CopilotRequest
 }
 
 func usesTokenBrokerTasks(data *WorkflowData) bool {
-	if data == nil || !data.TokenBrokerCopilotTask || data.SafeOutputs == nil {
+	if data == nil || !data.TokenBroker.CopilotTask || data.SafeOutputs == nil {
 		return false
 	}
 	outputs := data.SafeOutputs
@@ -58,9 +78,9 @@ func usesTokenBrokerTasks(data *WorkflowData) bool {
 		(outputs.CreatePullRequests != nil && hasCopilotAssignee(outputs.CreatePullRequests.Assignees))
 }
 
-func usesTokenBrokerGitHubTool(data *WorkflowData) bool {
-	return data != nil && data.ParsedTools != nil && data.ParsedTools.GitHub != nil &&
-		data.ParsedTools.GitHub.TokenBroker && data.Tools["github"] != false
+func usesTokenBrokerGitHubTool(input engineInput) bool {
+	data := engineSettings(input)
+	return data != nil && data.EffectiveTools().GitHub != nil && data.EffectiveTools().GitHub.TokenBroker
 }
 
 func usesTokenBrokerSafeOutputs(data *WorkflowData) bool {
@@ -69,11 +89,11 @@ func usesTokenBrokerSafeOutputs(data *WorkflowData) bool {
 
 func validateTokenBrokerGitHubConfig(data *WorkflowData) error {
 	if usesTokenBrokerGitHubTool(data) {
-		config := data.ParsedTools.GitHub
+		config := data.Tools.GitHub
 		if config.GitHubApp != nil || config.GitHubToken != "" {
 			return errors.New("tools.github.token-broker: true is mutually exclusive with github-app and github-token; choose one credential source")
 		}
-		if !isFirewallEnabled(data) || !awfSupportsExcludeEnv(getFirewallConfig(data)) {
+		if !workflowFirewallEnabled(data) || !awfSupportsExcludeEnv(getFirewallConfig(data)) {
 			return fmt.Errorf("tools.github.token-broker: true requires an enabled AWF sandbox at version %s or newer to keep Actions OIDC credentials out of the agent; enable sandbox.agent and update sandbox.agent.version", constants.AWFExcludeEnvMinVersion)
 		}
 	}
@@ -96,7 +116,7 @@ func tokenBrokerSelfHostedJobs(workflow map[string]any) []string {
 		}
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -123,11 +143,15 @@ func tokenBrokerSelfHostedWarning(jobs []string) string {
 }
 
 // The broker derives installation authority from backend policy, never caller permissions.
-func (c *Compiler) buildGitHubBrokerTokenStep(data *WorkflowData, stepID string) []string {
+func (c *compilation) buildGitHubBrokerTokenStep(data *WorkflowData, stepID string) []string {
+	return renderGitHubBrokerTokenStep(c.getCachedActionPin("actions/github-script"), stepID)
+}
+
+func renderGitHubBrokerTokenStep(pin, stepID string) []string {
 	return []string{
 		"      - name: Request brokered GitHub App credential\n",
 		"        id: " + stepID + "\n",
-		"        uses: " + getCachedActionPin("actions/github-script", data) + "\n",
+		"        uses: " + pin + "\n",
 		"        env:\n",
 		"          " + tokenBrokerURLEnv + ": " + tokenBrokerURLExpression + "\n",
 		"        with:\n",
@@ -137,7 +161,7 @@ func (c *Compiler) buildGitHubBrokerTokenStep(data *WorkflowData, stepID string)
 	}
 }
 
-func (c *Compiler) validateTokenBrokerInference(data *WorkflowData) error {
+func (c *compilerInputs) validateTokenBrokerInference(data *WorkflowData) error {
 	if !tokenBrokerRequestEnabled(data) {
 		return nil
 	}
@@ -157,16 +181,15 @@ func validateTokenBrokerRequestPermissions(data *WorkflowData, permissions *Perm
 	return nil
 }
 
-func inheritTokenBrokerConfig(source, destination *WorkflowData) {
-	destination.TokenBrokerEnabled = source.TokenBrokerEnabled
-	destination.TokenBrokerCopilotRequest = source.TokenBrokerCopilotRequest
-	destination.TokenBrokerCopilotTask = source.TokenBrokerCopilotTask
-}
-
-func (c *Compiler) buildTokenBrokerRequestStep(data *WorkflowData, condition string) []string {
+func (c *compilation) buildTokenBrokerRequestStep(input engineInput, condition string) []string {
+	data := engineSettings(input)
 	if !usesTokenBrokerInference(data) {
 		return nil
 	}
+	return renderTokenBrokerRequestStep(c.getCachedActionPin("actions/github-script"), condition)
+}
+
+func renderTokenBrokerRequestStep(scriptPin, condition string) []string {
 	var step []string
 	step = append(step,
 		"      - name: Request brokered Copilot inference credential\n",
@@ -176,7 +199,7 @@ func (c *Compiler) buildTokenBrokerRequestStep(data *WorkflowData, condition str
 		step = append(step, "        if: "+condition+"\n")
 	}
 	step = append(step,
-		"        uses: "+getCachedActionPin("actions/github-script", data)+"\n",
+		"        uses: "+scriptPin+"\n",
 		"        env:\n",
 		"          "+tokenBrokerURLEnv+": "+tokenBrokerURLExpression+"\n",
 		"        with:\n",
@@ -187,22 +210,28 @@ func (c *Compiler) buildTokenBrokerRequestStep(data *WorkflowData, condition str
 	return step
 }
 
-func (c *Compiler) buildTokenBrokerInvalidationStep(data *WorkflowData) []string {
-	if !usesTokenBrokerInference(data) && !usesTokenBrokerTasks(data) {
+func (c *compilation) buildTokenBrokerInvalidationStep(input engineInput) []string {
+	data := engineSettings(input)
+	if data == nil || (!usesTokenBrokerInference(data) && !data.BrokerTasks()) {
 		return nil
 	}
 	return c.buildBrokerInvalidationStep(data)
 }
 
-func (c *Compiler) buildBrokerInvalidationStep(data *WorkflowData) []string {
+func (c *compilation) buildBrokerInvalidationStep(input engineInput) []string {
+	data := engineSettings(input)
+	return renderBrokerInvalidationStep(c.getCachedActionPin("actions/github-script"), usesTokenBrokerGitHubTool(data) || data.BrokerSafeOutputs())
+}
+
+func renderBrokerInvalidationStep(scriptPin string, includesGitHubApp bool) []string {
 	name := "Invalidate brokered Copilot credentials"
-	if usesTokenBrokerGitHubTool(data) || usesTokenBrokerSafeOutputs(data) {
+	if includesGitHubApp {
 		name = "Invalidate brokered credentials"
 	}
 	return []string{
 		"      - name: " + name + "\n",
 		"        if: always()\n",
-		"        uses: " + getCachedActionPin("actions/github-script", data) + "\n",
+		"        uses: " + scriptPin + "\n",
 		"        env:\n",
 		"          " + tokenBrokerURLEnv + ": " + tokenBrokerURLExpression + "\n",
 		"        with:\n",

@@ -14,10 +14,11 @@ import (
 	"github.com/github/gh-aw/pkg/linters/internal/astutil"
 	"github.com/github/gh-aw/pkg/linters/internal/filecheck"
 	"github.com/github/gh-aw/pkg/linters/internal/nolint"
+	"github.com/github/gh-aw/pkg/linters/internal/parentmap"
 )
 
 // Analyzer is the unchecked-slice-index analysis pass.
-var Analyzer = analyzerutil.New("uncheckedsliceindex", "reports direct slice or string indexing without bounds checking that can panic at runtime", run)
+var Analyzer = analyzerutil.New("uncheckedsliceindex", "reports direct slice or string indexing without bounds checking that can panic at runtime", run, parentmap.Analyzer)
 
 func run(pass *analysis.Pass) (any, error) {
 	noLintIndex, generatedFiles, err := analyzerutil.Indexes(pass)
@@ -25,10 +26,10 @@ func run(pass *analysis.Pass) (any, error) {
 		return nil, err
 	}
 
-	// Build parent maps for each file to enable control flow analysis.
-	fileParents := make(map[*ast.File]map[ast.Node]ast.Node)
-	for _, f := range pass.Files {
-		fileParents[f] = astutil.BuildParentMap(f)
+	// Reuse the per-package parent maps shared by all parent-aware analyzers.
+	fileParents, err := parentmap.Of(pass)
+	if err != nil {
+		return nil, err
 	}
 
 	nodeFilter := []ast.Node{(*ast.IndexExpr)(nil)}
@@ -46,10 +47,7 @@ func analyzeIndexExpr(pass *analysis.Pass, n ast.Node, generatedFiles filecheck.
 	}
 
 	pos := pass.Fset.PositionFor(idxExpr.Pos(), false)
-	if filecheck.ShouldSkipFilename(pos.Filename, generatedFiles) {
-		return
-	}
-	if nolint.HasDirectiveForLinter(pos, noLintIndex, "uncheckedsliceindex") {
+	if analyzerutil.IsSuppressed(pos, generatedFiles, noLintIndex, "uncheckedsliceindex") {
 		return
 	}
 
@@ -386,7 +384,7 @@ func isLenOf(pass *analysis.Pass, expr, value ast.Expr) bool {
 	if !ok || len(call.Args) != 1 || !sameExpr(pass, call.Args[0], value) { //nolint:uncheckedsliceindex // len call.Args is checked above
 		return false
 	}
-	fun, ok := call.Fun.(*ast.Ident)
+	fun, ok := astutil.UnwrapParenExpr(call.Fun).(*ast.Ident)
 	if !ok {
 		return false
 	}
@@ -548,11 +546,11 @@ func terminates(pass *analysis.Pass, block *ast.BlockStmt) bool {
 	case *ast.ReturnStmt, *ast.BranchStmt:
 		return true
 	case *ast.ExprStmt:
-		call, ok := stmt.X.(*ast.CallExpr)
+		call, ok := astutil.UnwrapParenExpr(stmt.X).(*ast.CallExpr)
 		if !ok {
 			return false
 		}
-		ident, ok := call.Fun.(*ast.Ident)
+		ident, ok := astutil.UnwrapParenExpr(call.Fun).(*ast.Ident)
 		if !ok {
 			return false
 		}

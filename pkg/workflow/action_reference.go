@@ -3,20 +3,21 @@ package workflow
 import (
 	"context"
 	"fmt"
-	"path"
+
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/actionrefs"
 )
 
 var actionRefLog = logger.New("workflow:action_reference")
 
 const (
 	// GitHubOrgRepo is the organization and repository name for custom action references
-	GitHubOrgRepo = "github/gh-aw"
+	GitHubOrgRepo = actionrefs.GitHubOrgRepo
 
 	// GitHubActionsOrgRepo is the organization and repository name for the external gh-aw-actions repository
-	GitHubActionsOrgRepo = "github/gh-aw-actions"
+	GitHubActionsOrgRepo = actionrefs.GitHubActionsOrgRepo
 )
 
 // ResolveSetupActionReference resolves the actions/setup action reference based on action mode and version.
@@ -37,90 +38,7 @@ const (
 //   - For action mode without resolver: "github/gh-aw-actions/setup@<version>" (tag-based, SHA resolved later)
 //   - Falls back to local path if version is invalid in release/action mode
 func ResolveSetupActionReference(ctx context.Context, actionMode ActionMode, version string, actionTag string, resolver SHAResolver) string {
-	return resolveSetupActionRef(ctx, actionMode, version, actionTag, resolver, "")
-}
-
-// resolveSetupActionRef is the internal implementation of ResolveSetupActionReference
-// that accepts an optional actionsOrgRepo override. When actionsOrgRepo is empty,
-// GitHubActionsOrgRepo is used.
-func resolveSetupActionRef(ctx context.Context, actionMode ActionMode, version string, actionTag string, resolver SHAResolver, actionsOrgRepo string) string {
-	if actionsOrgRepo == "" {
-		actionsOrgRepo = GitHubActionsOrgRepo
-	}
-
-	localPath := "./actions/setup"
-
-	if actionMode == ActionModeDev {
-		actionRefLog.Printf("Dev mode: using local action path: %s", localPath)
-		return localPath
-	}
-	if actionMode == ActionModeAction {
-		return resolveSetupActionModeRef(ctx, actionTag, version, resolver, actionsOrgRepo, localPath)
-	}
-	if actionMode == ActionModeRelease {
-		return resolveSetupReleaseModeRef(ctx, actionTag, version, resolver, localPath)
-	}
-	actionRefLog.Printf("WARNING: Unknown action mode %s, defaulting to local path", actionMode)
-	return localPath
-}
-
-func resolveSetupActionModeRef(ctx context.Context, actionTag string, version string, resolver SHAResolver, actionsOrgRepo string, localPath string) string {
-	tag, ok := resolveSetupTag(actionTag, version, localPath)
-	if !ok {
-		return localPath
-	}
-	actionRepo := path.Join(actionsOrgRepo, "setup")
-	remoteRef := fmt.Sprintf("%s@%s", actionRepo, tag)
-	ref := tryResolveSetupSHA(ctx, resolver, actionRepo, tag, remoteRef, "Action mode")
-	if ref != "" {
-		return ref
-	}
-	actionRefLog.Printf("Action mode: using tag-based external actions repo reference: %s (SHA will be resolved later)", remoteRef)
-	return remoteRef
-}
-
-func resolveSetupReleaseModeRef(ctx context.Context, actionTag string, version string, resolver SHAResolver, localPath string) string {
-	tag, ok := resolveSetupTag(actionTag, version, localPath)
-	if !ok {
-		return localPath
-	}
-	actionPath := strings.TrimPrefix(localPath, "./")
-	actionRepo := fmt.Sprintf("%s/%s", GitHubOrgRepo, actionPath)
-	remoteRef := fmt.Sprintf("%s@%s", actionRepo, tag)
-	ref := tryResolveSetupSHA(ctx, resolver, actionRepo, tag, remoteRef, "Release mode")
-	if ref != "" {
-		return ref
-	}
-	actionRefLog.Printf("Release mode: using tag-based remote action reference: %s (SHA will be resolved later)", remoteRef)
-	return remoteRef
-}
-
-func resolveSetupTag(actionTag string, version string, localPath string) (string, bool) {
-	tag := actionTag
-	if tag == "" {
-		tag = version
-	}
-	if tag == "" || tag == "dev" {
-		actionRefLog.Printf("WARNING: No release tag available in binary version (version is 'dev' or empty), falling back to local path: %s", localPath)
-		return "", false
-	}
-	return tag, true
-}
-
-func tryResolveSetupSHA(ctx context.Context, resolver SHAResolver, actionRepo, tag, remoteRef, modeLabel string) string {
-	if resolver == nil {
-		return ""
-	}
-	sha, err := resolver.ResolveSHA(ctx, actionRepo, tag)
-	if err == nil && sha != "" {
-		pinnedRef := formatActionReference(actionRepo, sha, tag)
-		actionRefLog.Printf("%s: resolved %s to SHA-pinned reference: %s", modeLabel, remoteRef, pinnedRef)
-		return pinnedRef
-	}
-	if err != nil {
-		actionRefLog.Printf("Failed to resolve SHA for %s@%s: %v", actionRepo, tag, err)
-	}
-	return ""
+	return actionrefs.Setup(ctx, actionMode, version, actionTag, resolver, "")
 }
 
 // resolveActionReference converts a local action path to the appropriate reference
@@ -130,10 +48,10 @@ func tryResolveSetupSHA(ctx context.Context, resolver SHAResolver, actionRepo, t
 // For dev mode: returns the local path as-is (e.g., "./actions/create-issue")
 // For release mode: converts to SHA-pinned remote reference (e.g., "github/gh-aw/actions/create-issue@SHA # tag")
 // For action mode: converts to SHA-pinned reference in external repo if possible (e.g., "github/gh-aw-actions/create-issue@SHA # version")
-func (c *Compiler) resolveActionReference(localActionPath string, data *WorkflowData) (reference string) {
-	defer func() {
-		data.recordGeneratedActionRef(reference)
-	}()
+func (c *compilation) resolveActionReference(localActionPath string, data *WorkflowData) (reference string) {
+	if pins := c.compileState.pins; pins != nil {
+		defer func() { pins.recordGeneratedActionRef(reference) }()
+	}
 	hasActionTag, frontmatterActionTag := getFrontmatterActionTag(data)
 
 	// For ./actions/setup, check for compiler-level actionTag override first
@@ -141,65 +59,58 @@ func (c *Compiler) resolveActionReference(localActionPath string, data *Workflow
 		return c.resolveSetupReference(data, hasActionTag, frontmatterActionTag)
 	}
 
-	if c.actionMode == ActionModeAction || hasActionTag {
+	if c.GetActionMode() == ActionModeAction || hasActionTag {
 		return c.convertToExternalActionsRef(localActionPath, data)
 	}
 
-	if c.actionMode == ActionModeRelease {
+	if c.GetActionMode() == ActionModeRelease {
 		return c.resolveReleaseActionReference(localActionPath, data)
 	}
-	if c.actionMode == ActionModeDev {
+	if c.GetActionMode() == ActionModeDev {
 		actionRefLog.Printf("Dev mode: using local action path: %s", localActionPath)
 		return localActionPath
 	}
 
 	// Default to dev mode for unknown modes
-	actionRefLog.Printf("WARNING: Unknown action mode %s, defaulting to dev mode", c.actionMode)
+	actionRefLog.Printf("WARNING: Unknown action mode %s, defaulting to dev mode", c.GetActionMode())
 	return localActionPath
 }
 
-func (data *WorkflowData) recordGeneratedActionRef(reference string) {
-	if data == nil || reference == "" {
+func (p *pinEvidence) recordGeneratedActionRef(reference string) {
+	if reference == "" {
 		return
 	}
-	if data.generatedActionRefs == nil {
-		data.generatedActionRefs = make(map[string]struct{})
+	if p.generatedActionRefs == nil {
+		p.generatedActionRefs = make(map[string]struct{})
 	}
 	ref, _, _ := strings.Cut(reference, " # ")
-	data.generatedActionRefs[ref] = struct{}{}
+	p.generatedActionRefs[ref] = struct{}{}
 }
 
 func getFrontmatterActionTag(data *WorkflowData) (bool, string) {
-	if data == nil || data.Features == nil {
-		return false, ""
+	if tag := getActionTagFromFeatures(data); tag != "" {
+		actionRefLog.Printf("action-tag feature detected: %s - using action mode behavior", tag)
+		return true, tag
 	}
-	actionTagVal, exists := data.Features["action-tag"]
-	if !exists {
-		return false, ""
-	}
-	actionTagStr, ok := actionTagVal.(string)
-	if !ok || actionTagStr == "" {
-		return false, ""
-	}
-	actionRefLog.Printf("action-tag feature detected: %s - using action mode behavior", actionTagStr)
-	return true, actionTagStr
+	return false, ""
 }
 
-func (c *Compiler) resolveSetupReference(data *WorkflowData, hasActionTag bool, frontmatterActionTag string) string {
+func (c *compilerInputs) resolveSetupReference(data *WorkflowData, hasActionTag bool, frontmatterActionTag string) string {
 	var resolver SHAResolver
-	if data != nil && data.ActionResolver != nil {
-		resolver = data.ActionResolver
+	if c.actionResolver != nil {
+		resolver = c.actionResolver
 	}
+	ctx := c.currentInputs().ctx
 	if c.actionTag != "" {
-		return resolveSetupActionRef(c.ctx, c.actionMode, c.version, c.actionTag, resolver, c.effectiveActionsRepo())
+		return actionrefs.Setup(ctx, c.GetActionMode(), c.version, c.actionTag, resolver, c.effectiveActionsRepo())
 	}
 	if !hasActionTag {
-		return resolveSetupActionRef(c.ctx, c.actionMode, c.version, "", resolver, c.effectiveActionsRepo())
+		return actionrefs.Setup(ctx, c.GetActionMode(), c.version, "", resolver, c.effectiveActionsRepo())
 	}
-	return resolveSetupActionRef(c.ctx, ActionModeAction, c.version, frontmatterActionTag, resolver, c.effectiveActionsRepo())
+	return actionrefs.Setup(ctx, ActionModeAction, c.version, frontmatterActionTag, resolver, c.effectiveActionsRepo())
 }
 
-func (c *Compiler) resolveReleaseActionReference(localActionPath string, data *WorkflowData) string {
+func (c *compilation) resolveReleaseActionReference(localActionPath string, data *WorkflowData) string {
 	remoteRef := c.convertToRemoteActionRef(localActionPath, data)
 	if remoteRef == "" {
 		actionRefLog.Printf("WARNING: Could not resolve remote reference for %s", localActionPath)
@@ -211,7 +122,11 @@ func (c *Compiler) resolveReleaseActionReference(localActionPath string, data *W
 		actionRefLog.Printf("Release mode: using tag-based remote action reference: %s", remoteRef)
 		return remoteRef
 	}
-	pinnedRef, err := getGeneratedActionPinWithData(actionRepo, version, data)
+	var sourceVersions map[string]string
+	if data != nil {
+		sourceVersions = data.Document.ActionPinSourceVersions
+	}
+	pinnedRef, err := c.getGeneratedActionPin(actionRepo, version, sourceVersions)
 	if err != nil {
 		actionRefLog.Printf("Failed to pin action %s@%s: %v", actionRepo, version, err)
 		return ""
@@ -229,7 +144,7 @@ func (c *Compiler) resolveReleaseActionReference(localActionPath string, data *W
 // Uses the action-tag from WorkflowData.Features if specified (for testing), otherwise uses the version stored in the compiler binary.
 // If compiler has actionTag set, it takes priority over both.
 // Example: "./actions/create-issue" -> "github/gh-aw/actions/create-issue@v1.0.0"
-func (c *Compiler) convertToRemoteActionRef(localPath string, data *WorkflowData) string {
+func (c *compilerInputs) convertToRemoteActionRef(localPath string, data *WorkflowData) string {
 	// Strip the leading "./" if present
 	actionPath := strings.TrimPrefix(localPath, "./")
 
@@ -243,14 +158,9 @@ func (c *Compiler) convertToRemoteActionRef(localPath string, data *WorkflowData
 	if c.actionTag != "" {
 		tag = c.actionTag
 		actionRefLog.Printf("Using action-tag from compiler: %s", tag)
-	} else if data != nil && data.Features != nil {
-		// Check WorkflowData.Features for action-tag
-		if actionTagVal, exists := data.Features["action-tag"]; exists {
-			if actionTagStr, ok := actionTagVal.(string); ok && actionTagStr != "" {
-				tag = actionTagStr
-				actionRefLog.Printf("Using action-tag from features: %s", tag)
-			}
-		}
+	} else if featureTag := getActionTagFromFeatures(data); featureTag != "" {
+		tag = featureTag
+		actionRefLog.Printf("Using action-tag from features: %s", tag)
 	}
 
 	// Fall back to compiler version if no tag specified
@@ -277,7 +187,7 @@ func (c *Compiler) convertToRemoteActionRef(localPath string, data *WorkflowData
 //
 // If SHA resolution fails (no resolver or pin not available), falls back to version-tagged reference:
 // Example: "./actions/create-issue" -> "github/gh-aw-actions/create-issue@v1.0.0"
-func (c *Compiler) convertToExternalActionsRef(localPath string, data *WorkflowData) string {
+func (c *compilation) convertToExternalActionsRef(localPath string, data *WorkflowData) string {
 	// Strip the leading "./" prefix
 	actionPath := strings.TrimPrefix(localPath, "./")
 
@@ -288,13 +198,7 @@ func (c *Compiler) convertToExternalActionsRef(localPath string, data *WorkflowD
 	// Determine tag: use compiler actionTag or version
 	tag := c.actionTag
 	if tag == "" {
-		if data != nil && data.Features != nil {
-			if actionTagVal, exists := data.Features["action-tag"]; exists {
-				if actionTagStr, ok := actionTagVal.(string); ok && actionTagStr != "" {
-					tag = actionTagStr
-				}
-			}
-		}
+		tag = getActionTagFromFeatures(data)
 	}
 	if tag == "" {
 		tag = c.version
@@ -310,9 +214,9 @@ func (c *Compiler) convertToExternalActionsRef(localPath string, data *WorkflowD
 
 	// Try to resolve the SHA using action pins
 	if data != nil {
-		pinnedRef, err := getGeneratedActionPinWithData(actionRepo, tag, data)
+		pinnedRef, err := c.getGeneratedActionPin(actionRepo, tag, data.Document.ActionPinSourceVersions)
 		if err != nil {
-			if hasExactActionPinMapping(actionRepo, tag, data) {
+			if c.references().hasExactActionPinMapping(actionRepo, tag) {
 				actionRefLog.Printf("Failed to resolve exact action pin mapping for %s@%s: %v", actionRepo, tag, err)
 				return ""
 			}
@@ -321,7 +225,7 @@ func (c *Compiler) convertToExternalActionsRef(localPath string, data *WorkflowD
 		} else if pinnedRef != "" {
 			actionRefLog.Printf("Action mode: resolved %s to SHA-pinned reference: %s", remoteRef, pinnedRef)
 			return pinnedRef
-		} else if hasExactActionPinMapping(actionRepo, tag, data) {
+		} else if c.references().hasExactActionPinMapping(actionRepo, tag) {
 			return ""
 		}
 	}

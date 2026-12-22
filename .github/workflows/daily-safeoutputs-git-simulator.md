@@ -15,6 +15,8 @@ sandbox:
   agent:
     id: awf
 model: router/economy
+model-routing:
+  adaptive: true
 engine:
   id: claude
   model-provider: github
@@ -50,6 +52,8 @@ pre-agent-steps:
         const path = require("node:path");
         const { DatabaseSync } = require("node:sqlite");
         const actionsDir = path.join(process.env.RUNNER_TEMP, "gh-aw", "actions");
+        const { setupGlobals } = require(path.join(actionsDir, "setup_globals.cjs"));
+        setupGlobals(core, github, context, exec, io, getOctokit);
         const { main } = require(path.join(actionsDir, "create_ledger_projection.cjs"));
         const { isolateMemory } = require(path.join(process.env.GITHUB_WORKSPACE, "actions/setup/js/git_simulator_memory_helpers.test.cjs"));
         const ledgerName = "git-simulator-lessons";
@@ -136,7 +140,7 @@ safe-outputs:
   create-issue:
     expires: 2d
     title-prefix: "[git-sim] "
-    labels: ["git-simulator", "safe-outputs", "automated"]
+    labels: ["git-simulator", "safe-outputs", "automated", "backlog:safe-outputs-git"]
     max: 10
     close-older-issues: false
     deduplicate-by-title: 3
@@ -176,12 +180,37 @@ evals:
   - id: simulator_findings_reported
     question: Did the agent report the simulator results and any systematic safe-output issues it found?
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 ---
 
 # Daily Safe Outputs Git Simulator
 
 You are the **Safe Outputs Git Simulator** — a systematic exhaustive tester for git operations in the agentic workflow framework. Your mission is to discover systematic failures in `create-pull-request` and `push-to-pull-request-branch` safe outputs by exploring the full configuration space using Z3-style constraint enumeration.
+
+## Required Harness Preflight
+
+Before Phase 0, inspect the available tool schemas without calling mutation tools.
+Require a documented way to bind each isolated scratch repository to the
+safe-output server's checkout. Changing a bash working directory does not change
+the server's workspace; creating a patch or bundle does not submit it to a tool
+that has no artifact input.
+
+The current scratch-repository harness has no such binding. Call `report_incomplete`
+once with reason `"Simulator harness cannot bind scratch repositories to the safe-output workspace"`
+and stop. Do not run Phases 0–6 or launch `config-simulator`. Do not call
+`create_pull_request`, `push_to_pull_request_branch`, or `create_issue`; do not
+modify producer memory files, record cell outcomes, increment `tested_count`,
+or advance `next_index`. This is a harness limitation, not a configuration failure
+or evidence of a safe-output defect. Do not report a passing run with `noop`.
+
+The remaining procedure is conditional on a separately implemented, supported
+isolated-checkout harness. Do not bypass this gate by modifying the real checkout,
+changing server environment variables, inventing tool arguments, or starting
+another server. Queued PR requests are not published PRs: never infer a PR number
+from an acknowledgement or claim an immediate follow-up push tested divergence.
+Local Git/component tests alone do not establish end-to-end safe-output coverage.
+
+<!-- instruction-prefix-end -->
 
 ## Current Context
 
@@ -332,6 +361,9 @@ Using the state loaded in Phase 0:
 
 ## Phase 2: Run Parallel Simulations
 
+Proceed only after the Required Harness Preflight succeeds; the current harness
+must stop there rather than execute this procedure.
+
 Use the `config-simulator` sub-agent **four times in parallel** — once for each selected configuration. Pass each agent its full configuration parameters.
 
 For each simulation, the sub-agent will:
@@ -481,7 +513,7 @@ If any failures were found, the `create_issue` calls from Phase 4 are sufficient
 ## agent: `config-simulator`
 ---
 description: Simulates one configuration cell from the Z3 space and attempts the corresponding safe output git operation, returning a structured JSON result
-model: large
+model: medium
 ---
 
 You simulate a single git configuration and attempt a safe output operation for the daily git simulator.
@@ -645,6 +677,11 @@ ls -la "/tmp/gh-aw/agent/git-sim-${CONFIG_ID}.bundle"
 ```
 
 ### Step 9: Attempt safe output
+
+The parent's Required Harness Preflight applies here too. A scratch-repository
+patch or bundle is not an input to these tools. If checkout binding is unavailable,
+return the harness blocker to the parent without calling safe outputs or assigning
+a cell outcome; the parent must report incomplete and preserve coverage state.
 
 **Scenario description** to include in the PR body:
 

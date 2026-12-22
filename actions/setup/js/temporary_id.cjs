@@ -46,9 +46,18 @@ const TEMPORARY_ID_CANDIDATE_PATTERN = /\\?#aw\\?_((?:[A-Za-z0-9-]|\\?_)+)/gi;
 const TEMPORARY_ID_CANDIDATE_REFERENCE_PATTERN = /\\?#aw\\?_/i;
 
 /**
+ * Ordered message fields that name an issue or pull request target. The first populated field wins.
+ * Shared by the label handlers, the safe-output manager authorization preparation, and the default
+ * of resolveSafeOutputIssueTarget so that all of them apply the same alias precedence.
+ * @type {readonly string[]}
+ */
+const ISSUE_TARGET_ALIASES = Object.freeze(["item_number", "issue_number", "pr_number", "pull_number"]);
+
+/**
  * @typedef {Object} RepoIssuePair
  * @property {string} repo - Repository slug in "owner/repo" format
  * @property {number} number - Issue or discussion number
+ * @property {string} [producerType] - Safe-output type that created the entity
  */
 
 /**
@@ -111,7 +120,8 @@ function replaceTemporaryIdReferences(text, tempIdMap, currentRepo) {
   }
 
   return text.replace(TEMPORARY_ID_PATTERN, (match, tempId) => {
-    const resolved = tempIdMap.get(normalizeTemporaryId(tempId));
+    const normalizedId = normalizeTemporaryId(tempId);
+    const resolved = tempIdMap.get(normalizedId);
     if (resolved !== undefined) {
       // If we have a currentRepo and the issue is in the same repo, use short format
       if (currentRepo && resolved.repo === currentRepo) {
@@ -282,7 +292,7 @@ function loadTemporaryIdMapFromFile(filePath) {
  * Build a normalized temporary ID map from an object or Map.
  * Supports values in both formats:
  * - number (legacy)
- * - { repo, number }
+ * - { repo, number, producerType? }
  *
  * @param {any} resolvedTemporaryIds - Object or Map of temporary IDs to resolved values
  * @param {object} [options]
@@ -343,7 +353,7 @@ function loadTemporaryIdMapFromResolved(resolvedTemporaryIds, options = {}) {
         if (number === null) {
           continue;
         }
-        result.set(normalizedKey, { repo: String(value.repo), number });
+        result.set(normalizedKey, { repo: String(value.repo), number, ...(typeof value.producerType === "string" ? { producerType: value.producerType } : {}) });
         continue;
       }
       if ("number" in value) {
@@ -388,7 +398,11 @@ function resolveIssueNumber(value, temporaryIdMap) {
       if (typeof resolvedPair === "object" && resolvedPair !== null) {
         if ("repo" in resolvedPair && "number" in resolvedPair) {
           return {
-            resolved: { repo: String(resolvedPair.repo), number: Number(resolvedPair.number) },
+            resolved: {
+              repo: String(resolvedPair.repo),
+              number: Number(resolvedPair.number),
+              ...(typeof resolvedPair.producerType === "string" ? { producerType: resolvedPair.producerType } : {}),
+            },
             wasTemporaryId: true,
             errorMessage: null,
           };
@@ -476,11 +490,11 @@ function resolveRepoIssueTarget(value, temporaryIdMap, defaultOwner, defaultRepo
  * @param {Map<string, any>|null|undefined} [options.tempIdMap] - Pre-built Map (takes precedence over resolvedTemporaryIds)
  * @param {{owner: string, repo: string}} options.repoParts - Parsed repo owner/repo
  * @param {string} options.handlerType - Handler name used in log messages (e.g. "add_labels")
- * @param {string[]} [options.aliases] - Message field names to check in order; defaults to
- *   ["item_number", "issue_number", "pr_number", "pull_number"]
+ * @param {readonly string[]} [options.aliases] - Message field names to check in order; defaults to
+ *   ISSUE_TARGET_ALIASES
  * @returns {{success: true, number: number|null} | {success: false, deferred?: boolean, error: string}}
  */
-function resolveSafeOutputIssueTarget({ message, resolvedTemporaryIds, tempIdMap, repoParts, handlerType, aliases = ["item_number", "issue_number", "pr_number", "pull_number"] }) {
+function resolveSafeOutputIssueTarget({ message, resolvedTemporaryIds, tempIdMap, repoParts, handlerType, aliases = ISSUE_TARGET_ALIASES }) {
   const fieldNames = aliases;
 
   // Find the first non-null explicit value across all provided field aliases
@@ -580,7 +594,8 @@ function replaceArtifactUrlReferences(text, artifactUrlMap) {
     }
   }
   return text.replace(TEMPORARY_ID_PATTERN, (match, tempId) => {
-    const url = artifactUrlMap.get(normalizeTemporaryId(tempId));
+    const normalizedId = normalizeTemporaryId(tempId);
+    const url = artifactUrlMap.get(normalizedId);
     if (url !== undefined) {
       // Replace #aw_XXXX with the URL directly (no '#' prefix)
       return url;
@@ -747,6 +762,8 @@ function getCreatedTemporaryId(message) {
     return null;
   }
 
+  // Inline-review IDs are URLs scoped to a single review, not shared producers.
+  if (message.type === "create_pull_request_review_comment") return null;
   const tempId = message.temporary_id;
   if (tempId && isTemporaryId(String(tempId))) {
     return normalizeTemporaryId(String(tempId));
@@ -824,6 +841,7 @@ module.exports = {
   resolveIssueNumber,
   resolveRepoIssueTarget,
   resolveSafeOutputIssueTarget,
+  ISSUE_TARGET_ALIASES,
   resolveNumberFromTemporaryId,
   hasUnresolvedTemporaryIds,
   serializeTemporaryIdMap,

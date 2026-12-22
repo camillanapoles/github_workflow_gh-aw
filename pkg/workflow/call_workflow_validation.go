@@ -17,7 +17,7 @@ var callWorkflowValidationLog = logger.New("workflow:call_workflow_validation")
 // validateCallWorkflow validates that the call-workflow configuration is correct.
 // It checks that each workflow exists, declares a workflow_call trigger, and is not
 // a self-reference.
-func (c *Compiler) validateCallWorkflow(data *WorkflowData, workflowPath string) error {
+func (c *compilerInputs) validateCallWorkflow(data *WorkflowData, workflowPath string) error {
 	callWorkflowValidationLog.Print("Starting call-workflow validation")
 
 	if data.SafeOutputs == nil || data.SafeOutputs.CallWorkflow == nil {
@@ -52,7 +52,7 @@ func (c *Compiler) validateCallWorkflow(data *WorkflowData, workflowPath string)
 			}
 			continue
 		}
-		fileResult, err := findWorkflowFile(workflowName, workflowPath)
+		fileResult, err := findWorkflowFile(&c.workflowReads, workflowName, workflowPath)
 		if err != nil {
 			findErr := fmt.Errorf("call-workflow: error finding workflow '%s': %w", workflowName, err)
 			if returnErr := collector.Add(findErr); returnErr != nil {
@@ -66,7 +66,7 @@ func (c *Compiler) validateCallWorkflow(data *WorkflowData, workflowPath string)
 			}
 			continue
 		}
-		if err := validateWorkflowSupportsCallTrigger(workflowName, fileResult); err != nil {
+		if err := validateWorkflowSupportsCallTrigger(workflowName, fileResult, c.getSharedImportCache()); err != nil {
 			if returnErr := collector.Add(err); returnErr != nil {
 				return returnErr
 			}
@@ -96,14 +96,14 @@ func validateWorkflowFileExists(fileResult *findWorkflowFileResult, workflowName
 	return fmt.Errorf("call-workflow: workflow '%s' not found in %s\n\nChecked for: %s.md, %s.lock.yml, %s.yml, %s.yaml\n\nTo fix:\n1. Verify the workflow file exists in %s/\n2. Ensure the filename matches exactly (case-sensitive)\n3. Use the filename without extension in your configuration", workflowName, workflowsDir, workflowName, workflowName, workflowName, workflowName, workflowsDir)
 }
 
-func validateWorkflowSupportsCallTrigger(workflowName string, fileResult *findWorkflowFileResult) error {
+func validateWorkflowSupportsCallTrigger(workflowName string, fileResult *findWorkflowFileResult, caches ...*parser.ImportCache) error {
 	if fileResult.lockExists {
 		return validateYAMLWorkflowHasCallTrigger(fileResult.lockPath, workflowName)
 	}
 	if fileResult.ymlExists {
 		return validateYAMLWorkflowHasCallTrigger(fileResult.ymlPath, workflowName)
 	}
-	return validateMarkdownWorkflowHasCallTrigger(fileResult.mdPath, workflowName)
+	return validateMarkdownWorkflowHasCallTrigger(fileResult.mdPath, workflowName, caches...)
 }
 
 func validateYAMLWorkflowHasCallTrigger(path, workflowName string) error {
@@ -125,8 +125,8 @@ func validateYAMLWorkflowHasCallTrigger(path, workflowName string) error {
 	return fmt.Errorf("call-workflow: workflow '%s' does not support the workflow_call trigger, expected 'workflow_call' in the 'on' section, for example:\non:\n  workflow_call: {}", workflowName)
 }
 
-func validateMarkdownWorkflowHasCallTrigger(path, workflowName string) error {
-	mdHasCall, checkErr := mdHasWorkflowCall(path)
+func validateMarkdownWorkflowHasCallTrigger(path, workflowName string, caches ...*parser.ImportCache) error {
+	mdHasCall, checkErr := mdHasWorkflowCall(path, caches...)
 	if checkErr != nil {
 		return fmt.Errorf("call-workflow: failed to read workflow source %s: %w", path, checkErr)
 	}
@@ -145,18 +145,18 @@ func extractWorkflowCallInputs(workflowPath string) (map[string]any, error) {
 
 // extractMDWorkflowCallInputs reads a .md workflow file's frontmatter and extracts
 // the workflow_call inputs schema, mirroring extractWorkflowCallInputs for .md sources.
-func extractMDWorkflowCallInputs(mdPath string) (map[string]any, error) {
-	return extractInputsFromMarkdown(mdPath, "workflow_call")
+func extractMDWorkflowCallInputs(mdPath string, caches ...*parser.ImportCache) (map[string]any, error) {
+	return extractInputsFromMarkdown(mdPath, "workflow_call", caches...)
 }
 
 // mdHasWorkflowCall reads a .md workflow file's frontmatter and reports whether
 // the workflow includes a workflow_call trigger in its 'on:' section.
-func mdHasWorkflowCall(mdPath string) (bool, error) {
+func mdHasWorkflowCall(mdPath string, caches ...*parser.ImportCache) (bool, error) {
 	content, err := os.ReadFile(mdPath) // #nosec G304 -- mdPath is validated via isPathWithinDir in findWorkflowFile
 	if err != nil {
 		return false, err
 	}
-	result, err := parser.ExtractFrontmatterFromContent(string(content))
+	result, err := parser.ExtractFrontmatterFromContent(string(content), parser.WithFrontmatterImports(filepath.Dir(mdPath), optionalImportCache(caches)))
 	if err != nil || result == nil {
 		return false, err
 	}

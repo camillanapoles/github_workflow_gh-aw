@@ -51,9 +51,9 @@ describe("add_labels", () => {
             },
           };
         }
-        // updateIssue intent mutation: echo back the requested label names.
+        // addLabelsToLabelable intent mutation: echo back the requested label names.
         const labels = (variables?.labels || []).map(l => ({ name: l.name || l.labelId?.replace(/^LABEL_/, "") }));
-        return { updateIssue: { issue: { id: variables?.issueId, labels: { nodes: labels } } } };
+        return { addLabelsToLabelable: { labelable: { labels: { nodes: labels } } } };
       },
       rest: {
         issues: {
@@ -286,7 +286,7 @@ describe("add_labels", () => {
 
       const originalGraphql = mockGithub.graphql;
       mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && query.includes("updateIssue")) {
+        if (typeof query === "string" && query.includes("addLabelsToLabelable")) {
           graphqlMutationCalls.push(variables);
         }
         return originalGraphql(query, variables);
@@ -302,7 +302,7 @@ describe("add_labels", () => {
 
       expect(result.success).toBe(true);
       expect(result.number).toBe(456);
-      // Intent metadata routes through the GraphQL updateIssue mutation, not REST addLabels
+      // Intent metadata routes through the additive GraphQL mutation, not REST addLabels
       expect(graphqlMutationCalls).toHaveLength(1);
       expect(graphqlMutationCalls[0].labels).toEqual([{ labelId: "LABEL_bug", rationale: "Known crash path", confidence: "HIGH", suggest: true }]);
       expect(graphqlMutationCalls[0].headers).toEqual({ "GraphQL-Features": "update_issue_suggestions" });
@@ -311,11 +311,13 @@ describe("add_labels", () => {
     it("should send structured label metadata without requiring a runtime feature", async () => {
       const handler = await main({ max: 10, issue_intent: true });
       const graphqlMutationCalls = [];
+      const graphqlMutationQueries = [];
 
       const originalGraphql = mockGithub.graphql;
       mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && query.includes("updateIssue")) {
+        if (typeof query === "string" && query.includes("addLabelsToLabelable")) {
           graphqlMutationCalls.push(variables);
+          graphqlMutationQueries.push(query);
         }
         return originalGraphql(query, variables);
       };
@@ -331,6 +333,7 @@ describe("add_labels", () => {
       expect(result.success).toBe(true);
       expect(graphqlMutationCalls).toHaveLength(1);
       expect(graphqlMutationCalls[0].labels).toEqual([{ labelId: "LABEL_bug", rationale: "Application crashes on file uploads >5MB", confidence: "HIGH" }]);
+      expect(graphqlMutationQueries[0]).not.toMatch(/labelable\s*\{\s*id\b/);
     });
 
     it("should normalize lowercase confidence in structured label metadata", async () => {
@@ -339,7 +342,7 @@ describe("add_labels", () => {
 
       const originalGraphql = mockGithub.graphql;
       mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && query.includes("updateIssue")) {
+        if (typeof query === "string" && query.includes("addLabelsToLabelable")) {
           graphqlMutationCalls.push(variables);
         }
         return originalGraphql(query, variables);
@@ -358,7 +361,7 @@ describe("add_labels", () => {
       expect(graphqlMutationCalls[0].labels).toEqual([{ labelId: "LABEL_bug", rationale: "Application crashes on file uploads >5MB", confidence: "HIGH" }]);
     });
 
-    it("should preserve existing labels when adding intent labels via GraphQL", async () => {
+    it("should add intent labels without replacing existing labels", async () => {
       const handler = await main({ max: 10, issue_intent: true });
       const graphqlMutationCalls = [];
 
@@ -372,8 +375,16 @@ describe("add_labels", () => {
 
       const originalGraphql = mockGithub.graphql;
       mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && query.includes("updateIssue")) {
+        if (typeof query === "string" && query.includes("addLabelsToLabelable")) {
           graphqlMutationCalls.push(variables);
+          const addedLabels = variables.labels.map(label => ({ name: label.labelId.replace(/^LABEL_/, "") }));
+          return {
+            addLabelsToLabelable: {
+              labelable: {
+                labels: { nodes: [{ name: "enhancement" }, ...addedLabels] },
+              },
+            },
+          };
         }
         return originalGraphql(query, variables);
       };
@@ -389,12 +400,12 @@ describe("add_labels", () => {
       expect(result.success).toBe(true);
       expect(result.labelsAdded).toEqual(["bug"]);
       expect(graphqlMutationCalls).toHaveLength(1);
-      // Existing labels are merged (metadata-free) so add-only semantics are preserved
-      expect(graphqlMutationCalls[0].labels).toEqual([{ labelId: "LABEL_bug", rationale: "Crash on upload", confidence: "HIGH" }, { labelId: "LABEL_enhancement" }]);
+      expect(graphqlMutationCalls[0].labels).toEqual([{ labelId: "LABEL_bug", rationale: "Crash on upload", confidence: "HIGH" }]);
+      expect(result.after_state.labels).toEqual(["enhancement", "bug"]);
     });
 
     it("should skip an already-applied label instead of re-proposing its intent metadata", async () => {
-      const handler = await main({ max: 10 });
+      const handler = await main({ max: 10, issue_intent: true });
       const graphqlMutationCalls = [];
       const addLabelsCalls = [];
 
@@ -407,7 +418,7 @@ describe("add_labels", () => {
       });
       const originalGraphql = mockGithub.graphql;
       mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && query.includes("updateIssue")) {
+        if (typeof query === "string" && query.includes("addLabelsToLabelable")) {
           graphqlMutationCalls.push(variables);
         }
         return originalGraphql(query, variables);
@@ -434,7 +445,7 @@ describe("add_labels", () => {
     });
 
     it("should report a confidence-gated intent label as suggested rather than added", async () => {
-      const handler = await main({ max: 10, target: "*" });
+      const handler = await main({ max: 10, issue_intent: true, target: "*" });
 
       mockGithub.rest.issues.get = async () => ({
         data: {
@@ -457,7 +468,7 @@ describe("add_labels", () => {
             },
           };
         }
-        return { updateIssue: { issue: { labels: { nodes: [{ name: "feature-openapi" }] } } } };
+        return { addLabelsToLabelable: { labelable: { labels: { nodes: [{ name: "feature-openapi" }] } } } };
       };
 
       const result = await handler(
@@ -475,64 +486,10 @@ describe("add_labels", () => {
       expect(mockCore.infos).toContain("Successfully added 0 labels to issue #68619 in test-owner/test-repo");
     });
 
-    it("should add metadata-free labels through REST when the intent mutation does not apply them", async () => {
-      const handler = await main({ max: 10 });
+    it("should preserve concurrently added labels when applying intent labels", async () => {
+      const handler = await main({ max: 10, issue_intent: true });
       const addLabelsCalls = [];
       const graphqlMutationCalls = [];
-
-      mockGithub.rest.issues.get = async () => ({
-        data: {
-          node_id: "ISSUE_NODE_ID",
-          title: "Test issue title",
-          labels: [{ name: "feature-openapi" }],
-        },
-      });
-      mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && query.includes("repository(owner")) {
-          return {
-            repository: {
-              labels: {
-                nodes: [
-                  { id: "LABEL_feature-openapi", name: "feature-openapi" },
-                  { id: "LABEL_area-minimal", name: "area-minimal" },
-                  { id: "LABEL_bug", name: "bug" },
-                ],
-                pageInfo: { hasNextPage: false, endCursor: null },
-              },
-            },
-          };
-        }
-        graphqlMutationCalls.push(variables);
-        return { updateIssue: { issue: { labels: { nodes: [{ name: "feature-openapi" }] } } } };
-      };
-      mockGithub.rest.issues.addLabels = async params => {
-        addLabelsCalls.push(params);
-        return { data: [{ name: "bug" }] };
-      };
-
-      const result = await handler(
-        {
-          item_number: 68619,
-          labels: [{ name: "area-minimal", rationale: "Minimal APIs area", confidence: "MEDIUM" }, { name: "bug" }],
-        },
-        {}
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.labelsAdded).toEqual(["bug"]);
-      expect(result.labelsSuggested).toEqual(["area-minimal"]);
-      expect(result.after_state.labels).toEqual(["feature-openapi", "bug"]);
-      expect(result.after_state.labels).not.toContain("area-minimal");
-      expect(graphqlMutationCalls).toHaveLength(1);
-      expect(graphqlMutationCalls[0].labels).toEqual([{ labelId: "LABEL_area-minimal", rationale: "Minimal APIs area", confidence: "MEDIUM" }, { labelId: "LABEL_bug" }, { labelId: "LABEL_feature-openapi" }]);
-      expect(addLabelsCalls).toHaveLength(1);
-      expect(addLabelsCalls[0].labels).toEqual(["bug"]);
-    });
-
-    it("should restore pre-existing labels omitted by the intent mutation", async () => {
-      const handler = await main({ max: 10 });
-      const addLabelsCalls = [];
-      const restoredLabels = [{ name: "area-minimal" }];
 
       mockGithub.rest.issues.get = async () => ({
         data: {
@@ -556,11 +513,22 @@ describe("add_labels", () => {
             },
           };
         }
-        return { updateIssue: { issue: { labels: { nodes: [{ name: "feature-openapi" }, { name: "bug" }] } } } };
+        if (typeof query === "string" && query.includes("addLabelsToLabelable")) {
+          graphqlMutationCalls.push(variables);
+          return {
+            addLabelsToLabelable: {
+              labelable: {
+                labels: {
+                  nodes: [{ name: "feature-openapi" }, { name: "area-minimal" }, { name: "needs-triage" }, { name: "bug" }],
+                },
+              },
+            },
+          };
+        }
       };
       mockGithub.rest.issues.addLabels = async params => {
         addLabelsCalls.push(params);
-        return { data: restoredLabels };
+        return { data: [] };
       };
 
       const result = await handler(
@@ -574,10 +542,11 @@ describe("add_labels", () => {
       expect(result.success).toBe(true);
       expect(result.labelsAdded).toEqual(["bug"]);
       expect(result.labelsSuggested).toEqual([]);
-      expect(result.after_state.labels).toEqual(["feature-openapi", "area-minimal", "bug"]);
-      expect(addLabelsCalls).toHaveLength(1);
-      expect(addLabelsCalls[0].labels).toEqual(["area-minimal"]);
-      expect(mockCore.warnings[0]).toContain("restoring them via the REST add-labels endpoint");
+      expect(result.after_state.labels).toEqual(["feature-openapi", "area-minimal", "needs-triage", "bug"]);
+      expect(graphqlMutationCalls).toHaveLength(1);
+      expect(graphqlMutationCalls[0].labels).toEqual([{ labelId: "LABEL_bug", rationale: "Confirmed defect", confidence: "HIGH" }]);
+      expect(addLabelsCalls).toHaveLength(0);
+      expect(mockCore.warnings).toHaveLength(0);
     });
 
     it("should return a standardized error code when issue node_id is missing on issue-intent path", async () => {
@@ -945,35 +914,6 @@ describe("add_labels", () => {
       expect(result.labelsAdded).toEqual(["bug", "enhancement"]);
     });
 
-    it("should prefer the metadata-bearing entry when a duplicate label name appears", async () => {
-      // Default (omitted issue_intent) accepts both strings and objects; deduplication favours the metadata-bearing entry.
-      const handler = await main({ max: 10 });
-      const graphqlMutationCalls = [];
-
-      const originalGraphql = mockGithub.graphql;
-      mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && query.includes("updateIssue")) {
-          graphqlMutationCalls.push(variables);
-        }
-        return originalGraphql(query, variables);
-      };
-
-      const result = await handler(
-        {
-          item_number: 100,
-          // First "bug" has no metadata; second "bug" carries intent metadata — second should win
-          labels: [{ name: "bug" }, { name: "bug", rationale: "Known crash path", confidence: "HIGH", suggest: true }],
-        },
-        {}
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.labelsAdded).toEqual(["bug"]);
-      // Intent metadata routes through the GraphQL mutation; the metadata-bearing spec wins
-      expect(graphqlMutationCalls).toHaveLength(1);
-      expect(graphqlMutationCalls[0].labels).toEqual([{ labelId: "LABEL_bug", rationale: "Known crash path", confidence: "HIGH", suggest: true }]);
-    });
-
     it("should strip structured intent metadata when issue_intent is disabled", async () => {
       const handler = await main({ max: 10, issue_intent: false });
       const addLabelsCalls = [];
@@ -996,18 +936,12 @@ describe("add_labels", () => {
       expect(addLabelsCalls[0].labels).toEqual(["bug"]);
     });
 
-    it("should forward per-label intent metadata via GraphQL when issue_intent is omitted", async () => {
+    it("should strip structured intent metadata when issue_intent is omitted", async () => {
+      const infos = [];
+      mockCore.info = msg => infos.push(msg);
       const handler = await main({ max: 10 });
-      const graphqlMutationCalls = [];
       const addLabelsCalls = [];
 
-      const originalGraphql = mockGithub.graphql;
-      mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && query.includes("updateIssue")) {
-          graphqlMutationCalls.push(variables);
-        }
-        return originalGraphql(query, variables);
-      };
       mockGithub.rest.issues.addLabels = async params => {
         addLabelsCalls.push(params);
         return {};
@@ -1022,10 +956,9 @@ describe("add_labels", () => {
       );
 
       expect(result.success).toBe(true);
-      // Intent metadata is forwarded through GraphQL, not the REST addLabels endpoint
-      expect(addLabelsCalls).toHaveLength(0);
-      expect(graphqlMutationCalls).toHaveLength(1);
-      expect(graphqlMutationCalls[0].labels).toEqual([{ labelId: "LABEL_bug", rationale: "Known crash path", confidence: "HIGH", suggest: true }]);
+      expect(addLabelsCalls).toHaveLength(1);
+      expect(addLabelsCalls[0].labels).toEqual(["bug"]);
+      expect(infos.some(msg => msg.includes("issue-intent is not enabled") && msg.includes("issue-intent: true"))).toBe(true);
     });
 
     it("should accept plain string labels by default when issue_intent is omitted", async () => {
@@ -1103,7 +1036,7 @@ describe("add_labels", () => {
 
       const originalGraphql = mockGithub.graphql;
       mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && query.includes("updateIssue")) {
+        if (typeof query === "string" && query.includes("addLabelsToLabelable")) {
           graphqlMutationCalls.push(variables);
         }
         return originalGraphql(query, variables);
@@ -1143,7 +1076,7 @@ describe("add_labels", () => {
 
       const originalGraphql = mockGithub.graphql;
       mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && (query.includes("updatePullRequest") || query.includes("updateIssue"))) {
+        if (typeof query === "string" && (query.includes("updatePullRequest") || query.includes("addLabelsToLabelable"))) {
           graphqlMutationCalls.push({ query, variables });
         }
         return originalGraphql(query, variables);
@@ -1187,7 +1120,7 @@ describe("add_labels", () => {
 
       const originalGraphql = mockGithub.graphql;
       mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && (query.includes("updatePullRequest") || query.includes("updateIssue"))) {
+        if (typeof query === "string" && (query.includes("updatePullRequest") || query.includes("addLabelsToLabelable"))) {
           graphqlMutationCalls.push({ query, variables });
         }
         return originalGraphql(query, variables);
@@ -1210,9 +1143,9 @@ describe("add_labels", () => {
       expect(addLabelsCalls[0].labels).toEqual(["enhancement"]);
     });
 
-    it("should use the updateIssue intent mutation for regular issues (ISSUE_ node_id)", async () => {
+    it("should use the additive intent mutation for regular issues (ISSUE_ node_id)", async () => {
       const handler = await main({ max: 10, issue_intent: true });
-      const updateIssueCalls = [];
+      const addLabelsToLabelableCalls = [];
       const updatePRCalls = [];
 
       // Explicitly set up a regular issue fixture (no pull_request field, non-PR_ node_id)
@@ -1227,8 +1160,8 @@ describe("add_labels", () => {
 
       const originalGraphql = mockGithub.graphql;
       mockGithub.graphql = async (query, variables) => {
-        if (typeof query === "string" && query.includes("updateIssue")) {
-          updateIssueCalls.push(variables);
+        if (typeof query === "string" && query.includes("addLabelsToLabelable")) {
+          addLabelsToLabelableCalls.push(variables);
         }
         if (typeof query === "string" && query.includes("updatePullRequest")) {
           updatePRCalls.push(variables);
@@ -1245,7 +1178,7 @@ describe("add_labels", () => {
       );
 
       expect(result.success).toBe(true);
-      expect(updateIssueCalls).toHaveLength(1);
+      expect(addLabelsToLabelableCalls).toHaveLength(1);
       expect(updatePRCalls).toHaveLength(0);
     });
 
@@ -1891,7 +1824,7 @@ describe("add_labels", () => {
         const graphqlMutationCalls = [];
         const originalGraphql = mockGithub.graphql;
         mockGithub.graphql = async (query, variables) => {
-          if (typeof query === "string" && query.includes("updateIssue")) {
+          if (typeof query === "string" && query.includes("addLabelsToLabelable")) {
             graphqlMutationCalls.push(variables);
           }
           return originalGraphql(query, variables);

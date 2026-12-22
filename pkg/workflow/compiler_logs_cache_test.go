@@ -7,16 +7,17 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEmitCustomStepsDoesNotRestoreSharedLogsCache(t *testing.T) {
 	data := &WorkflowData{
-		On:          "schedule: daily",
-		CustomSteps: "steps:\n  - name: Download logs\n    run: gh aw logs",
+		Triggers: TriggerSummary{YAML: "schedule: daily"},
+		Steps:    testSteps(t, "steps:\n  - name: Download logs\n    run: gh aw logs"),
 	}
 	var yaml strings.Builder
 
-	(&Compiler{}).emitCustomSteps(&yaml, data, false, nil)
+	require.NoError(t, (&Compiler{}).emitCustomSteps(&yaml, data.Steps, false, customStepLayout{data: data}))
 
 	assert.NotContains(t, yaml.String(), "Restore shared agentic logs cache")
 }

@@ -12,6 +12,20 @@ permissions:
   security-events: read
   copilot-requests: write
 tracker-id: malicious-code-scan
+checkout:
+  fetch-depth: 300
+steps:
+  - name: Hydrate scan history
+    env:
+      GH_TOKEN: ${{ github.token }}
+    run: |
+      set -euo pipefail
+      # The setup checkout may leave historical blobs missing in a partial clone.
+      auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+      echo "::add-mask::$auth"
+      git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic $auth" \
+        fetch --refetch --no-filter --no-tags --no-recurse-submodules \
+        --depth=300 origin "$GITHUB_SHA"
 engine:
   id: copilot
   copilot-sdk: true
@@ -33,7 +47,7 @@ imports:
 tools:
   cli-proxy: true
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 sandbox:
   agent:
     id: awf
@@ -70,15 +84,14 @@ When suspicious patterns are detected, generate code-scanning alerts (not standa
 
 ## Analysis Framework
 
-### 1. Fetch Git History (Setup)
+### 1. Verify Local Git History (Setup)
 
-Since this is a fresh clone, fetch the complete git history:
-Generate reusable artifacts once for sections 2-4.
+The authenticated checkout and hydration step provide the latest 300 commits and their file objects before the credential-free agent starts.
+Use local history for commit enumeration and patches; GitHub API context is optional, not a prerequisite for scanning.
+Do not fetch history from the agent. If `git rev-parse --is-shallow-repository` returns `true` and the oldest reachable commit is newer than three days ago, call `report_incomplete` with the coverage gap and stop; never report a clean scan.
+Generate reusable artifacts once for sections 2-4:
 
 ```bash
-# Fetch all history for analysis
-git fetch --unshallow || echo "Repository already has full history"
-
 # Files changed in last 3 days (used by sections 2 and 3)
 git log --since="3 days ago" --name-only --pretty=format: | sort | uniq > /tmp/gh-aw/agent/changed_files.txt
 
@@ -248,7 +261,7 @@ When suspicious patterns are found, create code-scanning alerts with this struct
 
 A successful malicious code scan:
 
-- ✅ Fetches git history for last 3 days
+- ✅ Uses local git history to cover the last 3 days
 - ✅ Identifies all files changed in the analysis window
 - ✅ Scans for secret exfiltration patterns
 - ✅ Detects out-of-context code

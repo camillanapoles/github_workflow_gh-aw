@@ -23,14 +23,14 @@ package workflow
 
 import (
 	"fmt"
-	"os"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/workflow/toolconfig"
 )
 
 var copilotEngineToolsLog = logger.New("workflow:copilot_engine_tools")
@@ -54,19 +54,31 @@ func sanitizeCopilotShellCommand(cmdStr string) (string, bool) {
 	return strings.TrimRight(prefix, " "), true
 }
 
+func normalizeCopilotBashCommand(cmdStr string) string {
+	cmdStr, _ = normalizeBashCommand(cmdStr)
+	if !strings.HasSuffix(cmdStr, "*") || cmdStr == "*" ||
+		strings.ContainsAny(cmdStr, " \t\r\n:") {
+		return cmdStr
+	}
+
+	command := strings.TrimSuffix(cmdStr, "*")
+	if command == "" || strings.ContainsAny(command, "*?[]") {
+		return cmdStr
+	}
+	return command + ":*"
+}
+
 // computeCopilotToolArguments computes the --allow-tool arguments for Copilot CLI based on tool configurations.
 // It handles bash/shell tools, edit tools, safe outputs, mcp-scripts, and MCP server tools.
 // Returns a sorted list of arguments ready to be passed to the Copilot CLI.
-func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOutputs *SafeOutputsConfig, mcpScripts *MCPScriptsConfig, workflowData *WorkflowData) []string { //nolint:largefunc // Existing engine permission mapping is intentionally centralized.
+func (e *CopilotEngine) computeCopilotToolArguments(workflowData *EngineRun) []string { //nolint:largefunc // Existing engine permission mapping is intentionally centralized.
+	tools := workflowData.EngineVisibleTools()
 	copilotEngineToolsLog.Printf("Computing tool arguments: tools=%d", len(tools))
-	if tools == nil {
-		tools = make(map[string]any)
-	}
 
 	var args []string
 	hasRestrictedBashAllowlist := false
 	hasUnrestrictedBash := false
-	bashDisabled := workflowData != nil && workflowData.BashDisabled
+	bashDisabled := workflowData.EffectiveTools().BashDisabled
 
 	// Check if bash has wildcard - if so, use --allow-all-tools in CLI mode.
 	// SDK mode and restricted-network workflows must keep shell permission scoped
@@ -78,7 +90,7 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 				if cmdStr, ok := cmd.(string); ok {
 					if cmdStr == ":*" || cmdStr == "*" {
 						if isCopilotSDKMode(workflowData) ||
-							(workflowData != nil && hasNetworkRestrictions(workflowData.NetworkPermissions)) {
+							hasNetworkRestrictions(new(workflowData.Network())) {
 							hasUnrestrictedBash = true
 							break
 						}
@@ -101,10 +113,10 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 				// Add specific shell commands
 				for _, cmd := range bashCommands {
 					if cmdStr, ok := cmd.(string); ok {
-						// Normalize trailing " *" wildcard (e.g. "jq *" → "jq") so that
-						// all engines emit the canonical prefix form (shell(jq)) regardless
-						// of whether the command was written with or without the wildcard.
-						cmdStr, _ = normalizeBashCommand(cmdStr)
+						// Normalize the documented command wildcard (e.g. "curl*") to
+						// Copilot's command/argument form (shell(curl:*)). Also strip the
+						// trailing " *" form (e.g. "jq *") to its canonical prefix form.
+						cmdStr = normalizeCopilotBashCommand(cmdStr)
 						// For stem commands (like dotnet, npm, cargo), Copilot CLI uses
 						// subcommand matching. When the user specifies just the base command
 						// (e.g., "dotnet"), append :* so "dotnet build", "dotnet test", etc.
@@ -115,7 +127,7 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 						} else {
 							sanitized, wasSanitized := sanitizeCopilotShellCommand(cmdStr)
 							if wasSanitized {
-								fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+								workflowData.EmitDiagnostic(console.FormatWarningMessage(
 									fmt.Sprintf("bash tool %q contains single quotes that crash Copilot CLI; "+
 										"truncated to safe prefix %q for shell() prefix-matching. "+
 										"Use %q in your workflow to silence this warning.",
@@ -136,20 +148,8 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 	// ensure mounted MCP CLI commands are executable via shell(<server>:*).
 	// This avoids Copilot CLI permission blocks for mounted commands such as safeoutputs.
 	if hasRestrictedBashAllowlist {
-		effectiveWorkflowData := buildCLIWorkflowDataForMounts(workflowData, tools, safeOutputs, mcpScripts)
-
-		for _, serverName := range getMountedCLIServerNamesIfBashRestricted(effectiveWorkflowData, tools, safeOutputs, mcpScripts) {
-			args = append(args, "--allow-tool", fmt.Sprintf("shell(%s:*)", serverName))
-		}
-		// When playwright is configured in CLI mode, playwright-cli must be executable.
-		// Automatically add shell(playwright-cli:*) to the restricted bash allowlist.
-		if isPlaywrightCLIMode(effectiveWorkflowData.Tools) {
-			args = append(args, "--allow-tool", "shell(playwright-cli:*)")
-		}
-		// When GitHub CLI mode is enabled (tools.github.mode: gh-proxy), GitHub access
-		// goes through the gh CLI, so allow shell(gh:*).
-		if isGitHubCLIModeEnabled(effectiveWorkflowData) {
-			args = append(args, "--allow-tool", "shell(gh:*)")
+		for _, command := range mountedCLICommands(workflowData, tools) {
+			args = append(args, "--allow-tool", fmt.Sprintf("shell(%s)", command))
 		}
 	}
 
@@ -162,31 +162,34 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 
 	// Handle safe_outputs MCP server - allow all tools if safe outputs are enabled
 	// This includes both safeOutputs config and safeOutputs.Jobs
-	if HasSafeOutputsEnabled(safeOutputs) {
+	if workflowData.SafeOutputsEnabled() {
 		copilotEngineToolsLog.Print("Safe-outputs enabled, adding MCP server permission")
 		args = append(args, "--allow-tool", constants.SafeOutputsMCPServerID.String())
 	}
 
 	// Handle mcp_scripts MCP server - allow the server if mcp-scripts are configured and feature flag is enabled
-	if IsMCPScriptsEnabled(mcpScripts) {
+	if workflowData.MCPScripts().Enabled() {
 		args = append(args, "--allow-tool", constants.MCPScriptsMCPServerID.String())
 	}
 
-	// SDK mode supplies a custom proxy-aware fetch tool; native web tools are unavailable.
-	if isCopilotSDKMode(workflowData) && isCopilotToolValueEnabled(tools, "web-fetch") {
-		copilotEngineToolsLog.Print("Web-fetch tool enabled, adding web_fetch permission")
-		// web-fetch -> web_fetch
-		args = append(args, "--allow-tool", "web_fetch")
+	if workflowData.EffectiveTools().LSP.MCPEnabled() {
+		for _, tool := range lspMCPTools(workflowData) {
+			args = append(args, "--allow-tool", fmt.Sprintf("%s(%s)", lspMCPServerName, tool))
+		}
+	}
+
+	if isCopilotToolValueEnabled(tools, "web-fetch") && e.UsesWebFetchFallback(workflowData) {
+		args = append(args, "--allow-tool", webFetchMCPServer)
 	}
 
 	// Built-in tool names that should be skipped when processing MCP servers
 	// Note: GitHub is NOT included here because it needs MCP configuration in CLI mode
-	// Note: web-fetch is NOT included here because it needs explicit --allow-tool argument
 	// Note: native web-search is unavailable in offline BYOK mode
 	builtInTools := map[string]struct {
 	}{
 		"bash":         {},
 		"edit":         {},
+		"web-fetch":    {},
 		"web-search":   {},
 		"playwright":   {},
 		"cache-memory": {},
@@ -203,25 +206,20 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 		// GitHub is a special case - it's an MCP server but doesn't have explicit MCP config in the workflow
 		// It gets MCP configuration through the parser's processBuiltinMCPTool
 		if toolName == "github" {
-			if workflowData != nil {
-				if _, explicitlyDisabled := workflowData.ExplicitlyDisabledTools["github"]; explicitlyDisabled {
-					continue
-				}
+			if _, explicitlyDisabled := workflowData.EffectiveTools().ExplicitlyDisabledTools["github"]; explicitlyDisabled {
+				continue
 			}
 			if toolConfigMap, ok := toolConfig.(map[string]any); ok {
 				if allowed, hasAllowed := toolConfigMap["allowed"]; hasAllowed {
 					if allowedList, ok := allowed.([]any); ok {
 						// Process allowed list in a single pass
 						hasWildcard := false
-						for _, allowedTool := range allowedList {
-							if toolStr, ok := allowedTool.(string); ok {
-								if toolStr == "*" {
-									// Wildcard means allow entire GitHub MCP server
-									hasWildcard = true
-								} else {
-									// Add individual tool permission
-									args = append(args, "--allow-tool", fmt.Sprintf("github(%s)", toolStr))
-								}
+						names, _ := toolconfig.GitHubAllowedToolsAndLimits(allowedList)
+						for _, name := range names {
+							if name == "*" {
+								hasWildcard = true
+							} else {
+								args = append(args, "--allow-tool", fmt.Sprintf("github(%s)", name))
 							}
 						}
 
@@ -237,6 +235,16 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 			} else {
 				// GitHub tool exists but is not a map (e.g., github: null) - allow entire server
 				args = append(args, "--allow-tool", "github")
+			}
+			continue
+		}
+
+		// The work-queue server is built in. A declared worker may stage its one
+		// Claim outcome natively unless cli-proxy removes the native server; the
+		// grant authorizes neither an assignment nor publication.
+		if toolName == "work-queue" {
+			if isWorkQueueWorker(workflowData) && !slices.Contains(getMCPCLIExcludeFromAgentConfig(workflowData), toolName) {
+				args = append(args, "--allow-tool", "work-queue(work_queue_claim_finish)")
 			}
 			continue
 		}
@@ -284,7 +292,7 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 			}
 			expectValue = !expectValue
 		}
-		sort.Strings(values)
+		slices.Sort(values)
 
 		// Rebuild args with sorted, deduplicated values
 		newArgs := make([]string, 0, len(args))
@@ -305,8 +313,7 @@ func (e *CopilotEngine) computeCopilotToolArguments(tools map[string]any, safeOu
 
 // generateCopilotToolArgumentsComment generates a multi-line comment showing each tool argument.
 // This is used to document which tool permissions are being granted in the compiled workflow.
-func (e *CopilotEngine) generateCopilotToolArgumentsComment(tools map[string]any, safeOutputs *SafeOutputsConfig, mcpScripts *MCPScriptsConfig, workflowData *WorkflowData, indent string) string {
-	toolArgs := e.computeCopilotToolArguments(tools, safeOutputs, mcpScripts, workflowData)
+func generateCopilotToolArgumentsComment(toolArgs []string, indent string) string {
 	if len(toolArgs) == 0 {
 		return ""
 	}
@@ -323,7 +330,7 @@ func (e *CopilotEngine) generateCopilotToolArgumentsComment(tools map[string]any
 			expectValue = true
 			continue
 		}
-		fmt.Fprintf(&comment, "%s# %s %s\n", indent, flag, arg)
+		fmt.Fprintf(&comment, "%s# %s %s\n", indent, flag, arg) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 		expectValue = false
 	}
 

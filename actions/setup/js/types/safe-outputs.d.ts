@@ -77,6 +77,8 @@ interface CreatedIssueArtifact {
  */
 interface CreateIssueItem extends BaseSafeOutputItem {
   type: "create_issue";
+  /** Initial native planning status name or ID (open categories only). */
+  planning_status?: string | number;
   /** Issue title */
   title: string;
   /** Issue body content */
@@ -433,6 +435,13 @@ interface SetIssueTypeItem extends BaseSafeOutputItem, IssueIntentMetadata {
   issue_number?: number | string;
 }
 
+interface SetIssueStatusItem extends BaseSafeOutputItem {
+  type: "set_issue_status";
+  status: string | number;
+  issue_number?: number | string;
+  duplicate_of?: number;
+}
+
 /**
  * JSONL item for setting a custom issue field value
  */
@@ -571,7 +580,14 @@ interface ResolvePullRequestReviewThreadItem extends BaseSafeOutputItem {
 /**
  * Union type of all possible safe output items
  */
+/** Metadata only; not a completed task or proof of resumed work. */
+interface RequestContinuationItem extends BaseSafeOutputItem {
+  type: "request_continuation";
+  message: string;
+}
+
 type SafeOutputItem =
+  | RequestContinuationItem
   | AddSecurityAdvisoryCommentItem
   | CreateSecurityAdvisoryItem
   | CreateIssueItem
@@ -599,6 +615,7 @@ type SafeOutputItem =
   | UploadAssetItem
   | AssignMilestoneItem
   | SetIssueTypeItem
+  | SetIssueStatusItem
   | SetIssueFieldItem
   | AssignToAgentItem
   | UpdateReleaseItem
@@ -624,6 +641,7 @@ export {
   CreateSecurityAdvisoryItem,
   // JSONL item types
   BaseSafeOutputItem,
+  RequestContinuationItem,
   IssueArtifactType,
   IssueArtifactInput,
   IssueArtifactBodyInput,
@@ -654,6 +672,7 @@ export {
   UploadAssetItem,
   AssignMilestoneItem,
   SetIssueTypeItem,
+  SetIssueStatusItem,
   SetIssueFieldItem,
   AssignToAgentItem,
   UpdateReleaseItem,

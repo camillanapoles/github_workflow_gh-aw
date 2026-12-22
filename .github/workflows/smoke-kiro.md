@@ -34,9 +34,10 @@ network:
     - defaults
     - github
     - go
+    - kiro-vendor
 runtimes:
   go:
-    version: "1.27.4"
+    version: "1.27.5"
 evals:
   - id: native_mcp_prs
     question: Does the output show exactly two merged PR titles and numbers retrieved through native GitHub MCP rather than a CLI substitute?
@@ -45,6 +46,9 @@ evals:
   - id: evidence_based_report
     question: Does the requested Kiro issue's overall PASS or FAIL agree with all five required test results rather than overlooking a failed or unavailable check?
 safe-outputs:
+  # This engine uses direct authentication; select a supported detector explicitly.
+  threat-detection:
+    engine: copilot
   allowed-domains: [default-safe-outputs]
   add-comment:
     hide-older-comments: true
@@ -53,7 +57,7 @@ safe-outputs:
     expires: 2h
     close-older-issues: true
     close-older-key: "smoke-kiro"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
   add-labels:
     allowed: [smoke-kiro]
   messages:
@@ -62,8 +66,6 @@ safe-outputs:
     run-success: "🧭 [{workflow_name}]({run_url}) Kiro delivered."
     run-failure: "[{workflow_name}]({run_url}) {status}. Kiro encountered an unexpected error."
 timeout-minutes: 15
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf

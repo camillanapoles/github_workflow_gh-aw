@@ -7,7 +7,8 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"sort"
+	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
 	"github.com/spf13/cobra"
 )
 
@@ -28,6 +30,8 @@ var (
 // Global flags
 var verboseFlag bool
 var bannerFlag bool
+var ignoreGHAWVersion bool
+var updateGHAWVersion string
 
 // printVersion writes the CLI name and version string to the given writer.
 func printVersion(w io.Writer) {
@@ -60,7 +64,7 @@ func validateEngine(engine string) error {
 		// Sort engines for deterministic output
 		sortedEngines := make([]string, len(validEngines))
 		copy(sortedEngines, validEngines)
-		sort.Strings(sortedEngines)
+		slices.Sort(sortedEngines)
 
 		// Format engines with quotes and "or" conjunction
 		quotedEngines := make([]string, len(sortedEngines))
@@ -102,20 +106,39 @@ Common Tasks:
 
 For detailed help on any command, use:
   ` + string(constants.CLIExtensionPrefix) + ` [command] --help`,
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
-		cli.ConfigureProjectTimezone()
-		if bannerFlag {
+	PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+		if cmd.HasParent() && cmd.Name() != "version" && cmd.Name() != "help" {
+			if cmd.Flags().Changed("update-gh-aw-version") {
+				if err := cli.UpdateProjectVersion(updateGHAWVersion); err != nil {
+					return err
+				}
+			}
+			if err := cli.ConfigureProject(ignoreGHAWVersion); err != nil {
+				return err
+			}
+		}
+		if bannerFlag && cmd.Name() != "parse" && cmd.Name() != "work-queue" {
 			console.PrintBanner()
 		}
+		return nil
 	},
-	RunE: func(cmd *cobra.Command, args []string) error {
-		if versionFlag, _ := cmd.Flags().GetBool("version"); versionFlag {
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		versionFlag, err := cmd.Flags().GetBool("version")
+		if err != nil {
+			return err
+		}
+		if versionFlag {
 			// Reset the flag's value immediately so repeated in-process
 			// executions (e.g. tests reusing rootCmd) don't keep printing
 			// the version after a run that didn't pass --version.
-			_ = cmd.Flags().Set("version", "false")
+			if err := cmd.Flags().Set("version", "false"); err != nil {
+				return err
+			}
 			printVersion(os.Stdout)
 			return nil
+		}
+		if cmd.Flags().Changed("update-gh-aw-version") {
+			return cli.UpdateProjectVersion(updateGHAWVersion)
 		}
 		return cmd.Help()
 	},
@@ -144,10 +167,22 @@ When called with a workflow name, creates a template file with comprehensive exa
   ` + string(constants.CLIExtensionPrefix) + ` new my-workflow --engine copilot  # Create template with specific engine`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		forceFlag, _ := cmd.Flags().GetBool("force")
-		verbose, _ := cmd.Flags().GetBool("verbose")
-		interactiveFlag, _ := cmd.Flags().GetBool("interactive")
-		engineOverride, _ := cmd.Flags().GetString("engine")
+		forceFlag, err := cmd.Flags().GetBool("force")
+		if err != nil {
+			return err
+		}
+		verbose, err := cmd.Flags().GetBool("verbose")
+		if err != nil {
+			return err
+		}
+		interactiveFlag, err := cmd.Flags().GetBool("interactive")
+		if err != nil {
+			return err
+		}
+		engineOverride, err := cmd.Flags().GetString("engine")
+		if err != nil {
+			return err
+		}
 
 		if engineOverride != "" {
 			if err := validateEngine(engineOverride); err != nil {
@@ -196,10 +231,19 @@ by any workflow. Use --no-remove-orphans to skip this cleanup.`,
 		if len(args) > 0 {
 			pattern = args[0]
 		}
-		keepOrphans, _ := cmd.Flags().GetBool("keep-orphans")
-		noRemoveOrphans, _ := cmd.Flags().GetBool("no-remove-orphans")
+		keepOrphans, err := cmd.Flags().GetBool("keep-orphans")
+		if err != nil {
+			return err
+		}
+		noRemoveOrphans, err := cmd.Flags().GetBool("no-remove-orphans")
+		if err != nil {
+			return err
+		}
 		keepOrphans = keepOrphans || noRemoveOrphans
-		workflowDir, _ := cmd.Flags().GetString("dir")
+		workflowDir, err := cmd.Flags().GetString("dir")
+		if err != nil {
+			return err
+		}
 		return cli.RemoveWorkflows(pattern, keepOrphans, workflowDir)
 	},
 }
@@ -208,6 +252,9 @@ var enableCmd = &cobra.Command{
 	Use:   "enable [workflow]...",
 	Short: "Enable agentic workflows",
 	Long: `Enable one or more workflows by ID, or all workflows if no IDs are provided.
+
+With --repo, select registered .lock.yml workflows from the exact repository;
+no local checkout is required. Workflow selection is exact, not a glob.
 
 ` + cli.WorkflowIDExplanation,
 	Example: `  ` + string(constants.CLIExtensionPrefix) + ` enable                   # Enable all workflows
@@ -226,7 +273,10 @@ var disableCmd = &cobra.Command{
 	Short: "Disable agentic workflows",
 	Long: `Disable one or more workflows by ID, or all workflows if no IDs are provided.
 
-Any in-progress runs will be canceled before disabling.
+Any in-progress runs will be cancelled before disabling.
+Cancellation failures stop the operation and return a nonzero exit status.
+With --repo, select registered .lock.yml workflows from the exact repository;
+no local checkout is required. Workflow selection is exact, not a glob.
 
 ` + cli.WorkflowIDExplanation,
 	Example: `  ` + string(constants.CLIExtensionPrefix) + ` disable                   # Disable all workflows
@@ -258,11 +308,11 @@ The --dependabot flag generates dependency manifests when dependencies are detec
   - Cannot be used with specific workflow files or custom --dir
   - Only processes workflows in the default .github/workflows directory
 
+Unlike gh aw upgrade, gh aw compile only applies codemods when you opt in with --fix.
+
 Action mode controls how gh-aw action scripts are referenced in compiled workflows.
 Three flags govern this. --gh-aw-ref is mutually exclusive with the other two;
 --action-tag and --action-mode may be combined (e.g. --action-mode action --action-tag v1.2.3):
-
-Unlike ` + "`gh aw upgrade`" + `, ` + "`gh aw compile`" + ` only applies codemods when you opt in with ` + "`--fix`" + `.
 
   --action-mode <mode>
     Explicit mode selection. Values:
@@ -331,7 +381,7 @@ See https://github.github.com/gh-aw/setup/cli/#run-from-a-feature-branch
   ` + string(constants.CLIExtensionPrefix) + ` run daily-perf-improver --auto-merge-prs  # Auto-merge any PRs created during execution
   ` + string(constants.CLIExtensionPrefix) + ` run daily-perf-improver --raw-field name=value --raw-field env=prod  # Pass workflow inputs
   ` + string(constants.CLIExtensionPrefix) + ` run daily-perf-improver --push  # Commit, push, and dispatch the workflow
-  ` + string(constants.CLIExtensionPrefix) + ` run daily-perf-improver --dry-run  # Preview without triggering workflow runs
+  ` + string(constants.CLIExtensionPrefix) + ` run daily-perf-improver --dry-run  # Preview dispatch; no workflow run is started
   ` + string(constants.CLIExtensionPrefix) + ` run daily-perf-improver --json  # Output results in JSON format`,
 	Args: cobra.ArbitraryArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -430,12 +480,14 @@ type compileCmdOptions struct {
 	strict                    bool
 	requireSelfHostedRunners  bool
 	noLogo                    bool
+	split                     bool
 	trial                     bool
 	dependabot                bool
 	actionsLock               bool
 	forceOverwrite            bool
 	refreshStopTime           bool
 	forceRefreshActionPins    bool
+	workers                   int
 	forceRefreshContainerPins bool
 	allowActionRefs           bool
 	zizmor                    bool
@@ -461,6 +513,7 @@ type compileCmdOptions struct {
 	ghes                      bool
 	verbose                   bool
 	useSamples                bool
+	sbom                      bool
 }
 
 func getCompileCmdOptions(cmd *cobra.Command) compileCmdOptions {
@@ -478,15 +531,21 @@ func getCompileCmdOptions(cmd *cobra.Command) compileCmdOptions {
 	workflowsDir, _ := cmd.Flags().GetString("workflows-dir")
 	noEmit, readOnly, noCheckUpdate := getCompileReadOnlyOptions(cmd)
 	noLogo, _ := cmd.Flags().GetBool("no-logo")
+	split, _ := cmd.Flags().GetBool("split")
 	purge, _ := cmd.Flags().GetBool("purge")
 	strict, _ := cmd.Flags().GetBool("strict")
 	requireSelfHostedRunners, _ := cmd.Flags().GetBool("require-self-hosted-runners")
 	trial, _ := cmd.Flags().GetBool("trial")
 	logicalRepo, _ := cmd.Flags().GetString("logical-repo")
 	dependabot, actionsLock := getCompileDependencyOptions(cmd)
+	sbom, _ := cmd.Flags().GetBool("sbom")
 	forceOverwrite, _ := cmd.Flags().GetBool("force")
 	refreshStopTime, _ := cmd.Flags().GetBool("refresh-stop-time")
 	forceRefreshActionPins, _ := cmd.Flags().GetBool("force-refresh-action-pins")
+	workers, _ := cmd.Flags().GetInt("workers")
+	if workers == 0 {
+		workers = max(1, runtime.GOMAXPROCS(0))
+	}
 	forceRefreshContainerPins, _ := cmd.Flags().GetBool("force-refresh-container-pins")
 	allowActionRefs, _ := cmd.Flags().GetBool("allow-action-refs")
 	zizmor, _ := cmd.Flags().GetBool("zizmor")
@@ -514,12 +573,13 @@ func getCompileCmdOptions(cmd *cobra.Command) compileCmdOptions {
 	verbose, _ := cmd.Flags().GetBool("verbose")
 	useSamples, _ := cmd.Flags().GetBool("use-samples")
 	return compileCmdOptions{
-		explicitBoolFlags: getExplicitDevelopmentBoolFlags(cmd),
+		explicitBoolFlags: getExplicitCompileBoolFlags(cmd),
 		engineOverride:    engineOverride, actionMode: actionMode, actionTag: actionTag, actionsRepo: actionsRepo, ghAwRef: ghAwRef,
 		dir: dir, workflowsDir: workflowsDir, logicalRepo: logicalRepo, scheduleSeed: scheduleSeed, priorManifestFile: priorManifestFile, mcpProgressFile: mcpProgressFile,
 		environment: environment, dryRun: dryRun, allowExperimental: allowExperimental,
-		validate: validate, watch: watch, noEmit: noEmit, readOnly: readOnly, noLogo: noLogo, purge: purge, strict: strict, requireSelfHostedRunners: requireSelfHostedRunners, trial: trial, dependabot: dependabot,
-		actionsLock: actionsLock, forceOverwrite: forceOverwrite, refreshStopTime: refreshStopTime, forceRefreshActionPins: forceRefreshActionPins, forceRefreshContainerPins: forceRefreshContainerPins, allowActionRefs: allowActionRefs,
+		validate: validate, watch: watch, noEmit: noEmit, readOnly: readOnly, noLogo: noLogo, split: split, purge: purge, strict: strict, requireSelfHostedRunners: requireSelfHostedRunners, trial: trial, dependabot: dependabot,
+		workers:     workers,
+		actionsLock: actionsLock, sbom: sbom, forceOverwrite: forceOverwrite, refreshStopTime: refreshStopTime, forceRefreshActionPins: forceRefreshActionPins, forceRefreshContainerPins: forceRefreshContainerPins, allowActionRefs: allowActionRefs,
 		zizmor: zizmor, poutine: poutine, actionlint: actionlint, skipLint: skipLint, runnerGuard: runnerGuard, syft: syft, grype: grype, grant: grant, yamllint: yamllint, shellcheck: shellcheck,
 		jsonOutput: jsonOutput, showAllErrors: showAllErrors, fix: fix, stats: stats, models: models, failFast: failFast, noCheckUpdate: noCheckUpdate,
 		staged: staged, approve: approve, validateImages: validateImages, ghes: ghes, verbose: verbose, useSamples: useSamples,
@@ -545,9 +605,9 @@ func getCompileReadOnlyOptions(cmd *cobra.Command) (noEmit, readOnly, noCheckUpd
 	return noEmit || readOnly, readOnly, noCheckUpdate || readOnly
 }
 
-func getExplicitDevelopmentBoolFlags(cmd *cobra.Command) map[string]bool {
+func getExplicitCompileBoolFlags(cmd *cobra.Command) map[string]bool {
 	flags := make(map[string]bool)
-	for _, name := range cli.DryRunRequiredBoolFlags() {
+	for _, name := range append(cli.DryRunRequiredBoolFlags(), "split") {
 		if cmd.Flags().Changed(name) {
 			flags[name], _ = cmd.Flags().GetBool(name)
 		}
@@ -559,7 +619,7 @@ func (o *compileCmdOptions) resolveGhAwRef(ctx context.Context) error {
 	if o.ghAwRef == "" {
 		return nil
 	}
-	resolvedRef, resolveErr := workflow.ResolveGhAwRef(ctx, o.ghAwRef)
+	resolvedRef, resolveErr := actioncache.ResolveGhAwRef(ctx, o.ghAwRef)
 	if resolveErr != nil {
 		return fmt.Errorf("--gh-aw-ref: %w", resolveErr)
 	}
@@ -578,12 +638,13 @@ func (o *compileCmdOptions) workflowDir() string {
 func (o *compileCmdOptions) toCompileConfig(args []string) cli.CompileConfig {
 	return cli.CompileConfig{
 		ExplicitBoolFlags: o.explicitBoolFlags,
+		Workers:           o.workers,
 		MarkdownFiles:     args, Verbose: o.verbose, EngineOverride: o.engineOverride, ActionMode: o.actionMode, ActionTag: o.actionTag,
 		ActionsRepo: o.actionsRepo, Validate: o.validate, Watch: o.watch, WorkflowDir: o.workflowDir(),
-		NoEmit: o.noEmit, ReadOnly: o.readOnly, NoLogo: o.noLogo, Purge: o.purge, TrialMode: o.trial, TrialLogicalRepoSlug: o.logicalRepo, Strict: o.strict,
+		NoEmit: o.noEmit, ReadOnly: o.readOnly, NoLogo: o.noLogo, Split: o.split, Purge: o.purge, TrialMode: o.trial, TrialLogicalRepoSlug: o.logicalRepo, Strict: o.strict,
 		RequireSelfHostedRunners: o.requireSelfHostedRunners,
 		EnvironmentOverride:      o.environment, DryRun: o.dryRun, AllowExperimental: o.allowExperimental,
-		Dependabot: o.dependabot, ActionsLock: o.actionsLock, ForceOverwrite: o.forceOverwrite, RefreshStopTime: o.refreshStopTime, ForceRefreshActionPins: o.forceRefreshActionPins, ForceRefreshContainerPins: o.forceRefreshContainerPins,
+		Dependabot: o.dependabot, ActionsLock: o.actionsLock, SBOM: o.sbom, ForceOverwrite: o.forceOverwrite, RefreshStopTime: o.refreshStopTime, ForceRefreshActionPins: o.forceRefreshActionPins, ForceRefreshContainerPins: o.forceRefreshContainerPins,
 		AllowActionRefs: o.allowActionRefs, Zizmor: o.zizmor, Poutine: o.poutine, Actionlint: o.actionlint, SkipLint: o.skipLint, RunnerGuard: o.runnerGuard,
 		Syft: o.syft, Grype: o.grype, Grant: o.grant, Yamllint: o.yamllint, Shellcheck: o.shellcheck, JSONOutput: o.jsonOutput, ShowAllErrors: o.showAllErrors,
 		Stats: o.stats, Models: o.models, FailFast: o.failFast, ScheduleSeed: o.scheduleSeed, Staged: o.staged, Approve: o.approve,
@@ -593,6 +654,9 @@ func (o *compileCmdOptions) toCompileConfig(args []string) cli.CompileConfig {
 
 func runCompileCmd(cmd *cobra.Command, args []string) error {
 	opts := getCompileCmdOptions(cmd)
+	if err := cli.ValidateCompileWorkers(opts.workers); err != nil {
+		return err
+	}
 	if err := cli.ValidateDevelopmentCompileFlags(opts.dryRun, opts.explicitBoolFlags); err != nil {
 		return err
 	}
@@ -732,18 +796,18 @@ func rootUsageFunc(cmd *cobra.Command) error {
 
 func customHelpRunE(c *cobra.Command, args []string) error {
 	if len(args) == 1 && args[0] == "all" {
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("GitHub Agentic Workflows CLI - Complete Command Reference"))
+		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("GitHub Agentic Workflows CLI - Complete Command Reference"))
 		fmt.Fprintln(os.Stderr, "")
 		for _, subCmd := range rootCmd.Commands() {
 			if subCmd.Hidden || subCmd.Name() == "help" {
 				continue
 			}
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("═══════════════════════════════════════════════════════════════"))
-			fmt.Fprintf(os.Stderr, "\n%s\n\n", console.FormatInfoMessage(fmt.Sprintf("Command: %s %s", string(constants.CLIExtensionPrefix), subCmd.Name())))
+			fmt.Fprintln(os.Stderr, console.FormatRule(63))
+			fmt.Fprintf(os.Stderr, "\n%s\n\n", console.FormatSectionHeader(fmt.Sprintf("Command: %s %s", string(constants.CLIExtensionPrefix), subCmd.Name())))
 			_ = subCmd.Help()
 			fmt.Fprintln(os.Stderr, "")
 		}
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("═══════════════════════════════════════════════════════════════"))
+		fmt.Fprintln(os.Stderr, console.FormatRule(63))
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("For more information, visit: https://github.github.com/gh-aw/"))
 		return nil
@@ -774,6 +838,8 @@ Use "` + string(constants.CLIExtensionPrefix) + ` help all" to show help for all
 }
 
 func configureRootCommand() {
+	// Run the repository compatibility check even for commands with their own hooks.
+	cobra.EnableTraverseRunHooks = true
 	rootCmd.AddGroup(&cobra.Group{ID: "setup", Title: "Setup Commands:"})
 	rootCmd.AddGroup(&cobra.Group{ID: "development", Title: "Development Commands:"})
 	rootCmd.AddGroup(&cobra.Group{ID: "execution", Title: "Execution Commands:"})
@@ -781,6 +847,9 @@ func configureRootCommand() {
 	rootCmd.AddGroup(&cobra.Group{ID: "utilities", Title: "Utilities:"})
 	rootCmd.PersistentFlags().BoolVarP(&verboseFlag, "verbose", "v", false, "Enable verbose output showing detailed information")
 	rootCmd.PersistentFlags().BoolVar(&bannerFlag, "banner", false, "Display ASCII logo banner with purple GitHub color theme")
+	rootCmd.PersistentFlags().BoolVar(&ignoreGHAWVersion, "ignore-gh-aw-version", false, "Skip the gh_aw_version compatibility check for this invocation")
+	rootCmd.PersistentFlags().StringVar(&updateGHAWVersion, "update-gh-aw-version", "", "Set gh_aw_version in aw.json to the running version or a compatible range supplied with =")
+	rootCmd.PersistentFlags().Lookup("update-gh-aw-version").NoOptDefVal = "current"
 	rootCmd.Flags().Bool("version", false, "Print the current version")
 	rootCmd.SetOut(os.Stderr)
 	rootCmd.SilenceUsage = true
@@ -868,8 +937,9 @@ func configureCompileBuildFlags() {
 	compileCmd.Flags().String("action-tag", "", "Pin compiled workflows to a specific version of gh-aw actions. Accepts a full commit SHA or a version tag (e.g. v1, v1.2.3). Sets --action-mode to 'release' unless --action-mode action is also specified. Cannot be combined with --gh-aw-ref; use --gh-aw-ref when you want to resolve a branch or tag name to its current SHA")
 	compileCmd.Flags().String("actions-repo", "", "Override the external actions repository used in action mode (default: github/gh-aw-actions)")
 	compileCmd.Flags().String("gh-aw-ref", "", "Pin compiled workflows to a specific branch, tag, or commit SHA of github/gh-aw (e.g. main, my-feature, abc123). Branch and tag names are resolved to their full commit SHA at compile time so the baked-in ref is immutable. Equivalent to --action-mode release --action-tag <resolved-sha>. Cannot be combined with --action-tag or --action-mode. Use this to E2E-test workflows against a specific gh-aw revision")
-	compileCmd.Flags().Bool("validate", false, "Enable GitHub Actions workflow schema validation, container image validation, and action SHA validation")
+	compileCmd.Flags().Bool("validate", false, "Enable GitHub Actions workflow schema validation, container image validation, action SHA validation, and GitHub Security Advisory checks for actions")
 	compileCmd.Flags().BoolP("watch", "w", false, "Watch for changes to workflow files and recompile automatically")
+	compileCmd.Flags().Int("workers", 0, "Maximum concurrent directory compilations (0: GOMAXPROCS, 1: sequential)")
 	compileCmd.Flags().StringP("dir", "d", "", "Workflow directory (default: $GH_AW_WORKFLOWS_DIR or .github/workflows)")
 	compileCmd.Flags().String("workflows-dir", "", "Deprecated: use --dir instead")
 	_ = compileCmd.Flags().MarkDeprecated("workflows-dir", "use --dir instead")
@@ -877,6 +947,7 @@ func configureCompileBuildFlags() {
 	compileCmd.Flags().Bool("read-only", false, "Compile untrusted workflows without filesystem or command side effects")
 	_ = compileCmd.Flags().MarkHidden("read-only")
 	compileCmd.Flags().Bool("no-logo", false, "Omit the ASCII logo from generated workflow headers")
+	compileCmd.Flags().Bool("split", false, "Compile a central reusable workflow for deploy --split (preserved on recompile; use --split=false to restore ordinary triggers)")
 	compileCmd.Flags().Bool("purge", false, "Delete .lock.yml files that were not regenerated during compilation (only when no specific files are provided)")
 	compileCmd.Flags().Bool("strict", false, "Override frontmatter to enforce strict mode validation for all workflows (enforces action pinning, network config, safe-outputs, disallows write permissions and deprecated fields). Note: Workflows default to strict mode unless frontmatter sets strict: false")
 	compileCmd.Flags().Bool("dry-run", false, "Compile with strict validation, shellcheck, and model checks; reject existing and added medium-or-higher scanner findings; ignore low severity and zizmor secrets-outside-env; Docker-based scanners are opt-in; report gate/scanner coverage; disable custom jobs and compiler-managed GitHub mutations, stage safe outputs, and record dry_run in aw_info.json; omit authored steps and post-steps from emitted locks so separate dispatch cannot execute them; reject pre-steps, pre-agent-steps, on.steps, mcp-scripts, custom MCP servers, and authored OIDC permissions; agent shell commands and custom credentials remain unverified; does not authorize execution, upload, or dispatch workflows")
@@ -891,6 +962,7 @@ func configureCompileBuildFlags() {
 
 func configureCompileToolFlags() {
 	compileCmd.Flags().Bool("actions-lock", false, "Run gh actions-lock --no-narrow after successful compilation (requires the separately installed github/gh-actions-lock extension)")
+	compileCmd.Flags().Bool("sbom", false, "Generate a deterministic CycloneDX .lock.cdx.json companion bound to each compiled lock file")
 	compileCmd.Flags().Bool("dependabot", false, "Generate dependency manifests (package.json, requirements.txt, go.mod) and Dependabot config when dependencies are detected")
 	compileCmd.Flags().BoolP("force", "f", false, "Force overwrite of existing dependency files (only applies when --dependabot is set; e.g., dependabot.yml)")
 	compileCmd.Flags().Bool("refresh-stop-time", false, "Force regeneration of stop-after times instead of preserving existing values from lock files")
@@ -902,9 +974,9 @@ func configureCompileToolFlags() {
 	compileCmd.Flags().Bool("actionlint", false, "Run actionlint linter on generated .lock.yml files")
 	compileCmd.Flags().Bool("no-lint", false, "Disable default built-in Actions/AW AST linting (compiler validation remains enabled)")
 	compileCmd.Flags().Bool("runner-guard", false, "Run runner-guard taint analysis scanner on generated .lock.yml files (uses Docker image "+cli.RunnerGuardImage+")")
-	compileCmd.Flags().Bool("syft", false, "Run syft SBOM scanner on container images referenced in compiled .lock.yml files (uses Docker image "+cli.SyftImage+")")
-	compileCmd.Flags().Bool("grype", false, "Run grype vulnerability scanner on container images referenced in compiled .lock.yml files (uses Docker image "+cli.GrypeImage+")")
-	compileCmd.Flags().Bool("grant", false, "Run grant license scanner on container images referenced in compiled .lock.yml files (uses Docker image "+cli.GrantImage+")")
+	compileCmd.Flags().Bool("syft", false, "Run syft SBOM scanner on container images (compatible local binary or Docker image "+cli.SyftImage+")")
+	compileCmd.Flags().Bool("grype", false, "Run grype vulnerability scanner on container images (compatible local binary or Docker image "+cli.GrypeImage+")")
+	compileCmd.Flags().Bool("grant", false, "Run grant license scanner on container images (compatible local binary or Docker image "+cli.GrantImage+")")
 	compileCmd.Flags().Bool("yamllint", false, "Run yamllint YAML linter on generated .lock.yml files (uses Docker image "+cli.YamllintImage+")")
 	compileCmd.Flags().Bool("shellcheck", false, "Run shellcheck linting of run step scripts")
 	compileCmd.Flags().Bool("no-shellcheck", false, "Deprecated: shellcheck is now opt-in via --shellcheck; this flag is a no-op and will be removed in a future release")
@@ -916,13 +988,13 @@ func configureCompileToolFlags() {
 	compileCmd.Flags().Bool("models", false, "Warn when models configured in models or engine.models are absent from the active model inventory")
 	compileCmd.Flags().Bool("fail-fast", false, "Stop at the first validation error instead of collecting all errors")
 	compileCmd.Flags().Bool("no-check-update", false, "Skip checking for gh-aw updates")
-	compileCmd.Flags().String("schedule-seed", "", "Override the repository slug (owner/repo) used as seed for fuzzy schedule scattering (e.g., \"github/gh-aw\"). Bypasses git remote detection entirely. Use this when your git remote is not named \"origin\" and you have multiple remotes configured")
+	compileCmd.Flags().String("schedule-seed", "", "Repository slug (owner/repo) used as the seed for fuzzy schedules, which spread scheduled runs across the day to avoid load spikes (e.g., \"github/gh-aw\"). Bypasses git remote detection entirely. Use this when no remote is named \"origin\" and multiple remotes are configured")
 	compileCmd.Flags().Bool("staged", false, "Force all safe-outputs into staged mode")
 	compileCmd.Flags().Bool("approve", false, "Approve all safe update changes. When strict mode is active (the default), the compiler emits warnings for new restricted secrets or unapproved action additions/removals not present in the existing gh-aw-manifest. Use this flag to approve and skip safe update enforcement")
 	compileCmd.Flags().Bool("validate-images", false, "Require Docker to be available for container image validation. Without this flag, container image validation is silently skipped when Docker is not installed or the daemon is not running")
 	compileCmd.Flags().String("prior-manifest-file", "", "Path to a JSON file containing pre-cached gh-aw-manifests (map[lockFile]*GHAWManifest); used by the MCP server to supply a tamper-proof manifest baseline captured at startup")
 	compileCmd.Flags().String("mcp-progress-file", "", "Internal MCP compile progress output file")
-	compileCmd.Flags().Bool("ghes", false, "Enable GitHub Enterprise Server (GHES) compatibility mode: emit upload-artifact@v3.2.2 and download-artifact@v3.1.0. Overrides the aw.json ghes field.")
+	compileCmd.Flags().Bool("ghes", false, "Enable GitHub Enterprise Server (GHES) compatibility mode: emit upload-artifact@v3.2.2 and download-artifact@v3.1.0. Overrides the aw.json ghes field")
 }
 
 func finalizeCompileFlags() {
@@ -958,13 +1030,13 @@ func configureOtherCommandFlags() {
 	runCmd.Flags().StringP("engine", "e", "", cli.EngineFlagOverrideUsage)
 	runCmd.Flags().StringP("repo", "r", "", "Target repository ([HOST/]owner/repo format). Defaults to current repository")
 	runCmd.Flags().String("ref", "", "Branch or tag whose workflow content to run (requires default-branch registration; default: current branch, or repository default with --repo)")
-	runCmd.Flags().Bool("auto-merge-prs", false, "Auto-merge any pull requests created during the workflow execution")
+	runCmd.Flags().Bool("auto-merge-prs", false, "Enable auto-merge on pull requests created by the workflow (not a command-created pull request)")
 	runCmd.Flags().StringArrayP("raw-field", "F", []string{}, "Pass a workflow dispatch input in key=value format (can be specified multiple times)")
 	_ = runCmd.Flags().MarkShorthandDeprecated("raw-field", "use the long form --raw-field instead")
-	runCmd.Flags().Bool("push", false, "Commit and push workflow files (including transitive imports) before running. Refuses to proceed when unrelated files are already staged.")
-	runCmd.Flags().Bool("dry-run", false, "Preview workflow execution without triggering runs on GitHub Actions")
+	runCmd.Flags().Bool("push", false, "Commit and push workflow files (including transitive imports) before running. Refuses unrelated staged files; when changes need committing, --ref must match the current branch")
+	runCmd.Flags().Bool("dry-run", false, "Preview dispatch without triggering runs; preparation can still compile, enable, or push workflows")
 	runCmd.Flags().BoolP("json", "j", false, "Output results in JSON format")
-	runCmd.Flags().Bool("approve", false, "Approve all safe update changes. When strict mode is active (the default), the compiler emits warnings for new restricted secrets or unapproved action additions/removals not present in the existing gh-aw-manifest. Use this flag to approve and skip safe update enforcement")
+	runCmd.Flags().Bool("approve", false, "Approve safe update changes during compilation with --push; has no effect without --push")
 	runCmd.ValidArgsFunction = cli.CompleteWorkflowNames
 	cli.RegisterEngineFlagCompletion(runCmd)
 }
@@ -988,13 +1060,63 @@ func assignCommandGroups(cmds commandSet) {
 }
 
 func addCommandsToRoot(cmds commandSet) {
+	advisoryCmd := cli.NewAdvisoryCommand()
+	advisoryCmd.GroupID = "utilities"
+	for _, subcommand := range advisoryCmd.Commands() {
+		if subcommand.Name() == "inspect" {
+			// Inspect has data output; do not inherit the root's stderr routing.
+			subcommand.SetOut(os.Stdout)
+			break
+		}
+	}
+	// Operator results go to stdout in gh-aw. Embedders of NewWorkCommand keep their own writer.
+	cmds.workCmd.SetOut(os.Stdout)
 	rootCmd.AddCommand(
 		compileCmd, cmds.addCmd, cmds.addWizardCmd, cmds.editCmd, cmds.updateCmd, cmds.deployCmd, cmds.upgradeCmd, cmds.trialCmd, newCmd, cmds.initCmd,
 		runCmd, removeCmd, cmds.statusCmd, cmds.listCmd, enableCmd, disableCmd, cmds.logsCmd, cmds.auditCmd, cmds.sessionsCmd, cmds.viewCmd,
-		cmds.healthCmd, cmds.checksCmd, cmds.mcpCmd, cmds.mcpServerCmd, cmds.prCmd, versionCmd, cmds.secretsCmd,
+		cmds.healthCmd, cmds.checksCmd, cmds.mcpCmd, cmds.mcpServerCmd, cmds.prCmd, advisoryCmd, versionCmd, cmds.secretsCmd,
 		cmds.fixCmd, cmds.formatCmd, cmds.validateCmd, cmds.lintCmd, cmds.completionCmd, cmds.hashCmd, cmds.projectCmd, cmds.doctorCmd,
 		cmds.domainsCmd, cmds.experimentsCmd, cmds.forecastCmd, cmds.gradersCmd, cmds.modelsCmd, cmds.envCmd, cmds.jsonSchemaCmd, cmds.workCmd, cmds.skillCmd, cmds.connectorsCmd,
 	)
+}
+
+func commandTreePaths(root *cobra.Command) []string {
+	var paths []string
+	var visit func(*cobra.Command, string)
+	visit = func(parent *cobra.Command, parentPath string) {
+		for _, child := range parent.Commands() {
+			if child.Hidden || child.IsAdditionalHelpTopicCommand() {
+				continue
+			}
+			path := child.Name()
+			if parentPath != "" {
+				path = parentPath + " " + path
+			}
+			paths = append(paths, path)
+			visit(child, path)
+		}
+	}
+	visit(root, "")
+	slices.Sort(paths)
+	return paths
+}
+
+func commandTreeCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:    "__command-tree",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			for _, path := range commandTreePaths(cmd.Root()) {
+				if _, err := fmt.Fprintln(cmd.OutOrStdout(), path); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	cmd.SetOut(os.Stdout)
+	return cmd
 }
 
 func fixSubCommandHelpFlags() {
@@ -1024,10 +1146,15 @@ func init() {
 	configureOtherCommandFlags()
 	assignCommandGroups(cmds)
 	addCommandsToRoot(cmds)
+	rootCmd.AddCommand(commandTreeCommand())
 	fixSubCommandHelpFlags()
 }
 
 func main() {
+	os.Exit(run(rootCmd))
+}
+
+func run(cmd *cobra.Command) int {
 	// Set version information in the CLI package
 	cli.SetVersionInfo(version)
 
@@ -1042,13 +1169,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := rootCmd.ExecuteContext(ctx); err != nil {
+	if err := cmd.ExecuteContext(ctx); err != nil {
 		// ExitCodeError signals an intentional exit with a specific code (e.g.
 		// after relaunching the upgraded binary). Honour it without printing an
 		// error message.
 		var exitCodeErr *cli.ExitCodeError
 		if errors.As(err, &exitCodeErr) {
-			os.Exit(exitCodeErr.Code)
+			return exitCodeErr.Code
 		}
 
 		errMsg := fixCommandPathInError(err.Error())
@@ -1060,13 +1187,15 @@ func main() {
 			strings.HasPrefix(errMsg, "✗") ||
 			strings.Contains(errMsg, ":") && (strings.Contains(errMsg, "error:") || strings.Contains(errMsg, "warning:"))
 
-		if isAlreadyFormatted {
+		switch {
+		case isAlreadyFormatted:
 			fmt.Fprintln(os.Stderr, errMsg)
-		} else if errMsg != err.Error() {
+		case errMsg != err.Error():
 			fmt.Fprintln(os.Stderr, console.FormatErrorChain(errors.New(errMsg)))
-		} else {
+		default:
 			fmt.Fprintln(os.Stderr, console.FormatErrorChain(err))
 		}
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }

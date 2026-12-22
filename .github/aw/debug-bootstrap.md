@@ -50,6 +50,7 @@ fragment; never send literal `../` segments as the API `path`:
 | Bootstrap | `.github/aw/debug-bootstrap.md` |
 | Scenario index | `.github/aw/debug-scenarios.md` |
 | Shared strategy | `.github/aw/debug-agentic-workflow.md` |
+| Evidence triage | `.github/aw/debug-evidence-triage.md` |
 | Compilation | `.github/aw/debug-compilation.md` |
 | Live testing, only when permitted | `.github/aw/debug-live-testing.md` |
 | Post-patch health | `.github/aw/debug-workflow-health.md` |
@@ -104,12 +105,9 @@ without printing token values; record the installed version:
 gh aw version
 ```
 
-If the extension is missing, install it and verify:
-
-```bash
-gh extension install github/gh-aw
-gh aw version
-```
+If a selected operation needs the missing extension, follow the
+[Bash installation and version check](install.md),
+including the token-free path for Codespaces.
 
 Record failed-run compiler/runtime versions separately from the local CLI.
 Preserve intentional pins; upgrade only when diagnosis requires it.
@@ -124,6 +122,10 @@ before changing models or version fields.
 If the local gh-aw version is in [0.68.4, 0.71.3], stop using that retired CLI
 and upgrade before continuing CLI-based diagnosis. Cached evidence and static
 source inspection remain available if installation or authentication is blocked.
+
+Continue through steps 3 and 4 only when the scenario index selects them and the required evidence or capability is available. Audit a supplied run when its identity and audit capability are available; otherwise use the route's cached evidence, source, or other authorized tools. Continue through the shared strategy only as its applicable stage requires. Stop and report a blocker only when a selected operation lacks a required capability; CLI access and run identity are not prerequisites for source-only, cached-evidence, or shell-less diagnosis.
+
+<!-- instruction-prefix-end -->
 
 ## 3. Audit the Supplied Run
 
@@ -176,9 +178,9 @@ own evidence checklists, not an independent execution policy.
 | [debug.md](../../debug.md) | Legacy public router to this bootstrap. |
 | [create.md](../../create.md), [root skill](../../SKILL.md) | General entry points; debugging requests delegate here before setup. |
 | [agentic-workflows skill](../skills/agentic-workflows/SKILL.md), [embedded template](../../pkg/cli/data/agentic_workflows_skill.md) | Installed task routers; select the shared strategy or fleet analysis. |
-| [agentic-workflows agent](../agents/agentic-workflows.md), [embedded template](../../pkg/cli/data/agentic_workflows_agent.md) | Custom-agent routers with the same debugging path. |
 | [debug-agentic-workflow.md](debug-agentic-workflow.md) | Shared diagnosis, patching and execution scope. |
 | [debug-scenarios.md](debug-scenarios.md) | Intent index and capability-specific evidence routes. |
+| [debug-evidence-triage.md](debug-evidence-triage.md) | Existing-run evidence collection and first-failing-boundary isolation. |
 | [debug-compilation.md](debug-compilation.md) | Compile-only diagnostics, scanners, lock effects, and result contract. |
 | [debug-live-testing.md](debug-live-testing.md) | Branch preparation and bounded, authorized live testing; not loaded for ordinary diagnosis. |
 | [debug-workflow-health.md](debug-workflow-health.md) | Revision-aware verification of pushed fixes using existing runs. |
@@ -186,7 +188,7 @@ own evidence checklists, not an independent execution policy.
 | [debug-workflow-evidence.md](debug-workflow-evidence.md) | Canonical evidence and CLI reference under the shared strategy. |
 | [debug-playbook.md](debug-playbook.md) | Finding-code lookup and targeted evidence retrieval. |
 | [debug-model-engine-misconfiguration.md](debug-model-engine-misconfiguration.md) | Canonical model, endpoint, and version checklist. |
-| [debug-security-review.md](debug-security-review.md) | Security-review procedure used by the strategy. |
+| [debug-security-review.md](debug-security-review.md) | Security gate for modified-workflow branch dispatch only. |
 | [analyzing-runs.md](analyzing-runs.md), [workflow-health runbook](runbooks/workflow-health.md) | Existing-run/fleet analysis and operational reference. |
 | [debugging.md](../../docs/src/content/docs/troubleshooting/debugging.md), [debug-ghe.md](../../docs/src/content/docs/troubleshooting/debug-ghe.md) | Human-facing debugging entry points; GHE retains host-specific setup. |
 | [failure-issue template](../../actions/setup/md/agent_failure_issue.md) | Generated issue prompt linking to this bootstrap. |

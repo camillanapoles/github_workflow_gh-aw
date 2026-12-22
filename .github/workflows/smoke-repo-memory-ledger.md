@@ -44,14 +44,14 @@ safe-outputs:
   create-issue:
     max: 1
     title-prefix: "[smoke-repo-memory-ledger] "
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
     close-older-issues: true
     close-older-key: "smoke-repo-memory-ledger"
   noop:
 timeout-minutes: 10
 strict: true
 features:
-  gh-aw-detection: false
+  system-prompt: lazy
 evals:
   - id: ledger_status_checked
     question: Did the agent successfully inspect repo-memory ledger status?

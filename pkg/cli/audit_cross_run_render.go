@@ -69,15 +69,36 @@ func renderMarkdownModelRoutingToWriter(w io.Writer, routing *ModelRoutingLogsSu
 	if len(routing.Routes) == 0 {
 		return
 	}
-	writeModelRoutingReportLine(w, "| Labels (type / scope / complexity) | Mode | Selected | Router | Runs | Total AIC | Average AIC |\n")
+	writeModelRoutingReportLine(w, "| Labels (type / scope / complexity) | Mode | Selected | Router / Fallback | Runs | Total AIC | Average AIC |\n")
 	writeModelRoutingReportLine(w, "|---|---|---|---|---:|---:|---:|\n")
 	for _, route := range routing.Routes {
 		writeModelRoutingReportLine(w, "| %s / %s / %s | %s | %s:%s | %s | %d | %.3f | %.3f |\n",
 			modelRoutingMarkdownCell(route.TaskType), modelRoutingMarkdownCell(route.Scope), modelRoutingMarkdownCell(route.Complexity),
 			modelRoutingMarkdownCell(route.Mode), modelRoutingMarkdownCell(route.Model), modelRoutingMarkdownCell(route.Effort),
-			modelRoutingMarkdownCell(route.RouterVersion), route.RunCount, route.TotalAIC, route.AverageAIC)
+			modelRoutingMarkdownCell(formatModelRoutingRouteSource(route)), route.RunCount, route.TotalAIC, route.AverageAIC)
 	}
 	writeModelRoutingReportLine(w, "\n")
+}
+
+func formatModelRoutingRouteSource(route ModelRoutingRouteSummary) string {
+	if route.SelectionSource != "fallback" {
+		return route.RouterVersion
+	}
+	details := make([]string, 0, 2)
+	if route.FallbackReason != "" {
+		details = append(details, route.FallbackReason)
+	}
+	if route.FallbackTier != "" {
+		details = append(details, route.FallbackTier)
+	}
+	label := "fallback"
+	if len(details) > 0 {
+		label += " (" + strings.Join(details, ", ") + ")"
+	}
+	if route.RouterVersion != "" {
+		return route.RouterVersion + " (" + label + ")"
+	}
+	return label
 }
 
 func writeModelRoutingReportLine(w io.Writer, format string, values ...any) {
@@ -257,7 +278,7 @@ func markdownPerRunFields(run PerRunFirewallBreakdown) (string, string, string, 
 func renderCrossRunReportPretty(report *CrossRunAuditReport) {
 	crossRunRenderLog.Printf("Rendering cross-run report as pretty output: runs_analyzed=%d, runs_with_data=%d, deny_rate=%.1f%%",
 		report.RunsAnalyzed, report.RunsWithData, report.Summary.OverallDenyRate*100)
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Audit Report — Cross-Run Analysis"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Audit Report — Cross-Run Analysis"))
 	fmt.Fprintln(os.Stderr)
 
 	renderPrettyExecutiveSummary(report)
@@ -279,20 +300,30 @@ func renderPrettyModelRouting(routing *ModelRoutingLogsSummary) {
 	if routing == nil {
 		return
 	}
-	writeModelRoutingReportLine(os.Stderr, "%s\n", console.FormatInfoMessage("Model Routing"))
+	writeModelRoutingReportLine(os.Stderr, "%s\n", console.FormatSectionHeader("Model Routing"))
 	writeModelRoutingReportLine(os.Stderr, "  classifier_aic=%.3f deviated_requests=%d/%d (%.1f%%)\n",
 		routing.ClassifierAIC, routing.DeviatedRequests, routing.TotalRequests, routing.DeviatedTrafficShare*100)
 	for _, route := range routing.Routes {
-		writeModelRoutingReportLine(os.Stderr, "  %s/%s/%s mode=%s selected=%s:%s router=%s runs=%d aic_total=%.3f aic_avg=%.3f\n",
+		extra := ""
+		if route.SelectionSource == "fallback" {
+			extra = " selection_source=fallback"
+			if route.FallbackReason != "" {
+				extra += " fallback_reason=" + safeModelRoutingText(route.FallbackReason)
+			}
+			if route.FallbackTier != "" {
+				extra += " fallback_tier=" + safeModelRoutingText(route.FallbackTier)
+			}
+		}
+		writeModelRoutingReportLine(os.Stderr, "  %s/%s/%s mode=%s selected=%s:%s router=%s%s runs=%d aic_total=%.3f aic_avg=%.3f\n",
 			safeModelRoutingText(route.TaskType), safeModelRoutingText(route.Scope), safeModelRoutingText(route.Complexity),
 			safeModelRoutingText(route.Mode), safeModelRoutingText(route.Model), safeModelRoutingText(route.Effort),
-			safeModelRoutingText(route.RouterVersion), route.RunCount, route.TotalAIC, route.AverageAIC)
+			safeModelRoutingText(route.RouterVersion), extra, route.RunCount, route.TotalAIC, route.AverageAIC)
 	}
 	writeModelRoutingReportLine(os.Stderr, "\n")
 }
 
 func renderPrettyExecutiveSummary(report *CrossRunAuditReport) {
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Executive Summary"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Executive Summary"))
 	fmt.Fprintf(os.Stderr, "  Runs analyzed:              %d\n", report.RunsAnalyzed)
 	fmt.Fprintf(os.Stderr, "  Runs with firewall data:    %d\n", report.RunsWithData)
 	fmt.Fprintf(os.Stderr, "  Runs without firewall data: %d\n", report.RunsWithoutData)
@@ -307,7 +338,7 @@ func renderPrettyMetricsTrend(mt MetricsTrendData) {
 	if mt.TotalTokens == 0 && mt.TotalTurns == 0 && mt.AvgDurationNs == 0 {
 		return
 	}
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Metrics Trends"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Metrics Trends"))
 	renderPrettyTokenTrend(mt)
 	renderPrettyTurnTrend(mt)
 	renderPrettyDurationTrend(mt)
@@ -349,7 +380,7 @@ func renderPrettyMCPHealth(report *CrossRunAuditReport) {
 	if len(report.MCPHealth) == 0 {
 		return
 	}
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("MCP Server Health (%d runs)", report.RunsAnalyzed)))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader(fmt.Sprintf("MCP Server Health (%d runs)", report.RunsAnalyzed)))
 	for _, h := range report.MCPHealth {
 		statusIcon := "✅"
 		if h.Unreliable {
@@ -367,7 +398,7 @@ func renderPrettyErrorTrend(report *CrossRunAuditReport) {
 	if et.TotalErrors == 0 && et.TotalWarnings == 0 {
 		return
 	}
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Error Trend"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Error Trend"))
 	fmt.Fprintf(os.Stderr, "  Runs with errors:  %d/%d (%.0f%%)\n",
 		et.RunsWithErrors, report.RunsAnalyzed,
 		safePercent(et.RunsWithErrors, report.RunsAnalyzed))
@@ -382,7 +413,7 @@ func renderPrettyDomainInventory(report *CrossRunAuditReport) {
 	if len(report.DomainInventory) == 0 {
 		return
 	}
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Domain Inventory (%d domains)", len(report.DomainInventory))))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader(fmt.Sprintf("Domain Inventory (%d domains)", len(report.DomainInventory))))
 	for _, entry := range report.DomainInventory {
 		fmt.Fprintf(os.Stderr, "  %s %-45s  %s  seen=%d/%d  allowed=%d  blocked=%d\n",
 			firewallStatusEmoji(entry.OverallStatus), entry.Domain, entry.OverallStatus,
@@ -395,7 +426,7 @@ func renderPrettyDrain3Insights(insights []ObservabilityInsight) {
 	if len(insights) == 0 {
 		return
 	}
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Agent Event Pattern Analysis (%d insights)", len(insights))))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader(fmt.Sprintf("Agent Event Pattern Analysis (%d insights)", len(insights))))
 	for _, insight := range insights {
 		fmt.Fprintf(os.Stderr, "  %s [%s/%s] %s\n", renderSeverityIcon(insight.Severity), insight.Category, insight.Severity, insight.Title)
 		fmt.Fprintf(os.Stderr, "     %s\n", insight.Summary)
@@ -423,7 +454,7 @@ func renderPrettyPerRunBreakdown(runs []PerRunFirewallBreakdown) {
 	if len(runs) == 0 {
 		return
 	}
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Per-Run Breakdown"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Per-Run Breakdown"))
 	for _, run := range runs {
 		fmt.Fprintln(os.Stderr, prettyPerRunLine(run))
 	}

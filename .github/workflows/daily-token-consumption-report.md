@@ -44,8 +44,6 @@ imports:
   - shared/reporting.md
 
   - shared/otlp.md
-features:
-  gh-aw-detection: true
 evals:
   - id: token_consumption_analyzed
     question: Did the agent analyze AI Credit consumption across agentic workflows using available telemetry?
@@ -82,21 +80,15 @@ You are an observability analyst. Generate a daily AI Credits (AIC) consumption 
 
 ### Step 2: Fetch Telemetry Events
 
-First, attempt to call `search_events` using:
-- `dataset: spans`
-- query constrained to the selected project
-- time range: last 24 hours
-- include enough results to cover the day (use pagination as needed)
-
-If `search_events` is **not available** (the tool is absent from the available tool list because no embedded LLM provider is configured), fall back to `list_events` with direct Sentry query syntax:
+Call `search_traces` for spans from the last 24 hours. Without an embedded LLM provider, use direct Sentry query syntax and explicit fields and sort:
 - `organizationSlug`: the org discovered in Step 1
-- `dataset: spans`
+- `projectSlug`: the project discovered in Step 1
 - Start with schema-valid span identity fields and inspect a representative raw gh-aw trace to discover custom fields. Do not restrict discovery to `span.op:ai*` or `span.op:gen_ai*`: gh-aw job spans carry cost, not individual model/tool spans.
 - `fields`: explicitly include `timestamp` (required for `sort: -timestamp`), `id`, and `trace` for Step 4 mirror deduplication; also request the confirmed numeric `gh-aw.aic` field and canonical workflow/run fields (`gh-aw.workflow.name`, `gh-aw.run.id`, `github.run_id`, `github.workflow_ref`) using the backend's discovered field syntax. An `Unknown attribute` error proves only that the requested field is not queryable in this schema; it does not prove the producer omitted it. Record the exact rejected field and inspect raw spans before recommending instrumentation changes.
 - `sort`: `-timestamp`
-- Use pagination to cover the last 24 hours
+- Split the query into smaller time windows if results hit the tool's limit.
 
-If `dataset: spans` returns no usable records with either tool, retry with `dataset: transactions`.
+If Sentry returns no usable span records, record the gap and continue with Grafana/Tempo.
 
 Treat "no usable records" as either:
 - zero events returned after pagination, or
@@ -106,15 +98,15 @@ Treat "no usable records" as either:
 
 Use the Grafana MCP server in this workflow.
 
-1. Call `list_datasources` and identify the tracing datasource used for Tempo. Note the datasource UID — pass it explicitly to all subsequent Tempo tool calls.
-2. Call `tempo_get-attribute-names` (with the datasource UID from step 1) to confirm available attribute keys.
-3. Query recent traces in the last 24 hours with `tempo_traceql-search` (datasource UID from step 1, `start: now-24h`, `end: now`), scoped to gh-aw telemetry using `{.service.name =~ "gh-aw.*"}`. If attribute values returned by `tempo_get-attribute-values` reveal the actual `service.name`, use that value instead.
-4. If needed, call `tempo_get-trace` (datasource UID from step 1) on representative traces to verify whether AIC fields are present and numeric on spans.
+1. Call `list_datasources` and identify the tracing datasource used for Tempo. Pass its UID as `datasourceUid` to Tempo query and discovery calls.
+2. Call `list_tempo_attribute_names` with the datasource UID to confirm available attribute keys.
+3. Query recent traces with `search_tempo_traces`, using RFC3339 UTC `start` and `end` timestamps for the last 24 hours and the filter `{.service.name =~ "gh-aw.*"}`. If `list_tempo_attribute_values` reveals the actual `service.name`, use that value instead.
+4. If needed, call `get_tempo_trace` on representative traces to verify whether AIC fields are present and numeric on spans.
 5. Record any query constraints or backend limitations (missing attributes, string-only values, fields not indexed, or inability to aggregate numerically).
 
 Treat Grafana data as "no usable AIC records" when traces exist but none expose a finite non-negative numeric `gh-aw.aic` value (including explicit zero), or a legacy alias whose meaning and numeric type are confirmed in raw telemetry per Step 4, in queryable numeric form.
 
-If `list_datasources` returns no Tempo datasource, or if `tempo_get-attribute-names` or `tempo_traceql-search` returns an error, treat this as "Grafana data unavailable" and record it as an observability gap in the Grafana AIC Findings section. Do not abort the workflow — continue to Step 4 with Sentry data only. Similarly, if the Grafana MCP server itself is unreachable (bad credentials, network error, or unconfigured secrets), record the failure reason and continue with Sentry-only data.
+If `list_datasources` returns no Tempo datasource, or if `list_tempo_attribute_names` or `search_tempo_traces` returns an error, treat this as "Grafana data unavailable" and record it as an observability gap in the Grafana AIC Findings section. Do not abort the workflow — continue to Step 4 with Sentry data only. Similarly, if the Grafana MCP server itself is unreachable (bad credentials, network error, or unconfigured secrets), record the failure reason and continue with Sentry-only data.
 
 ### Step 4: Extract Workflow + AIC Fields
 
@@ -122,6 +114,7 @@ For each Sentry event/span and Grafana span, derive:
 
 - **Workflow name** using first non-empty of confirmed fields:
   - `gh-aw.workflow.name` (canonical span/resource attribute)
+  - `gen_ai.agent.name`
   - `gen_ai.workflow.name`
   - `github.workflow`
   - `github.workflow_ref`
@@ -135,7 +128,7 @@ For each Sentry event/span and Grafana span, derive:
   - `gh_aw.run_id`
 - **AIC value**: use a finite non-negative numeric `gh-aw.aic`, including an explicit zero. Only use legacy aliases if raw telemetry confirms their meaning and numeric type; never substitute USD cost or token counts.
 - On **both backends**, absent, invalid, or unqueryable AIC is **unknown**, never `0`. Count only confirmed numeric values as events with AIC data.
-- Cost-owning jobs are `agent`, `detection`, and engine-named jobs. Cost is emitted on the dedicated agent span (`gh-aw.agent.agent`) when present, otherwise on the owning job's conclusion span. Do not require AIC on individual `gen_ai.chat`/tool spans or downstream non-owning jobs.
+- Cost-owning jobs are `agent`, `detection`, and engine-named jobs. Cost is emitted on the dedicated agent span when present (`invoke_agent <workflow>` by default, or `gh-aw.agent.agent` from runs that set `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_compat` and from older runs), otherwise on the owning job's conclusion span. Do not require AIC on individual `gen_ai.chat`/tool spans or downstream non-owning jobs.
 - Correlate cost and workflow identity on the same span using `gh-aw.workflow.name`, `gh-aw.run.id`, `gh-aw.repository`, and resource `github.workflow_ref`. Deduplicate mirrored spans by trace ID and span ID; do not sum both backends or collapse distinct cost-owning jobs into one run record.
 
 ## Analysis Requirements

@@ -47,6 +47,8 @@ tools:
   github:
     mode: local
 safe-outputs:
+  request-continuation:
+    max: 1
   create-issue:
     expires: 7d
     title-prefix: "[cache-strategy] "
@@ -68,7 +70,7 @@ imports:
   - shared/reporting.md
   - shared/otlp.md
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: cache_logs_analyzed
     question: Did the agent analyze agentic workflow logs for cache misses and misconfigured caches?

@@ -7,9 +7,13 @@ const os = require("os");
 const path = require("path");
 
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { globPatternToRegex } = require("./glob_pattern_helpers.cjs");
 const { readJsonlFileEvents } = require("./jsonl_helpers.cjs");
 const { prepareJsonSchema } = require("./json_schema_validation.cjs");
 const { validateSchemaContract } = require("./memory_schema_contract.cjs");
+const { keys: wireKeys } = require("./wire_shapes.cjs");
+
+const JSON_SCHEMA_KEYS = wireKeys("workflow.MemoryJSONSchema");
 
 const DEFAULT_VALIDATION_TIMEOUT_SECONDS = 60;
 const MAX_VALIDATION_OUTPUT_BYTES = 12 * 1024;
@@ -256,36 +260,13 @@ function validateSchemaFilePath(file) {
 }
 
 /**
- * @param {string} file
- * @param {string} pattern
- */
-function memorySchemaFileMatchesGlob(file, pattern) {
-  let expression = "^";
-  for (let index = 0; index < pattern.length;) {
-    if (pattern.startsWith("**/", index)) {
-      expression += "(?:.*/)?";
-      index += 3;
-    } else if (pattern.startsWith("**", index)) {
-      expression += ".*";
-      index += 2;
-    } else if (pattern[index] === "*") {
-      expression += "[^/]*";
-      index++;
-    } else {
-      expression += pattern[index].replace(/[|\\{}()[\]^$+?.]/g, "\\$&");
-      index++;
-    }
-  }
-  return new RegExp(expression + "$").test(file);
-}
-
-/**
  * @param {string} memoryDir
  * @param {string | undefined} pattern
  * @returns {string[]}
  */
 function findMemorySchemaFiles(memoryDir, pattern) {
   const selectAllJSON = pattern === undefined;
+  const fileRegex = selectAllJSON ? null : globPatternToRegex(pattern, { zeroDirectorySegments: true });
   /** @type {string[]} */
   const matches = [];
   /**
@@ -304,7 +285,7 @@ function findMemorySchemaFiles(memoryDir, pattern) {
       const fullPath = path.join(directory, entry.name);
       if (entry.isDirectory()) {
         if (!selectAllJSON || entry.name !== ".git") visit(fullPath, relativePath);
-      } else if ((entry.isFile() || entry.isSymbolicLink()) && (selectAllJSON ? [".json", ".jsonl"].includes(path.extname(entry.name).toLowerCase()) : memorySchemaFileMatchesGlob(relativePath, pattern))) {
+      } else if ((entry.isFile() || entry.isSymbolicLink()) && (fileRegex ? fileRegex.test(relativePath) : [".json", ".jsonl"].includes(path.extname(entry.name).toLowerCase()))) {
         matches.push(relativePath);
       }
     }
@@ -363,7 +344,7 @@ function validateMemoryJSONSchemas(memoryDir, schemas, kind, memoryId) {
       throw new TypeError("json-schemas entries must be objects");
     }
     const keys = Object.keys(declaration);
-    if (keys.some(key => !["file", "format", "schema"].includes(key))) {
+    if (keys.some(key => !JSON_SCHEMA_KEYS.includes(key))) {
       throw new TypeError(`json-schemas entry for '${String(declaration.file)}' has unknown fields`);
     }
     const hasFile = Object.hasOwn(declaration, "file");

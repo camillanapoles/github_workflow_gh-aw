@@ -26,6 +26,10 @@ imports:
   - shared/reporting.md
   - shared/otlp.md
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   cli-proxy: true
   github:
     mode: local
@@ -69,6 +73,8 @@ safe-outputs:
   create-issue:
     expires: 2d
     title-prefix: "[Parent] "
+    planning-status: Backlog
+    allowed-statuses: [Backlog]
     max: 5
     group: true
   link-sub-issue:
@@ -103,6 +109,8 @@ evals:
     question: Did the agent analyze recent issues and identify related issue relationships?
   - id: sub_issues_linked_or_noop
     question: Were related issues linked as sub-issues, or was noop used when no linkable relationships were found?
+features:
+  system-prompt: lazy
 ---
 
 {{#if experiments.prompt_style == 'detailed'}}
@@ -237,7 +245,7 @@ Your discussion should include:
 - Use temporary IDs (format: `aw_` + 3-8 alphanumeric characters) when creating parent issues
 - When creating parent issues, include references to all related sub-issues in the body
 - Link all related issues as sub-issues immediately after creating the parent issue
-{{else}}
+{{#else}}
 # Issue Arborist 🌳
 
 You are the Issue Arborist. Pre-downloaded issue data is at `/tmp/gh-aw/agent/issues-data/issues.json` (last 100 open issues). Your goal:

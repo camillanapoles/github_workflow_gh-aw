@@ -14,11 +14,8 @@ import (
 
 var timeDeltaLog = logger.New("workflow:time_delta")
 
-// Pre-compiled regexes for time parsing (performance optimization)
-var (
-	timeDeltaPattern = regexp.MustCompile(`(\d+)(mo|w|d|h|m)`)
-	ordinalPattern   = regexp.MustCompile(`\b(\d+)(st|nd|rd|th)\b`)
-)
+// Pre-compiled regex for time delta parsing.
+var timeDeltaPattern = regexp.MustCompile(`(\d+)(mo|w|d|h|m)`)
 
 // TimeDelta represents a time duration that can be added to a base time
 type TimeDelta struct {
@@ -40,26 +37,7 @@ type TimeDelta struct {
 // - +2d5h30m (2 days, 5 hours, 30 minutes)
 // - +1mo2w3d (1 month, 2 weeks, 3 days)
 func parseTimeDelta(deltaStr string) (*TimeDelta, error) {
-	return parseTimeDeltaWithMinutes(deltaStr, true)
-}
-
-// parseTimeDeltaForStopAfter parses a relative time delta string for stop-after configuration.
-// Unlike parseTimeDelta, this function does NOT accept minute or second units.
-// The minimum unit for stop-after is hours.
-// Supported formats:
-// - +25h (25 hours)
-// - +3d (3 days)
-// - +1w (1 week)
-// - +1mo (1 month)
-// - +1d12h (1 day and 12 hours)
-// - +1mo2w3d (1 month, 2 weeks, 3 days)
-func parseTimeDeltaForStopAfter(deltaStr string) (*TimeDelta, error) {
-	return parseTimeDeltaWithMinutes(deltaStr, false)
-}
-
-// parseTimeDeltaWithMinutes parses a relative time delta string with optional minute support
-func parseTimeDeltaWithMinutes(deltaStr string, allowMinutes bool) (*TimeDelta, error) {
-	timeDeltaLog.Printf("Parsing time delta: input=%s, allowMinutes=%v", deltaStr, allowMinutes)
+	timeDeltaLog.Printf("Parsing time delta: input=%s", deltaStr)
 
 	if deltaStr == "" {
 		return nil, errors.New("empty time delta")
@@ -133,9 +111,6 @@ func parseTimeDeltaWithMinutes(deltaStr string, allowMinutes bool) (*TimeDelta, 
 		case "h":
 			delta.Hours = value
 		case "m":
-			if !allowMinutes {
-				return nil, fmt.Errorf("minute unit 'm' is not allowed for stop-after. Minimum unit is hours 'h'. Use +%dh instead of +%dm. Example: +90m -> +2h", (value+59)/60, value)
-			}
 			delta.Minutes = value
 		default:
 			return nil, fmt.Errorf("unsupported time unit '%s' in time delta: +%s. Example: +2w (supported units: mo, w, d, h, m)", unit, deltaStr)
@@ -185,114 +160,6 @@ func (td *TimeDelta) String() string {
 		return "0m"
 	}
 	return "+" + strings.Join(parts, "")
-}
-
-// isRelativeStopTime checks if a stop-time value is a relative time delta
-func isRelativeStopTime(stopTime string) bool {
-	return strings.HasPrefix(stopTime, "+")
-}
-
-// parseAbsoluteDateTime parses various date-time formats and returns a standardized timestamp
-func parseAbsoluteDateTime(dateTimeStr string) (string, error) {
-	timeDeltaLog.Printf("Parsing absolute date-time: %s", dateTimeStr)
-
-	// Try multiple date-time formats in order of preference
-	formats := []string{
-		// Standard formats
-		"2006-01-02 15:04:05",  // YYYY-MM-DD HH:MM:SS
-		"2006-01-02T15:04:05",  // ISO 8601 without timezone
-		"2006-01-02T15:04:05Z", // ISO 8601 UTC
-		"2006-01-02 15:04",     // YYYY-MM-DD HH:MM
-		"2006-01-02",           // YYYY-MM-DD (defaults to start of day)
-
-		// Alternative formats
-		"01/02/2006 15:04:05", // MM/DD/YYYY HH:MM:SS
-		"01/02/2006 15:04",    // MM/DD/YYYY HH:MM
-		"01/02/2006",          // MM/DD/YYYY
-		"02/01/2006 15:04:05", // DD/MM/YYYY HH:MM:SS
-		"02/01/2006 15:04",    // DD/MM/YYYY HH:MM
-		"02/01/2006",          // DD/MM/YYYY
-
-		// Readable formats
-		"January 2, 2006 15:04:05", // January 2, 2006 15:04:05
-		"January 2, 2006 15:04",    // January 2, 2006 15:04
-		"January 2, 2006",          // January 2, 2006
-		"Jan 2, 2006 15:04:05",     // Jan 2, 2006 15:04:05
-		"Jan 2, 2006 15:04",        // Jan 2, 2006 15:04
-		"Jan 2, 2006",              // Jan 2, 2006
-		"2 January 2006 15:04:05",  // 2 January 2006 15:04:05
-		"2 January 2006 15:04",     // 2 January 2006 15:04
-		"2 January 2006",           // 2 January 2006
-		"2 Jan 2006 15:04:05",      // 2 Jan 2006 15:04:05
-		"2 Jan 2006 15:04",         // 2 Jan 2006 15:04
-		"2 Jan 2006",               // 2 Jan 2006
-		"January 2 2006 15:04:05",  // January 2 2006 15:04:05 (no comma)
-		"January 2 2006 15:04",     // January 2 2006 15:04 (no comma)
-		"January 2 2006",           // January 2 2006 (no comma)
-		"Jan 2 2006 15:04:05",      // Jan 2 2006 15:04:05 (no comma)
-		"Jan 2 2006 15:04",         // Jan 2 2006 15:04 (no comma)
-		"Jan 2 2006",               // Jan 2 2006 (no comma)
-
-		// RFC formats
-		time.RFC3339, // 2006-01-02T15:04:05Z07:00
-		time.RFC822,  // 02 Jan 06 15:04 MST
-		time.RFC850,  // Monday, 02-Jan-06 15:04:05 MST
-		time.RFC1123, // Mon, 02 Jan 2006 15:04:05 MST
-	}
-
-	// Clean up the input string
-	dateTimeStr = strings.TrimSpace(dateTimeStr)
-
-	// Handle ordinal numbers (1st, 2nd, 3rd, 4th, etc.)
-	dateTimeStr = ordinalPattern.ReplaceAllString(dateTimeStr, "$1")
-
-	// Try to parse with each format
-	for _, format := range formats {
-		if parsed, err := time.Parse(format, dateTimeStr); err == nil {
-			// Successfully parsed, convert to UTC and return in standard format
-			result := parsed.UTC().Format("2006-01-02 15:04:05")
-			timeDeltaLog.Printf("Successfully parsed date-time using format, result: %s", result)
-			return result, nil
-		}
-	}
-
-	// Try with more flexible ordinal handling - sometimes the ordinal removal creates double spaces
-	normalizedStr := strings.ReplaceAll(dateTimeStr, "  ", " ")
-	normalizedStr = strings.TrimSpace(normalizedStr)
-
-	for _, format := range formats {
-		if parsed, err := time.Parse(format, normalizedStr); err == nil {
-			// Successfully parsed, convert to UTC and return in standard format
-			result := parsed.UTC().Format("2006-01-02 15:04:05")
-			timeDeltaLog.Printf("Successfully parsed date-time using ordinal normalization, result: %s", result)
-			return result, nil
-		}
-	}
-
-	// If none of the standard formats work, try some smart parsing
-	// Handle formats like "June 1st 2025", "1st June 2025", etc.
-	smartFormats := []string{
-		"January 2nd 2006",
-		"2nd January 2006",
-		"Jan 2nd 2006",
-		"2nd Jan 2006",
-		"January 2nd 2006 15:04",
-		"2nd January 2006 15:04",
-		"Jan 2nd 2006 15:04",
-		"2nd Jan 2006 15:04",
-		"January 2nd 2006 15:04:05",
-		"2nd January 2006 15:04:05",
-		"Jan 2nd 2006 15:04:05",
-		"2nd Jan 2006 15:04:05",
-	}
-
-	for _, format := range smartFormats {
-		if parsed, err := time.Parse(format, dateTimeStr); err == nil {
-			return parsed.UTC().Format("2006-01-02 15:04:05"), nil
-		}
-	}
-
-	return "", fmt.Errorf("unable to parse date-time: %s. Supported formats include: YYYY-MM-DD HH:MM:SS, MM/DD/YYYY, January 2 2006, 1st June 2025, etc. Example: 2026-07-01 14:30:00", dateTimeStr)
 }
 
 // isRelativeDate checks if a date string is a relative time delta (starts with + or -)
@@ -371,103 +238,6 @@ func ResolveRelativeDate(dateStr string, baseTime time.Time) (string, error) {
 
 	// Return full ISO 8601 timestamp for precise filtering
 	return absoluteTime.Format(time.RFC3339), nil
-}
-
-// parseExpiresFromConfig parses expires value from config map.
-// Supports both integer (hours or days) and string formats like "2h", "7d", "2w", "1m", "1y"
-// Also supports boolean false to explicitly disable expiration (returns -1)
-// Returns the number of hours, -1 if explicitly disabled (false), or 0 if invalid or not present
-// Note: For uint64 values, returns 0 if the value would overflow int.
-// Note: Integer values without units are treated as days and converted to hours (for backward compatibility)
-func parseExpiresFromConfig(configMap map[string]any) int {
-	timeDeltaLog.Printf("DEBUG: parseExpiresFromConfig called with configMap: %+v", configMap)
-	if expires, exists := configMap["expires"]; exists {
-		// Try numeric types first
-		switch v := expires.(type) {
-		case bool:
-			// false explicitly disables expiration
-			if !v {
-				timeDeltaLog.Print("expires set to false, expiration disabled")
-				return -1
-			}
-			// true is not a valid expires value
-			return 0
-		case int:
-			// Integer values without units are treated as days for backward compatibility
-			return v * 24
-		case int64:
-			return int(v) * 24
-		case float64:
-			return int(v) * 24
-		case uint64:
-			// Check for overflow before converting uint64 to int
-			const maxInt = int(^uint(0) >> 1)
-			if v > uint64(maxInt/24) {
-				timeDeltaLog.Printf("uint64 value %d for expires exceeds max int value, returning 0", v)
-				return 0
-			}
-			return int(v) * 24
-		case string:
-			// Parse relative time specification like "2h", "7d", "2w", "1m", "1y"
-			return parseRelativeTimeSpec(v)
-		}
-	}
-	return 0
-}
-
-// parseRelativeTimeSpec parses a relative time specification string.
-// Supports: h (hours), d (days), w (weeks), m (months ~30 days), y (years ~365 days)
-// Examples: "2h" = 2 hours, "7d" = 168 hours, "2w" = 336 hours, "1m" = 720 hours, "1y" = 8760 hours
-// Returns 0 if the format is invalid or if the duration is less than 2 hours
-func parseRelativeTimeSpec(spec string) int {
-	timeDeltaLog.Printf("DEBUG: parseRelativeTimeSpec called with spec: %s", spec)
-	if spec == "" {
-		return 0
-	}
-
-	// Get the last character (unit)
-	unit := spec[len(spec)-1:]
-	// Get the number part
-	numStr := spec[:len(spec)-1]
-
-	// Parse the number
-	var num int
-	_, err := fmt.Sscanf(numStr, "%d", &num)
-	if err != nil || num <= 0 {
-		timeDeltaLog.Printf("Invalid expires time spec number: %s", spec)
-		return 0
-	}
-
-	// Convert to hours based on unit
-	switch unit {
-	case "h", "H":
-		// Reject durations less than 2 hours
-		if num < 2 {
-			timeDeltaLog.Printf("Invalid expires duration: %d hours is less than the minimum 2 hours", num)
-			return 0
-		}
-		timeDeltaLog.Printf("Parsed %d hours from spec: %s", num, spec)
-		return num
-	case "d", "D":
-		hours := num * 24
-		timeDeltaLog.Printf("Converted %d days to %d hours", num, hours)
-		return hours
-	case "w", "W":
-		hours := num * 7 * 24
-		timeDeltaLog.Printf("Converted %d weeks to %d hours", num, hours)
-		return hours
-	case "m", "M":
-		hours := num * 30 * 24 // months to hours (approximate)
-		timeDeltaLog.Printf("Converted %d months to %d hours", num, hours)
-		return hours
-	case "y", "Y":
-		hours := num * 365 * 24 // years to hours (approximate)
-		timeDeltaLog.Printf("Converted %d years to %d hours", num, hours)
-		return hours
-	default:
-		timeDeltaLog.Printf("Invalid expires time spec unit: %s", spec)
-		return 0
-	}
 }
 
 // Time delta validation limits

@@ -22,7 +22,7 @@ on:
       - 'go.sum'
   slash_command:
     strategy: centralized
-    name: review-specs
+    name: [review-specs, review]
     events: [pull_request_comment, pull_request_review_comment]
 if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
 engine:
@@ -35,6 +35,9 @@ permissions:
   pull-requests: read
   copilot-requests: write
 strict: true
+checkout:
+  # Materialize the base tree before the compiler checks out the PR head.
+  ref: ${{ github.event.pull_request.base.sha }}
 network:
   allowed: []
 imports:
@@ -83,12 +86,15 @@ tools:
     - tail
     - wc
 safe-outputs:
+  request-continuation:
+    max: 1
   max-patch-files: 5
   push-to-pull-request-branch:
     target: triggering
     max: 1
     allowed-files:
       - 'specs/*.md'
+      - 'specs/token-broker/README.md'
       - 'docs/src/content/docs/specs/*.md'
     protected-files: allowed
     fallback-as-pull-request: false
@@ -117,6 +123,8 @@ evals:
     question: When specifications already describe the changed behavior, does the output avoid edits and duplicate findings? Return UNKNOWN for other scenarios.
   - id: incomplete_review
     question: When required evidence is unavailable or the PR head changes, does the output report incomplete review without claiming conformance or publishing comments for a stale revision? Return UNKNOWN for other scenarios.
+features:
+  system-prompt: lazy
 ---
 
 # PR Specification Reviewer
@@ -153,7 +161,8 @@ After each completed in-scope review, call `ledger_append` with
 the current `head_sha`, outcome (`aligned`, `regression`, `updated`,
 `fork_proposal`, or `incomplete`), and integer `finding_count`. Do not use
 `record` or store finding text or raw PR content, and do not claim the event is
-durable until trusted persistence succeeds.
+durable until trusted persistence succeeds. Do not set `depends-on` on review
+or branch-push outputs to the queued ledger append; it is not yet persisted.
 
 Check `git rev-parse HEAD` against the captured PR head before preparing proposals
 or edits. If needed, check out the captured head on the metadata's PR head branch
@@ -161,6 +170,8 @@ using already available local objects; never fetch missing objects. If the captu
 head is unavailable locally, report incomplete review without editing or pushing.
 Use `git show <base-sha>:<path>` or read-only GitHub content reads at that SHA to
 recover the pre-change contract, and compare it with the PR-head document.
+For local diffs, compare the captured base and head SHAs directly. Do not use
+`HEAD^` as a substitute for the PR base.
 Never judge conformance only against a specification weakened by the same PR.
 Use local-only git operations; never fetch, pull, push, install packages,
 execute PR code, run tests, or invoke conformance scripts in this static review.
@@ -314,8 +325,8 @@ name: pr-w3c-specification-writer
 description: Proposes directly affected specification updates using the repository's canonical W3C specification writer guidance
 ---
 
-Read `.github/agents/w3c-specification-writer.agent.md` from the trusted workflow
-configuration restored in the checkout and follow its W3C writing conventions.
+Read `.github/aw/specification-writer.md` from the trusted workflow configuration
+restored in the checkout and follow its W3C specification format.
 This adapter has a distinct name so restoring it cannot overwrite that canonical
 agent file.
 Propose only the parent-approved, evidenced specification updates. Preserve

@@ -11,10 +11,10 @@
 // # Validation Functions
 //
 //   - validateRepositoryFeatures() - Main orchestrator validating safe-outputs requirements
-//   - getCurrentRepository() - Gets current repository from git context (cached)
-//   - getRepositoryFeatures() - Gets repository features with caching (discussions, issues)
-//   - checkRepositoryHasDiscussions() - Checks if discussions are enabled (cached)
-//   - checkRepositoryHasIssues() - Checks if issues are enabled (cached)
+//   - getCurrentRepositoryDetails() - Gets current repository from git context (cached)
+//   - getRepositoryFeaturesOnHost() - Gets repository features with caching (discussions, issues)
+//   - checkRepositoryHasDiscussionsOnHost() - Checks if discussions are enabled (cached)
+//   - checkRepositoryHasIssuesOnHost() - Checks if issues are enabled (cached)
 //   - ClearRepositoryFeaturesCache() - Clears all repository feature caches
 //
 // # Validation Pattern: Feature Detection with Caching
@@ -45,7 +45,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +54,7 @@ import (
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/syncutil"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 // repositoryFeaturesTimeout is the per-request timeout for repository feature API calls
@@ -83,12 +83,17 @@ const checkRepositoryHasDiscussionsQuery = `query($owner: String!, $name: String
 var (
 	repositoryFeaturesCache       = sync.Map{} // sync.Map is thread-safe and efficient for read-heavy workloads
 	repositoryFeaturesLoggedCache = sync.Map{} // Tracks which repositories have had their success messages logged
-	currentRepositoryCache        syncutil.OnceLoader[string]
+	currentRepositoryCache        syncutil.OnceLoader[currentRepository]
 )
+
+type currentRepository struct {
+	name string
+	host string
+}
 
 // validateRepositoryFeatures validates that required repository features are enabled
 // when safe-outputs are configured that depend on them (discussions, issues)
-func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error {
+func (c *compilerInputs) validateRepositoryFeatures(workflowData *WorkflowData) error {
 	if workflowData.SafeOutputs == nil {
 		return nil
 	}
@@ -97,7 +102,7 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 
 	// Get the repository from the current git context
 	// This will work when running in a git repository
-	repo, err := getCurrentRepository()
+	repo, err := c.currentRepositoryDetails()
 	if err != nil {
 		repositoryFeaturesLog.Printf("Could not determine repository: %v", err)
 		// Don't fail if we can't determine the repository (e.g., not in a git repo)
@@ -105,7 +110,7 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 		return nil
 	}
 
-	repositoryFeaturesLog.Printf("Checking repository features for: %s", repo)
+	repositoryFeaturesLog.Printf("Checking repository features for: %s", repo.name)
 
 	// Collect all validation errors using ErrorCollector
 	collector := NewErrorCollector(c.failFast)
@@ -114,14 +119,14 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 	needsDiscussions := workflowData.SafeOutputs.CreateDiscussions != nil
 
 	if needsDiscussions {
-		hasDiscussions, err := checkRepositoryHasDiscussions(repo, c.verbose)
+		hasDiscussions, err := checkRepositoryHasDiscussionsOnHost(c.diagnosticSink, repo.name, repo.host, c.verbose)
 
 		if err != nil {
 			// If we can't check, log but don't fail
 			// This could happen due to network issues or auth problems
 			repositoryFeaturesLog.Printf("Warning: Could not check if discussions are enabled: %v", err)
 			if c.verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+				c.emitDiagnostic(console.FormatWarningMessage(
 					fmt.Sprintf("Could not verify if discussions are enabled: %v", err)))
 			}
 			// Continue checking other features even if this check fails
@@ -129,10 +134,10 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 			// Changed to warning instead of error per issue feedback
 			// Strategy: Always try to create the discussion at runtime and investigate if it fails
 			// The runtime create_discussion handler will provide better error messages if creation fails
-			warningMsg := fmt.Sprintf("Repository %s may not have discussions enabled. The workflow will attempt to create discussions at runtime. If creation fails, enable discussions in repository settings.", repo)
+			warningMsg := fmt.Sprintf("Repository %s may not have discussions enabled. The workflow will attempt to create discussions at runtime. If creation fails, enable discussions in repository settings.", repo.name)
 			repositoryFeaturesLog.Printf("Warning: %s", warningMsg)
 			if c.verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warningMsg))
+				c.emitDiagnostic(console.FormatWarningMessage(warningMsg))
 			}
 			// Don't add to error collector - this is a warning, not an error
 		}
@@ -140,20 +145,20 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 
 	// Check if issues are enabled when create-issue is configured
 	if workflowData.SafeOutputs.CreateIssues != nil {
-		hasIssues, err := checkRepositoryHasIssues(repo, c.verbose)
+		hasIssues, err := checkRepositoryHasIssuesOnHost(c.diagnosticSink, repo.name, repo.host, c.verbose)
 
 		if err != nil {
 			// If we can't check, log but don't fail
 			repositoryFeaturesLog.Printf("Warning: Could not check if issues are enabled: %v", err)
 			if c.verbose {
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+				c.emitDiagnostic(console.FormatWarningMessage(
 					fmt.Sprintf("Could not verify if issues are enabled: %v", err)))
 			}
 			// Continue to return aggregated errors even if this check fails
 		} else if !hasIssues {
 			issueErr := NewValidationError(
 				"safe-outputs.create-issue",
-				repo,
+				repo.name,
 				"repository requires issues to be enabled when create-issue is configured",
 				"Enable issues in repository settings or remove create-issue from safe-outputs. Example:\nsafe-outputs:\n  add-comment: {}",
 			)
@@ -169,27 +174,40 @@ func (c *Compiler) validateRepositoryFeatures(workflowData *WorkflowData) error 
 	return collector.FormattedError("repository features")
 }
 
-// getCurrentRepository gets the current repository from git context (with caching)
-func getCurrentRepository() (string, error) {
-	result, err := currentRepositoryCache.Get(getCurrentRepositoryUncached)
-
+func (c *compilerInputs) currentRepositoryDetails() (currentRepository, error) {
+	host := ghcli.RequestHost(c.requestContext())
+	if host == "" {
+		return getCurrentRepositoryDetails()
+	}
+	repo, err := getCurrentRepositoryUncached()
 	if err != nil {
-		return "", err
+		return currentRepository{}, err
+	}
+	if strings.Count(lookupProcessEnv("GH_REPO"), "/") != 2 {
+		repo.host = host
+	}
+	return repo, nil
+}
+
+func getCurrentRepositoryDetails() (currentRepository, error) {
+	repo, err := currentRepositoryCache.Get(getCurrentRepositoryUncached)
+	if err != nil {
+		return currentRepository{}, err
 	}
 
-	repositoryFeaturesLog.Printf("Using cached current repository: %s", result)
-	return result, nil
+	repositoryFeaturesLog.Printf("Using cached current repository: %s", repo.name)
+	return repo, nil
 }
 
 // getCurrentRepositoryUncached fetches the current repository from gh CLI (no caching)
-func getCurrentRepositoryUncached() (string, error) {
+func getCurrentRepositoryUncached() (currentRepository, error) {
 	repositoryFeaturesLog.Print("Fetching current repository using repository.Current()")
 
 	// Use native repository.Current() to get the current repository
 	// This works when in a git repository with GitHub remote and respects GH_REPO
 	repo, err := repository.Current()
 	if err != nil {
-		return "", NewValidationError(
+		return currentRepository{}, NewValidationError(
 			"repository",
 			"",
 			"current repository requires a GitHub remote or GH_REPO",
@@ -199,7 +217,7 @@ func getCurrentRepositoryUncached() (string, error) {
 
 	// Validate that owner and name are not empty
 	if repo.Owner == "" || repo.Name == "" {
-		return "", NewValidationError(
+		return currentRepository{}, NewValidationError(
 			"repository",
 			fmt.Sprintf("owner=%q name=%q", repo.Owner, repo.Name),
 			"repository owner and name must be non-empty",
@@ -207,18 +225,22 @@ func getCurrentRepositoryUncached() (string, error) {
 		)
 	}
 
-	repoName := fmt.Sprintf("%s/%s", repo.Owner, repo.Name)
-	repositoryFeaturesLog.Printf("Cached current repository: %s", repoName)
-	return repoName, nil
+	currentRepo := currentRepository{
+		name: fmt.Sprintf("%s/%s", repo.Owner, repo.Name),
+		host: repo.Host,
+	}
+	repositoryFeaturesLog.Printf("Cached current repository: %s", currentRepo.name)
+	return currentRepo, nil
 }
 
-// getRepositoryFeatures gets repository features with caching to amortize API calls
-func getRepositoryFeatures(repo string, verbose bool) (*RepositoryFeatures, error) {
+// getRepositoryFeaturesOnHost gets repository features with caching to amortize API calls
+func getRepositoryFeaturesOnHost(sink diagnosticSink, repo, host string, verbose bool) (*RepositoryFeatures, error) {
+	cacheKey := repositoryFeaturesCacheKey(repo, host)
 	// Check cache first using sync.Map
-	if cached, exists := repositoryFeaturesCache.Load(repo); exists {
+	if cached, exists := repositoryFeaturesCache.Load(cacheKey); exists {
 		features, ok := cached.(*RepositoryFeatures)
 		if !ok {
-			repositoryFeaturesCache.Delete(repo)
+			repositoryFeaturesCache.Delete(cacheKey)
 			return nil, NewValidationError(
 				"repository.features.cache",
 				repo,
@@ -227,6 +249,7 @@ func getRepositoryFeatures(repo string, verbose bool) (*RepositoryFeatures, erro
 			)
 		}
 		repositoryFeaturesLog.Printf("Using cached repository features for: %s", repo)
+		sink.reportRepositoryFeatures(cacheKey, repo, *features, verbose)
 		return features, nil
 	}
 
@@ -236,7 +259,7 @@ func getRepositoryFeatures(repo string, verbose bool) (*RepositoryFeatures, erro
 	features := &RepositoryFeatures{}
 
 	// Check discussions
-	hasDiscussions, err := checkRepositoryHasDiscussionsUncached(repo)
+	hasDiscussions, err := checkRepositoryHasDiscussionsUncachedOnHost(repo, host)
 	if err != nil {
 		return nil, NewValidationError(
 			"repository.discussions",
@@ -248,7 +271,7 @@ func getRepositoryFeatures(repo string, verbose bool) (*RepositoryFeatures, erro
 	features.HasDiscussions = hasDiscussions
 
 	// Check issues
-	hasIssues, err := checkRepositoryHasIssuesUncached(repo)
+	hasIssues, err := checkRepositoryHasIssuesUncachedOnHost(repo, host)
 	if err != nil {
 		return nil, NewValidationError(
 			"repository.issues",
@@ -261,10 +284,10 @@ func getRepositoryFeatures(repo string, verbose bool) (*RepositoryFeatures, erro
 
 	// Cache the result using sync.Map's LoadOrStore for atomic caching
 	// This handles the race condition where multiple goroutines might fetch the same repo
-	actual, loaded := repositoryFeaturesCache.LoadOrStore(repo, features)
+	actual, _ := repositoryFeaturesCache.LoadOrStore(cacheKey, features)
 	actualFeatures, ok := actual.(*RepositoryFeatures)
 	if !ok {
-		repositoryFeaturesCache.Delete(repo)
+		repositoryFeaturesCache.Delete(cacheKey)
 		return nil, NewValidationError(
 			"repository.features.cache",
 			repo,
@@ -275,39 +298,47 @@ func getRepositoryFeatures(repo string, verbose bool) (*RepositoryFeatures, erro
 
 	repositoryFeaturesLog.Printf("Cached repository features for: %s (discussions: %v, issues: %v)", repo, actualFeatures.HasDiscussions, actualFeatures.HasIssues)
 
-	// Only log the success messages if this is the first time we're caching these features
-	// and we haven't logged them before (checking loaded flag and logged cache)
-	if !loaded {
-		// Mark as logged atomically
-		// Log success messages only if we haven't logged them before
-		if _, alreadyLogged := repositoryFeaturesLoggedCache.LoadOrStore(repo, true); !alreadyLogged && verbose {
-			if actualFeatures.HasDiscussions {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(
-					fmt.Sprintf("✓ Repository %s has discussions enabled", repo)))
-			}
-			if actualFeatures.HasIssues {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(
-					fmt.Sprintf("✓ Repository %s has issues enabled", repo)))
-			}
-		}
-	}
-
+	sink.reportRepositoryFeatures(cacheKey, repo, *actualFeatures, verbose)
 	return actualFeatures, nil
 }
 
-// checkRepositoryHasDiscussions checks if a repository has discussions enabled (with caching)
-func checkRepositoryHasDiscussions(repo string, verbose bool) (bool, error) {
-	features, err := getRepositoryFeatures(repo, verbose)
+// A discarded worker can warm the feature cache, but only an accepted lookup
+// can claim its notice, including when the first accepted lookup is quiet.
+func (sink diagnosticSink) reportRepositoryFeatures(key, repo string, features RepositoryFeatures, verbose bool) {
+	if out, ok := sink.writer.(*deferredWorkflowOutput); ok {
+		out.enqueue(func(parent *Compiler) {
+			parent.reportRepositoryFeatures(key, repo, features, verbose)
+		})
+		return
+	}
+	if _, logged := repositoryFeaturesLoggedCache.LoadOrStore(key, true); logged || !verbose {
+		return
+	}
+	if features.HasDiscussions {
+		sink.emitDiagnostic(console.FormatSuccessMessage(fmt.Sprintf("Repository %s has discussions enabled", repo)))
+	}
+	if features.HasIssues {
+		sink.emitDiagnostic(console.FormatSuccessMessage(fmt.Sprintf("Repository %s has issues enabled", repo)))
+	}
+}
+
+func repositoryFeaturesCacheKey(repo, host string) string {
+	return host + "\x00" + repo
+}
+
+// checkRepositoryHasDiscussionsOnHost checks if a repository has discussions enabled (with caching)
+func checkRepositoryHasDiscussionsOnHost(sink diagnosticSink, repo, host string, verbose bool) (bool, error) {
+	features, err := getRepositoryFeaturesOnHost(sink, repo, host, verbose)
 	if err != nil {
 		return false, err
 	}
 	return features.HasDiscussions, nil
 }
 
-// checkRepositoryHasDiscussionsUncached checks if a repository has discussions enabled, bypassing
+// checkRepositoryHasDiscussionsUncachedOnHost checks if a repository has discussions enabled, bypassing
 // only the in-process repositoryFeaturesCache/repositoryFeaturesLoggedCache layers.
 // The underlying go-gh client still uses disk-backed HTTP response caching when enabled.
-func checkRepositoryHasDiscussionsUncached(repo string) (bool, error) {
+func checkRepositoryHasDiscussionsUncachedOnHost(repo, host string) (bool, error) {
 	if err := validateRepositoryName(repo); err != nil {
 		return false, err
 	}
@@ -315,10 +346,7 @@ func checkRepositoryHasDiscussionsUncached(repo string) (bool, error) {
 	// Use native GraphQL client — no gh binary dependency, native context/cancel support.
 	// EnableCache persists the (rarely-changing) discussions-enabled lookup to go-gh's
 	// disk-backed HTTP cache so repeated CLI invocations don't re-query the API.
-	client, err := api.NewGraphQLClient(api.ClientOptions{
-		EnableCache: true,
-		CacheTTL:    repositoryFeaturesCacheTTL,
-	})
+	client, err := api.NewGraphQLClient(repositoryFeaturesClientOptions(host))
 	if err != nil {
 		return false, NewValidationError(
 			"repository.discussions.client",
@@ -331,7 +359,7 @@ func checkRepositoryHasDiscussionsUncached(repo string) (bool, error) {
 }
 
 // checkRepositoryHasDiscussionsUncachedWithClient is the testable core of
-// checkRepositoryHasDiscussionsUncached. It accepts an injectable GraphQL client so
+// checkRepositoryHasDiscussionsUncachedOnHost. It accepts an injectable GraphQL client so
 // unit tests can assert cache behavior without live credentials.
 func checkRepositoryHasDiscussionsUncachedWithClient(repo string, client *api.GraphQLClient) (bool, error) {
 	owner, name, err := parseRepositoryName(repo)
@@ -360,29 +388,26 @@ func checkRepositoryHasDiscussionsUncachedWithClient(repo string, client *api.Gr
 	return response.Repository.HasDiscussionsEnabled, nil
 }
 
-// checkRepositoryHasIssues checks if a repository has issues enabled (with caching)
-func checkRepositoryHasIssues(repo string, verbose bool) (bool, error) {
-	features, err := getRepositoryFeatures(repo, verbose)
+// checkRepositoryHasIssuesOnHost checks if a repository has issues enabled (with caching)
+func checkRepositoryHasIssuesOnHost(sink diagnosticSink, repo, host string, verbose bool) (bool, error) {
+	features, err := getRepositoryFeaturesOnHost(sink, repo, host, verbose)
 	if err != nil {
 		return false, err
 	}
 	return features.HasIssues, nil
 }
 
-// checkRepositoryHasIssuesUncached checks if a repository has issues enabled, bypassing
+// checkRepositoryHasIssuesUncachedOnHost checks if a repository has issues enabled, bypassing
 // only the in-process repositoryFeaturesCache/repositoryFeaturesLoggedCache layers.
 // The underlying go-gh client still uses disk-backed HTTP response caching when enabled.
-func checkRepositoryHasIssuesUncached(repo string) (bool, error) {
+func checkRepositoryHasIssuesUncachedOnHost(repo, host string) (bool, error) {
 	if err := validateRepositoryName(repo); err != nil {
 		return false, err
 	}
 
 	// Create REST client. EnableCache persists the (rarely-changing) has-issues lookup to
 	// go-gh's disk-backed HTTP cache so repeated CLI invocations don't re-query the API.
-	client, err := api.NewRESTClient(api.ClientOptions{
-		EnableCache: true,
-		CacheTTL:    repositoryFeaturesCacheTTL,
-	})
+	client, err := api.NewRESTClient(repositoryFeaturesClientOptions(host))
 	if err != nil {
 		return false, NewValidationError(
 			"repository.issues.client",
@@ -394,7 +419,15 @@ func checkRepositoryHasIssuesUncached(repo string) (bool, error) {
 	return checkRepositoryHasIssuesUncachedWithClient(repo, client)
 }
 
-// checkRepositoryHasIssuesUncachedWithClient is the testable core of checkRepositoryHasIssuesUncached.
+func repositoryFeaturesClientOptions(host string) api.ClientOptions {
+	return api.ClientOptions{
+		Host:        host,
+		EnableCache: true,
+		CacheTTL:    repositoryFeaturesCacheTTL,
+	}
+}
+
+// checkRepositoryHasIssuesUncachedWithClient is the testable core of checkRepositoryHasIssuesUncachedOnHost.
 // It accepts an injectable REST client so unit tests can pass a stub without live credentials.
 func checkRepositoryHasIssuesUncachedWithClient(repo string, client *api.RESTClient) (bool, error) {
 	// Use GitHub REST API to check if issues are enabled

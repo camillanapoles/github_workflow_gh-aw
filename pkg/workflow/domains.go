@@ -3,10 +3,11 @@ package workflow
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/typeutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/runtimes"
 )
 
 var domainsLog = logger.New("workflow:domains")
@@ -39,12 +41,12 @@ var loadDomainSets = sync.OnceValues(func() (domainSets, error) {
 
 	// Pre-sort all domain lists once so lookup functions only need to copy, not sort.
 	for key := range sets.Ecosystems {
-		sort.Strings(sets.Ecosystems[key])
+		slices.Sort(sets.Ecosystems[key])
 	}
 	for key := range sets.EngineDefaults {
-		sort.Strings(sets.EngineDefaults[key])
+		slices.Sort(sets.EngineDefaults[key])
 	}
-	sort.Strings(sets.SanitizationDefaults)
+	slices.Sort(sets.SanitizationDefaults)
 
 	domainsLog.Printf("Loaded %d ecosystem categories and %d engine default domain sets", len(sets.Ecosystems), len(sets.EngineDefaults))
 	return sets, nil
@@ -217,60 +219,6 @@ func getEcosystemDomains(category string) []string {
 	return result
 }
 
-// runtimeToEcosystem maps runtime IDs to their corresponding ecosystem categories in ecosystem_domains.json
-// Some runtimes share ecosystems (e.g., bun and deno use node ecosystem domains)
-var runtimeToEcosystem = map[string]string{
-	"node":    "node",
-	"python":  "python",
-	"go":      "go",
-	"java":    "java",
-	"ruby":    "ruby",
-	"dotnet":  "dotnet",
-	"haskell": "haskell",
-	"gh-aw":   "gh-aw",
-	"bun":     "node",   // bun.sh is in the node ecosystem
-	"deno":    "node",   // deno.land is in the node ecosystem
-	"uv":      "python", // uv is a Python package manager
-	"clojure": "clojure",
-	"dart":    "dart",
-	"elixir":  "elixir",
-	"kotlin":  "kotlin",
-	"php":     "php",
-	"scala":   "scala",
-	"swift":   "swift",
-	"zig":     "zig",
-}
-
-// getDomainsFromRuntimes extracts ecosystem domains based on the specified runtimes
-// Returns a deduplicated list of domains for all specified runtimes
-func getDomainsFromRuntimes(runtimes map[string]any) []string {
-	if len(runtimes) == 0 {
-		return []string{}
-	}
-
-	domainMap := make(map[string]struct{})
-
-	for runtimeID := range runtimes {
-		// Look up the ecosystem for this runtime
-		ecosystem, exists := runtimeToEcosystem[runtimeID]
-		if !exists {
-			domainsLog.Printf("No ecosystem mapping for runtime '%s'", runtimeID)
-			continue
-		}
-
-		// Get domains for this ecosystem
-		domains := getEcosystemDomains(ecosystem)
-		if len(domains) > 0 {
-			domainsLog.Printf("Runtime '%s' mapped to ecosystem '%s' with %d domains", runtimeID, ecosystem, len(domains))
-			for _, d := range domains {
-				domainMap[d] = struct{}{}
-			}
-		}
-	}
-
-	return sliceutil.SortedKeys(domainMap)
-}
-
 // GetAllowedDomains returns the allowed domains from network permissions.
 //
 // # Behavior based on network permissions configuration:
@@ -304,7 +252,7 @@ func getDomainsFromRuntimes(runtimes map[string]any) []string {
 //
 // # Supported ecosystem identifiers:
 //   - "defaults": certificate validation, JSON schema, and stock Ubuntu archive/keyserver hosts
-//   - "chrome": headless Chrome/Puppeteer browser testing (*.google.com, *.googleapis.com, *.gvt1.com)
+//   - "chrome": headless Chrome browser services and component CDN
 //   - "clojure": Clojure/Clojars
 //   - "containers": container registries (Docker, GHCR, etc.)
 //   - "copilot-vendor": direct Copilot API hosts and Copilot telemetry (opt-in)
@@ -382,20 +330,22 @@ var ecosystemPriority = []string{
 	"containers",
 	"copilot-vendor",
 	"codex-vendor",
+	"cursor-vendor",
 	"gemini-vendor",
+	"kiro-vendor",
 	"dart",
 	"defaults",
 	"dev-tools",
 	"deno", // before "node" — deno-specific domains take precedence over the broader node set
 	"dotnet",
 	"elixir",
-	"fonts", // before "chrome" — fonts.googleapis.com is a fonts domain, not a chrome domain
+	"fonts",
 	"github",
 	"github-actions",
 	"go",
 	"haskell",
-	"java",          // before "chrome" — maven.google.com and dl.google.com are Java domains, not chrome domains
-	"linux-distros", // before "chrome" — packages.cloud.google.com is a package repository
+	"java",
+	"linux-distros",
 	"chrome",
 	"kotlin",
 	"latex",
@@ -456,7 +406,7 @@ func GetDomainEcosystem(domain string) string {
 	for ecosystem := range remainingSet {
 		remaining = append(remaining, ecosystem)
 	}
-	sort.Strings(remaining)
+	slices.Sort(remaining)
 	for _, ecosystem := range remaining {
 		domains := getEcosystemDomains(ecosystem)
 		for _, ecosystemDomain := range domains {
@@ -486,125 +436,57 @@ func matchesDomain(domain, pattern string) bool {
 	return false
 }
 
-// extractHTTPMCPDomains extracts domain names from HTTP MCP server URLs in tools configuration
-// Returns a slice of domain names (e.g., ["mcp.tavily.com", "api.example.com"])
+// extractHTTPMCPDomains extracts gateway hostnames for link sanitization, not agent egress.
 func extractHTTPMCPDomains(tools map[string]any) []string {
-	if tools == nil {
-		return []string{}
-	}
-
-	domains := []string{}
-
-	// Iterate through tools to find HTTP MCP servers
-	for toolName, toolConfig := range tools {
-		configMap, ok := toolConfig.(map[string]any)
+	var domains []string
+	for name, tool := range tools {
+		config, ok := tool.(map[string]any)
 		if !ok {
-			// Tool has no explicit config (e.g., github: null means local mode)
 			continue
 		}
-
-		// Special handling for GitHub MCP in remote mode
-		// When mode: remote is set, the URL is implicitly the hosted GitHub Copilot MCP server
-		if toolName == "github" {
-			if modeField, hasMode := configMap["mode"]; hasMode {
-				if modeStr, ok := modeField.(string); ok && modeStr == "remote" {
-					domainsLog.Printf("Detected GitHub MCP remote mode, adding %s to domains", constants.GitHubCopilotMCPDomain)
-					domains = append(domains, constants.GitHubCopilotMCPDomain)
-					continue
-				}
-			}
+		if name == "github" && getGitHubType(config) == GitHubMCPModeRemote {
+			domains = append(domains, constants.GitHubCopilotMCPDomain)
+			continue
 		}
-
-		// Check if this is an HTTP MCP server
-		mcpType, hasType := configMap["type"].(string)
-		url, hasURL := configMap["url"].(string)
-
-		// HTTP MCP servers have either type: http or just a url field
-		isHTTPMCP := (hasType && mcpType == "http") || (!hasType && hasURL)
-
-		if isHTTPMCP && hasURL {
-			// Extract domain from URL (e.g., "https://mcp.tavily.com/mcp/" -> "mcp.tavily.com")
-			domain := stringutil.ExtractDomainFromURL(url)
-			if domain != "" {
-				domainsLog.Printf("Extracted HTTP MCP domain '%s' from tool '%s'", domain, toolName)
+		mcpType, hasType := config["type"].(string)
+		mcpURL, hasURL := config["url"].(string)
+		if hasURL && (!hasType || mcpType == "http") {
+			if domain := stringutil.ExtractDomainFromURL(mcpURL); domain != "" {
 				domains = append(domains, domain)
 			}
 		}
 	}
-
 	return domains
 }
 
-// extractPlaywrightDomains returns Playwright domains when Playwright tool is configured
-// Returns a slice of domain names required for Playwright browser downloads
-// These domains are needed when Playwright CLI installs browser binaries.
-func extractPlaywrightDomains(tools map[string]any) []string {
-	if tools == nil {
-		return []string{}
-	}
+type firewallDomains []string
 
-	// Check if Playwright tool is configured
-	if _, hasPlaywright := tools["playwright"]; hasPlaywright {
-		domains := getEcosystemDomains("playwright")
-		domainsLog.Printf("Detected Playwright tool, adding %d domains for browser downloads", len(domains))
-		return domains
-	}
-
-	return []string{}
-}
-
-// mergeDomainsWithNetworkToolsAndRuntimes combines explicit base domains with NetworkPermissions, HTTP MCP server domains, and runtime ecosystem domains
+// mergeDomainsWithNetworkToolsAndRuntimes combines explicit base domains with NetworkPermissions, Playwright domains, and runtime ecosystem domains.
+// HTTP MCP servers are reached by the gateway, outside the agent firewall.
 // Returns a deduplicated, sorted, comma-separated string suitable for AWF's --allow-domains flag
-func mergeDomainsWithNetworkToolsAndRuntimes(baseDomains []string, network *NetworkPermissions, tools map[string]any, runtimes map[string]any) string {
+func mergeDomainsWithNetworkToolsAndRuntimes(baseDomains []string, network *NetworkPermissions, tools map[string]any, entries map[string]runtimes.Entry) string {
 	domainMap := make(map[string]struct{})
 
-	// Add base domains
-	for _, domain := range baseDomains {
-		domainMap[domain] = struct{}{}
+	add := func(domains firewallDomains) {
+		for _, domain := range domains {
+			domainMap[domain] = struct{}{}
+		}
 	}
 
-	// Add NetworkPermissions domains (if specified)
+	add(baseDomains)
+	// A missing network must not implicitly grant GetAllowedDomains(nil)'s defaults.
 	if network != nil && len(network.Allowed) > 0 {
-		// Expand ecosystem identifiers and add individual domains
-		expandedDomains := GetAllowedDomains(network)
-		for _, domain := range expandedDomains {
-			domainMap[domain] = struct{}{}
-		}
+		add(GetAllowedDomains(network))
 	}
+	add(extractPlaywrightDomains(tools))
+	add(getDomainsFromRuntimes(entries))
 
-	// Add HTTP MCP server domains (if tools are specified)
-	if tools != nil {
-		mcpDomains := extractHTTPMCPDomains(tools)
-		for _, domain := range mcpDomains {
-			domainMap[domain] = struct{}{}
-		}
-	}
-
-	// Add Playwright ecosystem domains (if Playwright tool is specified)
-	// This ensures browser binaries can be downloaded when Playwright initializes
-	if tools != nil {
-		playwrightDomains := extractPlaywrightDomains(tools)
-		for _, domain := range playwrightDomains {
-			domainMap[domain] = struct{}{}
-		}
-	}
-
-	// Add runtime ecosystem domains (if runtimes are specified)
-	if runtimes != nil {
-		runtimeDomains := getDomainsFromRuntimes(runtimes)
-		for _, domain := range runtimeDomains {
-			domainMap[domain] = struct{}{}
-		}
-	}
-
-	domains := sliceutil.SortedKeys(domainMap)
-
-	// Join with commas for AWF --allow-domains flag
-	return strings.Join(domains, ",")
+	return strings.Join(sliceutil.SortedKeys(domainMap), ",")
 }
 
 // resolveEngineNetworkDomains resolves the default domain list declared by an engine
-// definition's behaviors.network block. The declared defaults are always included; the
+// definition's behaviors.network block. The declared defaults are always included; entries
+// that name ecosystem sets expand to those domains, while all other entries are literal hosts.
 // provider-specific API domain is appended based on the model's "provider/" prefix
 // (falling back to network.default-provider when the model carries no prefix).
 // Returns an error if the model string is malformed (e.g. a leading slash).
@@ -620,7 +502,13 @@ func resolveEngineNetworkDomains(network *EngineNetworkDefinition, model string)
 		provider = network.DefaultProvider
 	}
 	domains := make([]string, 0, typeutil.SafeAllocationCapacity(len(network.Defaults), 1))
-	domains = append(domains, network.Defaults...)
+	for _, domain := range network.Defaults {
+		if ecosystemDomains := getEcosystemDomains(domain); len(ecosystemDomains) > 0 {
+			domains = append(domains, ecosystemDomains...)
+			continue
+		}
+		domains = append(domains, domain)
+	}
 	if domain, ok := network.ProviderDomains[provider]; ok {
 		domains = append(domains, domain)
 	}
@@ -628,10 +516,10 @@ func resolveEngineNetworkDomains(network *EngineNetworkDefinition, model string)
 }
 
 // engineDeclaredNetworkDomains returns the declarative default domains for a
-// behavior-defined engine registered in the global engine registry, or nil when the
+// behavior-defined engine in the supplied registry, or nil when the
 // engine is unknown or declares no behaviors.network block.
-func engineDeclaredNetworkDomains(engineID string, model string) ([]string, error) {
-	engine, err := GetGlobalEngineRegistry().GetEngine(strings.ToLower(engineID))
+func engineDeclaredNetworkDomains(registry *EngineRegistry, engineID string, model string) ([]string, error) {
+	engine, err := registry.GetEngine(strings.ToLower(engineID))
 	if err != nil {
 		return nil, nil
 	}
@@ -664,6 +552,10 @@ var engineDefaultDomains = map[constants.EngineName][]string{
 // Falls back to an empty default domain list for unknown engines.
 // Returns an error if the model string is malformed (e.g. a leading slash).
 func GetDefaultDomainsForEngine(engine constants.EngineName, model string) ([]string, error) {
+	return defaultDomainsForEngine(GetGlobalEngineRegistry, engine, model)
+}
+
+func defaultDomainsForEngine(registry func() *EngineRegistry, engine constants.EngineName, model string) ([]string, error) {
 	if engine == constants.PiEngine {
 		return getPiDefaultDomains(model)
 	}
@@ -672,52 +564,38 @@ func GetDefaultDomainsForEngine(engine constants.EngineName, model string) ([]st
 		return domains, nil
 	}
 
-	return engineDeclaredNetworkDomains(string(engine), model)
+	return engineDeclaredNetworkDomains(registry(), string(engine), model)
 }
 
-// GetAllowedDomainsForEngineWithModel merges NetworkPermissions, HTTP MCP server
+// GetAllowedDomainsForEngineWithModel merges NetworkPermissions, Playwright
 // domains, and runtime ecosystem domains. Agent engine domain sets are not added
 // automatically; workflows must reference them explicitly in network.allowed.
 // Returns a deduplicated, sorted, comma-separated string suitable for AWF's
 // --allow-domains flag.
-func GetAllowedDomainsForEngineWithModel(engine constants.EngineName, model string, network *NetworkPermissions, tools map[string]any, runtimes map[string]any) (string, error) {
+func GetAllowedDomainsForEngineWithModel(engine constants.EngineName, model string, network *NetworkPermissions, tools map[string]any, entries map[string]runtimes.Entry) (string, error) {
 	if _, err := GetDefaultDomainsForEngine(engine, model); err != nil {
 		return "", err
 	}
-	return mergeDomainsWithNetworkToolsAndRuntimes(nil, network, tools, runtimes), nil
+	return mergeDomainsWithNetworkToolsAndRuntimes(nil, network, tools, entries), nil
 }
 
 // mustGetAllowedDomainsForEngineWithModel is like GetAllowedDomainsForEngineWithModel but
 // panics if the model is malformed. It is intended for call sites where the model has
 // already been validated and an error represents an internal invariant violation (BUG).
-func mustGetAllowedDomainsForEngineWithModel(engine constants.EngineName, model string, network *NetworkPermissions, tools map[string]any, runtimes map[string]any) string {
-	result, err := GetAllowedDomainsForEngineWithModel(engine, model, network, tools, runtimes)
+func mustGetAllowedDomainsForEngineWithModel(engine constants.EngineName, model string, network *NetworkPermissions, tools map[string]any, entries map[string]runtimes.Entry) string {
+	_, err := defaultDomainsForEngine(builtinRegistry, engine, model)
 	if err != nil {
 		panic(fmt.Sprintf("BUG: invalid model %q reached domain computation (should have been caught by validation): %v", model, err))
 	}
-	return result
+	return mergeDomainsWithNetworkToolsAndRuntimes(nil, network, tools, entries)
 }
 
 // GetAllowedDomainsForEngine merges NetworkPermissions,
-// HTTP MCP server domains, and runtime ecosystem domains.
+// Playwright domains, and runtime ecosystem domains.
 // Returns a deduplicated, sorted, comma-separated string suitable for AWF's --allow-domains flag.
-func GetAllowedDomainsForEngine(engine constants.EngineName, network *NetworkPermissions, tools map[string]any, runtimes map[string]any) string {
-	result, _ := GetAllowedDomainsForEngineWithModel(engine, "", network, tools, runtimes)
+func GetAllowedDomainsForEngine(engine constants.EngineName, network *NetworkPermissions, tools map[string]any, entries map[string]runtimes.Entry) string {
+	result, _ := GetAllowedDomainsForEngineWithModel(engine, "", network, tools, entries)
 	return result
-}
-
-// GetThreatDetectionAllowedDomains returns the minimal set of domains allowed for inline Copilot
-// threat detection. The "threat-detection" engine domain set includes the Copilot API endpoints
-// needed for threat analysis. It intentionally excludes package registries and
-// raw.githubusercontent.com. Inline detection handles npm registry opt-in separately; external
-// detectors do not use this metadata-validation path.
-// Any additional user-specified network.allowed entries are merged in (typically empty for detection).
-// Returns a deduplicated, sorted, comma-separated string suitable for AWF's --allow-domains flag.
-func GetThreatDetectionAllowedDomains(network *NetworkPermissions) string {
-	detectionDomains := copyEngineDefaultDomainSet(engineDefaultDomainSets["threat-detection"])
-	// Pass nil tools and runtimes: detection runs with no npm/runtime ecosystem, so
-	// ecosystem domain expansion is intentionally skipped.
-	return mergeDomainsWithNetworkToolsAndRuntimes(detectionDomains, network, nil, nil)
 }
 
 // GetBlockedDomains returns the blocked domains from network permissions
@@ -742,6 +620,11 @@ func GetBlockedDomains(network *NetworkPermissions) []string {
 	// Use a map to deduplicate domains
 	domainMap := make(map[string]struct{})
 	for _, domain := range network.Blocked {
+		if domain == "chrome" {
+			// Preserve the historical deny coverage when the allow-list is narrowed.
+			domainMap["*.google.com"] = struct{}{}
+			domainMap["*.googleapis.com"] = struct{}{}
+		}
 		// Try to get domains for this ecosystem category
 		ecosystemDomains := getEcosystemDomains(domain)
 		if len(ecosystemDomains) > 0 {
@@ -828,9 +711,9 @@ func mergeAllowedDomainList(domainsStr string, extraDomains ...string) string {
 	return strings.Join(sliceutil.SortedKeys(domainMap), ",")
 }
 
-// computeAllowedDomainsForSanitization also permits proxy upstream links in agent output,
+// computeAllowedDomainsForSanitization also permits gateway and proxy upstream links,
 // without adding those upstreams to the cached agent firewall policy.
-func (c *Compiler) computeAllowedDomainsForSanitization(data *WorkflowData) (string, error) {
+func (c *compilation) computeAllowedDomainsForSanitization(data *WorkflowData) (string, error) {
 	base, err := c.computeAllowedDomainsForFirewall(data)
 	if err != nil {
 		return "", err
@@ -839,35 +722,108 @@ func (c *Compiler) computeAllowedDomainsForSanitization(data *WorkflowData) (str
 	if err != nil {
 		return "", err
 	}
+	base = mergeAllowedDomainList(base, extractHTTPMCPDomains(data.Tools.MCPConnectionTools())...)
 	return mergeAPITargetDomains(base, GetGeminiAPITarget(data, engineID)), nil
 }
 
-// computeAllowedDomainsForFirewall computes the agent egress policy.
-// The result is cached in data.CachedAllowedDomainsStr after the first call so that
-// repeated calls (e.g. from the activation job, safe-outputs steps, and agent run step)
-// do not recompute the same domain list.
-// Additionally, results are cached on the Compiler keyed by markdown path with the
-// current FrontmatterHash so repeated compilations of an unchanged workflow skip the
-// full domain computation without unbounded hash-key growth in watch mode.
-// Returns an error if the engine's model is malformed (e.g. a leading slash).
-func (c *Compiler) computeAllowedDomainsForFirewall(data *WorkflowData) (string, error) {
-	// Return cached result if available (engine/network/tools/runtimes do not change during compilation).
-	// CachedAllowedDomainsComputed is used as the sentinel so that a legitimately empty domain
-	// list is not confused with "not yet computed".
-	if data.CachedAllowedDomainsComputed {
-		return data.CachedAllowedDomainsStr, nil
+// The agent policy is stable across jobs in one build. Standalone queries
+// can use the watch cache but must not leave a temporary answer on the host.
+func (c *compilation) computeAllowedDomainsForFirewall(data *WorkflowData) (string, error) {
+	cache := c.compileState.cache
+	if cache != nil && cache.agentDomains != nil {
+		return *cache.agentDomains, nil
 	}
+	domains, err := c.lookupAgentDomains(data)
+	if err == nil && cache != nil {
+		cache.agentDomains = &domains
+	}
+	return domains, err
+}
 
-	// Check the Compiler-level cache keyed by markdown path.
-	// A cached entry is reusable only when the current frontmatter hash matches.
-	if c.markdownPath != "" && data.FrontmatterHash != "" {
-		if cached, ok := c.allowedDomainsCache[c.markdownPath]; ok && cached.frontmatterHash == data.FrontmatterHash {
-			data.CachedAllowedDomainsStr = cached.domains
-			data.CachedAllowedDomainsComputed = true
+// AgentFirewallDomains returns the rules emitted for the main agent, not the
+// separate threat-detection firewall. Parse the workflow with this compiler first.
+func (c *Compiler) AgentFirewallDomains(data *WorkflowData) ([]string, []string, error) {
+	if data == nil {
+		return nil, nil, errors.New("workflow data is required")
+	}
+	if err := rejectRawAWFDomainOverrides(data); err != nil {
+		return nil, nil, err
+	}
+	base, err := computeAgentFirewallDomainBase(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	engines := c.newEngineBinding()
+	maps.Copy(engines.engineCatalog.definitions, data.EngineDefinitions.ByID)
+	for _, def := range data.EngineDefinitions.DeclaredRuntimes {
+		if err := engines.engineRegistry.registerDeclaredRuntime(def); err != nil {
+			return nil, nil, err
+		}
+	}
+	engine, err := engines.getAgenticEngine(ResolveEngineID(data))
+	if err != nil {
+		return nil, nil, err
+	}
+	if data.Engine != nil && data.Engine.Durable != nil {
+		if behaviorEngine, ok := engine.(*BehaviorDefinedEngine); ok {
+			engine, _, err = behaviorEngine.durableExecutionEngine(data)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	pins := c.pinServicesFor(engines)
+	pins.allowedDomains = &base
+	run := newMainEngineRun(data, pins, nil)
+	var allowed string
+	switch engine := engine.(type) {
+	case *BehaviorDefinedEngine:
+		allowed, err = engine.resolveAllowedDomains(run)
+		if err != nil {
+			return nil, nil, err
+		}
+	case *CopilotEngine:
+		allowed = engine.buildCopilotAllowedDomains(run, pins)
+	case *AgyEngine:
+		allowed = engine.allowedDomains(run)
+	case *ClaudeEngine:
+		allowed = engine.claudeAllowedDomains(run, pins)
+	case *CodexEngine:
+		allowed = engine.codexAllowedDomains(run, pins)
+	case *PiEngine:
+		allowed = engine.piAllowedDomains(run, data.Engine != nil && data.Model != "", pins)
+	case *GeminiEngine:
+		allowed = engine.allowedDomains(run)
+	default:
+		return nil, nil, fmt.Errorf("unsupported agent firewall engine %q", engine.GetID())
+	}
+	blocked := splitDomainList(formatBlockedDomains(&data.Network))
+	return buildAWFAllowDomains(splitDomainList(allowed)), blocked, nil
+}
+
+// Watch mode keeps only the latest frontmatter hash for each source path.
+func (c *compilerInputs) lookupAgentDomains(data *WorkflowData) (string, error) {
+	path, hash := c.currentInputs().path, data.Document.FrontmatterHash
+	reusable := path != "" && hash != ""
+	if reusable {
+		if cached, ok := c.allowedDomainsCache[path]; ok && cached.frontmatterHash == hash {
 			return cached.domains, nil
 		}
 	}
 
+	base, err := computeAgentFirewallDomainBase(data)
+	if err != nil {
+		return "", err
+	}
+
+	if reusable {
+		c.allowedDomainsCache[path] = allowedDomain{frontmatterHash: hash, domains: base}
+	}
+
+	return base, nil
+}
+
+func computeAgentFirewallDomainBase(data *WorkflowData) (string, error) {
 	engineID, err := validateDomainEngineModel(data)
 	if err != nil {
 		return "", err
@@ -876,7 +832,7 @@ func (c *Compiler) computeAllowedDomainsForFirewall(data *WorkflowData) (string,
 	// Compute domains from explicit network config, tools, and runtimes to match
 	// what's provided to the actual firewall at runtime. Engine domain sets are
 	// only included when explicitly referenced in network.allowed.
-	base := mergeDomainsWithNetworkToolsAndRuntimes(nil, data.NetworkPermissions, data.Tools, data.Runtimes)
+	base := mergeDomainsWithNetworkToolsAndRuntimes(nil, &data.Network, data.EngineVisibleTools(), data.Runtimes.Merged)
 
 	// Add Copilot BYOK/API target domains so GH_AW_ALLOWED_DOMAINS stays in sync with
 	// the runtime firewall allow-list for both standard and BYOK Copilot runs.
@@ -890,25 +846,41 @@ func (c *Compiler) computeAllowedDomainsForFirewall(data *WorkflowData) (string,
 		base = mergeAPITargetDomains(base, geminiAPITarget)
 	}
 
-	// Cache the result for subsequent calls during the same compilation.
-	// Set the boolean sentinel first so that an empty result is also treated as cached.
-	data.CachedAllowedDomainsComputed = true
-	data.CachedAllowedDomainsStr = base
-
-	// Populate the Compiler-level cache so subsequent compilations of the same
-	// workflow path and unchanged frontmatter skip this computation entirely.
-	if c.markdownPath != "" && data.FrontmatterHash != "" {
-		c.allowedDomainsCache[c.markdownPath] = allowedDomain{
-			frontmatterHash: data.FrontmatterHash,
-			domains:         base,
-		}
-	}
-
 	return base, nil
 }
 
-func explicitGeminiAPITargetHost(data *WorkflowData, engineID string) string {
-	if data == nil || data.EngineConfig == nil || data.EngineConfig.Env == nil {
+func rejectRawAWFDomainOverrides(data *WorkflowData) error {
+	args := []struct {
+		source string
+		values []string
+	}{}
+	if agent := getAgentConfig(data); agent != nil {
+		args = append(args, struct {
+			source string
+			values []string
+		}{source: "sandbox.agent.args", values: agent.Args})
+	}
+	if firewall := getFirewallConfig(data); firewall != nil {
+		args = append(args, struct {
+			source string
+			values []string
+		}{source: "network.firewall.args", values: firewall.Args})
+	}
+
+	for _, entry := range args {
+		for _, arg := range entry.values {
+			flag, _, _ := strings.Cut(arg, "=")
+			if flag == "--allow-domains" || flag == "--block-domains" || flag == "--config" {
+				return fmt.Errorf("%s contains raw AWF domain override %q; remove it to inspect the effective firewall policy", entry.source, flag)
+			}
+		}
+	}
+	return nil
+}
+
+func explicitGeminiAPITargetHost(input engineInput, engineID string) string {
+	data := engineSettings(input)
+	if data == nil || data.EngineConfig() == nil || data.EngineConfig().Env == nil {
 		return ""
 	}
 
@@ -918,7 +890,7 @@ func explicitGeminiAPITargetHost(data *WorkflowData, engineID string) string {
 	}
 
 	for _, envVar := range envVars {
-		baseURL := data.EngineConfig.Env[envVar]
+		baseURL := data.EngineConfig().Env[envVar]
 		if baseURL == "" {
 			continue
 		}
@@ -936,19 +908,18 @@ func explicitGeminiAPITargetHost(data *WorkflowData, engineID string) string {
 
 func validateDomainEngineModel(data *WorkflowData) (string, error) {
 	var engineID string
-	if data.EngineConfig != nil {
-		engineID = data.EngineConfig.ID
-	} else if data.AI != "" {
-		engineID = data.AI
+	if data.Engine != nil {
+		engineID = data.Engine.ID
+
 	}
 	if engineID == "" {
 		return "", nil
 	}
 	model := ""
-	if data.EngineConfig != nil {
+	if data.Engine != nil {
 		model = data.Model
 	}
-	_, err := GetDefaultDomainsForEngine(constants.EngineName(engineID), model)
+	_, err := defaultDomainsForEngine(builtinRegistry, constants.EngineName(engineID), model)
 	return engineID, err
 }
 
@@ -975,7 +946,7 @@ func expandAllowedDomains(entries []string) []string {
 // It always includes the sanitization defaults in the result.
 // The allowed-domains entries support ecosystem identifiers (same syntax as network.allowed).
 // Returns an error if the engine's model is malformed (e.g. a leading slash).
-func (c *Compiler) computeExpandedAllowedDomainsForSanitization(data *WorkflowData) (string, error) {
+func (c *compilation) computeExpandedAllowedDomainsForSanitization(data *WorkflowData) (string, error) {
 	// Start from the base set (network.allowed + tools + runtimes)
 	base, err := c.computeAllowedDomainsForSanitization(data)
 	if err != nil {

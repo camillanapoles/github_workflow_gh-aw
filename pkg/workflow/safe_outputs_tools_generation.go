@@ -3,12 +3,12 @@ package workflow
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"slices"
-	"strings"
 
+	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 // ========================================
@@ -33,12 +33,12 @@ import (
 // the workflow configuration at compile time.
 //
 //nolint:largefunc // Dynamic tool generation is intentionally kept as one exhaustive flow.
-func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string]any, error) {
+func generateDynamicTools(reads *workflowReadRecorder, data *WorkflowData, markdownPath string, caches ...*parser.ImportCache) ([]map[string]any, error) {
 	var dynamicTools []map[string]any
 
-	if data.LedgerConfig != nil {
+	if data.EffectiveTools().Memory.Ledger != nil {
 		ledgerNamesByType := make(map[string][]string)
-		for _, ledger := range data.LedgerConfig.Ledgers {
+		for _, ledger := range data.EffectiveTools().Memory.Ledger.Ledgers {
 			ledgerNamesByType[ledger.Type] = append(ledgerNamesByType[ledger.Type], ledger.Name)
 		}
 		for ledgerType := range ledgerNamesByType {
@@ -56,13 +56,10 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 				continue
 			}
 			properties := map[string]any{
-				"ledger":  map[string]any{"type": "string", "description": "Target ledger name; optional when there is only one ledger of this type, required otherwise.", "enum": ledgerNames},
 				"temp_id": map[string]any{"type": "string", "description": "Optional temporary ID for same-batch references."},
 			}
-			required := []string{}
-			if len(ledgerNames) > 1 {
-				required = append(required, "ledger")
-			}
+			properties["ledger"] = ledgerSelectorProperty(ledgerNames, "Target ledger name; optional when there is only one ledger of this type, required otherwise.")
+			required := withLedgerRequired([]string{}, ledgerNames)
 			if spec.ledgerType == "map" {
 				properties["key"] = map[string]any{"type": "string"}
 				required = append(required, "key")
@@ -74,11 +71,10 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 					required = append(required, spec.field)
 				}
 			}
-			dynamicTools = append(dynamicTools, map[string]any{
-				"name": spec.name, "description": fmt.Sprintf("%s a %s ledger entry. Persistence follows trusted validation.", spec.operation, spec.ledgerType),
-				"_ledger_type": spec.ledgerType, "_ledger_operation": spec.operation,
-				"inputSchema": map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false},
-			})
+			dynamicTools = append(dynamicTools, ledgerToolDefinition(
+				spec.name, fmt.Sprintf("%s a %s ledger entry. Persistence follows trusted validation.", spec.operation, spec.ledgerType),
+				spec.ledgerType, spec.operation, properties, required,
+			))
 		}
 		if noteLedgers := ledgerNamesByType["notes"]; len(noteLedgers) > 0 {
 			dynamicTools = append(dynamicTools, generateNoteLedgerTools(noteLedgers)...)
@@ -144,27 +140,15 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 		}
 
 		for _, workflowName := range data.SafeOutputs.DispatchWorkflow.Workflows {
-			fileResult, err := findWorkflowFile(workflowName, markdownPath)
+			fileResult, err := findWorkflowFile(reads, workflowName, markdownPath)
 			if err != nil {
 				safeOutputsConfigLog.Printf("Warning: error finding workflow %s: %v", workflowName, err)
 				dynamicTools = append(dynamicTools, generateDispatchWorkflowTool(workflowName, make(map[string]any), data.SafeOutputs.DispatchWorkflow.AllowedRefs, false))
 				continue
 			}
 
-			var workflowPath string
-			var extension string
-			var useMD bool
-			if fileResult.lockExists {
-				workflowPath = fileResult.lockPath
-				extension = ".lock.yml"
-			} else if fileResult.ymlExists {
-				workflowPath = fileResult.ymlPath
-				extension = filepath.Ext(fileResult.ymlPath)
-			} else if fileResult.mdExists {
-				workflowPath = fileResult.mdPath
-				extension = ".lock.yml"
-				useMD = true
-			} else {
+			workflowPath, extension, useMD, found := fileResult.toolSource()
+			if !found {
 				safeOutputsConfigLog.Printf("Warning: no workflow file found for %s (checked .lock.yml, .yml, .md)", workflowName)
 				dynamicTools = append(dynamicTools, generateDispatchWorkflowTool(workflowName, make(map[string]any), data.SafeOutputs.DispatchWorkflow.AllowedRefs, false))
 				continue
@@ -175,13 +159,12 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 			var workflowInputs map[string]any
 			var inputsErr error
 			if useMD {
-				workflowInputs, inputsErr = extractMDWorkflowDispatchInputs(workflowPath)
+				workflowInputs, inputsErr = extractMDWorkflowDispatchInputs(workflowPath, caches...)
 			} else {
 				workflowInputs, inputsErr = extractWorkflowDispatchInputs(workflowPath)
 			}
 			if inputsErr != nil {
-				safeOutputsConfigLog.Printf("Warning: failed to extract inputs for workflow %s from %s: %v", workflowName, workflowPath, inputsErr)
-				workflowInputs = make(map[string]any)
+				return nil, fmt.Errorf("failed to extract inputs for workflow %s from %s: %w", workflowName, workflowPath, inputsErr)
 			}
 
 			queueWorker := slices.Contains(data.SafeOutputs.DispatchWorkflow.WorkQueueWorkflows, workflowName)
@@ -216,27 +199,15 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 		}
 
 		for _, workflowName := range data.SafeOutputs.CallWorkflow.Workflows {
-			fileResult, err := findWorkflowFile(workflowName, markdownPath)
+			fileResult, err := findWorkflowFile(reads, workflowName, markdownPath)
 			if err != nil {
 				safeOutputsConfigLog.Printf("Warning: error finding workflow %s: %v", workflowName, err)
 				dynamicTools = append(dynamicTools, generateCallWorkflowTool(workflowName, make(map[string]any)))
 				continue
 			}
 
-			var workflowPath string
-			var extension string
-			var useMD bool
-			if fileResult.lockExists {
-				workflowPath = fileResult.lockPath
-				extension = ".lock.yml"
-			} else if fileResult.ymlExists {
-				workflowPath = fileResult.ymlPath
-				extension = filepath.Ext(fileResult.ymlPath)
-			} else if fileResult.mdExists {
-				workflowPath = fileResult.mdPath
-				extension = ".lock.yml"
-				useMD = true
-			} else {
+			workflowPath, extension, useMD, found := fileResult.toolSource()
+			if !found {
 				safeOutputsConfigLog.Printf("Warning: no workflow file found for %s (checked .lock.yml, .yml, .md)", workflowName)
 				dynamicTools = append(dynamicTools, generateCallWorkflowTool(workflowName, make(map[string]any)))
 				continue
@@ -248,13 +219,12 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 			var workflowInputs map[string]any
 			var inputsErr error
 			if useMD {
-				workflowInputs, inputsErr = extractMDWorkflowCallInputs(workflowPath)
+				workflowInputs, inputsErr = extractMDWorkflowCallInputs(workflowPath, caches...)
 			} else {
 				workflowInputs, inputsErr = extractWorkflowCallInputs(workflowPath)
 			}
 			if inputsErr != nil {
-				safeOutputsConfigLog.Printf("Warning: failed to extract inputs for workflow %s from %s: %v", workflowName, workflowPath, inputsErr)
-				workflowInputs = make(map[string]any)
+				return nil, fmt.Errorf("failed to extract inputs for workflow %s from %s: %w", workflowName, workflowPath, inputsErr)
 			}
 
 			dynamicTools = append(dynamicTools, generateCallWorkflowTool(workflowName, workflowInputs))
@@ -265,10 +235,6 @@ func generateDynamicTools(data *WorkflowData, markdownPath string) ([]map[string
 }
 
 func generateNoteLedgerTools(ledgerNames []string) []map[string]any {
-	ledger := map[string]any{
-		"type": "string", "enum": ledgerNames,
-		"description": "Target notes ledger; optional when only one notes ledger exists, required otherwise.",
-	}
 	fields := []struct {
 		name, operation string
 		properties      map[string]any
@@ -310,205 +276,36 @@ func generateNoteLedgerTools(ledgerNames []string) []map[string]any {
 	actions := map[string]string{"note": "Add", "vote": "Vote on"}
 	for _, field := range fields {
 		properties := field.properties
-		properties["ledger"] = ledger
-		required := field.required
-		if len(ledgerNames) > 1 {
-			required = append(required, "ledger")
-		}
-		tools = append(tools, map[string]any{
-			"name":         field.name,
-			"description":  actions[field.operation] + " a note in a notes ledger. Persistence follows trusted validation.",
-			"_ledger_type": "notes", "_ledger_operation": field.operation,
-			"inputSchema": map[string]any{
-				"type": "object", "properties": properties, "required": required, "additionalProperties": false,
-			},
-		})
+		properties["ledger"] = ledgerSelectorProperty(ledgerNames, "Target notes ledger; optional when only one notes ledger exists, required otherwise.")
+		required := withLedgerRequired(field.required, ledgerNames)
+		tools = append(tools, ledgerToolDefinition(
+			field.name, actions[field.operation]+" a note in a notes ledger. Persistence follows trusted validation.",
+			"notes", field.operation, properties, required,
+		))
 	}
 	return tools
 }
 
-// ToolsMeta is the structure written to tools_meta.json at compile time and read
-// by generate_safe_outputs_tools.cjs at runtime. It avoids inlining the entire
-// safe_outputs_tools.json into the compiled workflow YAML.
-type ToolsMeta struct {
-	// DescriptionSuffixes maps tool name → constraint text to append to the base description.
-	// Example: " CONSTRAINTS: Maximum 5 issue(s) can be created."
-	DescriptionSuffixes map[string]string `json:"description_suffixes"`
-	// RepoParams maps tool name → "repo" inputSchema property definition, only present
-	// when allowed-repos or a wildcard target-repo is configured for that tool.
-	RepoParams map[string]map[string]any `json:"repo_params"`
-	// DynamicTools contains tool definitions for custom safe-jobs, dispatch_workflow
-	// targets, and call_workflow targets. These are workflow-specific and cannot be
-	// derived from the static safe_outputs_tools.json at runtime.
-	DynamicTools    []map[string]any `json:"dynamic_tools"`
-	WorkQueueScoped bool             `json:"work_queue_scoped,omitempty"`
-	// RequiredFieldRemovals maps tool name → list of field names to remove from the
-	// inputSchema.required array. Used when a field that is required in the static
-	// safe_outputs_tools.json should be optional for this specific workflow (e.g. when
-	// allow-body: false is configured for close_discussion or close_issue).
-	RequiredFieldRemovals map[string][]string `json:"required_field_removals,omitempty"`
-	// RequiredFieldAdditions maps tool name → list of field names to add to the
-	// inputSchema.required array. Used when a field that is optional in the static
-	// safe_outputs_tools.json should be required for this specific workflow.
-	RequiredFieldAdditions map[string][]string `json:"required_field_additions,omitempty"`
-	// PropertyInjections maps tool name → property name → full JSON Schema property definition.
-	// Used when a property should be injected into a tool's inputSchema at runtime based on
-	// workflow configuration (e.g., a state_reason enum restricted to configured values).
-	// If the property already exists in the static schema its definition is replaced;
-	// otherwise it is added as a new optional property.
-	PropertyInjections map[string]map[string]any `json:"property_injections,omitempty"`
-	// ItemSchemas maps tool name → array property name → narrowed item schema.
-	ItemSchemas map[string]map[string]map[string]any `json:"item_schemas,omitempty"`
+func ledgerSelectorProperty(ledgerNames []string, description string) map[string]any {
+	return map[string]any{"type": "string", "description": description, "enum": ledgerNames}
 }
 
-// computeRequiredFieldRemovals returns a map of tool name → required fields to remove
-// based on the safe-outputs configuration. Currently handles allow-body: false for
-// close_discussion and close_issue.
-func computeRequiredFieldRemovals(safeOutputs *SafeOutputsConfig) map[string][]string {
-	removals := make(map[string][]string)
-	if safeOutputs == nil {
-		return removals
+func withLedgerRequired(required, ledgerNames []string) []string {
+	if len(ledgerNames) > 1 {
+		return append(slices.Clone(required), "ledger")
 	}
-	if safeOutputs.CloseDiscussions != nil && safeOutputs.CloseDiscussions.AllowBody != nil && !*safeOutputs.CloseDiscussions.AllowBody {
-		removals["close_discussion"] = []string{"body"}
-	}
-	if safeOutputs.CloseIssues != nil && safeOutputs.CloseIssues.AllowBody != nil && !*safeOutputs.CloseIssues.AllowBody {
-		removals["close_issue"] = []string{"body"}
-	}
-	return removals
+	return required
 }
 
-// computeRequiredFieldAdditions returns a map of tool name → required fields to add
-// based on the safe-outputs configuration.
-func computeRequiredFieldAdditions(safeOutputs *SafeOutputsConfig) map[string][]string {
-	additions := make(map[string][]string)
-	if safeOutputs == nil {
-		return additions
+func ledgerToolDefinition(name, description, ledgerType, operation string, properties map[string]any, required []string) map[string]any {
+	return map[string]any{
+		"name": name, "description": description,
+		"_ledger_type": ledgerType, "_ledger_operation": operation,
+		"inputSchema": map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false},
 	}
-	if safeOutputs.CreateIssues != nil && safeOutputs.CreateIssues.RequireTemporaryID {
-		additions["create_issue"] = []string{"temporary_id"}
-	}
-	if safeOutputs.CreatePullRequests != nil && safeOutputs.CreatePullRequests.RequireTemporaryID {
-		additions["create_pull_request"] = []string{"temporary_id"}
-	}
-	issueIntentRequiredFields := []string{"rationale", "confidence"}
-	if safeOutputs.SetIssueType != nil && issueIntentRequired(safeOutputs.SetIssueType.IssueIntent) {
-		additions["set_issue_type"] = issueIntentRequiredFields
-	}
-	if safeOutputs.SetIssueField != nil && issueIntentRequired(safeOutputs.SetIssueField.IssueIntent) {
-		additions["set_issue_field"] = issueIntentRequiredFields
-	}
-	if safeOutputs.CloseIssues != nil && issueIntentRequired(safeOutputs.CloseIssues.IssueIntent) {
-		additions["close_issue"] = issueIntentRequiredFields
-	}
-	if safeOutputs.AssignToUser != nil && issueIntentRequired(safeOutputs.AssignToUser.IssueIntent) {
-		additions["assign_to_user"] = issueIntentRequiredFields
-	}
-	if safeOutputs.AssignToAgent != nil && issueIntentRequired(safeOutputs.AssignToAgent.IssueIntent) {
-		additions["assign_to_agent"] = issueIntentRequiredFields
-	}
-	if safeOutputs.SubmitPullRequestReview != nil && len(safeOutputs.SubmitPullRequestReview.AllowedEvents) > 0 {
-		if !slices.Contains(safeOutputs.SubmitPullRequestReview.AllowedEvents, "COMMENT") {
-			additions["submit_pull_request_review"] = []string{"event"}
-		}
-	}
-	return additions
 }
 
-func issueIntentRequired(issueIntent *bool) bool {
-	return issueIntent != nil && *issueIntent
-}
-
-// closeIssueStateReasonValues is the full set of supported state reasons for close_issue.
-var closeIssueStateReasonValues = []string{"completed", "not_planned", "duplicate"}
-
-// computePropertyInjections returns a map of tool name → property name → property schema
-// for properties that must be injected into the tool schema based on workflow configuration.
-//
-// Currently handles close_issue state_reason:
-//   - Omitted config (no state-reason): inject state_reason with all three supported values.
-//   - List config (state-reason: [...]): inject state_reason with the configured subset.
-//   - Scalar config (state-reason: "..."): no injection (fixed reason, agent cannot choose).
-//
-//nolint:largefunc // Property injection cases are intentionally kept together.
-func computePropertyInjections(safeOutputs *SafeOutputsConfig) map[string]map[string]any {
-	injections := make(map[string]map[string]any)
-	if safeOutputs == nil {
-		return injections
-	}
-	if safeOutputs.CloseIssues != nil {
-		c := safeOutputs.CloseIssues
-		// Scalar config: agent cannot change state_reason; do not expose the field.
-		if c.StateReason == "" {
-			// List or omitted: expose state_reason with the permitted enum.
-			enumValues := c.AllowedStateReason
-			if len(enumValues) == 0 {
-				enumValues = closeIssueStateReasonValues
-			} else {
-				// Validate each configured value against the supported API values so that
-				// invalid strings (e.g. "done", "wontfix") are caught at compile time rather
-				// than producing a GitHub API 422 at runtime.
-				supported := make(map[string]struct{}, len(closeIssueStateReasonValues))
-				for _, v := range closeIssueStateReasonValues {
-					supported[v] = struct{}{}
-				}
-				valid := make([]string, 0, len(enumValues))
-				for _, v := range enumValues {
-					if _, ok := supported[v]; ok {
-						valid = append(valid, v)
-					} else {
-						safeOutputsConfigLog.Printf("Warning: allowed-state-reason value %q is not a supported GitHub API value; valid values: %v", v, closeIssueStateReasonValues)
-					}
-				}
-				if len(valid) == 0 {
-					// All values were invalid; fall back to the full set so that compilation
-					// succeeds, relying on schema validation to have already warned the author.
-					safeOutputsConfigLog.Printf("Warning: all allowed-state-reason values were invalid; falling back to full supported set")
-					valid = closeIssueStateReasonValues
-				}
-				enumValues = valid
-			}
-			injections["close_issue"] = map[string]any{
-				"state_reason": map[string]any{
-					"type":        "string",
-					"enum":        enumValues,
-					"description": "Optional closing state reason. Omit to use the configured default. Select 'duplicate' together with 'duplicate_of' to mark a native duplicate relationship.",
-				},
-			}
-		}
-	}
-
-	// submit_pull_request_review event: when allowed-events restricts the set of review
-	// decisions, narrow the tool schema's event enum to match so the agent cannot select
-	// an event that runtime policy will reject. This retains runtime enforcement as
-	// defense in depth while preventing the doomed call in the first place.
-	if safeOutputs.SubmitPullRequestReview != nil && len(safeOutputs.SubmitPullRequestReview.AllowedEvents) > 0 {
-		allowedEvents := safeOutputs.SubmitPullRequestReview.AllowedEvents
-		injections["submit_pull_request_review"] = map[string]any{
-			"event": map[string]any{
-				"type":        "string",
-				"enum":        allowedEvents,
-				"description": "Review decision. Restricted by allowed-events configuration to: " + strings.Join(allowedEvents, ", ") + ".",
-				"x-synonyms":  []string{"action"},
-			},
-		}
-	}
-
-	if safeOutputs.DataEnabled {
-		dataProperty := map[string]any{"$ref": "#/0/inputSchema/$defs/structured_data"}
-		if safeOutputs.NormalizedDataSchema != nil {
-			dataProperty = safeOutputs.NormalizedDataSchema
-		}
-		for _, typeName := range dataSchemaBodyTypes {
-			if injections[typeName] == nil {
-				injections[typeName] = make(map[string]any)
-			}
-			injections[typeName]["data"] = dataProperty
-		}
-	}
-
-	return injections
-}
+type ToolsMeta = safeoutputs.ToolsMeta
 
 // generateToolsMetaJSON generates the content for tools_meta.json: a compact file
 // that captures the workflow-specific customisations (description constraints,
@@ -518,15 +315,9 @@ func computePropertyInjections(safeOutputs *SafeOutputsConfig) map[string]map[st
 // At runtime, generate_safe_outputs_tools.cjs reads safe_outputs_tools.json from
 // the actions folder, applies the meta overrides from tools_meta.json, and writes
 // the final ${RUNNER_TEMP}/gh-aw/safeoutputs/tools.json.
-//
-//nolint:largefunc // Tool metadata assembly is intentionally kept as one flow.
-func generateToolsMetaJSON(data *WorkflowData, markdownPath string) (string, error) {
-	if data.SafeOutputs == nil && !data.LedgerConfig.Enabled() {
-		empty := ToolsMeta{
-			DescriptionSuffixes: map[string]string{},
-			RepoParams:          map[string]map[string]any{},
-			DynamicTools:        []map[string]any{},
-		}
+func generateToolsMetaJSON(reads *workflowReadRecorder, data *WorkflowData, markdownPath string, caches ...*parser.ImportCache) (string, error) {
+	if data.SafeOutputs == nil && !data.EffectiveTools().Memory.Ledger.Enabled() {
+		empty := safeoutputs.NewToolsMeta(nil)
 		result, err := json.Marshal(empty)
 		if err != nil {
 			return "", fmt.Errorf("unable to marshal empty tools meta to JSON; expected the empty ToolsMeta struct (with empty maps/slices) to be serializable: %w", err)
@@ -534,69 +325,43 @@ func generateToolsMetaJSON(data *WorkflowData, markdownPath string) (string, err
 		return string(result), nil
 	}
 	if data.SafeOutputs == nil {
-		data.SafeOutputs = &SafeOutputsConfig{}
+		copied := *data
+		copied.SafeOutputs = &SafeOutputsConfig{}
+		data = &copied
 	}
 
 	safeOutputsConfigLog.Print("Generating tools meta JSON for workflow")
 
 	enabledTools := computeEnabledToolNames(data)
 
-	// Compute description suffix for each enabled predefined tool.
-	// enhanceToolDescription with an empty base returns just the constraint text
-	// (e.g. " CONSTRAINTS: Maximum 5 issue(s).") so JavaScript can append it.
-	descriptionSuffixes := make(map[string]string)
+	meta := safeoutputs.NewToolsMeta(data.SafeOutputs)
+	meta.WorkQueueScoped = isWorkQueueWorker(data)
 	for toolName := range enabledTools {
-		suffix := enhanceToolDescription(toolName, "", data.SafeOutputs)
-		if suffix != "" {
-			descriptionSuffixes[toolName] = suffix
+		if suffix := enhanceToolDescription(toolName, "", data.SafeOutputs); suffix != "" {
+			meta.DescriptionSuffixes[toolName] = suffix
 		}
-	}
-
-	// Compute repo parameter definition for each tool that needs it.
-	repoParams := make(map[string]map[string]any)
-	for toolName := range enabledTools {
-		if param := computeRepoParamForTool(toolName, data.SafeOutputs); param != nil {
-			repoParams[toolName] = param
+		if param := safeoutputs.ComputeRepoParamForTool(toolName, data.SafeOutputs); param != nil {
+			meta.RepoParams[toolName] = param
 		}
 	}
 
 	// Generate dynamic tool definitions (custom jobs + dispatch/call workflow tools).
-	dynamicTools, err := generateDynamicTools(data, markdownPath)
+	dynamicTools, err := generateDynamicTools(reads, data, markdownPath, caches...)
 	if err != nil {
-		safeOutputsConfigLog.Printf("Error generating dynamic tools: %v", err)
-		dynamicTools = []map[string]any{}
+		return "", fmt.Errorf("generating dynamic tools: %w", err)
 	}
-	if dynamicTools == nil {
-		dynamicTools = []map[string]any{}
+	if dynamicTools != nil {
+		meta.DynamicTools = dynamicTools
 	}
-
-	// Compute required field removals (e.g. body when allow-body: false).
-	requiredFieldRemovals := computeRequiredFieldRemovals(data.SafeOutputs)
-	requiredFieldAdditions := computeRequiredFieldAdditions(data.SafeOutputs)
-
-	// Compute property injections (e.g. state_reason enum for close_issue).
-	propertyInjections := computePropertyInjections(data.SafeOutputs)
-	itemSchemas := make(map[string]map[string]map[string]any)
 	if data.SafeOutputs.AddLabels != nil && data.SafeOutputs.AddLabels.ItemSchema != nil {
 		itemSchema, itemSchemaErr := normalizedAddLabelsItemSchema(
 			data.SafeOutputs.AddLabels.ItemSchema,
-			issueIntentRequired(data.SafeOutputs.AddLabels.IssueIntent),
+			safeoutputs.IssueIntentRequired(data.SafeOutputs.AddLabels.IssueIntent),
 		)
 		if itemSchemaErr != nil {
 			return "", itemSchemaErr
 		}
-		itemSchemas["add_labels"] = map[string]map[string]any{"labels": itemSchema}
-	}
-
-	meta := ToolsMeta{
-		WorkQueueScoped:        isWorkQueueWorker(data),
-		DescriptionSuffixes:    descriptionSuffixes,
-		RepoParams:             repoParams,
-		DynamicTools:           dynamicTools,
-		RequiredFieldRemovals:  requiredFieldRemovals,
-		RequiredFieldAdditions: requiredFieldAdditions,
-		PropertyInjections:     propertyInjections,
-		ItemSchemas:            itemSchemas,
+		meta.ItemSchemas = map[string]map[string]map[string]any{"add_labels": {"labels": itemSchema}}
 	}
 
 	result, err := json.MarshalIndent(meta, "", "  ")
@@ -606,6 +371,6 @@ func generateToolsMetaJSON(data *WorkflowData, markdownPath string) (string, err
 	}
 
 	safeOutputsConfigLog.Printf("Successfully generated tools meta JSON: %d description suffixes, %d repo params, %d dynamic tools",
-		len(descriptionSuffixes), len(repoParams), len(dynamicTools))
+		len(meta.DescriptionSuffixes), len(meta.RepoParams), len(dynamicTools))
 	return string(result), nil
 }

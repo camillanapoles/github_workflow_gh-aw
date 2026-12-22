@@ -3,40 +3,13 @@
 package workflow
 
 import (
-	"fmt"
-	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/feature/lsp"
+	"github.com/stretchr/testify/require"
 )
-
-func TestCopilotSDKInstallDependenciesArePinned(t *testing.T) {
-	t.Parallel()
-	exactVersion := regexp.MustCompile(`^(@[^/]+/)?[^@]+@[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$`)
-	for name, spec := range map[string]copilotSDKInstallSpec{
-		"node":              getCopilotSDKInstallSpec("node driver.js"),
-		"typescript":        getCopilotSDKInstallSpec("ts-node driver.ts"),
-		"inline-node":       getInlineCopilotSDKInstallSpec("node"),
-		"inline-typescript": getInlineCopilotSDKInstallSpec("typescript"),
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, dependencies, found := strings.Cut(spec.command, "--ignore-scripts --no-save ")
-			if !found {
-				t.Fatalf("expected SDK npm install command in %q", spec.command)
-			}
-			packages := strings.Fields(dependencies)
-			if len(packages) < 2 {
-				t.Fatalf("expected SDK and web-fetch dependencies in %q", spec.command)
-			}
-			for _, pkg := range packages {
-				if !exactVersion.MatchString(pkg) {
-					t.Errorf("generated SDK dependency must use an exact version: %q", pkg)
-				}
-			}
-		})
-	}
-}
 
 func TestCopilotEngine(t *testing.T) {
 	engine := NewCopilotEngine()
@@ -110,7 +83,7 @@ func TestCopilotEngineInstallationSteps(t *testing.T) {
 
 	// Test with no version (firewall feature disabled by default)
 	workflowData := &WorkflowData{}
-	steps := engine.GetInstallationSteps(workflowData)
+	steps := engine.GetInstallationSteps(NewMainEngineRun(workflowData))
 	// Secret validation is now in the activation job; installation only installs Copilot CLI.
 	if len(steps) != 1 {
 		t.Errorf("Expected 1 installation step, got %d", len(steps))
@@ -118,17 +91,17 @@ func TestCopilotEngineInstallationSteps(t *testing.T) {
 
 	// Test with version (firewall feature disabled by default)
 	workflowDataWithVersion := &WorkflowData{
-		EngineConfig: &EngineConfig{Version: "1.0.0"},
+		Engine: &EngineConfig{Version: "1.0.0"},
 	}
-	stepsWithVersion := engine.GetInstallationSteps(workflowDataWithVersion)
+	stepsWithVersion := engine.GetInstallationSteps(NewMainEngineRun(workflowDataWithVersion))
 	if len(stepsWithVersion) != 1 {
 		t.Errorf("Expected 1 installation step with version, got %d", len(stepsWithVersion))
 	}
 
 	workflowDataWithSDK := &WorkflowData{
-		EngineConfig: &EngineConfig{CopilotSDK: true},
+		Engine: &EngineConfig{CopilotSDK: true},
 	}
-	stepsWithSDK := engine.GetInstallationSteps(workflowDataWithSDK)
+	stepsWithSDK := engine.GetInstallationSteps(NewMainEngineRun(workflowDataWithSDK))
 	if len(stepsWithSDK) != 2 {
 		t.Fatalf("Expected 2 installation steps with copilot-sdk enabled, got %d", len(stepsWithSDK))
 	}
@@ -136,20 +109,20 @@ func TestCopilotEngineInstallationSteps(t *testing.T) {
 	if !strings.Contains(sdkInstallStep, "name: Install GitHub Copilot SDK (Node.js)") {
 		t.Fatalf("Expected SDK install step name, got:\n%s", sdkInstallStep)
 	}
-	expectedSDKInstall := `npm install --prefix "${RUNNER_TEMP}/gh-aw/engine-cli/copilot-sdk" --ignore-scripts --no-save @github/copilot-sdk@` + string(constants.DefaultCopilotSDKVersion)
+	if !strings.Contains(sdkInstallStep, "\n        shell: bash\n") {
+		t.Fatalf("Expected npm-backed SDK install step to declare Bash, got:\n%s", sdkInstallStep)
+	}
+	expectedSDKInstall := `bash "${RUNNER_TEMP}/gh-aw/actions/install_copilot_sdk.sh" node `
 	if !strings.Contains(sdkInstallStep, expectedSDKInstall) {
 		t.Fatalf("Expected SDK install command %q, got:\n%s", expectedSDKInstall, sdkInstallStep)
 	}
-	if !strings.Contains(sdkInstallStep, copilotSDKWebFetchDependency) {
-		t.Fatalf("Expected SDK install command to include %q, got:\n%s", copilotSDKWebFetchDependency, sdkInstallStep)
-	}
 }
 
-func TestCopilotEngineInstallationSteps_WithLSPConfig(t *testing.T) {
+func TestCopilotEngineInstallationLeavesLSPToAgentSetup(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		LSP: map[string]LSPServerConfig{
+		DisplayName: "test-workflow",
+		Tools: &ToolsConfig{LSP: lsp.Resolved{AgentServers: map[string]LSPServerConfig{
 			"python": {
 				Command: "pyright-langserver",
 				Args:    []string{"--stdio"},
@@ -157,22 +130,12 @@ func TestCopilotEngineInstallationSteps_WithLSPConfig(t *testing.T) {
 					".py": "python",
 				},
 			},
-		},
+		}}},
 	}
 
-	steps := engine.GetInstallationSteps(workflowData)
-	var allLines strings.Builder
-	for _, step := range steps {
-		allLines.WriteString(strings.Join(step, "\n"))
-		allLines.WriteByte('\n')
-	}
-	allLinesStr := allLines.String()
-	if !strings.Contains(allLinesStr, "Install Python LSP dependencies") {
-		t.Fatalf("Expected Python LSP install step, got:\n%s", allLinesStr)
-	}
-	expectedInstall := fmt.Sprintf("      - name: Install Python LSP dependencies\n        run: npm install -g pyright@1.1.399\n        env:\n          NPM_CONFIG_IGNORE_SCRIPTS: 'true'\n          NPM_CONFIG_MIN_RELEASE_AGE: '%d'\n", npmDefaultCooldownDays)
-	if !strings.Contains(allLinesStr, expectedInstall) {
-		t.Fatalf("Expected pinned pyright install command with script suppression and cooldown env, got:\n%s", allLinesStr)
+	for _, command := range []string{"", "custom-copilot"} {
+		workflowData.Engine = &EngineConfig{Command: command}
+		require.NotContains(t, stepsToString(engine.GetInstallationSteps(NewMainEngineRun(workflowData))), "Install Python LSP dependencies")
 	}
 }
 
@@ -200,9 +163,9 @@ func TestCopilotEngineSkipInstallationWithCommand(t *testing.T) {
 
 	// Test with custom command - should skip installation
 	workflowData := &WorkflowData{
-		EngineConfig: &EngineConfig{Command: "/usr/local/bin/custom-copilot"},
+		Engine: &EngineConfig{Command: "/usr/local/bin/custom-copilot"},
 	}
-	steps := engine.GetInstallationSteps(workflowData)
+	steps := engine.GetInstallationSteps(NewMainEngineRun(workflowData))
 
 	if len(steps) != 0 {
 		t.Errorf("Expected 0 installation steps when command is specified, got %d", len(steps))
@@ -210,12 +173,12 @@ func TestCopilotEngineSkipInstallationWithCommand(t *testing.T) {
 
 	// Test with custom command + firewall - should still install AWF runtime
 	workflowData = &WorkflowData{
-		EngineConfig: &EngineConfig{Command: "/usr/local/bin/custom-copilot"},
-		NetworkPermissions: &NetworkPermissions{
+		Engine: &EngineConfig{Command: "/usr/local/bin/custom-copilot"},
+		Network: NetworkPermissions{
 			Firewall: &FirewallConfig{Enabled: true},
 		},
 	}
-	steps = engine.GetInstallationSteps(workflowData)
+	steps = engine.GetInstallationSteps(NewMainEngineRun(workflowData))
 
 	if len(steps) == 0 {
 		t.Fatal("Expected installation steps when firewall is enabled with custom command")
@@ -242,7 +205,7 @@ func TestCopilotEngineInstallationWithCommandAndCopilotSDK(t *testing.T) {
 			name:          "node command uses npm sdk install",
 			command:       "node ./agent.js",
 			expectedName:  "name: Install GitHub Copilot SDK (Node.js)",
-			expectedRun:   copilotSDKNodeInstallCommand + "@github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+			expectedRun:   copilotSDKNodeInstallCommand,
 			expectedSteps: 1,
 		},
 		{
@@ -291,14 +254,14 @@ func TestCopilotEngineInstallationWithCommandAndCopilotSDK(t *testing.T) {
 			name:          "unsupported runtime falls back to node sdk install",
 			command:       "bun run agent.ts",
 			expectedName:  "name: Install GitHub Copilot SDK (Node.js)",
-			expectedRun:   copilotSDKNodeInstallCommand + "@github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+			expectedRun:   copilotSDKNodeInstallCommand,
 			expectedSteps: 1,
 		},
 		{
 			name:          "ts-node command installs ts-node and typescript alongside sdk",
 			command:       "ts-node driver.ts",
 			expectedName:  "name: Install GitHub Copilot SDK (TypeScript)",
-			expectedRun:   copilotSDKNodeInstallCommand + "@github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion) + " " + copilotSDKWebFetchDependency + " ts-node@10.9.2 typescript@5.8.3",
+			expectedRun:   copilotSDKNodeInstallCommand,
 			expectedSteps: 1,
 		},
 		{
@@ -321,18 +284,18 @@ func TestCopilotEngineInstallationWithCommandAndCopilotSDK(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			workflowData := &WorkflowData{
-				EngineConfig: &EngineConfig{
+				Engine: &EngineConfig{
 					Command:    tt.command,
 					CopilotSDK: true,
 				},
 			}
 			if tt.withFirewall {
-				workflowData.NetworkPermissions = &NetworkPermissions{
+				workflowData.Network = NetworkPermissions{
 					Firewall: &FirewallConfig{Enabled: true},
 				}
 			}
 
-			steps := engine.GetInstallationSteps(workflowData)
+			steps := engine.GetInstallationSteps(NewMainEngineRun(workflowData))
 			if len(steps) != tt.expectedSteps {
 				t.Fatalf("Expected %d installation steps, got %d", tt.expectedSteps, len(steps))
 			}
@@ -370,7 +333,7 @@ func TestCopilotEngineInstallationWithCopilotSDKDriver(t *testing.T) {
 			name:         "js driver uses npm sdk install",
 			driver:       "my_driver.cjs",
 			expectedName: "name: Install GitHub Copilot SDK (Node.js)",
-			expectedRun:  copilotSDKNodeInstallCommand + "@github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+			expectedRun:  copilotSDKNodeInstallCommand,
 		},
 		{
 			name:         "python driver uses pip sdk install",
@@ -382,32 +345,32 @@ func TestCopilotEngineInstallationWithCopilotSDKDriver(t *testing.T) {
 			name:         "typescript driver uses node sdk install (node 24 native ts support)",
 			driver:       "my_driver.ts",
 			expectedName: "name: Install GitHub Copilot SDK (Node.js)",
-			expectedRun:  copilotSDKNodeInstallCommand + "@github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+			expectedRun:  copilotSDKNodeInstallCommand,
 		},
 		{
 			name:         "ruby driver uses npm sdk install fallback",
 			driver:       "my_driver.rb",
 			expectedName: "name: Install GitHub Copilot SDK (Node.js)",
-			expectedRun:  copilotSDKNodeInstallCommand + "@github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+			expectedRun:  copilotSDKNodeInstallCommand,
 		},
 		{
 			name:         "arbitrary command driver uses npm sdk install fallback",
 			driver:       "my-copilot-driver",
 			expectedName: "name: Install GitHub Copilot SDK (Node.js)",
-			expectedRun:  copilotSDKNodeInstallCommand + "@github/copilot-sdk@" + string(constants.DefaultCopilotSDKVersion),
+			expectedRun:  copilotSDKNodeInstallCommand,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			workflowData := &WorkflowData{
-				EngineConfig: &EngineConfig{
+				Engine: &EngineConfig{
 					CopilotSDK: true,
 					Driver:     tt.driver,
 				},
 			}
 
-			steps := engine.GetInstallationSteps(workflowData)
+			steps := engine.GetInstallationSteps(NewMainEngineRun(workflowData))
 			if len(steps) != 2 {
 				t.Fatalf("Expected 2 installation steps (Copilot CLI + SDK), got %d", len(steps))
 			}

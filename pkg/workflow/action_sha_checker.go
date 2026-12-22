@@ -6,7 +6,9 @@ import (
 	"os"
 	"regexp"
 
+	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
 	"github.com/goccy/go-yaml"
 )
 
@@ -107,7 +109,7 @@ func resolveActionUsageVersion(repo, sha string, match []string) string {
 }
 
 // CheckActionSHAUpdates checks if actions need updating by comparing with latest SHAs
-func CheckActionSHAUpdates(ctx context.Context, actions []ActionUsage, resolver *ActionResolver) []ActionUpdateCheck {
+func CheckActionSHAUpdates(ctx context.Context, actions []ActionUsage, resolver *actioncache.ActionResolver) []ActionUpdateCheck {
 	actionSHACheckerLog.Printf("Checking %d actions for updates", len(actions))
 
 	results := make([]ActionUpdateCheck, 0, len(actions))
@@ -121,6 +123,11 @@ func CheckActionSHAUpdates(ctx context.Context, actions []ActionUsage, resolver 
 		// Skip if we don't have a version to check against
 		if action.Version == "" {
 			actionSHACheckerLog.Printf("Skipping %s: no version tag available", action.Repo)
+			continue
+		}
+		// A commit SHA cannot move; resolving it would only cache an identity pin.
+		if gitutil.IsValidFullSHA(action.Version) {
+			actionSHACheckerLog.Printf("Skipping %s: version is an immutable commit SHA", action.Repo)
 			continue
 		}
 

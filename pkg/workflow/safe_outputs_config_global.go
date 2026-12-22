@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
+	"github.com/github/gh-aw/pkg/workflow/toolconfig"
 )
 
 // extractGlobalConfigFields parses safe-outputs fields that apply across handlers,
@@ -13,7 +15,7 @@ import (
 //
 //nolint:largefunc // Legacy global configuration extraction is intentionally centralized.
 func (c *Compiler) extractGlobalConfigFields(outputMap map[string]any, config *SafeOutputsConfig) {
-	config.TokenBroker = sectionTokenBrokerEnabled(outputMap)
+	config.TokenBroker = toolconfig.SectionTokenBrokerEnabled(outputMap)
 	// Handle steering issue mode.
 	if steer, exists := outputMap["steer"]; exists {
 		if steerBool, ok := steer.(bool); ok {
@@ -65,7 +67,7 @@ func (c *Compiler) extractGlobalConfigFields(outputMap map[string]any, config *S
 	}
 
 	// Handle staged flag
-	if err := preprocessBoolFieldAsString(outputMap, "staged", safeOutputsConfigLog); err != nil {
+	if err := safeoutputs.PreprocessBoolFieldAsString(outputMap, "staged", safeOutputsConfigLog); err != nil {
 		safeOutputsConfigLog.Printf("staged: %v", err)
 	} else if staged, exists := outputMap["staged"]; exists {
 		if stagedStr, ok := staged.(string); ok && stagedStr != "" {
@@ -73,7 +75,7 @@ func (c *Compiler) extractGlobalConfigFields(outputMap map[string]any, config *S
 			config.Staged = &value
 		}
 	}
-	if c.forceStaged || c.dryRun {
+	if c.forceStaged {
 		value := TemplatableBool("true")
 		config.Staged = &value
 	}
@@ -132,7 +134,7 @@ func (c *Compiler) extractGlobalConfigFields(outputMap map[string]any, config *S
 	}
 
 	// Handle activation-comments at safe-outputs top level (templatable boolean)
-	if err := preprocessBoolFieldAsString(outputMap, "activation-comments", safeOutputsConfigLog); err != nil {
+	if err := safeoutputs.PreprocessBoolFieldAsString(outputMap, "activation-comments", safeOutputsConfigLog); err != nil {
 		safeOutputsConfigLog.Printf("activation-comments: %v", err)
 	}
 	if activationComments, exists := outputMap["activation-comments"]; exists {
@@ -170,6 +172,10 @@ func (c *Compiler) extractGlobalConfigFields(outputMap map[string]any, config *S
 		}
 	}
 
+	if reportIssues, ok := outputMap["report-issues"].(bool); ok {
+		config.ReportIssues = &reportIssues
+	}
+
 	// Handle report-failure-as-issue as templatable bool or array of categories.
 	if reportFailureAsIssue, exists := outputMap["report-failure-as-issue"]; exists {
 		// Support []any category filters.
@@ -201,7 +207,7 @@ func (c *Compiler) extractGlobalConfigFields(outputMap map[string]any, config *S
 			}
 		} else {
 			// Support bool and templatable string values.
-			if err := preprocessBoolFieldAsString(outputMap, "report-failure-as-issue", safeOutputsConfigLog); err != nil {
+			if err := safeoutputs.PreprocessBoolFieldAsString(outputMap, "report-failure-as-issue", safeOutputsConfigLog); err != nil {
 				safeOutputsConfigLog.Printf("Failed to preprocess report-failure-as-issue field: %v (ignoring invalid value and leaving field unset)", err)
 			} else {
 				if reportFailureAsIssueStr, ok := outputMap["report-failure-as-issue"].(string); ok {
@@ -226,7 +232,7 @@ func (c *Compiler) extractGlobalConfigFields(outputMap map[string]any, config *S
 	}
 
 	// Handle report-failed-jobs as a templatable bool (default true).
-	if err := preprocessBoolFieldAsString(outputMap, "report-failed-jobs", safeOutputsConfigLog); err != nil {
+	if err := safeoutputs.PreprocessBoolFieldAsString(outputMap, "report-failed-jobs", safeOutputsConfigLog); err != nil {
 		safeOutputsConfigLog.Printf("Failed to preprocess report-failed-jobs field: %v (ignoring invalid value and leaving field unset)", err)
 	} else if reportFailedJobs, ok := outputMap["report-failed-jobs"].(string); ok {
 		value := TemplatableBool(reportFailedJobs)
@@ -235,7 +241,7 @@ func (c *Compiler) extractGlobalConfigFields(outputMap map[string]any, config *S
 	}
 
 	// Handle max-bot-mentions (templatable integer)
-	if err := preprocessIntFieldAsString(outputMap, "max-bot-mentions", safeOutputsConfigLog); err != nil {
+	if err := safeoutputs.PreprocessIntFieldAsString(outputMap, "max-bot-mentions", safeOutputsConfigLog); err != nil {
 		safeOutputsConfigLog.Printf("max-bot-mentions: %v", err)
 	} else if maxBotMentions, exists := outputMap["max-bot-mentions"]; exists {
 		if maxBotMentionsStr, ok := maxBotMentions.(string); ok {
@@ -294,7 +300,7 @@ func (c *Compiler) extractGlobalConfigFields(outputMap map[string]any, config *S
 	// Handle jobs (safe-jobs must be under safe-outputs)
 	if jobs, exists := outputMap["jobs"]; exists {
 		if jobsMap, ok := jobs.(map[string]any); ok {
-			config.Jobs = c.parseSafeJobsConfig(jobsMap)
+			config.Jobs = parseSafeJobsConfig(jobsMap)
 		}
 	}
 
@@ -317,7 +323,7 @@ func (c *Compiler) extractGlobalConfigFields(outputMap map[string]any, config *S
 	// Handle app configuration for GitHub App token minting
 	if app, exists := outputMap["github-app"]; exists {
 		if appMap, ok := app.(map[string]any); ok {
-			config.GitHubApp = parseAppConfig(appMap)
+			config.GitHubApp = safeoutputs.ParseAppConfig(appMap)
 		}
 	}
 }

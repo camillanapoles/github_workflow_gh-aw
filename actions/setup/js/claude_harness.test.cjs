@@ -49,7 +49,7 @@ function makeHarnessTempDir(name) {
   return fs.mkdtempSync(path.join(agentTempDir, name));
 }
 
-function runHarnessWithStub({ stubScript, prompt = "fix the bug", extraArgs = [], extraEnv = {}, reflectData }) {
+function runHarnessWithStub({ stubScript, prompt = "fix the bug", extraArgs = [], extraEnv = {}, reflectData, awfConfig, preloadScript }) {
   const tempDir = makeHarnessTempDir("claude-harness-");
   const stubPath = path.join(tempDir, "stub.cjs");
   const promptPath = path.join(tempDir, "prompt.txt");
@@ -57,14 +57,16 @@ function runHarnessWithStub({ stubScript, prompt = "fix the bug", extraArgs = []
   fs.writeFileSync(stubPath, stubScript, "utf8");
   fs.writeFileSync(promptPath, prompt, "utf8");
 
-  const env = { ...harnessChildEnv, GH_AW_TMP_DIR: tempDir, GH_AW_AWF_CONFIG_PATH: path.join(tempDir, "missing-awf-config.json"), ...extraEnv, CLAUDE_HARNESS_STUB_CALLS: callsPath };
+  const awfConfigPath = path.join(tempDir, "awf-config.json");
+  const env = { ...harnessChildEnv, GH_AW_TMP_DIR: tempDir, GH_AW_AWF_CONFIG_PATH: awfConfigPath, ...extraEnv, CLAUDE_HARNESS_STUB_CALLS: callsPath };
   try {
+    if (awfConfig) fs.writeFileSync(awfConfigPath, JSON.stringify(awfConfig));
     const { currentMarkdownMetadata, metadataManifestFields } = require("./markdown_metadata.cjs");
     fs.mkdirSync(env.GH_AW_TMP_DIR, { recursive: true });
     fs.writeFileSync(path.join(env.GH_AW_TMP_DIR, "aw_info.json"), JSON.stringify(metadataManifestFields(currentMarkdownMetadata())));
-    if (reflectData) {
+    if (reflectData || preloadScript) {
       const preloadPath = path.join(tempDir, "reflect-fixture.cjs");
-      fs.writeFileSync(preloadPath, `require(${JSON.stringify(require.resolve("./awf_reflect.cjs"))}).fetchAWFReflect = async () => ({ ok: true, reflectData: ${JSON.stringify(reflectData)} });`, "utf8");
+      fs.writeFileSync(preloadPath, preloadScript ?? `require(${JSON.stringify(require.resolve("./awf_reflect.cjs"))}).fetchAWFReflect = async () => ({ ok: true, reflectData: ${JSON.stringify(reflectData)} });`, "utf8");
       env.NODE_OPTIONS = `${env.NODE_OPTIONS || ""} --require=${JSON.stringify(preloadPath)}`;
     }
     const result = spawnSync(process.execPath, ["claude_harness.cjs", process.execPath, stubPath, "--print", ...extraArgs, "--prompt-file", promptPath], {
@@ -91,12 +93,49 @@ function runHarnessWithStub({ stubScript, prompt = "fix the bug", extraArgs = []
 
 describe("claude_harness.cjs", () => {
   it.each([
+    { progress: true, challenge: true, retries: true },
+    { progress: false, challenge: true, retries: true },
+    { progress: true, challenge: false, retries: true },
+    { progress: false, challenge: false, retries: false },
+  ])("recovers from first-attempt errors based on progress and challenge: %j", ({ progress, challenge, retries }) => {
+    const sessionId = "12345678-1234-1234-1234-123456789abc";
+    const message = challenge ? "Failed to authenticate. API Error: Just a moment..." : "Authentication failed (Request ID: abc)";
+    const { result, calls } = runHarnessWithStub({
+      extraEnv: { GH_AW_SAFE_OUTPUTS: "", GH_AW_HARNESS_MAX_RETRIES: "1", GH_AW_LLM_PROVIDER: "anthropic" },
+      stubScript: `
+const fs = require("fs");
+const callsPath = process.env.CLAUDE_HARNESS_STUB_CALLS;
+const firstAttempt = !fs.existsSync(callsPath);
+fs.appendFileSync(callsPath, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (!firstAttempt) process.exit(0);
+const session_id = ${JSON.stringify(sessionId)};
+const text = ${JSON.stringify(message)};
+if (${progress}) console.log(JSON.stringify({type:"assistant", session_id, message:{content:[{type:"text", text:"Working"}]}}));
+console.log(JSON.stringify({type:"assistant", session_id, message:{model:"<synthetic>", content:[{type:"text",text}]}, error:"authentication_failed", is_api_error_message:true}));
+console.log(JSON.stringify({type:"result", session_id, is_error:true, num_turns:${progress ? 45 : 0}, terminal_reason:"api_error", api_error_status:${challenge ? 403 : 401}, result:text}));
+process.exit(1);`,
+    });
+    expect(result.status, result.stderr).toBe(retries ? 0 : 1);
+    expect(calls).toHaveLength(retries ? 2 : 1);
+    expect(calls[1]?.includes("--resume") ?? false).toBe(progress);
+    expect(result.stderr).toContain(`isAuthenticationFailedError=${!challenge}`);
+  });
+
+  it.each([
     ["1", "2000", 2, "rate_limit_error", true],
     ["245", "60000", 1, "rate_limit_wait_exceeded", true],
-    ["245", "60000", 2, null, false],
-  ])("honors Retry-After=%s within cap=%s, attempts=%i, class=%s, GitHub=%s", (delay, cap, attempts, failureClass, github) => {
+    ["1", "2000", 2, "rate_limit_error", false],
+    ["245", "60000", 1, "rate_limit_wait_exceeded", false],
+  ])("honors Retry-After=%s within timeout budget, backoff cap=%s, attempts=%i, class=%s, GitHub=%s", (delay, cap, attempts, failureClass, github) => {
     const { result, calls, harnessRetry } = runHarnessWithStub({
-      extraEnv: { GH_AW_SAFE_OUTPUTS: "", GH_AW_HARNESS_MAX_RETRIES: "1", GH_AW_HARNESS_MAX_DELAY_MS: cap, GH_AW_LLM_PROVIDER: github ? "github" : "anthropic", ...(github ? { ANTHROPIC_MODEL: "claude-sonnet-5" } : {}) },
+      extraEnv: {
+        GH_AW_SAFE_OUTPUTS: "",
+        GH_AW_HARNESS_MAX_RETRIES: "1",
+        GH_AW_HARNESS_MAX_DELAY_MS: cap,
+        GH_AW_TIMEOUT_MINUTES: "2",
+        GH_AW_LLM_PROVIDER: github ? "github" : "anthropic",
+        ...(github ? { ANTHROPIC_MODEL: "claude-sonnet-5" } : {}),
+      },
       ...(github ? { reflectData: { endpoints: [{ provider: "copilot", configured: true, port: 43123, models_url: "http://api-proxy:43123/models" }] } } : {}),
       stubScript: `
         const fs = require("fs");
@@ -113,7 +152,7 @@ describe("claude_harness.cjs", () => {
     expect(calls).toHaveLength(attempts);
     if (failureClass) expect(harnessRetry.attempt_results[0].failure_classes).toEqual([failureClass]);
     else expect(harnessRetry.attempt_results[0].failure_classes || []).not.toContain("rate_limit_wait_exceeded");
-    if (attempts === 2) expect(harnessRetry.attempt_results[1].backoff_ms).toBe(github ? 1000 : 1);
+    if (attempts === 2) expect(harnessRetry.attempt_results[1].backoff_ms).toBe(1000);
   });
 
   it("does not use stderr Retry-After as timing evidence", () => {
@@ -206,6 +245,62 @@ describe("claude_harness.cjs", () => {
       expect(attempt.started_at).toBeLessThanOrEqual(attempt.finished_at);
       expect(attempt.backoff_ms).toBe(index === 0 ? 0 : 1);
     }
+  });
+
+  it("records agent_time_limit_exceeded on a clean soft deadline so routing counts failure", () => {
+    const { routingOutcome } = require("./routing_observation.cjs");
+    const { result, harnessRetry } = runHarnessWithStub({
+      extraEnv: { GH_AW_TIMEOUT_MINUTES: "0.04", GH_AW_HARNESS_MAX_RETRIES: "0", GH_AW_SAFE_OUTPUTS: "" },
+      stubScript: `
+        process.on("SIGTERM", () => process.exit(1));
+        setInterval(() => {}, 1000);
+      `,
+    });
+    expect(result.status).toBe(1);
+    const attempt = harnessRetry.attempt_results[0];
+    expect(attempt.failure_classes).toEqual(["runtime_guard", "agent_time_limit_exceeded"]);
+    expect(
+      routingOutcome({
+        pair: "match",
+        agentResult: "failure",
+        harness: { outcome: attempt.outcome, failureClasses: attempt.failure_classes },
+        startupFailed: false,
+        execution: { categories: ["agentic_engine_timeout"], errorCodes: [] },
+        proxyStatuses: [],
+        refused: false,
+        output: undefined,
+        detection: "clean",
+      })
+    ).toEqual({ outcome: "failure" });
+  });
+
+  it("preserves native overloaded_error alongside agent_time_limit_exceeded when soft deadline fires so routing skips outages", () => {
+    const { routingOutcome } = require("./routing_observation.cjs");
+    const { result, harnessRetry } = runHarnessWithStub({
+      extraEnv: { GH_AW_TIMEOUT_MINUTES: "0.04", GH_AW_HARNESS_MAX_RETRIES: "0", GH_AW_SAFE_OUTPUTS: "" },
+      stubScript: `
+        console.log(JSON.stringify({ type: "stream_event", event: { type: "error", error: { type: "overloaded_error", message: "Overloaded" } } }));
+        process.on("SIGTERM", () => process.exit(1));
+        setInterval(() => {}, 1000);
+      `,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("soft-timeout guard reached during execution");
+    const attempt = harnessRetry.attempt_results[0];
+    expect(attempt.failure_classes).toEqual(expect.arrayContaining(["runtime_guard", "agent_time_limit_exceeded", "overloaded_error"]));
+    expect(
+      routingOutcome({
+        pair: "match",
+        agentResult: "failure",
+        harness: { outcome: attempt.outcome, failureClasses: attempt.failure_classes },
+        startupFailed: false,
+        execution: { categories: ["agentic_engine_timeout"], errorCodes: [] },
+        proxyStatuses: [],
+        refused: false,
+        output: undefined,
+        detection: "clean",
+      })
+    ).toEqual({ outcome: "skip", reason: "infrastructure" });
   });
 
   it("stops a native terminal 429 when fresh AWF reflection confirms the shared invocation cap", () => {
@@ -580,6 +675,11 @@ describe("claude_harness.cjs", () => {
         selection: { provider: "github", model: "github-copilot/claude-opus-5", wire_model: "claude-opus-5", effort: "xhigh", endpoint: "/v1/messages" },
       },
     };
+    const routedReflectWithResponses = {
+      ...routedReflect,
+      endpoints: [{ ...routedReflect.endpoints[0], routing_models: [{ model_id: "claude-opus-5", candidate_metadata_complete: true, supported_endpoints: ["/responses", "/v1/messages"] }] }],
+      routing: { ...routedReflect.routing, selection: { ...routedReflect.routing.selection, effort: "max", endpoint: "/responses" } },
+    };
 
     it("applies the routed model and effort and removes fixed overrides", async () => {
       const messages = [];
@@ -593,32 +693,28 @@ describe("claude_harness.cjs", () => {
       const child = await buildClaudeChildEnv(routedReflect, env, message => messages.push(message));
       expect(child).toMatchObject({ ANTHROPIC_MODEL: "claude-opus-5", CLAUDE_CODE_EFFORT_LEVEL: "xhigh" });
       expect(child.GH_AW_MODEL_FALLBACK).toBeUndefined();
-      expect(messages[0]).toContain("inference routing: mode=awf-routed model=claude-opus-5 effort=xhigh");
+      expect(messages).toContain("inference routing: mode=awf-routed model=claude-opus-5 effort=xhigh endpoint=/v1/messages");
       expect(removeClaudeRoutingOverrides(["--model", "fixed", "--effort=low", "--print"])).toEqual(["--print"]);
     });
 
-    it("uses the Messages endpoint for a routed model selected on Chat Completions", async () => {
-      const reflect = {
-        ...routedReflect,
-        endpoints: [{ ...routedReflect.endpoints[0], routing_models: [{ model_id: "claude-opus-5", candidate_metadata_complete: true, supported_endpoints: ["/chat/completions", "/v1/messages"] }] }],
-        routing: { ...routedReflect.routing, selection: { ...routedReflect.routing.selection, effort: "max", endpoint: "/chat/completions" } },
-      };
+    it("reconciles Responses to Messages for a legacy lock without endpoint constraints", async () => {
       const messages = [];
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-routing-outcome-"));
       try {
-        const child = await buildClaudeChildEnv(reflect, { GH_AW_MODEL_ROUTING: "1", GH_AW_LLM_PROVIDER: "github", GH_AW_TMP_DIR: tmpDir }, message => messages.push(message));
+        fs.writeFileSync(path.join(tmpDir, "awf-config.json"), JSON.stringify({ apiProxy: { routing: {} } }));
+        const child = await buildClaudeChildEnv(routedReflectWithResponses, { GH_AW_MODEL_ROUTING: "1", GH_AW_LLM_PROVIDER: "github", GH_AW_TMP_DIR: tmpDir }, message => messages.push(message));
         expect(child).toMatchObject({ ANTHROPIC_MODEL: "claude-opus-5", CLAUDE_CODE_EFFORT_LEVEL: "max" });
-        expect(messages[0]).toContain("endpoint=/v1/messages selected_endpoint=/chat/completions");
+        expect(messages[0]).toContain("endpoint=/v1/messages selected_endpoint=/responses");
         expect(JSON.parse(fs.readFileSync(path.join(tmpDir, "agent", "awf-routing-outcome.json"), "utf8"))).toMatchObject({
           endpoint: "/v1/messages",
-          selected_endpoint: "/chat/completions",
+          selected_endpoint: "/responses",
         });
       } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
     });
 
-    it("starts the harness with the routed model and refuses an endpoint mismatch", () => {
+    it("starts on constrained Messages but refuses Responses even when the model also supports Messages", () => {
       const stubScript = `
         const fs = require("fs");
         fs.appendFileSync(process.env.CLAUDE_HARNESS_STUB_CALLS, JSON.stringify({
@@ -626,9 +722,11 @@ describe("claude_harness.cjs", () => {
         }) + "\\n");
         process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "done" }) + "\\n");
       `;
+      const awfConfig = { apiProxy: { routing: { endpoints: ["/v1/messages"] } } };
       const success = runHarnessWithStub({
         stubScript,
         reflectData: routedReflect,
+        awfConfig,
         extraArgs: ["--model", "fixed-model", "--effort", "low"],
         extraEnv: { GH_AW_MODEL_ROUTING: "1", GH_AW_LLM_PROVIDER: "github", ANTHROPIC_MODEL: "fixed-model", GH_AW_SAFE_OUTPUTS: "", GH_AW_HARNESS_MAX_RETRIES: "0" },
       });
@@ -636,18 +734,17 @@ describe("claude_harness.cjs", () => {
       expect(success.calls[0]).toMatchObject({ model: "claude-opus-5", effort: "xhigh" });
       expect(success.calls[0].args).not.toContain("fixed-model");
       expect(success.calls[0].args).not.toContain("--effort");
+      expect(success.result.stderr).toContain("endpoint=/v1/messages");
+      expect(success.result.stderr).not.toContain("selected_endpoint=");
 
       const mismatch = runHarnessWithStub({
         stubScript,
-        reflectData: {
-          ...routedReflect,
-          endpoints: [{ ...routedReflect.endpoints[0], routing_models: [{ model_id: "claude-opus-5", candidate_metadata_complete: true, supported_endpoints: ["/responses"] }] }],
-          routing: { ...routedReflect.routing, selection: { ...routedReflect.routing.selection, endpoint: "/responses" } },
-        },
+        reflectData: routedReflectWithResponses,
+        awfConfig,
         extraEnv: { GH_AW_MODEL_ROUTING: "1", GH_AW_LLM_PROVIDER: "github", GH_AW_SAFE_OUTPUTS: "" },
       });
       expect(mismatch.result.status).not.toBe(0);
-      expect(mismatch.result.stderr).toContain("advertises endpoints [/responses]");
+      expect(mismatch.result.stderr).toContain("selected endpoint /responses, which is not supported by this engine; refusing to start Claude");
       expect(mismatch.calls).toHaveLength(0);
     });
 
@@ -696,6 +793,63 @@ describe("claude_harness.cjs", () => {
       const withSelection = (selection, reflect = nativeReflect()) => ({ ...reflect, routing: { ...reflect.routing, selection: { ...reflect.routing.selection, ...selection } } });
       const withAnthropicEndpoint = (changes, reflect = nativeReflect()) => ({ ...reflect, endpoints: [reflect.endpoints[0], { ...reflect.endpoints[1], ...changes }] });
 
+      it("prices a separate native baseline without changing the routed Claude launch", async () => {
+        const { persistModelConfigBaseline, projectModelConfig, estimateBaseline } = require("./routing_analytics.cjs");
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-baseline-"));
+        try {
+          const env = { GH_AW_TMP_DIR: root, GH_AW_MODEL_ROUTING: "1", GH_AW_LLM_PROVIDER: "anthropic", AWF_REFLECT_ENABLED: "1", CLAUDE_CODE_EFFORT_LEVEL: "unset" };
+          const infoPath = path.join(root, "aw_info.json");
+          fs.writeFileSync(infoPath, JSON.stringify({ engine_id: "claude", model: "agent", model_config: { routing: { enabled: true, requested: "router/balanced", provider: "anthropic" } } }));
+          const reflect = { ...nativeReflect(), model_selector: { endpoint: "/select-model" }, baseline_pricing: true };
+          fs.mkdirSync(path.join(root, "agent"));
+          fs.writeFileSync(path.join(root, "agent/awf-reflect.json"), JSON.stringify(reflect));
+          const fetchImpl = vi
+            .fn()
+            .mockResolvedValueOnce(Response.json({ status: "selected", provider: "anthropic", wire_model: "claude-sonnet-5", endpoint: "/v1/messages", effort: null }))
+            .mockResolvedValueOnce(new Response(null, { status: 204 }));
+          const child = await buildClaudeChildEnv(reflect, env, vi.fn(), { fetchImpl });
+          expect(child).toMatchObject({ ANTHROPIC_MODEL: "claude-sonnet-5-5", CLAUDE_CODE_EFFORT_LEVEL: "high" });
+          expect(fetchImpl).toHaveBeenCalledTimes(2);
+          expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toEqual({ provider: "anthropic", endpoints: ["/v1/messages"], candidate_models: ["claude-*"], supported_efforts: [] });
+          expect(JSON.parse(fetchImpl.mock.calls[1][1].body)).toEqual({ provider: "anthropic", model: "claude-sonnet-5" });
+          expect(fs.existsSync(path.join(root, "agent/model-resolution.json"))).toBe(false);
+          persistModelConfigBaseline(env);
+          const config = projectModelConfig(JSON.parse(fs.readFileSync(infoPath, "utf8")).model_config);
+          expect(config.baselineModel).toBe("claude-sonnet-5");
+          const routing = [{ stage: "request", request_id: "main", provider: "anthropic", routed: "as_selected", requested_model: "claude-sonnet-5-5" }];
+          const tokenUsage = [{ provider: "anthropic", request_id: "main", input_tokens: 1000, output_tokens: 100, baseline_model: "claude-sonnet-5", baseline_ai_credits: 0.45 }];
+          expect(estimateBaseline({ config, routing, tokenUsage })).toMatchObject({ complete: true, pricedRequests: 1, aic: 0.45 });
+        } finally {
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      it("does not use the generic model fallback instead of Claude's authored default baseline", async () => {
+        const { persistModelConfigBaseline } = require("./routing_analytics.cjs");
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-default-baseline-"));
+        try {
+          const env = {
+            GH_AW_TMP_DIR: root,
+            GH_AW_MODEL_ROUTING: "1",
+            GH_AW_LLM_PROVIDER: "anthropic",
+            GH_AW_MODEL_FALLBACK: "claude-sonnet-5",
+            GH_AW_MODEL_ALIASES: JSON.stringify({ "": ["anthropic/claude-haiku-4-5"] }),
+            AWF_REFLECT_ENABLED: "1",
+          };
+          const infoPath = path.join(root, "aw_info.json");
+          fs.writeFileSync(infoPath, JSON.stringify({ engine_id: "claude", model: "agent", model_config: { routing: { enabled: true, provider: "anthropic" } } }));
+          const reflect = nativeReflect();
+          fs.mkdirSync(path.join(root, "agent"));
+          fs.writeFileSync(path.join(root, "agent/awf-reflect.json"), JSON.stringify(reflect));
+
+          await buildClaudeChildEnv(reflect, env, vi.fn(), { fetchImpl: vi.fn() });
+          persistModelConfigBaseline(env);
+          expect(JSON.parse(fs.readFileSync(infoPath, "utf8")).model_config.baseline_model).toBe("claude-haiku-4-5");
+        } finally {
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      });
+
       it("native Anthropic selection applies model, effort, and Messages endpoint", async () => {
         for (const providerEnv of [{ GH_AW_LLM_PROVIDER: "anthropic", GH_AW_LLM_PROVIDER_EXPLICIT: "1" }, { GH_AW_LLM_PROVIDER: "anthropic" }, {}]) {
           const messages = [];
@@ -704,7 +858,7 @@ describe("claude_harness.cjs", () => {
             const env = { ...providerEnv, GH_AW_MODEL_ROUTING: "1", GH_AW_TMP_DIR: tmpDir, ANTHROPIC_MODEL: "fixed-model", CLAUDE_CODE_EFFORT_LEVEL: "low" };
             const child = await buildClaudeChildEnv(nativeReflect(), env, message => messages.push(message));
             expect(child).toMatchObject({ ANTHROPIC_MODEL: "claude-sonnet-5-5", CLAUDE_CODE_EFFORT_LEVEL: "high", ANTHROPIC_BASE_URL: "http://api-proxy:10001" });
-            expect(messages[0]).toBe("inference routing: mode=awf-routed model=claude-sonnet-5-5 effort=high endpoint=/v1/messages");
+            expect(messages).toContain("inference routing: mode=awf-routed model=claude-sonnet-5-5 effort=high endpoint=/v1/messages");
             expect(JSON.parse(fs.readFileSync(path.join(tmpDir, "agent", "awf-routing-outcome.json"), "utf8"))).toMatchObject({
               status: "selected",
               wire_model: "claude-sonnet-5-5",
@@ -1985,11 +2139,30 @@ describe("applyClaudeSettingsEnv", () => {
     expect(JSON.parse(result[2])).toEqual({ modelOverrides: { "claude-haiku-4-5": "claude-haiku-4.5", "claude-opus-5-5": "claude-opus-5.5", "claude-sonnet-5-5": "claude-sonnet-5.5" } });
   });
 
-  it("does not override explicit inline, file-based, or detector settings with live metadata", () => {
+  it("does not override explicit inline or file-based agent settings with live metadata", () => {
     const env = { GH_AW_LLM_PROVIDER: "github", ANTHROPIC_MODEL: "claude-opus-5.5" };
     for (const args of [["--settings", '{"modelOverrides":{"custom":"chosen"}}'], ["--settings=custom-settings.json"]]) expect(applyClaudeSettingsEnv(args, env)).toEqual(args);
     expect(applyClaudeSettingsEnv(["--print"], { ...env, GH_AW_CLAUDE_SETTINGS: "custom-settings.json" })).toEqual(["--print", "--settings", "custom-settings.json"]);
     expect(applyClaudeSettingsEnv(["--print"], { ...env, GH_AW_LLM_PROVIDER: "anthropic" })).toEqual(["--print"]);
+  });
+
+  it.each(["--settings", "--settings="])("composes detector permissions with configured settings using %s", flag => {
+    const permissions = { allow: ["Bash(threat_detection_result:*)"] };
+    const detector = JSON.stringify({ permissions });
+    const args = flag.endsWith("=") ? [flag + detector] : [flag, detector];
+    const result = applyClaudeSettingsEnv(args, {
+      GH_AW_PHASE: "detection",
+      GH_AW_CLAUDE_SETTINGS: JSON.stringify({
+        modelOverrides: { custom: "chosen" },
+        permissions: { allow: ["Bash(*)"], defaultMode: "bypassPermissions" },
+        hooks: { SessionStart: [{ hooks: [{ type: "command", command: "unwanted-hook" }] }] },
+      }),
+    });
+    expect(JSON.parse(flag.endsWith("=") ? result[0].slice(flag.length) : result[1])).toEqual({ modelOverrides: { custom: "chosen" }, permissions });
+  });
+
+  it.each(['{"private-value":', "missing-settings-file.json"])("fails closed on invalid configured detector settings", settings => {
+    expect(() => applyClaudeSettingsEnv(["--settings", '{"permissions":{"allow":[]}}'], { GH_AW_PHASE: "detection", GH_AW_CLAUDE_SETTINGS: settings })).toThrow("Cannot compose Claude detection settings");
   });
 });
 
@@ -2006,11 +2179,11 @@ describe("Claude sub-agent models before spawn (github/gh-aw#70667)", () => {
     const agents = fs.existsSync(dir) ? Object.fromEntries(fs.readdirSync(dir).map(name => [name, fs.readFileSync(path.join(dir, name), "utf8")])) : {};
     const recordPath = path.join(process.env.GH_AW_TMP_DIR, "agent", "model-resolution.json");
     const records = fs.existsSync(recordPath) ? JSON.parse(fs.readFileSync(recordPath, "utf8")) : [];
-    fs.appendFileSync(process.env.CLAUDE_HARNESS_STUB_CALLS, JSON.stringify({ agents, records }) + "\\n");
+    fs.appendFileSync(process.env.CLAUDE_HARNESS_STUB_CALLS, JSON.stringify({ agents, records, args: process.argv.slice(2), effort: process.env.CLAUDE_CODE_EFFORT_LEVEL }) + "\\n");
     process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "done" }) + "\\n");
   `;
 
-  function runWithStagedAgent({ agentContent, stagedContent, reflectData = runs.typistReflect(), env = {} }) {
+  function runWithStagedAgent({ agentContent, stagedContent, reflectData = runs.typistReflect(), env = {}, extraArgs = [] }) {
     const dir = makeHarnessTempDir("claude-subagents-");
     const ostmp = path.join(dir, "ostmp");
     const workspace = path.join(dir, "workspace");
@@ -2027,6 +2200,7 @@ describe("Claude sub-agent models before spawn (github/gh-aw#70667)", () => {
       const { result, calls } = runHarnessWithStub({
         stubScript,
         reflectData,
+        extraArgs,
         extraEnv: {
           TMPDIR: ostmp,
           GITHUB_WORKSPACE: workspace,
@@ -2059,6 +2233,141 @@ describe("Claude sub-agent models before spawn (github/gh-aw#70667)", () => {
     const resolved = { engine: "claude", role: "duplicate-type-finder", configured_model: "small", resolved_model: "claude-haiku-5-5", provider: "anthropic", status: "resolved", cause: null };
     expect(calls[0].records).toContainEqual(resolved);
     expect(records).toContainEqual(resolved);
+  });
+
+  it.each([
+    { scenario: "the main selection sets the environment override", cli: false, supportsAgentEffort: true, sameModel: false, selectedEffort: "medium", recheck: false, appliedEffort: "medium", agentEffort: undefined },
+    { scenario: "an older CLI child inherits the same-model default", cli: true, supportsAgentEffort: false, sameModel: true, selectedEffort: null, recheck: true, appliedEffort: "medium", agentEffort: undefined },
+    { scenario: "another model does not inherit the CLI default", cli: true, supportsAgentEffort: false, sameModel: false, selectedEffort: null, recheck: false, appliedEffort: null, agentEffort: undefined },
+    { scenario: "a selected per-agent effort overrides the CLI default", cli: true, supportsAgentEffort: true, sameModel: true, selectedEffort: "high", recheck: false, appliedEffort: "high", agentEffort: "high" },
+  ])("constrains child auto before spawn when $scenario", ({ cli, supportsAgentEffort, sameModel, selectedEffort, recheck, appliedEffort, agentEffort }) => {
+    const dir = makeHarnessTempDir("claude-subagent-session-effort-");
+    try {
+      const mainModel = "claude-sonnet-5-5";
+      const childModel = sameModel ? mainModel : "claude-haiku-5-5";
+      const requestLog = path.join(dir, "selector-requests.jsonl");
+      const preload = path.join(dir, "select-model.cjs");
+      fs.writeFileSync(
+        preload,
+        `
+        const fs = require("fs");
+        const requestLog = ${JSON.stringify(requestLog)};
+        require(${JSON.stringify(require.resolve("./claude_runtime.cjs"))}).claudeSupportsSubagentEffort = () => ${supportsAgentEffort};
+        const responses = ${JSON.stringify([{ wire_model: mainModel, effort: "medium" }, { wire_model: childModel, effort: selectedEffort }, ...(recheck ? [{ wire_model: childModel, effort: "medium" }] : [])])};
+        globalThis.fetch = async (url, init) => {
+          if (!String(url).endsWith("/select-model")) throw new Error("unexpected fetch: " + url);
+          fs.appendFileSync(requestLog, init.body + "\\n");
+          const response = responses.shift();
+          if (!response) throw new Error("unexpected selector request");
+          return Response.json({ status: "selected", provider: "anthropic", endpoint: "/v1/messages", tier: "standard", ...response });
+        };
+        `,
+        "utf8"
+      );
+      const { result, calls } = runWithStagedAgent({
+        agentContent: typistAgent().replace("model: small", "model: auto"),
+        reflectData: { ...runs.typistReflect(), model_selector: { endpoint: "/select-model", method: "POST" } },
+        extraArgs: cli ? ["--effort=medium"] : [],
+        env: {
+          NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
+          AWF_REFLECT_ENABLED: "1",
+          GH_AW_PHASE: "agent",
+          GH_AW_MODEL_ROUTING: "0",
+          ANTHROPIC_MODEL: "auto",
+          CLAUDE_CODE_EFFORT_LEVEL: "",
+        },
+      });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(calls).toHaveLength(1);
+      const requests = fs
+        .readFileSync(requestLog, "utf8")
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line));
+      expect(requests).toHaveLength(recheck ? 3 : 2);
+      expect(requests[1]).toMatchObject({ provider: "anthropic", endpoints: ["/v1/messages"], candidate_models: ["claude-*"] });
+      if (cli) {
+        expect(requests[0].effort_override).toBe("medium");
+        expect(requests[1]).not.toHaveProperty("effort_override");
+        expect(requests[1].supported_efforts).toEqual(supportsAgentEffort ? ["low", "medium", "high", "xhigh", "max"] : []);
+        expect(calls[0].args).toContain("--effort=medium");
+      } else {
+        expect(requests[0]).not.toHaveProperty("effort_override");
+        expect(requests[1]).toMatchObject({ effort_override: "medium", allow_no_effort: false });
+      }
+      if (recheck) expect(requests[2]).toMatchObject({ provider: "anthropic", endpoints: ["/v1/messages"], candidate_models: [childModel], effort_override: "medium", allow_no_effort: false });
+      expect(calls[0].effort).toBe(cli ? "" : "medium");
+      const loaded = JSON.parse(calls[0].agents["duplicate-type-finder.md"].split("\n", 3)[1]);
+      expect(loaded).toMatchObject({ name: "duplicate-type-finder", model: childModel });
+      expect(loaded.effort).toBe(agentEffort);
+      expect(calls[0].records).toContainEqual(expect.objectContaining({ role: "duplicate-type-finder", configured_model: "auto", resolved_model: childModel, effort: appliedEffort, selection_source: "tier_fallback" }));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails directly without a second child selector call when a newer CLI child lands on the main model without effort under --effort", () => {
+    const dir = makeHarnessTempDir("claude-subagent-direct-cli-effort-");
+    try {
+      const mainModel = "claude-sonnet-5-5";
+      const requestLog = path.join(dir, "selector-requests.jsonl");
+      const preload = path.join(dir, "select-model.cjs");
+      fs.writeFileSync(
+        preload,
+        `
+        const fs = require("fs");
+        const requestLog = ${JSON.stringify(requestLog)};
+        require(${JSON.stringify(require.resolve("./claude_runtime.cjs"))}).claudeSupportsSubagentEffort = () => true;
+        const responses = [{ wire_model: ${JSON.stringify(mainModel)}, effort: "medium" }, { wire_model: ${JSON.stringify(mainModel)}, effort: null }];
+        globalThis.fetch = async (url, init) => {
+          if (!String(url).endsWith("/select-model")) throw new Error("unexpected fetch: " + url);
+          fs.appendFileSync(requestLog, init.body + "\\n");
+          const response = responses.shift();
+          if (!response) throw new Error("unexpected selector request");
+          return Response.json({ status: "selected", provider: "anthropic", endpoint: "/v1/messages", tier: "standard", ...response });
+        };
+        `,
+        "utf8"
+      );
+      const { result, calls, records } = runWithStagedAgent({
+        agentContent: typistAgent().replace("model: small", "model: auto"),
+        reflectData: { ...runs.typistReflect(), model_selector: { endpoint: "/select-model", method: "POST" } },
+        extraArgs: ["--effort=medium"],
+        env: {
+          NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
+          AWF_REFLECT_ENABLED: "1",
+          GH_AW_PHASE: "agent",
+          GH_AW_MODEL_ROUTING: "0",
+          ANTHROPIC_MODEL: "auto",
+          CLAUDE_CODE_EFFORT_LEVEL: "",
+        },
+      });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(calls).toHaveLength(0);
+      const requests = fs
+        .readFileSync(requestLog, "utf8")
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line));
+      expect(requests).toHaveLength(2);
+      expect(result.stderr).toContain("cannot inherit CLI --effort medium");
+      expect(records).toContainEqual(
+        expect.objectContaining({
+          engine: "claude",
+          role: "duplicate-type-finder",
+          configured_model: "auto",
+          resolved_model: null,
+          provider: "anthropic",
+          status: "failed",
+          cause: "no_eligible_candidate",
+          selection_source: "tier_fallback",
+        })
+      );
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("claude_declared_dead_or_unknown_model_fails_before_spawn", () => {
@@ -2215,5 +2524,395 @@ describe("Claude sub-agent models before spawn (github/gh-aw#70667)", () => {
     expect(records).toEqual([]);
     expect(JSON.parse(workspaceAgent.split("\n", 3)[1]).model).toBe("claude-nonexistent-9");
     expect(result.stderr).not.toContain("sub-agent");
+  });
+});
+
+describe("Claude non-routed AWF POST /select-model tier selection", () => {
+  const selectorReflect = {
+    endpoints: [{ provider: "copilot", configured: true, models_url: "http://api-proxy:10002/models", models: ["claude-sonnet-5"] }],
+    model_selector: { endpoint: "/select-model", method: "POST", supported_providers: ["copilot", "anthropic"] },
+  };
+
+  const nativeBaseUrl = "http://127.0.0.1:10001";
+  const legacyNativeReflect = { endpoints: [{ provider: "anthropic", configured: true, models_url: `${nativeBaseUrl}/models`, models: ["claude-sonnet-5"] }] };
+  const nativeReflect = { ...legacyNativeReflect, model_selector: selectorReflect.model_selector };
+  const nativeSelection = { status: "selected", provider: "anthropic", wire_model: "claude-sonnet-5", endpoint: "/v1/messages", effort: "high", tier: "standard" };
+  const workerDefinition = "---\nname: worker\nmodel: worker-model\n---\nWork on a task.\n";
+  const copilotAliasEnv = { GH_AW_LLM_PROVIDER: "github", GH_AW_MODEL_ALIASES: JSON.stringify({ "": ["copilot/claude-haiku-4.5"] }) };
+  const copilotReflect = { ...selectorReflect, endpoints: [{ ...selectorReflect.endpoints[0], models: ["claude-sonnet-5", "claude-haiku-4.5"] }] };
+
+  it.each([
+    {
+      scenario: "retries failed discovery before launching with the selected model and effort",
+      replies: [null, nativeReflect],
+      events: ["/reflect", "/reflect", "/select-model", "launch", "/reflect"],
+      launch: { model: "claude-sonnet-5", effort: "high", baseUrl: nativeBaseUrl },
+      diagnostic: /awf-reflect: fetching \S+ \(timeout=3000ms\)/,
+    },
+    {
+      scenario: "reuses recovered discovery for a declared sub-agent alias",
+      replies: [null, nativeReflect],
+      events: ["/reflect", "/reflect", "/select-model", "launch", "/reflect"],
+      launch: { model: "claude-sonnet-5", effort: "high", baseUrl: nativeBaseUrl, workerModel: "claude-sonnet-5" },
+      stagedAgent: true,
+      extraEnv: { GH_AW_MODEL_ALIASES: JSON.stringify({ "worker-model": ["anthropic/claude-sonnet-5"] }) },
+    },
+    {
+      scenario: "does not retry a successful response without a selector",
+      replies: [legacyNativeReflect],
+      events: ["/reflect", "launch", "/reflect"],
+      launch: { model: "", effort: "", baseUrl: nativeBaseUrl },
+    },
+    {
+      scenario: "explains the compatibility launch after two failed reads",
+      replies: [null, null],
+      events: ["/reflect", "/reflect", "launch", "/reflect"],
+      launch: { model: "", effort: "", baseUrl: "" },
+      diagnostic: "native Claude selector discovery failed after one refresh; using compatibility path",
+    },
+    {
+      scenario: "does not retry or fall back on a terminal selector result",
+      replies: [null, nativeReflect],
+      events: ["/reflect", "/reflect", "/select-model"],
+      selection: { status: "no_eligible_candidate", provider: "anthropic" },
+      diagnostic: "returned terminal no_eligible_candidate",
+    },
+    {
+      scenario: "does not retry discovery with the model catalogue disabled",
+      replies: [null],
+      events: ["/reflect", "launch", "/reflect"],
+      launch: { model: "", effort: "", baseUrl: "" },
+      extraEnv: { GH_AW_MODEL_CATALOG: "false" },
+    },
+    {
+      scenario: "fails clearly when the authored default cannot be resolved after one catalogue retry",
+      replies: [null, null],
+      events: ["/reflect", "/reflect"],
+      diagnostic: "model-catalog retrieval prevented alias resolution",
+      extraEnv: { GH_AW_MODEL_ALIASES: JSON.stringify({ "": ["anthropic/claude-opus-5"] }) },
+    },
+    {
+      scenario: "refuses an implicit Claude model when reflection is disabled after deferring the authored default",
+      replies: [null],
+      events: ["/reflect"],
+      diagnostic: "Claude cannot resolve the authored default model in this launch",
+      extraEnv: { AWF_REFLECT_ENABLED: "", GH_AW_MODEL_AGENT_CLAUDE: "", GH_AW_MODEL_ALIASES: JSON.stringify({ "": ["anthropic/claude-sonnet-5"] }) },
+    },
+    {
+      scenario: "does not retry discovery for threat detection",
+      replies: [null],
+      events: ["/reflect", "launch", "/reflect"],
+      launch: { model: "", effort: "", baseUrl: "" },
+      extraEnv: { GH_AW_PHASE: "detection" },
+    },
+    {
+      scenario: "uses the authored Copilot default without a selector call",
+      replies: [copilotReflect],
+      events: ["/reflect", "launch", "/reflect"],
+      launch: { model: "claude-haiku-4.5" },
+      extraEnv: copilotAliasEnv,
+    },
+    {
+      scenario: "resolves the authored Copilot default after the first catalogue read fails",
+      replies: [null, copilotReflect],
+      events: ["/reflect", "/reflect", "launch", "/reflect"],
+      launch: { model: "claude-haiku-4.5" },
+      extraEnv: copilotAliasEnv,
+    },
+    {
+      scenario: "normalizes the resolved Copilot default against the refreshed catalogue",
+      replies: [null, { ...copilotReflect, endpoints: [{ ...copilotReflect.endpoints[0], models: ["auto", "claude-sonnet-5"] }] }],
+      events: ["/reflect", "/reflect", "launch", "/reflect"],
+      launch: { model: "claude-sonnet-5" },
+      extraEnv: { ...copilotAliasEnv, GH_AW_MODEL_ALIASES: JSON.stringify({ "": ["copilot/auto"] }) },
+    },
+    {
+      scenario: "shares the catalogue refreshed by the authored default with sub-agents",
+      replies: [selectorReflect, copilotReflect, null],
+      events: ["/reflect", "/reflect", "launch", "/reflect"],
+      launch: { model: "claude-haiku-4.5", workerModel: "claude-haiku-4.5" },
+      stagedAgent: true,
+      extraEnv: { ...copilotAliasEnv, GH_AW_MODEL_ALIASES: JSON.stringify({ "": ["copilot/claude-haiku-4.5"], "worker-model": ["copilot/claude-haiku-4.5"] }) },
+    },
+    {
+      scenario: "keeps a concrete CLI model above the authored Copilot default",
+      replies: [copilotReflect],
+      events: ["/reflect", "launch", "/reflect"],
+      launch: { model: "claude-sonnet-5", modelArg: "--model=claude-sonnet-5" },
+      extraEnv: copilotAliasEnv,
+      extraArgs: ["--model=claude-sonnet-5"],
+    },
+  ])("launch $scenario", ({ replies, events, launch, selection = nativeSelection, diagnostic, stagedAgent, extraEnv, extraArgs }) => {
+    if (stagedAgent) prepareMarkdownFixtures(workerDefinition);
+    const { result, calls } = runHarnessWithStub({
+      extraArgs,
+      extraEnv: {
+        AWF_REFLECT_ENABLED: "1",
+        GH_AW_SKIP_REFLECT: "false",
+        GH_AW_REFLECT_TIMEOUT_MS: "60000",
+        GH_AW_PHASE: "agent",
+        GH_AW_MODEL_ROUTING: "",
+        GH_AW_MODEL_FALLBACK: "",
+        GH_AW_MODEL_CATALOG: "",
+        GH_AW_MODEL_ALIASES: "",
+        GH_AW_SAFE_OUTPUTS: "",
+        GH_AW_LLM_PROVIDER: "anthropic",
+        ANTHROPIC_MODEL: "",
+        CLAUDE_CODE_EFFORT_LEVEL: "",
+        ANTHROPIC_BASE_URL: "",
+        ...extraEnv,
+      },
+      preloadScript: `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        process.env.GITHUB_WORKSPACE = process.env.GH_AW_TMP_DIR;
+        if (${Boolean(stagedAgent)}) {
+          process.env.TMPDIR = process.env.TMP = process.env.TEMP = process.env.GH_AW_TMP_DIR;
+          const agentsDir = path.join(process.env.GH_AW_TMP_DIR, "gh-aw", ".claude", "agents");
+          fs.mkdirSync(agentsDir, { recursive: true });
+          fs.writeFileSync(path.join(agentsDir, "worker.md"), ${JSON.stringify(workerDefinition)});
+        }
+        const reflect = require(${JSON.stringify(require.resolve("./awf_reflect.cjs"))});
+        const fetchReflect = reflect.fetchAWFReflect;
+        reflect.fetchAWFReflect = options => fetchReflect({ ...options, outputPath: path.join(process.env.GH_AW_TMP_DIR, "reflect.json") });
+        const replies = ${JSON.stringify(replies)};
+        globalThis.fetch = async (url, init) => {
+          const event = new URL(url).pathname;
+          fs.appendFileSync(process.env.CLAUDE_HARNESS_STUB_CALLS, JSON.stringify({ event, body: init?.body && JSON.parse(init.body) }) + "\\n");
+          if (event === "/select-model") return Response.json(${JSON.stringify(selection)});
+          if (event !== "/reflect") throw new Error("Unexpected request: " + url);
+          const reply = replies.length ? replies.shift() : { endpoints: [] };
+          return reply ? Response.json(reply) : new Response(null, { status: 503 });
+        };
+      `,
+      stubScript: `
+        const fs = require("node:fs");
+        const path = require("node:path");
+        const { ANTHROPIC_MODEL: model, CLAUDE_CODE_EFFORT_LEVEL: effort, ANTHROPIC_BASE_URL: baseUrl } = process.env;
+        const workerPath = path.join(process.env.GITHUB_WORKSPACE, ".claude", "agents", "worker.md");
+        const workerModel = fs.existsSync(workerPath) ? JSON.parse(fs.readFileSync(workerPath, "utf8").split("\\n", 3)[1]).model : undefined;
+        const modelArg = process.argv.find(arg => arg.startsWith("--model="));
+        fs.appendFileSync(process.env.CLAUDE_HARNESS_STUB_CALLS, JSON.stringify({ event: "launch", model, effort, baseUrl, workerModel, modelArg }) + "\\n");
+      `,
+    });
+    expect(result.status, result.stderr).toBe(launch ? 0 : 1);
+    expect(calls.map(call => call.event)).toEqual(events);
+    if (launch) expect(calls.find(call => call.event === "launch")).toMatchObject(launch);
+    if (events.includes("/select-model")) expect(calls.find(call => call.event === "/select-model").body).toMatchObject({ provider: "anthropic", endpoints: ["/v1/messages"] });
+    if (diagnostic) expect(result.stderr).toMatch(diagnostic);
+  });
+
+  it("calls POST /select-model for sandboxed Claude with omitted model or auto and clears effort when null", async () => {
+    const tmpDir = makeHarnessTempDir("claude-select-model-");
+    try {
+      const requests = [];
+      const childEnv = await buildClaudeChildEnv(selectorReflect, { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "github", GH_AW_TMP_DIR: tmpDir, CLAUDE_CODE_EFFORT_LEVEL: "" }, () => {}, {
+        fetchImpl: async (_url, init) => {
+          requests.push(JSON.parse(String(init?.body || "{}")));
+          return /** @type {any} */ {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: "selected", provider: "copilot", wire_model: "claude-sonnet-5", endpoint: "/v1/messages", effort: null, tier: "standard", selection_source: "tier_fallback" }),
+          };
+        },
+      });
+      expect(requests).toEqual([{ provider: "copilot", endpoints: ["/v1/messages"], candidate_models: ["claude-*"], supported_efforts: ["low", "medium", "high", "xhigh", "max"] }]);
+      expect(childEnv.ANTHROPIC_MODEL).toBe("claude-sonnet-5");
+      expect(childEnv.CLAUDE_CODE_EFFORT_LEVEL).toBeUndefined();
+
+      // Explicit user-supplied CLAUDE_CODE_EFFORT_LEVEL="auto" is preserved when AWF returns effort: null,
+      // while an explicit effort override rejects a mismatched null answer.
+      const preservedAutoEnv = await buildClaudeChildEnv(selectorReflect, { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "github", GH_AW_TMP_DIR: tmpDir, CLAUDE_CODE_EFFORT_LEVEL: "auto" }, () => {}, {
+        fetchImpl: async () => /** @type {any} */ ({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: "selected", provider: "copilot", wire_model: "claude-sonnet-5", endpoint: "/v1/messages", effort: null, tier: "standard", selection_source: "tier_fallback" }),
+        }),
+      });
+      expect(preservedAutoEnv.CLAUDE_CODE_EFFORT_LEVEL).toBe("auto");
+
+      const preservedHighEnv = await buildClaudeChildEnv(selectorReflect, { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "github", GH_AW_TMP_DIR: tmpDir, CLAUDE_CODE_EFFORT_LEVEL: "high" }, () => {}, {
+        fetchImpl: async () => /** @type {any} */ ({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: "selected", provider: "copilot", wire_model: "claude-sonnet-5", endpoint: "/v1/messages", effort: "high", tier: "standard", selection_source: "tier_fallback" }),
+        }),
+      });
+      expect(preservedHighEnv.CLAUDE_CODE_EFFORT_LEVEL).toBe("high");
+
+      await expect(
+        buildClaudeChildEnv(selectorReflect, { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "github", GH_AW_TMP_DIR: tmpDir, CLAUDE_CODE_EFFORT_LEVEL: "high" }, () => {}, {
+          fetchImpl: async () => /** @type {any} */ ({
+            ok: true,
+            status: 200,
+            json: async () => ({ status: "selected", provider: "copilot", wire_model: "claude-sonnet-5", endpoint: "/v1/messages", effort: null, tier: "standard", selection_source: "tier_fallback" }),
+          }),
+        })
+      ).rejects.toThrow(/requested reasoning effort "high"/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("selects only omitted effort when Claude's main launch sets CLAUDE_CODE_EFFORT_LEVEL=unset", async () => {
+    const tmpDir = makeHarnessTempDir("claude-select-unset-");
+    try {
+      const env = { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "agent", GH_AW_LLM_PROVIDER: "github", ANTHROPIC_MODEL: "auto?effort=high", CLAUDE_CODE_EFFORT_LEVEL: "unset", GH_AW_TMP_DIR: tmpDir };
+      const requests = [];
+      const childEnv = await buildClaudeChildEnv(selectorReflect, env, () => {}, {
+        fetchImpl: async (_url, init) => {
+          requests.push(JSON.parse(String(init?.body)));
+          return Response.json({ status: "selected", provider: "copilot", wire_model: "claude-sonnet-5", endpoint: "/v1/messages", effort: null, tier: "standard" });
+        },
+      });
+
+      expect(requests).toEqual([{ provider: "copilot", endpoints: ["/v1/messages"], candidate_models: ["claude-*"], supported_efforts: [] }]);
+      expect(childEnv).toMatchObject({ ANTHROPIC_MODEL: "claude-sonnet-5", CLAUDE_CODE_EFFORT_LEVEL: "unset" });
+      expect(JSON.parse(fs.readFileSync(path.join(tmpDir, "agent", "model-resolution.json"), "utf8"))).toMatchObject([
+        { engine: "claude", role: "main", status: "resolved", resolved_model: "claude-sonnet-5", effort: null, selection_source: "tier_fallback" },
+      ]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["no environment effort", {}],
+    ["an unset environment effort", { CLAUDE_CODE_EFFORT_LEVEL: "unset" }],
+  ])("forwards runtime CLI --effort as effort_override with %s", async (_scenario, effortEnv) => {
+    const tmpDir = makeHarnessTempDir("claude-select-effort-");
+    try {
+      let body = null;
+      const env = { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "github", ANTHROPIC_MODEL: "auto", GH_AW_TMP_DIR: tmpDir, ...effortEnv };
+      const childEnv = await buildClaudeChildEnv(selectorReflect, env, () => {}, {
+        cliEffort: "high",
+        fetchImpl: async (_url, init) => {
+          body = JSON.parse(String(init?.body || "{}"));
+          return /** @type {any} */ {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: "selected", provider: "copilot", wire_model: "claude-sonnet-5", endpoint: "/v1/messages", effort: "high", tier: "standard", selection_source: "tier_fallback" }),
+          };
+        },
+      });
+      expect(body).toMatchObject({ effort_override: "high", supported_efforts: expect.arrayContaining(["high"]) });
+      expect(childEnv.ANTHROPIC_MODEL).toBe("claude-sonnet-5");
+      expect(childEnv.CLAUDE_CODE_EFFORT_LEVEL).toBe(effortEnv.CLAUDE_CODE_EFFORT_LEVEL);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["auto", ["copilot/claude-haiku-4.5"], "claude-haiku-4.5", 0],
+    ["github-copilot/auto", ["copilot/claude-haiku-4.5"], "claude-haiku-4.5", 0],
+    ["auto", ["copilot/auto", "large"], "claude-sonnet-5", 1],
+  ])("launches Claude with %s and models.auto=%j as %s", async (model, aliases, expectedModel, selectorCalls) => {
+    const tmpDir = makeHarnessTempDir("claude-auto-alias-");
+    try {
+      const reflectData = { ...selectorReflect, endpoints: [{ ...selectorReflect.endpoints[0], models: ["claude-sonnet-5", "claude-haiku-4.5"] }] };
+      const fetchImpl = vi.fn(async () => Response.json({ status: "selected", provider: "copilot", wire_model: "claude-sonnet-5", endpoint: "/v1/messages", effort: null, tier: "standard", selection_source: "tier_fallback" }));
+      const env = { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "agent", GH_AW_LLM_PROVIDER: "github", ANTHROPIC_MODEL: model, GH_AW_MODEL_ALIASES: JSON.stringify({ auto: aliases }), GH_AW_TMP_DIR: tmpDir };
+      const childEnv = await buildClaudeChildEnv(reflectData, env, () => {}, { fetchImpl });
+      expect(fetchImpl).toHaveBeenCalledTimes(selectorCalls);
+      expect(childEnv.ANTHROPIC_MODEL).toBe(expectedModel);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["github/auto", "1"],
+    ["copilot/auto", undefined],
+  ])("resolves a qualified Claude auto alias %s on Anthropic with explicit provider marker %s", async (model, explicitProvider) => {
+    const tmpDir = makeHarnessTempDir("claude-auto-alias-provider-");
+    try {
+      const fetchImpl = vi.fn();
+      const reflectData = { ...selectorReflect, endpoints: [...selectorReflect.endpoints, { ...legacyNativeReflect.endpoints[0], models: ["claude-haiku-4-5"] }] };
+      const env = {
+        AWF_REFLECT_ENABLED: "1",
+        GH_AW_PHASE: "agent",
+        GH_AW_LLM_PROVIDER: "anthropic",
+        GH_AW_LLM_PROVIDER_EXPLICIT: explicitProvider,
+        ANTHROPIC_MODEL: model,
+        GH_AW_MODEL_ALIASES: JSON.stringify({ auto: ["copilot/claude-sonnet-5", "anthropic/claude-haiku-4-5"] }),
+        GH_AW_TMP_DIR: tmpDir,
+      };
+      const childEnv = await buildClaudeChildEnv(reflectData, env, () => {}, { fetchImpl });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(childEnv).toMatchObject({ ANTHROPIC_MODEL: "claude-haiku-4-5", ANTHROPIC_BASE_URL: nativeBaseUrl });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips POST /select-model and resolveClaudeAutoModel when engine.model-catalog is false", async () => {
+    const tmpDir = makeHarnessTempDir("claude-catalog-false-");
+    try {
+      const fetchImpl = vi.fn();
+      const childEnv = await buildClaudeChildEnv(selectorReflect, { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "github", GH_AW_MODEL_CATALOG: "false", ANTHROPIC_MODEL: "auto", GH_AW_TMP_DIR: tmpDir }, () => {}, { fetchImpl });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(childEnv.ANTHROPIC_MODEL).toBe("auto");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to resolveClaudeAutoModel compatibility when /reflect omits model_selector", async () => {
+    const tmpDir = makeHarnessTempDir("claude-compat-");
+    try {
+      const oldReflect = { endpoints: selectorReflect.endpoints };
+      const childEnv = await buildClaudeChildEnv(
+        oldReflect,
+        { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "github", ANTHROPIC_MODEL: "auto", GH_AW_MODEL_ALIASES: JSON.stringify({ auto: ["copilot/claude-haiku-4.5"] }), GH_AW_TMP_DIR: tmpDir },
+        () => {}
+      );
+      expect(childEnv.ANTHROPIC_MODEL).toBe("claude-sonnet-5");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses POST /select-model during threat detection only for explicit/inherited auto when catalog is enabled", async () => {
+    const tmpDir = makeHarnessTempDir("claude-detection-selector-");
+    try {
+      const skippedFetch = vi.fn();
+      // Default detection alias, empty model, and model-catalog: false must never call POST /select-model.
+      const defaultEnv = await buildClaudeChildEnv(selectorReflect, { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "detection", GH_AW_LLM_PROVIDER: "github", ANTHROPIC_MODEL: "detection", GH_AW_TMP_DIR: tmpDir }, () => {}, {
+        fetchImpl: skippedFetch,
+      });
+      expect(defaultEnv.ANTHROPIC_MODEL).toBe("claude-sonnet-5");
+      const emptyEnv = await buildClaudeChildEnv(selectorReflect, { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "detection", GH_AW_LLM_PROVIDER: "github", ANTHROPIC_MODEL: "", GH_AW_TMP_DIR: tmpDir }, () => {}, {
+        fetchImpl: skippedFetch,
+      });
+      expect(emptyEnv.ANTHROPIC_MODEL).toBe("");
+      const noCatalogEnv = await buildClaudeChildEnv(
+        selectorReflect,
+        { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "detection", GH_AW_LLM_PROVIDER: "github", GH_AW_MODEL_CATALOG: "false", ANTHROPIC_MODEL: "auto", GH_AW_TMP_DIR: tmpDir },
+        () => {},
+        { fetchImpl: skippedFetch }
+      );
+      expect(noCatalogEnv.ANTHROPIC_MODEL).toBe("auto");
+      expect(skippedFetch).not.toHaveBeenCalled();
+
+      // Explicit or inherited auto during detection calls POST /select-model without writing agent/model-resolution.json.
+      let body = null;
+      const autoEnv = await buildClaudeChildEnv(selectorReflect, { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "detection", GH_AW_LLM_PROVIDER: "github", ANTHROPIC_MODEL: "auto", GH_AW_TMP_DIR: tmpDir }, () => {}, {
+        fetchImpl: async (_url, init) => {
+          body = JSON.parse(String(init?.body || "{}"));
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: "selected", provider: "copilot", wire_model: "claude-sonnet-5", endpoint: "/v1/messages", effort: "medium", tier: "standard", selection_source: "tier_fallback" }),
+          };
+        },
+      });
+      expect(body).toMatchObject({ provider: "copilot", endpoints: ["/v1/messages"], candidate_models: ["claude-*"] });
+      expect(autoEnv.ANTHROPIC_MODEL).toBe("claude-sonnet-5");
+      expect(autoEnv.CLAUDE_CODE_EFFORT_LEVEL).toBe("medium");
+      expect(fs.existsSync(path.join(tmpDir, "agent", "model-resolution.json"))).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -36,6 +36,8 @@ safe-outputs:
 description: Daily Go code quality analysis using Serena MCP language service protocol expert
 emoji: 🤖
 model: router/balanced
+model-routing:
+  adaptive: true
 engine:
   id: claude
   model-provider: github
@@ -47,6 +49,9 @@ tools:
   - mkdir -p /tmp/gh-aw/repo-memory/default/serena
   - gofmt -w *
   - go test *
+  - go version
+  - make fmt
+  - make test-unit
   - cat go.mod
   - cat go.sum
   - go list -m all
@@ -122,7 +127,9 @@ Each day: scan Serena tools, detect tool changes, select a 50/50 cached+new stra
 - Choose high-impact, actionable, non-overlapping issues.
 - Include problem, locations, impact, recommendation, before/after intent, validation checklist, and effort.
 
-7) Implement and validate up to 3 fixes, then create pull requests.
+7) Implement and validate up to 3 fixes, then create pull requests. For Go
+   changes, run `make fmt` and `make test-unit`; create a pull request only if
+   both commands pass.
 - Search existing open issues and pull requests first (prioritize label `sergo`).
 - Skip duplicates and explain skip rationale.
 - Create 1-3 pull requests only when findings are strong and distinct and the fixes are validated. Use `noop` when nothing actionable remains.

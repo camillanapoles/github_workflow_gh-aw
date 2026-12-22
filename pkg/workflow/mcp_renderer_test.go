@@ -3,16 +3,19 @@
 package workflow
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workqueue"
+	"github.com/github/gh-aw/pkg/workqueue/protocol"
 	"github.com/pelletier/go-toml/v2"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRenderJSONMCPConfig_GatewayAgentIDValidatesAgainstSchema(t *testing.T) {
@@ -26,7 +29,7 @@ func TestRenderJSONMCPConfig_GatewayAgentIDValidatesAgainstSchema(t *testing.T) 
 		&output,
 		map[string]any{},
 		[]string{},
-		&WorkflowData{Name: "test-workflow", FrontmatterHash: "abc123"},
+		&WorkflowData{DisplayName: "test-workflow", Document: WorkflowDocument{FrontmatterHash: "abc123"}},
 		JSONMCPConfigOptions{
 			ConfigPath:    "/tmp/test/mcp-servers.json",
 			GatewayConfig: gatewayConfig,
@@ -58,14 +61,7 @@ func TestRenderJSONMCPConfig_GatewayAgentIDValidatesAgainstSchema(t *testing.T) 
 		t.Fatalf("rendered gateway config should be valid JSON: %v\njson:\n%s", err, renderedJSON)
 	}
 
-	schemaJSON, err := os.ReadFile("schemas/mcp-gateway-config.schema.json")
-	if err != nil {
-		t.Fatalf("failed to read gateway schema: %v", err)
-	}
-	schema, err := compileSchema(string(schemaJSON), "https://docs.github.com/gh-aw/schemas/mcp-gateway-config.schema.json")
-	if err != nil {
-		t.Fatalf("failed to compile gateway schema: %v", err)
-	}
+	schema := compileMCPGatewayConfigSchema(t)
 	if err := schema.Validate(renderedConfig); err != nil {
 		t.Fatalf("rendered gateway config should validate against schema: %v\njson:\n%s", err, renderedJSON)
 	}
@@ -134,9 +130,9 @@ func TestMCPRenderersPreserveMappedContainerDigests(t *testing.T) {
 					"ghcr.io/github/github-mcp-server:v1.0.0": image,
 					"example.com/custom:v1":                   image,
 				}
-				data := &WorkflowData{ContainerPinMappings: mappings}
+				data := &WorkflowData{}
 				renderer := NewMCPConfigRenderer(MCPRendererOptions{
-					Format: format, IsLast: true, ContainerPinMappings: mappings,
+					Format: format, IsLast: true, ContainerPinMappings: mappings, actionPins: actionPinServices{containers: mappings},
 				})
 				renderers := map[string]func(*strings.Builder){
 					"safeoutputs": func(output *strings.Builder) { renderer.RenderSafeOutputsMCP(output, data) },
@@ -229,7 +225,7 @@ func TestNewMCPConfigRenderer(t *testing.T) {
 }
 
 func TestRenderWorkQueueMCPUsesSnapshotAndFinishIntentMounts(t *testing.T) {
-	worker := &WorkflowData{Tools: map[string]any{"work-queue": map[string]any{"worker": true}}}
+	worker := &WorkflowData{Tools: &ToolsConfig{WorkQueue: workQueueWorkerSlice()}}
 	t.Run("JSON Copilot", func(t *testing.T) {
 		var output strings.Builder
 		renderer := NewMCPConfigRenderer(MCPRendererOptions{Format: "json", IncludeCopilotFields: true, IsLast: true})
@@ -240,6 +236,11 @@ func TestRenderWorkQueueMCPUsesSnapshotAndFinishIntentMounts(t *testing.T) {
 		}
 		if !strings.Contains(rendered, `"work_queue_read"`) {
 			t.Fatalf("expected the read tool to be exposed: %s", rendered)
+		}
+		for _, field := range []string{`"container": "ghcr.io/github/gh-aw-node`, `"entrypoint": "node"`, `"entrypointArgs": ["${RUNNER_TEMP}/gh-aw/actions/work_queue_mcp_server.cjs"]`} {
+			if !strings.Contains(rendered, field) {
+				t.Fatalf("expected the queue MCP server to run the Node server script (%s): %s", field, rendered)
+			}
 		}
 		if !strings.Contains(rendered, constants.WorkQueueSnapshotMount) {
 			t.Fatalf("expected a read-only snapshot mount: %s", rendered)
@@ -263,6 +264,11 @@ func TestRenderWorkQueueMCPUsesSnapshotAndFinishIntentMounts(t *testing.T) {
 		if !strings.Contains(rendered, "[mcp_servers.work-queue]") {
 			t.Fatalf("expected work-queue MCP server: %s", rendered)
 		}
+		for _, field := range []string{`container = "ghcr.io/github/gh-aw-node`, `entrypoint = "node"`, `entrypointArgs = ["${RUNNER_TEMP}/gh-aw/actions/work_queue_mcp_server.cjs"]`} {
+			if !strings.Contains(rendered, field) {
+				t.Fatalf("expected the queue MCP server to run the Node server script (%s): %s", field, rendered)
+			}
+		}
 		if !strings.Contains(rendered, constants.WorkQueueSnapshotMount) {
 			t.Fatalf("expected a read-only snapshot mount: %s", rendered)
 		}
@@ -278,8 +284,86 @@ func TestRenderWorkQueueMCPUsesSnapshotAndFinishIntentMounts(t *testing.T) {
 	})
 }
 
+func TestRenderWorkQueueMCPGuardPolicies(t *testing.T) {
+	type sink struct {
+		Accept         []string `json:"accept" toml:"accept"`
+		SinkVisibility string   `json:"sink-visibility" toml:"sink-visibility"`
+	}
+	type server struct {
+		GuardPolicies map[string]sink `json:"guard-policies" toml:"guard-policies"`
+	}
+
+	tests := []struct {
+		name       string
+		github     map[string]any
+		hasGitHub  bool
+		accept     []string
+		visibility string
+	}{
+		{name: "no GitHub"},
+		{name: "automatic lockdown", hasGitHub: true, accept: []string{"*"}, visibility: sinkVisibilityRuntimeExpr},
+		{name: "restricted repository", hasGitHub: true, github: map[string]any{"allowed-repos": "myorg/myrepo", "min-integrity": "approved"}, accept: []string{"private:myorg/myrepo"}, visibility: sinkVisibilityRuntimeExpr},
+		{name: "private flows allowed", hasGitHub: true, github: map[string]any{"private-to-public-flows": "allow"}, accept: []string{"*"}},
+	}
+	formats := []struct {
+		name          string
+		format        string
+		copilotFields bool
+		isLast        bool
+	}{
+		{name: "copilot-json", format: "json", copilotFields: true, isLast: true},
+		{name: "claude-json-not-last", format: "json"},
+		{name: "codex-toml", format: "toml"},
+	}
+	for _, tt := range tests {
+		for _, format := range formats {
+			for _, role := range []string{"worker", "observer"} {
+				t.Run(tt.name+"/"+format.name+"/"+role, func(t *testing.T) {
+					workQueue := workQueueObserverSlice()
+					if role == "worker" {
+						workQueue = workQueueWorkerSlice()
+					}
+					data := &WorkflowData{Tools: &ToolsConfig{WorkQueue: workQueue}}
+					if tt.hasGitHub {
+						data.Tools = NewTools(map[string]any{"github": tt.github})
+						data.Tools.WorkQueue = workQueue
+					}
+					var output strings.Builder
+					renderer := NewMCPConfigRenderer(MCPRendererOptions{Format: format.format, IncludeCopilotFields: format.copilotFields, IsLast: format.isLast})
+					renderer.RenderWorkQueueMCP(&output, data)
+					var got server
+					if format.format == "json" {
+						var config map[string]server
+						content := output.String()
+						if !format.isLast {
+							content += `"other": {}`
+						}
+						content = strings.ReplaceAll("{"+content+"}", `\${`, `${`)
+						if err := json.Unmarshal([]byte(content), &config); err != nil {
+							t.Fatalf("invalid JSON: %v\n%s", err, content)
+						}
+						got = config["work-queue"]
+					} else {
+						var config struct {
+							Servers map[string]server `toml:"mcp_servers"`
+						}
+						if err := toml.Unmarshal([]byte(output.String()), &config); err != nil {
+							t.Fatalf("invalid TOML: %v\n%s", err, output.String())
+						}
+						got = config.Servers["work-queue"]
+					}
+					policy, exists := got.GuardPolicies["write-sink"]
+					if exists != tt.hasGitHub || !slices.Equal(policy.Accept, tt.accept) || policy.SinkVisibility != tt.visibility {
+						t.Fatalf("unexpected guard policy: %#v", got.GuardPolicies)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestRenderWorkQueueObserverMCPIsReadOnly(t *testing.T) {
-	observer := &WorkflowData{Tools: map[string]any{"work-queue": true}}
+	observer := &WorkflowData{Tools: &ToolsConfig{WorkQueue: workQueueObserverSlice()}}
 	for _, format := range []string{"json", "toml"} {
 		t.Run(format, func(t *testing.T) {
 			var output strings.Builder
@@ -294,23 +378,19 @@ func TestRenderWorkQueueObserverMCPIsReadOnly(t *testing.T) {
 					t.Fatalf("observer MCP must not expose %s: %s", denied, rendered)
 				}
 			}
-			if format == "json" && !strings.Contains(rendered, `"tools": ["work_queue_read", "work_queue_explain"]`) {
-				t.Fatalf("observer must advertise only read/explain: %s", rendered)
+			if format == "json" && !strings.Contains(rendered, `"tools": ["work_queue_read"]`) {
+				t.Fatalf("observer must advertise only work_queue_read: %s", rendered)
 			}
 		})
 	}
 }
 
 func TestRenderWorkQueueMCPEnvironmentLoadsEnterpriseSnapshot(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("Node required for work-queue MCP snapshot validation")
-	}
 	for _, format := range []string{"json", "toml"} {
 		t.Run(format, func(t *testing.T) {
 			var output strings.Builder
 			renderer := NewMCPConfigRenderer(MCPRendererOptions{Format: format, IsLast: true})
-			renderer.RenderWorkQueueMCP(&output, &WorkflowData{Tools: map[string]any{"work-queue": true}})
+			renderer.RenderWorkQueueMCP(&output, &WorkflowData{Tools: &ToolsConfig{WorkQueue: workQueueObserverSlice()}})
 			source := map[string]string{
 				"GITHUB_SERVER_URL": "https://contoso.example",
 				"RUNNER_TEMP":       ".",
@@ -345,69 +425,106 @@ func TestRenderWorkQueueMCPEnvironmentLoadsEnterpriseSnapshot(t *testing.T) {
 					environment[name] = source[name]
 				}
 			}
-			directory, err := os.MkdirTemp(".", ".work-queue-enterprise-snapshot-")
-			if err != nil {
-				t.Fatal(err)
+			// The MCP server process sees exactly the rendered environment.
+			for _, name := range []string{"GITHUB_SERVER_URL", "RUNNER_TEMP", "GH_AW_WORK_QUEUE_ROLE"} {
+				t.Setenv(name, environment[name])
 			}
-			defer os.RemoveAll(directory)
-			script := `
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const helpers = require("../../actions/setup/js/work_queue_test_helpers.cjs");
-const queue = require("../../actions/setup/js/work_queue_replay.cjs");
-const { defaultPolicy } = require("../../actions/setup/js/work_queue_policy.cjs");
-const { newWork } = require("../../actions/setup/js/work_queue_graph.cjs");
-const { loadWorkQueueSnapshot, createWorkQueueTools } = require("../../actions/setup/js/work_queue_mcp_server.cjs");
-const resource = { kind: "issue", host: "contoso.example", repository: "owner/repo", repository_id: "1", resource_id: "2", number: "3" };
-const ref = "0".repeat(40);
-const policy = defaultPolicy({ repository: "owner/repo", principal: "1001" });
-policy.projectors = [{ principal: "1001", workflow: helpers.dispatcher.workflow, ref, pools: ["default"], repositories: ["owner/repo"] }];
-const work = { ...newWork({}, "enterprise", "subject", "default", policy, 1), subject: resource, depends_on: [{ kind: "issue", resource, condition: "closed" }] };
-const transactions = [helpers.genesis(policy)];
-transactions.push(helpers.commit("genesis", "enterprise-submit", "submit", helpers.dispatcher, { nodes: [work] }, [work], 1));
-transactions.push(helpers.operationCommit(transactions, "enterprise-link", "issue_link", [{ kind: "IssueLink", work_id: work.work_id, resource, projector_ref: ref }], { ...helpers.dispatcher, role: "projector" }));
-fs.writeFileSync(process.argv[1], JSON.stringify({ version: 3, sha: "activation-head", captured_at: 10, origin: helpers.dispatcher, worker: null, role: "observer", transactionLog: queue.serializeTransactionLog(transactions) }));
-const snapshot = loadWorkQueueSnapshot(process.argv[1]);
-const actual = snapshot.projection.works.get(work.work_id);
-assert.deepEqual({ ...actual.subject }, resource);
-assert.deepEqual({ ...actual.depends_on[0].resource }, resource);
-assert.deepEqual({ ...actual.issue_link }, resource);
-assert.deepEqual(createWorkQueueTools(snapshot).map(tool => tool.name), ["work_queue_read", "work_queue_explain"]);
-process.env.GITHUB_SERVER_URL = "https://another.example";
-assert.throws(() => loadWorkQueueSnapshot(process.argv[1]), /resource_unauthorized/);
-`
-			command := exec.Command(node, "-e", script, filepath.Join(directory, "snapshot.json"))
-			command.Env = []string{}
-			for name, value := range environment {
-				command.Env = append(command.Env, name+"="+value)
-			}
-			if result, err := command.CombinedOutput(); err != nil {
-				t.Fatalf("enterprise snapshot failed with generated %s environment: %v\n%s", format, err, result)
-			}
+			require.Equal(t, "https://contoso.example", environment["GITHUB_SERVER_URL"])
+			resource := protocol.Resource{Kind: "issue", Host: "contoso.example", Repository: "owner/repo", RepositoryID: "1", ResourceID: "2", Number: "3"}
+			snapshot, workID := workQueueEnterpriseSnapshot(t, resource)
+			replay, err := workqueue.ReplaySnapshot(context.Background(), snapshot, "", nil)
+			require.NoError(t, err)
+			work := replay.State.Works[workID]
+			require.NotNil(t, work)
+			require.Equal(t, resource, *work.Subject)
+			require.Equal(t, resource, *work.DependsOn[0].Resource)
+			require.Equal(t, resource, *work.Tracker)
+
+			t.Setenv("GITHUB_SERVER_URL", "https://another.example")
+			_, err = workqueue.ReplaySnapshot(context.Background(), snapshot, "", nil)
+			require.Equal(t, "resource_unauthorized", protocol.ErrorCode(err), "%v", err)
 		})
 	}
 }
 
+// workQueueEnterpriseSnapshot returns a dispatcher activation snapshot whose ledger submits
+// one Work about resource, gated on it, and links resource as the Work's tracker.
+func workQueueEnterpriseSnapshot(t *testing.T, resource protocol.Resource) ([]byte, string) {
+	t.Helper()
+	producer := protocol.Actor{Role: "producer", Repository: "owner/repo", Workflow: ".github/workflows/producer.lock.yml", RunID: "10", RunAttempt: 1}
+	projector := protocol.Actor{Role: "projector", Repository: "owner/repo", Workflow: ".github/workflows/dispatcher.lock.yml", RunID: "100", RunAttempt: 1}
+	dispatcher := protocol.Actor{Role: "dispatcher", Repository: "owner/repo", Workflow: ".github/workflows/dispatcher.lock.yml", RunID: "100", RunAttempt: 1}
+	work := protocol.WorkDefinition{
+		Kind: "Work", WorkID: protocol.NodeID("graph", "enterprise"), GraphID: "graph", NodeKey: "enterprise", Pool: "default", Priority: 3,
+		WorkerProfile: "worker", Payload: json.RawMessage(`{"task":"enterprise"}`), Subject: &resource,
+		DependsOn: []protocol.Dependency{{Kind: "issue", Resource: &resource, Condition: "closed"}},
+	}
+	state := protocol.NewProjection()
+	var log []protocol.QueueCommit
+	appendCommit := func(actor protocol.Actor, kind string, parameters any, value any) {
+		operation, err := protocol.Op(value)
+		require.NoError(t, err)
+		request, err := protocol.NewRequest(kind, actor, parameters)
+		require.NoError(t, err)
+		commit := protocol.BuildCommit(state, actor, request, []protocol.Operation{operation}, 1)
+		state, err = protocol.AppendCommit(state, commit)
+		require.NoError(t, err)
+		log = append(log, commit)
+	}
+	appendCommit(producer, "submit", protocol.WorkIDsParameters{WorkIDs: []string{work.WorkID}}, work)
+	link := protocol.TrackerLinkOperation{Kind: "TrackerLink", WorkID: work.WorkID, Tracker: resource}
+	linkOperation, err := protocol.Op(link)
+	require.NoError(t, err)
+	appendCommit(projector, "tracker_link", protocol.TrackerLinkParameters{Operations: []protocol.Operation{linkOperation}}, link)
+	ledger, err := protocol.Serialize(log)
+	require.NoError(t, err)
+	snapshot, err := json.Marshal(map[string]any{
+		"version": 6, "sha": "activation-head", "origin": dispatcher, "role": "dispatcher", "worker": nil, "transactionLog": string(ledger),
+	})
+	require.NoError(t, err)
+	return snapshot, work.WorkID
+}
+
 func TestWorkQueueMCPIsRegisteredInManifest(t *testing.T) {
-	data := &WorkflowData{Tools: map[string]any{"work-queue": true}}
-	if !strings.Contains(strings.Join(collectMCPTools(data), ","), "work-queue") {
+	data := &WorkflowData{Tools: &ToolsConfig{WorkQueue: workQueueObserverSlice()}}
+	if !strings.Contains(strings.Join(gatewaySetupServers(data).names, ","), "work-queue") {
 		t.Fatal("expected the enabled queue tool to register an MCP server")
 	}
-	servers := collectMCPServersForManifest(data)
-	if len(servers) != 1 || servers[0].Name != "work-queue" {
+
+	if servers := manifestInventory(data); len(servers) != 1 || servers[0].Name != "work-queue" {
 		t.Fatalf("expected queue server in manifest, got %#v", servers)
 	}
-	if len(servers[0].Tools) != 2 || strings.Join(servers[0].Tools, ",") != "work_queue_explain,work_queue_read" {
-		t.Fatalf("expected only observer read/explain tools, got %#v", servers[0].Tools)
-	}
-	for _, participant := range []*WorkflowData{
-		{Tools: map[string]any{"work-queue": map[string]any{"worker": true}}},
-		{Tools: map[string]any{"work-queue": true}, SafeOutputs: &SafeOutputsConfig{DispatchWorkflow: &DispatchWorkflowConfig{Workflows: []string{"worker"}}}},
+	dispatcher := &WorkflowData{Tools: data.Tools, SafeOutputs: &SafeOutputsConfig{DispatchWorkflow: &DispatchWorkflowConfig{Workflows: []string{"worker"}}}}
+	all := []string{"work_queue_read", "work_queue_submit", "work_queue_dispatch_next", "work_queue_claim_finish", "work_queue_idle"}
+	worker := workQueueWorkerSlice()
+	noSubmit := worker
+	noSubmit.Config.DisableSubmit = true
+	for _, tc := range []struct {
+		data *WorkflowData
+		want []string
+	}{
+		{data, []string{"work_queue_read"}},
+		{&WorkflowData{Tools: &ToolsConfig{WorkQueue: worker}}, []string{"work_queue_read", "work_queue_submit", "work_queue_dispatch_next", "work_queue_claim_finish"}},
+		{&WorkflowData{Tools: &ToolsConfig{WorkQueue: noSubmit}}, []string{"work_queue_read", "work_queue_claim_finish"}},
+		{dispatcher, all},
 	} {
-		servers := collectMCPServersForManifest(participant)
+		var output strings.Builder
+		NewMCPConfigRenderer(MCPRendererOptions{Format: "json", IncludeCopilotFields: true}).RenderWorkQueueMCP(&output, tc.data)
+		if !strings.Contains(output.String(), `"tools": ["`+strings.Join(tc.want, `", "`)+`"]`) {
+			t.Errorf("expected %v in %s", tc.want, output.String())
+		}
+		for _, name := range all {
+			req := promptToolRequirement{server: "work-queue", tool: name}
+			if promptToolAvailable(tc.data, req, EngineCapabilities{}) != slices.Contains(tc.want, name) {
+				t.Errorf("unexpected prompt availability for %s with inventory %v", name, tc.want)
+			}
+		}
+		wantTools := slices.Clone(tc.want)
+		slices.Sort(wantTools)
+		servers := manifestInventory(tc.data)
 		found := false
 		for _, server := range servers {
-			if server.Name == "work-queue" && len(server.Tools) == 5 {
+			if server.Name == "work-queue" && slices.Equal(server.Tools, wantTools) {
 				found = true
 			}
 		}
@@ -713,7 +830,7 @@ func TestRenderGitHubMCP_JSON_Copilot_Local(t *testing.T) {
 	}
 
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
+		DisplayName: "test-workflow",
 	}
 
 	var yaml strings.Builder
@@ -747,7 +864,7 @@ func TestRenderGitHubMCP_JSON_Claude_Local(t *testing.T) {
 	}
 
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
+		DisplayName: "test-workflow",
 	}
 
 	var yaml strings.Builder
@@ -782,7 +899,7 @@ func TestRenderGitHubMCP_JSON_Copilot_Remote(t *testing.T) {
 	}
 
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
+		DisplayName: "test-workflow",
 	}
 
 	var yaml strings.Builder
@@ -816,7 +933,7 @@ func TestRenderGitHubMCP_TOML(t *testing.T) {
 	}
 
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
+		DisplayName: "test-workflow",
 	}
 
 	var yaml strings.Builder
@@ -904,7 +1021,7 @@ func TestOptionCombinations(t *testing.T) {
 				"mode":     "local",
 				"toolsets": "default",
 			}
-			workflowData := &WorkflowData{Name: "test"}
+			workflowData := &WorkflowData{DisplayName: "test"}
 			renderer.RenderGitHubMCP(&yaml, githubTool, workflowData)
 		})
 	}
@@ -947,8 +1064,8 @@ func TestRenderJSONMCPConfig_OTLPGateway(t *testing.T) {
 			}
 
 			workflowData := &WorkflowData{
-				Name:            "test-workflow",
-				FrontmatterHash: "abc123",
+				DisplayName: "test-workflow",
+				Document:    WorkflowDocument{FrontmatterHash: "abc123"},
 			}
 
 			var output strings.Builder
@@ -1029,8 +1146,8 @@ func TestRenderJSONMCPConfig_SessionTimeout(t *testing.T) {
 			}
 
 			workflowData := &WorkflowData{
-				Name:            "test-workflow",
-				FrontmatterHash: "abc123",
+				DisplayName: "test-workflow",
+				Document:    WorkflowDocument{FrontmatterHash: "abc123"},
 			}
 
 			var output strings.Builder
@@ -1109,8 +1226,8 @@ func TestRenderJSONMCPConfig_ToolTimeout(t *testing.T) {
 			}
 
 			workflowData := &WorkflowData{
-				Name:            "test-workflow",
-				FrontmatterHash: "abc123",
+				DisplayName: "test-workflow",
+				Document:    WorkflowDocument{FrontmatterHash: "abc123"},
 			}
 
 			var output strings.Builder
@@ -1189,8 +1306,8 @@ func TestRenderJSONMCPConfig_StartupTimeout(t *testing.T) {
 			}
 
 			workflowData := &WorkflowData{
-				Name:            "test-workflow",
-				FrontmatterHash: "abc123",
+				DisplayName: "test-workflow",
+				Document:    WorkflowDocument{FrontmatterHash: "abc123"},
 			}
 
 			var output strings.Builder

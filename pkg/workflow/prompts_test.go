@@ -233,8 +233,8 @@ func TestDailyFunctionNamerColdStartHandling(t *testing.T) {
 		t.Fatalf("Failed to read workflow file: %v", err)
 	}
 
-	workflow := string(content)
-	coldStartGuidance := "**On cold start** (`/tmp/gh-aw/cache-memory/function-namer-state.json` missing): treat this as expected initialization, not a failure. Do **not** call `report_missing_data` for a missing state file on first run or cold cache; run the Step 1 script as written, accept `LAST_INDEX=-1`, and continue."
+	workflow := strings.Join(strings.Fields(string(content)), " ")
+	coldStartGuidance := "**On cold start** (the state file is missing), treat this as expected initialization. Do not call `report_missing_data`. Run the package selection script as written and accept its random starting package."
 	if !strings.Contains(workflow, coldStartGuidance) {
 		t.Fatal("Expected daily-function-namer workflow to include explicit cold-start guidance")
 	}
@@ -341,11 +341,11 @@ func TestDailyCavemanOptimizerUsesConcreteClaudeModelsForExperiment(t *testing.T
 	}
 	expected := map[any]bool{
 		"claude-sonnet-5":  true,
-		"claude-haiku-4.5": true,
+		"claude-haiku-5-5": true,
 	}
 	for _, variant := range variants {
 		if !expected[variant] {
-			t.Fatalf("Expected concrete Claude variants [claude-sonnet-5, claude-haiku-4.5], got %#v", variants)
+			t.Fatalf("Expected concrete Claude variants [claude-sonnet-5, claude-haiku-5-5], got %#v", variants)
 		}
 	}
 }
@@ -829,6 +829,67 @@ func TestDailyModelResolutionUsesCopilotEngineWithMiniSubAgentModel(t *testing.T
 	}
 }
 
+func TestDuplicateCodeDetectorProvisionsGoValidationDependencies(t *testing.T) {
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("Failed to find repo root: %v", err)
+	}
+	content, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "duplicate-code-detector.md"))
+	if err != nil {
+		t.Fatalf("Failed to read workflow file: %v", err)
+	}
+	parsed, err := parser.ExtractFrontmatterFromContent(string(content))
+	if err != nil {
+		t.Fatalf("Failed to parse workflow frontmatter: %v", err)
+	}
+	engine, ok := parsed.Frontmatter["engine"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected an engine configuration")
+	}
+	env, ok := engine["env"].(map[string]any)
+	if !ok {
+		t.Fatal("Expected explicit Go cache environment variables")
+	}
+	for name, want := range map[string]string{
+		"GOCACHE":    "/tmp/gh-aw/agent/go-build-cache",
+		"GOMODCACHE": "/tmp/gh-aw/agent/go-mod-cache",
+	} {
+		if got := env[name]; got != want {
+			t.Errorf("Expected %s=%q, got %v", name, want, got)
+		}
+	}
+	steps, ok := parsed.Frontmatter["pre-agent-steps"].([]any)
+	if !ok {
+		t.Fatal("Expected a dependency provisioning step")
+	}
+	for _, step := range steps {
+		stepMap, ok := step.(map[string]any)
+		if !ok || stepMap["name"] != "Provision Go validation dependencies" {
+			continue
+		}
+		stepEnv, ok := stepMap["env"].(map[string]any)
+		if !ok || stepEnv["GOMODCACHE"] != env["GOMODCACHE"] {
+			t.Error("Expected provisioning and the agent to use the same module cache")
+		}
+		run, _ := stepMap["run"].(string)
+		if !strings.Contains(run, `mkdir -p /tmp/gh-aw/agent/go-build-cache "$GOMODCACHE"`) || !strings.Contains(run, "go mod download") {
+			t.Error("Expected Go caches to be created and module dependencies downloaded")
+		}
+		lock, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "duplicate-code-detector.lock.yml"))
+		if err != nil {
+			t.Fatalf("Failed to read workflow lock: %v", err)
+		}
+		setup := strings.Index(string(lock), "- name: Setup Go")
+		provision := strings.Index(string(lock), "name: Provision Go validation dependencies")
+		gateway := strings.Index(string(lock), "- name: Start MCP Gateway")
+		if setup < 0 || provision <= setup || gateway <= provision {
+			t.Error("Expected dependency provisioning after Go setup and before MCP startup")
+		}
+		return
+	}
+	t.Fatal("Expected a dependency provisioning step")
+}
+
 func TestDailyGoTestParallelizerUsesCodexWithEconomyRouting(t *testing.T) {
 	repoRoot, err := findRepoRoot()
 	if err != nil {
@@ -958,6 +1019,11 @@ func TestABTestingAdvisorProvisionsCompilerResources(t *testing.T) {
 	allowed, ok := network["allowed"].([]any)
 	if !ok || !slices.Contains(allowed, any("go")) {
 		t.Error("Expected Go module downloads to be allowed through the firewall")
+	}
+	for _, host := range []string{"packagefeedproxy.microsoft.io", "registry.npmjs.org"} {
+		if !slices.Contains(allowed, any(host)) {
+			t.Errorf("Expected npm validation host %q to be allowed through the firewall", host)
+		}
 	}
 	for _, required := range []string{
 		"Before discovery, run `make build`",

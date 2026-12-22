@@ -21,6 +21,10 @@ runtimes:
   node:
     version: "22"
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   cli-proxy: true
   timeout: 120  # Playwright navigation on Astro dev server can take >60s; increase to 120s
   playwright:
@@ -113,12 +117,12 @@ pre-agent-steps:
       done
       echo "Server ready at http://localhost:4321/gh-aw/!"
   - name: Write server URL for agent
+    network:
+      allowed: []
     run: |
       mkdir -p /tmp/gh-aw/agent
       echo "http://localhost:4321/gh-aw/" > /tmp/gh-aw/agent/server-url.txt
       echo "Server URL: http://localhost:4321/gh-aw/"
-features:
-  gh-aw-detection: true
 evals:
   - id: findings-reported
     question: Did the agent report documentation testing findings (via asset upload or report)?

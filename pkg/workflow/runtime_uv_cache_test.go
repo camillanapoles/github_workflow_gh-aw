@@ -38,7 +38,8 @@ func TestDeduplicateRuntimeSetupSteps_DoesNotCarryUVCacheSetting(t *testing.T) {
 	requirements := []RuntimeRequirement{{
 		Runtime: findRuntimeByID("uv"),
 	}}
-	deduplicatedSteps, filteredRequirements, err := DeduplicateRuntimeSetupStepsFromCustomSteps(customSteps, requirements)
+	filtered, filteredRequirements := deduplicateRuntimeSteps(testSteps(t, customSteps), requirements)
+	deduplicatedSteps, err := renderStepSection("steps", filtered)
 	require.NoError(t, err)
 	require.Len(t, filteredRequirements, 1)
 	assert.NotContains(t, filteredRequirements[0].ExtraFields, "enable-cache")
@@ -92,11 +93,11 @@ func TestPrepareRuntimeSetupAndCheckoutInfo_UVCacheValidation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			data := &WorkflowData{
-				CustomSteps: "steps:\n  - name: Custom uv setup\n    uses: astral-sh/setup-uv@v5\n    with:\n" + tt.with,
+				Steps: testSteps(t, "steps:\n  - name: Custom uv setup\n    uses: astral-sh/setup-uv@v5\n    with:\n"+tt.with),
 			}
-			compiler := &Compiler{strictMode: tt.strictMode}
+			compiler := &Compiler{compilerInputs: compilerInputs{buildSettings: buildSettings{strictMode: tt.strictMode}}}
 
-			_, _, err := compiler.prepareRuntimeSetupAndCheckoutInfo(data)
+			_, customSteps, _, err := compiler.standaloneSteps().prepareRuntimeSetupAndCheckoutInfo(compiler.engineBinding, data, data.Steps, agentCheckouts{})
 			if tt.expectError {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), `step "Custom uv setup"`)
@@ -107,14 +108,14 @@ func TestPrepareRuntimeSetupAndCheckoutInfo_UVCacheValidation(t *testing.T) {
 			}
 
 			if tt.expectWarning {
-				assert.Equal(t, 1, compiler.GetWarningCount())
+				assert.Equal(t, 1, compiler.BatchReport().WarningCount)
 			} else {
-				assert.Zero(t, compiler.GetWarningCount())
+				assert.Zero(t, compiler.BatchReport().WarningCount)
 			}
-			assert.Contains(t, data.CustomSteps, "version: '0.8.0'")
+			assert.Contains(t, testSection(t, "steps", data.Steps), "0.8.0")
 			if tt.name == "disabled cache setting is valid" {
-				assert.Contains(t, data.CustomSteps, "enable-cache: false")
-				assert.Contains(t, data.CustomSteps, "python-downloads: false")
+				assert.Contains(t, testSection(t, "steps", customSteps), "enable-cache: false")
+				assert.Contains(t, testSection(t, "steps", customSteps), "python-downloads: false")
 			}
 		})
 	}
@@ -122,28 +123,28 @@ func TestPrepareRuntimeSetupAndCheckoutInfo_UVCacheValidation(t *testing.T) {
 
 func TestPrepareRuntimeSetupAndCheckoutInfo_UVCacheValidationWithoutUVCommand(t *testing.T) {
 	data := &WorkflowData{
-		CustomSteps: `steps:
+		Steps: testSteps(t, `steps:
   - name: Custom uv setup
     uses: astral-sh/setup-uv@v5
     with:
       version: '0.8.0'
-`,
+`),
 	}
 	compiler := &Compiler{}
 
-	runtimeSteps, _, err := compiler.prepareRuntimeSetupAndCheckoutInfo(data)
+	layout, customSteps, _, err := compiler.standaloneSteps().prepareRuntimeSetupAndCheckoutInfo(compiler.engineBinding, data, data.Steps, agentCheckouts{})
 	require.NoError(t, err)
-	assert.Empty(t, runtimeSteps)
-	assert.Equal(t, 1, compiler.GetWarningCount())
-	assert.Contains(t, data.CustomSteps, "version: '0.8.0'")
+	assert.Empty(t, layout.runtimeSteps)
+	assert.Equal(t, 1, compiler.BatchReport().WarningCount)
+	assert.Contains(t, testSection(t, "steps", customSteps), "0.8.0")
 }
 
 func TestCustomSetupUVCacheWarningsAcceptsExplicitFalse(t *testing.T) {
-	warnings := customSetupUVCacheWarnings(`steps:
+	warnings := customSetupUVCacheWarnings(testSteps(t, `steps:
   - name: Safe uv setup
     uses: astral-sh/setup-uv@v5
     with:
       enable-cache: "false"
-`)
+`))
 	assert.Empty(t, warnings)
 }

@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,9 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/feature/skills"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/require"
 )
@@ -27,7 +31,7 @@ type activationMetadataDocument struct {
 	} `yaml:"jobs"`
 }
 
-func compileActivationMetadataWorkflow(t *testing.T, content string) (string, *WorkflowData, map[string]string) {
+func compileActivationMetadataWorkflow(t *testing.T, content string) (string, []string, map[string]string) {
 	t.Helper()
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, ".github", "workflows"), 0o755))
@@ -38,7 +42,9 @@ func compileActivationMetadataWorkflow(t *testing.T, content string) (string, *W
 	compiler := NewCompiler()
 	data, err := compiler.ParseWorkflowFile(source)
 	require.NoError(t, err)
-	generated, err := compiler.CompileToYAML(data, source)
+
+	run := compiler.testBuild(t, data, compiler.inputsFor(source))
+	generated, err := run.compileToYAML(workflowForCompile(data))
 	require.NoError(t, err)
 	var document activationMetadataDocument
 	require.NoError(t, yaml.Unmarshal([]byte(generated), &document))
@@ -46,7 +52,7 @@ func compileActivationMetadataWorkflow(t *testing.T, content string) (string, *W
 	require.NotContains(t, activation.Env, "GH_AW_INFO_MARKDOWN_METADATA", "only the run info step reads the catalog")
 	for _, step := range activation.Steps {
 		if step.ID == "generate_aw_info" {
-			return generated, data, step.Env
+			return generated, run.compileState.compiledPromptMarkdown, step.Env
 		}
 	}
 	require.FailNow(t, "generate_aw_info step missing")
@@ -77,36 +83,42 @@ func executeActivationMetadataChunks(t *testing.T, generated, runnerTemp string)
 }
 
 func TestCompilerEmbedsActivationMarkdownMetadata(t *testing.T) {
-	content := "---\non:\n  workflow_call:\nstrict: false\nengine: copilot\n---\n# Work\n\n" +
+	content := "---\non:\n  workflow_call:\nstrict: false\ninlined-imports: true\nengine: copilot\n---\n# Work\n\n" +
 		"## agent: reader\n---\nmodel: ${{ inputs.model }}\ntools: [Read, \"it's-café\"]\n---\nRead files.\n## end agent: reader\n\n" +
 		"## agent: writer\n---\ndescription: Writes files\n---\nWrite files.\n"
-	generated, data, env := compileActivationMetadataWorkflow(t, content)
+	generated, compiledPrompts, env := compileActivationMetadataWorkflow(t, content)
 	embedded := env["GH_AW_INFO_MARKDOWN_METADATA"]
 	require.NotEmpty(t, embedded)
 	require.NotContains(t, embedded, "${{", "the embedded env value must not contain a live expression")
 	require.Contains(t, embedded, `\u0024{{ inputs.model }}`, "authored expressions must stay inert")
 	require.Contains(t, embedded, `it\u0027s-caf\u00e9`)
-	var catalog GHAWMarkdownMetadata
+	var catalog lockmanifest.MarkdownMetadata
 	require.NoError(t, json.Unmarshal([]byte(embedded), &catalog))
 	require.Equal(t, 2, catalog.Version)
 	require.NotEmpty(t, catalog.Records)
+	var models []string
 	for _, record := range catalog.Records {
 		require.Empty(t, record.References, "embedded records must be self-contained")
 		require.NotContains(t, []string{"{}", "null"}, string(record.Value), "empty records are implied by absence")
 		require.NotContains(t, string(record.Value), "repo-model", "repository agents are recovered from the checkout")
+		var value struct{ Model string }
+		require.NoError(t, json.Unmarshal(record.Value, &value))
+		models = append(models, value.Model)
 	}
-	var value struct{ Model string }
-	require.NoError(t, json.Unmarshal(catalog.Records[0].Value, &value))
-	require.Equal(t, "${{ inputs.model }}", value.Model)
-	require.NotEmpty(t, data.CompiledPromptMarkdown)
-	for _, prompt := range data.CompiledPromptMarkdown {
+	require.Contains(t, models, "${{ inputs.model }}")
+	var digests []string
+	for _, prompt := range compiledPrompts {
 		for _, block := range parser.ExtractMarkdownMetadataBlocks(prompt) {
 			if strings.Contains(block.Source, "Writes files") {
 				continue
 			}
 			digest := sha256.Sum256([]byte(block.Source))
-			require.Contains(t, embedded, hex.EncodeToString(digest[:]), "include post-substitution prompt metadata")
+			digests = append(digests, hex.EncodeToString(digest[:]))
 		}
+	}
+	require.NotEmpty(t, digests, "expected post-substitution prompt blocks")
+	for _, digest := range digests {
+		require.Contains(t, embedded, digest, "include post-substitution prompt metadata")
 	}
 	require.NotContains(t, generated, "model: ${{ inputs.model }}")
 }
@@ -117,19 +129,70 @@ func TestCompilerOmitsEmptyActivationMarkdownMetadata(t *testing.T) {
 	require.NotContains(t, generated, "activation metadata chunk")
 }
 
+func TestCompilerEmbedsOnlyPiInlineSkillDescriptions(t *testing.T) {
+	for _, engine := range []string{"pi", "copilot"} {
+		t.Run(engine, func(t *testing.T) {
+			frontmatter := "description: >-\n  Reviews code.\n  Reports findings.\nname: not-the-marker\ndisable-model-invocation: true"
+			_, _, env := compileActivationMetadataWorkflow(t, fmt.Sprintf("---\non: workflow_dispatch\nstrict: false\nengine: %s\n---\n# Work\n\n## skill: `review`\n---\n%s\n---\nSkill body.\n\n## skill: `blank`\n---\ndescription: '  '\n---\nUses the fallback.\n", engine, frontmatter))
+			embedded := env["GH_AW_INFO_MARKDOWN_METADATA"]
+			if engine == "copilot" {
+				require.Empty(t, embedded)
+				return
+			}
+			var catalog lockmanifest.MarkdownMetadata
+			require.NoError(t, json.Unmarshal([]byte(embedded), &catalog))
+			require.Len(t, catalog.Records, 1)
+			digest := sha256.Sum256([]byte("inline-skill\x00" + frontmatter))
+			require.Equal(t, hex.EncodeToString(digest[:]), catalog.Records[0].SHA256)
+			require.JSONEq(t, `{"skill_description":"Reviews code. Reports findings."}`, string(catalog.Records[0].Value))
+		})
+	}
+}
+
+func TestCompilerEmbedsPiRuntimeImportSkillDescription(t *testing.T) {
+	workspace := t.TempDir()
+	workflows := filepath.Join(workspace, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(workflows, 0o700))
+	const description = "description: Reviews a runtime import."
+	require.NoError(t, os.WriteFile(filepath.Join(workflows, "fragment.md"), []byte("## skill: `review`\n---\n"+description+"\n---\nReview.\n"), 0o600))
+	compiler := newJobBuilderCompiler()
+	compiler.markdownPath = filepath.Join(workflows, "workflow.md")
+	_, catalog := compiler.collectMarkdownMetadataCatalogs(&WorkflowData{
+		Engine:   &EngineConfig{ID: "pi"},
+		Document: WorkflowDocument{RawMarkdown: "{{#runtime-import fragment.md}}\n"},
+	})
+	require.Len(t, catalog.Records, 1)
+	require.JSONEq(t, `{"skill_description":"Reviews a runtime import."}`, string(catalog.Records[0].Value))
+}
+
 func TestCompilerEmbedsLargeActivationMarkdownMetadata(t *testing.T) {
 	var content strings.Builder
-	content.WriteString("---\non: workflow_dispatch\nstrict: false\nengine: copilot\n---\n# Work\n\n")
+	content.WriteString(`---
+on: workflow_dispatch
+strict: false
+engine: copilot
+jobs:
+  activation:
+    steps:
+      - name: Write activation metadata chunk 1
+        run: echo authored
+---
+# Work
+
+`)
 	for i := range 200 {
 		fmt.Fprintf(&content, "## agent: reader-%d\n---\nmodel: model-%d-%s\ntools: [Read]\n---\nRead files.\n## end agent: reader-%d\n\n", i, i, strings.Repeat("é", 300), i)
 	}
 	generated, _, env := compileActivationMetadataWorkflow(t, content.String())
+	require.Contains(t, generated, "echo authored")
+	require.Contains(t, generated, "      - name: Write activation metadata chunk 1\n        shell: bash\n        run: |\n          printf ")
 	require.NoError(t, NewCompiler().validateExpressionSizes(generated))
 	require.NotContains(t, env, "GH_AW_INFO_MARKDOWN_METADATA")
 	require.Equal(t, "${{ runner.temp }}/gh-aw-markdown-metadata.json", env["GH_AW_INFO_MARKDOWN_METADATA_FILE"])
 	payload := executeActivationMetadataChunks(t, generated, t.TempDir())
-	require.Greater(t, len(payload), 128*1024)
-	var catalog GHAWMarkdownMetadata
+	payloadSize := len(payload)
+	require.Greater(t, payloadSize, 128*1024)
+	var catalog lockmanifest.MarkdownMetadata
 	require.NoError(t, json.Unmarshal(payload, &catalog))
 	require.Len(t, catalog.Records, 200)
 	var value struct{ Model string }
@@ -138,9 +201,10 @@ func TestCompilerEmbedsLargeActivationMarkdownMetadata(t *testing.T) {
 }
 
 func TestInertJSON(t *testing.T) {
-	input := []byte(`{"a":"${{ x }}'é😀\u003c"}`)
+	input, err := json.Marshal(map[string]string{"a": "${{ x }}'é😀<\x7f"})
+	require.NoError(t, err)
 	encoded := inertJSON(input)
-	require.Equal(t, `{"a":"\u0024{{ x }}\u0027\u00e9\ud83d\ude00\u003c"}`, encoded) //nolint:testifylint // Exact escapes keep Actions and shell expressions inert.
+	require.Equal(t, `{"a":"\u0024{{ x }}\u0027\u00e9\ud83d\ude00\u003c\u007f"}`, encoded) //nolint:testifylint // Exact escapes keep Actions and shell expressions inert.
 	var want, got any
 	require.NoError(t, json.Unmarshal(input, &want))
 	require.NoError(t, json.Unmarshal([]byte(encoded), &got))
@@ -159,7 +223,7 @@ func TestCompilerActivationMarkdownMetadataQuoting(t *testing.T) {
 		require.NotEmpty(t, embedded)
 		require.NotContains(t, embedded, "'")
 		require.NotContains(t, embedded, "${{")
-		var catalog GHAWMarkdownMetadata
+		var catalog lockmanifest.MarkdownMetadata
 		require.NoError(t, json.Unmarshal([]byte(embedded), &catalog))
 		var value struct{ Model string }
 		require.NoError(t, json.Unmarshal(catalog.Records[0].Value, &value))
@@ -176,7 +240,7 @@ func TestCompilerActivationMarkdownMetadataQuoting(t *testing.T) {
 		_, err := os.Stat(filepath.Join(runnerTemp, "metadata-escaped"))
 		require.ErrorIs(t, err, os.ErrNotExist)
 
-		var catalog GHAWMarkdownMetadata
+		var catalog lockmanifest.MarkdownMetadata
 		require.NoError(t, json.Unmarshal(payload, &catalog))
 		var value struct{ Model string }
 		require.NoError(t, json.Unmarshal(catalog.Records[0].Value, &value))
@@ -184,34 +248,110 @@ func TestCompilerActivationMarkdownMetadataQuoting(t *testing.T) {
 	})
 }
 
+func TestActivationMetadataUsesCompilerSlotAfterPreSteps(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	const header = "      - id: generate_aw_info\n        name: Run info\n        env:\n"
+	job := &Job{
+		Name: "activation",
+		steps: jobsteps.New([]string{
+			"      - name: Setup\n        id: setup\n        run: echo setup\n",
+			header + "          ENGINE: copilot\n        run: echo info\n",
+		}, []jobsteps.Slot{{Name: builtinPreStepsSlot, Before: 1}, {Name: activationRunInfoSlot, Before: 1, EnvStart: len(header)}}...),
+	}
+	require.NoError(t, compiler.jobManager.AddJob(job))
+	const authored = "      - name: Lookalike\n        id: generate_aw_info\n        env:\n          USER: authored\n        run: echo authored\n"
+	require.NoError(t, job.steps.Fill(job.Name, builtinPreStepsSlot, []string{authored}))
+	catalog := &lockmanifest.MarkdownMetadata{Version: 2, Records: []lockmanifest.MarkdownMetadataRecord{{Value: json.RawMessage(`{"model":"small"}`)}}}
+	require.NoError(t, compiler.jobManager.embedActivationMarkdownMetadata(catalog))
+	require.Equal(t, authored, job.stepFragments()[1])
+	require.Contains(t, job.stepFragments()[2], "          GH_AW_INFO_MARKDOWN_METADATA: '")
+}
+
+func TestActivationMetadataChunkPreservesUsesText(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	job, _, err := compiler.buildActivationJob(&WorkflowData{DisplayName: "Test", Prompt: PromptConfig{MarkdownContent: "# Work"}}, false, "", "test.lock.yml")
+	require.NoError(t, err)
+	require.NoError(t, compiler.jobManager.AddJob(job))
+	value := json.RawMessage(`{"description":"See # example uses: ","model":"` + strings.Repeat("x", activationMetadataChunkSize) + `"}`)
+	catalog := &lockmanifest.MarkdownMetadata{Version: 2, Records: []lockmanifest.MarkdownMetadataRecord{{Value: value}}}
+	require.NoError(t, compiler.jobManager.embedActivationMarkdownMetadata(catalog))
+	runInfo := job.stepFragments()[job.steps.Position(activationRunInfoSlot)]
+	require.Contains(t, runInfo, "GH_AW_INFO_MARKDOWN_METADATA_FILE")
+	require.Contains(t, runInfo, "GH_AW_INFO_ENGINE_ID", "augmentation must see run info as a single step")
+	payload := executeActivationMetadataChunks(t, "jobs:\n  activation:\n    steps:\n"+strings.Join(job.stepFragments(), ""), t.TempDir())
+	expected, err := json.Marshal(catalog)
+	require.NoError(t, err)
+	require.Equal(t, expected, payload)
+}
+
 func TestCompilerActivationMarkdownMetadataErrors(t *testing.T) {
-	compiler := NewCompiler()
-	catalog := &GHAWMarkdownMetadata{Version: 2, Records: []GHAWMarkdownMetadataRecord{}}
-	require.NoError(t, compiler.embedActivationMarkdownMetadata(catalog), "an empty catalog embeds nothing")
-	catalog.Records = append(catalog.Records, GHAWMarkdownMetadataRecord{SHA256: strings.Repeat("a", 64), Kind: "artifact", Value: json.RawMessage(`{"model":"small"}`)})
-	require.ErrorContains(t, compiler.embedActivationMarkdownMetadata(catalog), "activation job missing")
+	compiler := newJobBuilderCompiler()
+	catalog := &lockmanifest.MarkdownMetadata{Version: 2, Records: []lockmanifest.MarkdownMetadataRecord{}}
+	require.NoError(t, compiler.jobManager.embedActivationMarkdownMetadata(catalog), "an empty catalog embeds nothing")
+	catalog.Records = append(catalog.Records, lockmanifest.MarkdownMetadataRecord{SHA256: strings.Repeat("a", 64), Kind: "artifact", Value: json.RawMessage(`{"model":"small"}`)})
+	require.ErrorContains(t, compiler.jobManager.embedActivationMarkdownMetadata(catalog), "activation job missing")
 	require.NoError(t, compiler.jobManager.AddJob(&Job{Name: "activation"}))
-	require.ErrorContains(t, compiler.embedActivationMarkdownMetadata(catalog), "run info step missing")
+	require.ErrorContains(t, compiler.jobManager.embedActivationMarkdownMetadata(catalog), "run info step missing")
 	catalog.Records[0].Value = json.RawMessage(`{"model":"` + strings.Repeat("x", maxActivationMetadataBytes) + `"}`)
-	require.ErrorContains(t, compiler.embedActivationMarkdownMetadata(catalog), "4194304-byte limit")
+	require.ErrorContains(t, compiler.jobManager.embedActivationMarkdownMetadata(catalog), "4194304-byte limit")
 	catalog.Records[0].Value = json.RawMessage(`{"model":"` + strings.Repeat("$", maxActivationMetadataBytes/2) + `"}`)
-	require.ErrorContains(t, compiler.embedActivationMarkdownMetadata(catalog), "4194304-byte limit", "the limit applies to the escaped payload the runtime reads")
+	require.ErrorContains(t, compiler.jobManager.embedActivationMarkdownMetadata(catalog), "4194304-byte limit", "the limit applies to the escaped payload the runtime reads")
+}
+
+func TestCompilerMarkdownMetadataStaysWithPreparedDocument(t *testing.T) {
+	root := t.TempDir()
+	agents := filepath.Join(root, ".github", "agents")
+	require.NoError(t, os.MkdirAll(agents, 0o755))
+	file := filepath.Join(agents, "reviewer.md")
+	require.NoError(t, os.WriteFile(file, []byte("---\nmodel: original\n---\nReview.\n"), 0o600))
+	compiler := NewCompiler()
+	path := filepath.Join(root, "workflow.md")
+	data, err := compiler.ParseWorkflowString("---\non: workflow_dispatch\nstrict: false\nengine: copilot\n---\nReview.\n", path)
+	require.NoError(t, err)
+	run := compiler.testBuild(t, data, compiler.inputsFor(path))
+	doc, err := run.prepareWorkflowYAML(data, jobInputs{run.engineBinding, path})
+	require.NoError(t, err)
+
+	require.NoError(t, os.WriteFile(file, []byte("---\nmodel: replacement\n---\nReview.\n"), 0o600))
+	require.NoError(t, doc.prependHeader())
+	require.Contains(t, doc.content, `"model":"original"`)
+	require.NotContains(t, doc.content, "replacement")
+	require.NotContains(t, doc.content, "GH_AW_INFO_MARKDOWN_METADATA")
+}
+
+func TestCompilerMarkdownMetadataWithoutActivation(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	compiler.markdownPath = filepath.Join(t.TempDir(), "workflow.md")
+	const agent = "## agent: reader\n---\nmodel: small\n---\nRead.\n"
+	_, workflow := compiler.collectMarkdownMetadataCatalogs(&WorkflowData{
+		Document: WorkflowDocument{RawMarkdown: agent},
+		Prompt:   PromptConfig{ImportedMarkdown: agent},
+	})
+	require.Len(t, workflow.Records, 1)
+	require.ErrorContains(t, compiler.jobManager.embedActivationMarkdownMetadata(workflow), "activation job missing")
+
+	data := &WorkflowData{}
+	full, workflow := compiler.collectMarkdownMetadataCatalogs(data)
+	require.NoError(t, compiler.jobManager.embedActivationMarkdownMetadata(workflow))
+	var header strings.Builder
+	require.NoError(t, compiler.generateManifestHeader(&header, data, headerInventory{markdown: *full}))
+	require.Contains(t, header.String(), `"agent_metadata":{}`)
 }
 
 func TestCompilerMarkdownMetadataReusesCatalogWithoutMutation(t *testing.T) {
-	record := GHAWMarkdownMetadataRecord{
+	record := lockmanifest.MarkdownMetadataRecord{
 		SHA256: strings.Repeat("a", 64),
 		Kind:   "artifact",
 		Value:  json.RawMessage(`{"model":"small"}`),
 	}
-	catalog := &GHAWMarkdownMetadata{Version: 2, Records: []GHAWMarkdownMetadataRecord{record}}
-	data := &WorkflowData{compiledMarkdownMetadata: catalog}
+	catalog := lockmanifest.MarkdownMetadata{Version: 2, Records: []lockmanifest.MarkdownMetadataRecord{record}}
+	data := &WorkflowData{}
 	compiler := NewCompiler()
 	var header strings.Builder
 	header.WriteString("# gh-aw-metadata: {\"agent_model\":\"small\"}\n")
-	require.NoError(t, compiler.generateManifestHeader(&header, data, nil, nil))
+	require.NoError(t, compiler.generateManifestHeader(&header, data, headerInventory{markdown: catalog}))
 	require.Contains(t, header.String(), `"metadata_refs"`)
-	require.Equal(t, []GHAWMarkdownMetadataRecord{record}, catalog.Records, "manifest references must not leak into activation metadata")
+	require.Equal(t, []lockmanifest.MarkdownMetadataRecord{record}, catalog.Records, "manifest references must not leak into activation metadata")
 }
 
 func TestCompilerMarkdownMetadataManifest(t *testing.T) {
@@ -223,15 +363,17 @@ func TestCompilerMarkdownMetadataManifest(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, ".github", "skills", "reader", "SKILL.md"), []byte("---\ndescription: Reads skill files\n---\nBody"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(root, ".github", "agents", "import.txt"), []byte("---\n{description: Imported text, tools: [Read]}\n---\nBody"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "guidance", "reader", "SKILL.md"), []byte("---\ndescription: Custom directory\n---\nBody"), 0o644))
-	c := &Compiler{markdownPath: filepath.Join(root, ".github", "workflows", "main.md")}
+	c := withTestJobs(&Compiler{compilerInputs: compilerInputs{markdownPath: filepath.Join(root, ".github", "workflows", "main.md")}})
+	c.compileState.compiledPromptMarkdown = []string{"## skill: `dynamic`\n---\ndescription: __GH_AW_EXPR_TEST__\n---\nBody"}
 	data := &WorkflowData{
-		RawMarkdown:            "## agent: `inline`\n---\nmodel: large\ntools: [Read]\n---\nBody",
-		CompiledPromptMarkdown: []string{"## skill: `dynamic`\n---\ndescription: __GH_AW_EXPR_TEST__\n---\nBody"},
-		MainWorkflowMarkdown:   "{{#runtime-import .github/agents/import.txt}}",
-		Skills:                 []string{"guidance"},
+		Document: WorkflowDocument{RawMarkdown: "## agent: `inline`\n---\nmodel: large\ntools: [Read]\n---\nBody"},
+		Prompt:   PromptConfig{MainWorkflowMarkdown: "{{#runtime-import .github/agents/import.txt}}"},
+		Skills:   skills.Config{References: []skills.Reference{{Skill: "guidance"}}},
 	}
 
-	manifest := c.collectMarkdownMetadata(data)
+	manifest, workflow := c.collectMarkdownMetadataCatalogs(data)
+	require.Len(t, workflow.Records, 2, "inline and imported agents belong to activation")
+	require.Len(t, manifest.Records, 3, "the lock also includes the repository agent")
 	require.Equal(t, 2, manifest.Version)
 	values := map[string]any{}
 	for _, record := range manifest.Records {
@@ -252,11 +394,106 @@ func TestCompilerMarkdownMetadataManifest(t *testing.T) {
 	require.NotContains(t, values, hash("description: Custom directory"))
 }
 
+func TestRepositoryArtifactMetadataGitIgnore(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, ".github", "agents")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	write := func(name, model string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("---\nmodel: "+model+"\n---\nBody\n"), 0o600))
+	}
+	write("ignored agent.md", "ignored")
+	write("untracked\nagent.md", "untracked")
+	write("tracked.md", "tracked")
+
+	scan := func() string {
+		t.Helper()
+		var found strings.Builder
+		scanRepositoryArtifactMetadata(context.Background(), new(workflowReadRecorder), root, func(content, kind string) {
+			require.Equal(t, "artifact", kind)
+			found.WriteString(content)
+		})
+		return found.String()
+	}
+	require.Contains(t, scan(), "model: ignored", "non-Git directories retain existing behavior")
+
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+	}
+	git("init", "-q")
+	git("add", ".github/agents/tracked.md")
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".gitignore"), []byte(".github/agents/ignored agent.md\n.github/agents/tracked.md\n"), 0o600))
+	found := scan()
+	require.NotContains(t, found, "model: ignored")
+	require.Contains(t, found, "model: untracked")
+	require.Contains(t, found, "model: tracked")
+}
+
+func TestIgnoredArtifactPathsHonorsCancellation(t *testing.T) {
+	root := t.TempDir()
+	agents := filepath.Join(root, ".github", "agents")
+	require.NoError(t, os.MkdirAll(agents, 0o755))
+	agent := filepath.Join(agents, "ignored.md")
+	require.NoError(t, os.WriteFile(agent, []byte("---\nmodel: small\n---\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".gitignore"), []byte(".github/agents/ignored.md\n"), 0o600))
+	command := exec.Command("git", "-C", root, "init", "-q")
+	output, err := command.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Empty(t, ignoredArtifactPaths(ctx, root, []string{agent}))
+}
+
+func TestCompileIgnoresRestoredInlineAgent(t *testing.T) {
+	root := t.TempDir()
+	workflows := filepath.Join(root, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(filepath.Join(workflows, "shared"), 0o755))
+	git := exec.Command("git", "-C", root, "init", "-q")
+	output, err := git.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	agent := "---\nname: reviewer\ndescription: Reviews a change.\nmodel: small\n---\nReview the change.\n"
+	require.NoError(t, os.WriteFile(filepath.Join(workflows, "shared", "reviewer.md"), []byte("---\ndescription: Reviewer\n---\n\n## agent: `reviewer`\n\n"+agent), 0o600))
+	sources := map[string]string{
+		"plain":      "---\non: workflow_dispatch\nstrict: false\nengine: copilot\n---\nSummarize the repository.\n",
+		"with-agent": "---\non: workflow_dispatch\nstrict: false\nengine: copilot\nimports:\n  - shared/reviewer.md\n---\nAsk the reviewer to review.\n",
+	}
+	compile := func(name string) string {
+		t.Helper()
+		source := filepath.Join(workflows, name+".md")
+		compiler := NewCompiler()
+		data, err := compiler.ParseWorkflowFile(source)
+		require.NoError(t, err)
+		result, _, _, err := compiler.generateYAML(data, source)
+		require.NoError(t, err)
+		return result
+	}
+	before := make(map[string]string)
+	for name, content := range sources {
+		require.NoError(t, os.WriteFile(filepath.Join(workflows, name+".md"), []byte(content), 0o600))
+		before[name] = compile(name)
+	}
+	require.Contains(t, before["plain"], `"agent_metadata":{}`)
+	require.Contains(t, before["with-agent"], `"agent_metadata":{`)
+	require.Contains(t, before["with-agent"], `"model":"small"`)
+	agentDir := filepath.Join(root, ".github", "agents")
+	require.NoError(t, os.MkdirAll(agentDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(agentDir, "reviewer.agent.md"), []byte(agent), 0o600))
+	require.NotEqual(t, before["plain"], compile("plain"), "an unignored agent must still appear in the lock")
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "info", "exclude"), []byte("/.github/agents/reviewer.agent.md\n"), 0o600))
+	for name := range sources {
+		require.Equal(t, before[name], compile(name), "restored inline agent must not change the compiled lock")
+	}
+}
+
 func TestCompilerMarkdownMetadataDelimiterForms(t *testing.T) {
 	for _, fence := range []string{"\uFEFF---", "  ---\t", "\uFEFF \t--- "} {
 		t.Run(fence, func(t *testing.T) {
-			records := map[string]GHAWMarkdownMetadataRecord{}
-			scanMarkdownMetadata(records, fence+"\r\nmodel: small\r\ntools: [Read]\r\n \t--- \r\nBody", "artifact")
+			records := map[string]lockmanifest.MarkdownMetadataRecord{}
+			scanMarkdownMetadata(records, fence+"\r\nmodel: small\r\ntools: [Read]\r\n \t--- \r\nBody", "artifact", false)
 			require.Len(t, records, 1)
 			for _, record := range records {
 				require.Empty(t, record.Error)
@@ -264,14 +501,14 @@ func TestCompilerMarkdownMetadataDelimiterForms(t *testing.T) {
 			}
 		})
 	}
-	records := map[string]GHAWMarkdownMetadataRecord{}
-	scanMarkdownMetadata(records, "---\n---\nBody\n---\nmodel: forged\n---", "artifact")
+	records := map[string]lockmanifest.MarkdownMetadataRecord{}
+	scanMarkdownMetadata(records, "---\n---\nBody\n---\nmodel: forged\n---", "artifact", false)
 	require.Len(t, records, 1)
 	for _, record := range records {
 		require.JSONEq(t, `{}`, string(record.Value))
 	}
-	records = map[string]GHAWMarkdownMetadataRecord{}
-	scanMarkdownMetadata(records, "## agent: reader\n---\nmodel: small", "workflow")
+	records = map[string]lockmanifest.MarkdownMetadataRecord{}
+	scanMarkdownMetadata(records, "## agent: reader\n---\nmodel: small", "workflow", false)
 	require.Len(t, records, 1)
 	for _, record := range records {
 		require.Equal(t, "artifact", record.Kind)
@@ -282,24 +519,28 @@ func TestCompilerMarkdownMetadataDelimiterForms(t *testing.T) {
 func TestCompilerMarkdownMetadataAcrossPromptChunks(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, ".github"), 0o755))
-	c := NewCompiler()
+	c := newJobBuilderCompiler()
 	c.markdownPath = filepath.Join(root, ".github", "workflows", "main.md")
 	data := &WorkflowData{
-		Name:                 "metadata",
-		WorkflowID:           "metadata",
-		InlinedImports:       true,
-		MainWorkflowMarkdown: "## agent: `reader`\n---\ndescription: |-\n" + strings.Repeat("  Read repository files carefully.\n", 800) + "  ${{ github.event.issue.body }}\nmodel: small\ntools: [Read]\n---\nBody\n## end agent: `reader`",
+		DisplayName: "metadata",
+		WorkflowID:  "metadata",
+		Prompt: PromptConfig{
+			InlinedImports:       true,
+			MainWorkflowMarkdown: "## agent: `reader`\n---\ndescription: |-\n" + strings.Repeat("  Read repository files carefully.\n", 800) + "  ${{ github.event.issue.body }}\nmodel: small\ntools: [Read]\n---\nBody\n## end agent: `reader`",
+		},
 	}
 	var output strings.Builder
-	require.NoError(t, c.generatePrompt(&output, data, false, nil))
-	require.Len(t, data.CompiledPromptMarkdown, 1)
-	require.Greater(t, len(data.CompiledPromptMarkdown[0]), 21000)
-	blocks := parser.ExtractMarkdownMetadataBlocks(data.CompiledPromptMarkdown[0])
+	_, err := c.generatePrompt(c.builderInputs(), &output, data, false, nil)
+	require.NoError(t, err)
+	require.Len(t, c.compileState.compiledPromptMarkdown, 1)
+	require.Greater(t, len(c.compileState.compiledPromptMarkdown[0]), 21000)
+	blocks := parser.ExtractMarkdownMetadataBlocks(c.compileState.compiledPromptMarkdown[0])
 	require.Len(t, blocks, 1)
 	require.Contains(t, blocks[0].Source, "__GH_AW_")
 	digest := sha256.Sum256([]byte(blocks[0].Source))
 	found := false
-	for _, record := range c.collectMarkdownMetadata(data).Records {
+	full, _ := c.collectMarkdownMetadataCatalogs(data)
+	for _, record := range full.Records {
 		var value map[string]any
 		if record.Kind != "artifact" || json.Unmarshal(record.Value, &value) != nil || value["model"] != "small" {
 			continue
@@ -324,13 +565,17 @@ func TestCompilerMarkdownMetadataScopesWorkflowConfiguration(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(workflows, "main.md"), []byte(raw), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(workflows, "unrelated.md"), []byte("---\nmodel: unrelated\n---\n"+strings.ReplaceAll(body, "small", "unrelated")), 0o644))
 	imported := "---\nmodels:\n  local: [openai/model]\nsteps:\n  - run: " + strings.Repeat("irrelevant ", 3000) + "\n---\n"
-	c := &Compiler{markdownPath: filepath.Join(workflows, "main.md")}
+	c := withTestJobs(&Compiler{compilerInputs: compilerInputs{markdownPath: filepath.Join(workflows, "main.md")}})
+	c.compileState.compiledPromptMarkdown = []string{"{{#runtime-import .github/workflows/main.md}}"}
 	data := &WorkflowData{
-		FrontmatterYAML: frontmatter, RawMarkdown: body, MainWorkflowMarkdown: body,
-		CompiledPromptMarkdown:    []string{"{{#runtime-import .github/workflows/main.md}}"},
-		ImportedMetadataDocuments: map[string]string{filepath.Join(root, ".github", "aw", "nested", "models.md"): imported},
+		Document: WorkflowDocument{
+			FrontmatterYAML:           frontmatter,
+			RawMarkdown:               body,
+			ImportedMetadataDocuments: map[string]string{filepath.Join(root, ".github", "aw", "nested", "models.md"): imported},
+		},
+		Prompt: PromptConfig{MainWorkflowMarkdown: body},
 	}
-	result := c.collectMarkdownMetadata(data)
+	result, _ := c.collectMarkdownMetadataCatalogs(data)
 	require.Len(t, result.Records, 1)
 	artifacts := 0
 	for _, record := range result.Records {
@@ -354,10 +599,10 @@ func TestCompilerMarkdownMetadataRepresentativeWorkflowScope(t *testing.T) {
 	data, err := c.ParseWorkflowFile(file)
 	require.NoError(t, err)
 	c.markdownPath = file
-	result := c.collectMarkdownMetadata(data)
+	result, _ := c.standaloneSteps().collectMarkdownMetadataCatalogs(data)
 	encoded, err := json.Marshal(result)
 	require.NoError(t, err)
-	digest := sha256.Sum256([]byte(strings.ReplaceAll(data.FrontmatterYAML, "\r\n", "\n")))
+	digest := sha256.Sum256([]byte(strings.ReplaceAll(data.Document.FrontmatterYAML, "\r\n", "\n")))
 	for _, record := range result.Records {
 		require.NotEqual(t, hex.EncodeToString(digest[:]), record.SHA256, "workflow configuration must not be embedded in the lock")
 		if record.Kind == "artifact" {

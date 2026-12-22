@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/feature/budgets"
 )
 
 func containsEnvValue(stepContent, key, value string) bool {
@@ -16,37 +17,9 @@ func containsEnvValue(stepContent, key, value string) bool {
 		strings.Contains(stepContent, key+`: "`+value+`"`)
 }
 
-func TestCopilotSDKNpmInstallCooldownInMultilineStep(t *testing.T) {
-	spec := copilotSDKInstallSpec{
-		stepName: "Install test SDK",
-		runLines: []string{"npm install --ignore-scripts --no-save example-sdk@1.2.3"},
-	}
-
-	step := strings.Join(specToInstallStep(spec, 7), "\n")
-	if !strings.Contains(step, "NPM_CONFIG_MIN_RELEASE_AGE: '7'") ||
-		strings.Contains(step, "npm --version") {
-		t.Fatalf("Expected multiline npm SDK installs to use npm's built-in cooldown without a version-check script, got:\n%s", step)
-	}
-}
-
-func TestCopilotSDKNpmInstallCooldownInSingleLineStep(t *testing.T) {
-	spec := copilotSDKInstallSpec{
-		stepName: "Install test SDK",
-		command:  "npm install --ignore-scripts --no-save example-sdk@1.2.3",
-	}
-	for _, days := range []int{0, 3, 7} {
-		step := strings.Join(specToInstallStep(spec, days), "\n")
-		if !strings.Contains(step, "run: "+spec.command) ||
-			!strings.Contains(step, "NPM_CONFIG_MIN_RELEASE_AGE: '"+strconv.Itoa(days)+"'") ||
-			strings.Contains(step, "npm --version") {
-			t.Fatalf("Expected single-line npm SDK install with native cooldown configuration, got:\n%s", step)
-		}
-	}
-}
-
 func TestCopilotSDKJavaInstallUsesMavenNotNpm(t *testing.T) {
 	spec := getInlineCopilotSDKInstallSpec("java")
-	step := strings.Join(specToInstallStep(spec, 7), "\n")
+	step := strings.Join(specToInstallStep(spec), "\n")
 	if !strings.Contains(step, "mvn -q dependency:build-classpath") {
 		t.Fatalf("Expected Java SDK installation to use Maven, got:\n%s", step)
 	}
@@ -58,13 +31,13 @@ func TestCopilotSDKJavaInstallUsesMavenNotNpm(t *testing.T) {
 func TestCopilotEngineExecutionStepsWithCopilotSDK(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			CopilotSDK: true,
 		},
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
@@ -156,14 +129,14 @@ func TestCopilotEngineExecutionStepsWithCopilotSDK(t *testing.T) {
 func TestCopilotEngineExecutionStepsWithCopilotSDKCloudHypervisorBindHost(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			CopilotSDK: true,
 		},
-		SandboxConfig: &SandboxConfig{Agent: &AgentSandboxConfig{Runtime: AgentRuntimeCloudHypervisor}},
+		Sandbox: SandboxConfig{Agent: &AgentSandboxConfig{Runtime: AgentRuntimeCloudHypervisor}},
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
@@ -180,18 +153,15 @@ func TestCopilotEngineExecutionStepsWithCopilotSDKCloudHypervisorBindHost(t *tes
 
 func TestCopilotEngineExecutionStepsWithCopilotSDKTimeoutExpression(t *testing.T) {
 	engine := NewCopilotEngine()
-	timeoutExpr := TemplatableInt32("${{ inputs.timeout }}")
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		ParsedFrontmatter: &FrontmatterConfig{
-			TimeoutMinutes: &timeoutExpr,
-		},
-		EngineConfig: &EngineConfig{
+		DisplayName:    "test-workflow",
+		TimeoutMinutes: "timeout-minutes: ${{ inputs.timeout }}",
+		Engine: &EngineConfig{
 			CopilotSDK: true,
 		},
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
@@ -208,14 +178,14 @@ func TestCopilotEngineExecutionStepsWithCopilotSDKTimeoutExpression(t *testing.T
 func TestCopilotEngineExecutionStepsWithCopilotSDKCustomDriver(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			CopilotSDK: true,
 			Driver:     ".github/drivers/custom_copilot_sdk_driver.cjs",
 		},
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
@@ -235,14 +205,14 @@ func TestCopilotEngineExecutionStepsWithCopilotSDKCustomDriver(t *testing.T) {
 func TestCopilotEngineExecutionStepsWithCopilotSDKMaxToolDenialsOverride(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
-			CopilotSDK:     true,
-			MaxToolDenials: "${{ inputs.max-tool-denials }}",
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
+			CopilotSDK: true,
 		},
+		Budgets: budgets.Config{MaxToolDenials: "${{ inputs.max-tool-denials }}"},
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
@@ -257,14 +227,14 @@ func TestCopilotEngineExecutionStepsWithCopilotSDKMaxToolDenialsOverride(t *test
 func TestCopilotEngineExecutionStepsWithCopilotSDKPythonDriver(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			CopilotSDK: true,
 			Driver:     "my_driver.py",
 		},
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
@@ -281,14 +251,14 @@ func TestCopilotEngineExecutionStepsWithCopilotSDKPythonDriver(t *testing.T) {
 func TestCopilotEngineExecutionStepsWithCopilotSDKTypeScriptDriver(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			CopilotSDK: true,
 			Driver:     "my_driver.ts",
 		},
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
@@ -345,14 +315,14 @@ func TestCopilotSDKDriverExecArgs(t *testing.T) {
 func TestCopilotEngineExecutionStepsWithCopilotSDKRubyDriver(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			CopilotSDK: true,
 			Driver:     "my_driver.rb",
 		},
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
@@ -369,14 +339,14 @@ func TestCopilotEngineExecutionStepsWithCopilotSDKRubyDriver(t *testing.T) {
 func TestCopilotEngineExecutionStepsWithCopilotSDKArbitraryDriver(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			CopilotSDK: true,
 			Driver:     "my-copilot-driver",
 		},
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
@@ -394,17 +364,17 @@ func TestCopilotEngineExecutionStepsWithCopilotSDKArbitraryDriver(t *testing.T) 
 func TestCopilotEngineExecutionStepsWithCopilotSDKPermissionConfig(t *testing.T) {
 	engine := NewCopilotEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			CopilotSDK: true,
 		},
-		Tools: map[string]any{
+		Tools: NewTools(map[string]any{
 			"bash": []any{"git"},
 			"edit": nil,
-		},
+		}),
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 	if len(steps) != 1 {
 		t.Fatalf("Expected 1 execution step, got %d", len(steps))
 	}
@@ -425,13 +395,13 @@ func TestCopilotEngineCopilotSDKPythonDriverSetsPythonPath(t *testing.T) {
 
 	t.Run("python driver sets PYTHONPATH", func(t *testing.T) {
 		workflowData := &WorkflowData{
-			EngineConfig: &EngineConfig{
+			Engine: &EngineConfig{
 				CopilotSDK: true,
 				Driver:     ".github/drivers/copilot_sdk_driver_sample_python.py",
 			},
 		}
 
-		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+		steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 		if len(steps) != 1 {
 			t.Fatalf("Expected 1 execution step, got %d", len(steps))
 		}
@@ -444,13 +414,13 @@ func TestCopilotEngineCopilotSDKPythonDriverSetsPythonPath(t *testing.T) {
 
 	t.Run("node driver does not set PYTHONPATH", func(t *testing.T) {
 		workflowData := &WorkflowData{
-			EngineConfig: &EngineConfig{
+			Engine: &EngineConfig{
 				CopilotSDK: true,
 				Driver:     ".github/drivers/copilot_sdk_driver_sample_node.cjs",
 			},
 		}
 
-		steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/test.log")
+		steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/test.log")
 		if len(steps) != 1 {
 			t.Fatalf("Expected 1 execution step, got %d", len(steps))
 		}

@@ -8,7 +8,6 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
-	"github.com/github/gh-aw/pkg/workflow/compilerenv"
 )
 
 var compilerYamlLookupsLog = logger.New("workflow:compiler_yaml_lookups")
@@ -21,21 +20,19 @@ var gitDescribeSHAPattern = regexp.MustCompile(`-\d+-g([0-9a-f]+)$`)
 // CodingAgentEngine object), allowing it to be called in contexts where the engine object
 // is not available (e.g. compiler_yaml_step_generation.go).
 func getVersionForSetup(data *WorkflowData, registry *EngineRegistry) string {
-	if data == nil {
+	if data == nil || data.Engine == nil {
 		return ""
 	}
-	if data.EngineConfig != nil && data.EngineConfig.Version != "" {
-		return data.EngineConfig.Version
-	}
-	engineID := ""
-	if data.EngineConfig != nil && data.EngineConfig.ID != "" {
-		engineID = data.EngineConfig.ID
-	} else if data.AI != "" {
-		engineID = data.AI
+	return engineInstallVersion(data.Engine.ID, data.Engine, registry)
+}
+
+func engineInstallVersion(engineID string, config *EngineConfig, registry *EngineRegistry) string {
+	if config != nil && config.Version != "" {
+		return config.Version
 	}
 	switch engineID {
 	case string(constants.CopilotEngine):
-		return string(constants.DefaultCopilotVersion)
+		return getDefaultCopilotCLIVersion(config)
 	case string(constants.ClaudeEngine):
 		return string(constants.DefaultClaudeCodeVersion)
 	case string(constants.CodexEngine):
@@ -76,11 +73,8 @@ func behaviorEngineDefaultVersion(engineID string, registry *EngineRegistry) str
 // getAWFVersionForSetup returns the AWF runtime version to inject as
 // GH_AW_INFO_AWF_VERSION in setup steps so all job-local OTel spans can
 // attribute telemetry to the firewall runtime that executed the job.
-func getAWFVersionForSetup(data *WorkflowData) string {
-	if data == nil {
-		return ""
-	}
-	firewallConfig := getFirewallConfig(data)
+func getAWFVersionForSetup(input engineInput) string {
+	firewallConfig := getFirewallConfig(input)
 	if firewallConfig == nil || !firewallConfig.Enabled {
 		return ""
 	}
@@ -93,37 +87,14 @@ func getAWFVersionForSetup(data *WorkflowData) string {
 // getInstallationVersion returns the version that will be installed for the given engine.
 // This matches the logic in BuildStandardNpmEngineInstallSteps.
 func getInstallationVersion(data *WorkflowData, engine CodingAgentEngine, registry *EngineRegistry) string {
-	engineID := engine.GetID()
-	compilerYamlLookupsLog.Printf("Getting installation version for engine: %s", engineID)
+	return engineInstallVersion(engine.GetID(), data.Engine, registry)
+}
 
-	// If version is specified in engine config, use it
-	if data.EngineConfig != nil && data.EngineConfig.Version != "" {
-		compilerYamlLookupsLog.Printf("Using engine config version: %s", data.EngineConfig.Version)
-		return data.EngineConfig.Version
+func getDefaultCopilotCLIVersion(config *EngineConfig) string {
+	if usesDefaultCopilotSDKNPM(config) {
+		return string(constants.DefaultCopilotSDKNPMCLIVersion)
 	}
-
-	// Otherwise, use the default version for the engine
-	switch engineID {
-	case string(constants.CopilotEngine):
-		return string(constants.DefaultCopilotVersion)
-	case string(constants.ClaudeEngine):
-		return string(constants.DefaultClaudeCodeVersion)
-	case string(constants.CodexEngine):
-		return string(constants.DefaultCodexVersion)
-	case string(constants.GeminiEngine):
-		return string(constants.DefaultGeminiVersion)
-	case string(constants.PiEngine):
-		return string(constants.DefaultPiVersion)
-	case string(constants.AgyEngine):
-		return string(constants.DefaultAgyVersion)
-	default:
-		if version := behaviorEngineDefaultVersion(engineID, registry); version != "" {
-			return version
-		}
-		// Custom or unknown engines don't have a default version
-		compilerYamlLookupsLog.Printf("No default version for custom engine: %s", engineID)
-		return ""
-	}
+	return string(constants.DefaultCopilotVersion)
 }
 
 // getDefaultAgentModel returns the model display value to use when no explicit model is configured.
@@ -132,49 +103,13 @@ func getInstallationVersion(data *WorkflowData, engine CodingAgentEngine, regist
 // Returns "agent" for other known engines whose model is dynamically determined by the AI provider,
 // or empty string for custom/unknown engines.
 func getDefaultAgentModel(engineID string) string {
-	switch engineID {
-	case string(constants.CopilotEngine):
-		return constants.CopilotBYOKDefaultModel
-	case string(constants.ClaudeEngine), string(constants.GeminiEngine), string(constants.PiEngine):
-		return constants.AgentDefaultModel
-	case string(constants.CodexEngine):
-		return constants.CodexDefaultModel
-	case string(constants.AgyEngine):
-		return constants.AgyDefaultModel
-	default:
-		return ""
-	}
+	return builtinEnginePolicies[engineID].displayModel
 }
 
 // getDefaultModelOverrideVar returns the enterprise override variable used for the engine's
 // default model fallback when the GH_AW_MODEL_AGENT/DETECTION_* variable is unset.
 func getDefaultModelOverrideVar(engineID string) string {
-	switch engineID {
-	case string(constants.CopilotEngine):
-		return compilerenv.DefaultModelCopilot
-	case string(constants.ClaudeEngine):
-		return compilerenv.DefaultModelClaude
-	case string(constants.CodexEngine):
-		return compilerenv.DefaultModelCodex
-	default:
-		return ""
-	}
-}
-
-// mainAgentModelFallbackExpression returns the GH_AW_MODEL_FALLBACK expression the
-// engine's main-agent step uses when the configured model is an expression that
-// resolves empty, or "" for engines without model variables.
-func mainAgentModelFallbackExpression(engineID string) string {
-	switch engineID {
-	case string(constants.CopilotEngine):
-		return compilerenv.BuildModelOverrideExpression(constants.EnvVarModelAgentCopilot, compilerenv.DefaultModelCopilot, constants.CopilotBYOKDefaultModel)
-	case string(constants.ClaudeEngine):
-		return compilerenv.BuildModelOverrideExpression(constants.EnvVarModelAgentClaude, compilerenv.DefaultModelClaude, constants.SonnetDefaultModel)
-	case string(constants.CodexEngine):
-		return compilerenv.BuildModelOverrideExpressionEmptyFallback(constants.EnvVarModelAgentCodex, compilerenv.DefaultModelCodex)
-	default:
-		return ""
-	}
+	return builtinEnginePolicies[engineID].defaultVar
 }
 
 // versionToGitRef converts a compiler version string to a valid git ref for use
@@ -210,7 +145,7 @@ func versionToGitRef(version string) string {
 // collectEngineVersionsForMetadata returns engine version metadata for gh-aw lock files.
 // It includes only engines that are active in the current workflow, applies explicit version
 // overrides for those engines, and includes copilot-sdk only when enabled on an active copilot engine.
-func collectEngineVersionsForMetadata(data *WorkflowData, registry *EngineRegistry) map[string]string {
+func (c engineBinding) collectEngineVersionsForMetadata(data *WorkflowData) map[string]string {
 	if data == nil {
 		return map[string]string{}
 	}
@@ -227,9 +162,12 @@ func collectEngineVersionsForMetadata(data *WorkflowData, registry *EngineRegist
 	if mainEngineID == "" {
 		mainEngineID = string(constants.DefaultEngine)
 	}
+	if mainEngineID == string(constants.CopilotEngine) {
+		versions[mainEngineID] = getDefaultCopilotCLIVersion(data.Engine)
+	}
 	activeEngineIDs := map[string]struct{}{mainEngineID: {}}
 
-	applyMetadataEngineVersionOverrides(versions, data.EngineConfig, mainEngineID)
+	applyMetadataEngineVersionOverrides(versions, data.Engine, mainEngineID)
 	if IsDetectionJobEnabled(data.SafeOutputs) && data.SafeOutputs != nil && data.SafeOutputs.ThreatDetection != nil {
 		detectionConfig := data.SafeOutputs.ThreatDetection.EngineConfig
 		detectionEngineID := mainEngineID
@@ -237,6 +175,11 @@ func collectEngineVersionsForMetadata(data *WorkflowData, registry *EngineRegist
 			detectionEngineID = strings.TrimSpace(detectionConfig.ID)
 		}
 		activeEngineIDs[detectionEngineID] = struct{}{}
+		// When both jobs use Copilot, keep the main default unless the detector pins a version.
+		if detectionEngineID == string(constants.CopilotEngine) && detectionEngineID != mainEngineID {
+			detectionData := bundledDetectorConfig(data, detectionEngineID)
+			versions[detectionEngineID] = getDefaultCopilotCLIVersion(detectionData)
+		}
 		applyMetadataEngineVersionOverrides(versions, detectionConfig, detectionEngineID)
 	}
 
@@ -245,15 +188,15 @@ func collectEngineVersionsForMetadata(data *WorkflowData, registry *EngineRegist
 		version := strings.TrimSpace(versions[engineID])
 		if version == "" {
 			// Behavior-defined engines declare their version in the engine definition.
-			version = strings.TrimSpace(behaviorEngineDefaultVersion(engineID, registry))
+			version = strings.TrimSpace(behaviorEngineDefaultVersion(engineID, c.engineRegistry))
 		}
 		if version != "" {
 			filteredVersions[engineID] = version
 		}
 	}
 
-	if isCopilotSDKEnabledForActiveEngine(data, mainEngineID) {
-		filteredVersions["copilot-sdk"] = string(constants.DefaultCopilotSDKVersion)
+	if version := c.copilotSDKVersionForMetadata(data, mainEngineID); version != "" {
+		filteredVersions["copilot-sdk"] = version
 	}
 
 	return filteredVersions
@@ -273,35 +216,40 @@ func applyMetadataEngineVersionOverrides(versions map[string]string, engineConfi
 	}
 }
 
-func isCopilotSDKEnabledForActiveEngine(data *WorkflowData, mainEngineID string) bool {
-	if mainEngineID == string(constants.CopilotEngine) && data.EngineConfig != nil && data.EngineConfig.CopilotSDK {
-		return true
+func (c engineBinding) copilotSDKVersionForMetadata(data *WorkflowData, mainEngineID string) string {
+	if mainEngineID == string(constants.CopilotEngine) && data.Engine != nil && data.Engine.CopilotSDK {
+		return copilotSDKInstallVersion(data.Engine)
 	}
 
-	if !IsDetectionJobEnabled(data.SafeOutputs) || data.SafeOutputs == nil || data.SafeOutputs.ThreatDetection == nil {
-		return false
-	}
-
-	detectionConfig := data.SafeOutputs.ThreatDetection.EngineConfig
-	if detectionConfig == nil {
-		return false
-	}
-
-	detectionEngineID := strings.TrimSpace(detectionConfig.ID)
-	if detectionEngineID == "" {
-		detectionEngineID = mainEngineID
-	}
-	return detectionEngineID == string(constants.CopilotEngine) && detectionConfig.CopilotSDK
-}
-
-// resolveAgentImageRunnerIdentifier returns a stable identifier for the configured runs-on value.
-// For string values it returns the value directly; for array/object values it returns JSON.
-func resolveAgentImageRunnerIdentifier(frontmatter map[string]any) string {
-	if frontmatter == nil {
+	if !IsDetectionJobEnabled(data.SafeOutputs) {
 		return ""
 	}
-	runsOn, exists := frontmatter["runs-on"]
-	if !exists || runsOn == nil {
+
+	detectionEngineID := c.getThreatDetectionEngineID(data)
+	if detectionEngineID != string(constants.CopilotEngine) {
+		return ""
+	}
+	detectionData := bundledDetectorConfig(data, detectionEngineID)
+	if detectionData.CopilotSDK {
+		return copilotSDKInstallVersion(detectionData)
+	}
+	return ""
+}
+
+func copilotSDKInstallVersion(config *EngineConfig) string {
+	if selectDefaultCopilotSDKInstallSpec(config).npm == nil {
+		return string(constants.DefaultCopilotSDKVersion)
+	}
+	if pin := config.CopilotSDKPin; pin != nil && pin.Valid() {
+		return pin.Version
+	}
+	return string(constants.DefaultCopilotSDKNPMVersion)
+}
+
+// formatAgentImageRunnerIdentifier returns a stable identifier for the resolved runs-on value.
+// For string values it returns the value directly; for array/object values it returns JSON.
+func formatAgentImageRunnerIdentifier(runsOn any) string {
+	if runsOn == nil {
 		return ""
 	}
 	if rawRunner, ok := runsOn.(string); ok {

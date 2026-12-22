@@ -4,38 +4,36 @@ package workflow
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workqueue"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/require"
 )
 
-func TestWorkQueueDispatchCredentialActualCompilation(t *testing.T) {
+func TestWorkQueueDispatchTokenActualCompilation(t *testing.T) {
 	for _, entry := range []struct {
-		name     string
-		global   string
-		dispatch string
-		kind     string
-		token    string
-		app      bool
+		name       string
+		global     string
+		dispatch   string
+		token      string
+		queueToken string
 	}{
-		{"default", "", "", "${{ secrets.GH_AW_GITHUB_TOKEN != '' && 'authenticated' || 'github_token' }}", "${{ secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}", false},
-		{"default-explicit", "", "    github-token: ${{ secrets.GITHUB_TOKEN }}\n", "github_token", "${{ secrets.GITHUB_TOKEN }}", false},
-		{"pat", "  github-token: ${{ secrets.PUBLISHER_PAT }}\n", "    github-token: ${{ secrets.WORKER_PAT }}\n", "authenticated", "${{ secrets.WORKER_PAT }}", false},
-		{"app", "", "    github-app:\n      app-id: ${{ vars.WORKER_APP_ID }}\n      private-key: ${{ secrets.WORKER_APP_KEY }}\n", "github_app", "${{ steps.work-queue-dispatch-app-token.outputs.token }}", true},
-		{"global-app", "  github-app:\n    app-id: ${{ vars.WORKER_APP_ID }}\n    private-key: ${{ secrets.WORKER_APP_KEY }}\n", "", "github_app", "${{ steps.work-queue-dispatch-app-token.outputs.token }}", true},
-		{"broker", "  token-broker: true\n", "", "broker_unverified", "${{ steps.safe-outputs-app-token.outputs.token }}", false},
-		{"broker-handler-pat", "  token-broker: true\n", "    github-token: ${{ secrets.WORKER_PAT }}\n", "authenticated", "${{ secrets.WORKER_PAT }}", false},
-		{"broker-handler-app", "  token-broker: true\n", "    github-app:\n      app-id: ${{ vars.WORKER_APP_ID }}\n      private-key: ${{ secrets.WORKER_APP_KEY }}\n", "github_app", "${{ steps.work-queue-dispatch-app-token.outputs.token }}", true},
+		{"default", "", "", "", "${{ secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}"},
+		{"default-explicit", "", "    github-token: ${{ secrets.GITHUB_TOKEN }}\n", "${{ secrets.GITHUB_TOKEN }}", "${{ secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}"},
+		{"pat", "  github-token: ${{ secrets.PUBLISHER_PAT }}\n", "    github-token: ${{ secrets.WORKER_PAT }}\n", "${{ secrets.WORKER_PAT }}", "${{ secrets.PUBLISHER_PAT }}"},
 	} {
 		t.Run(entry.name, func(t *testing.T) {
-			dir := testutil.TempDir(t, "work-queue-dispatch-credential-")
+			dir := testutil.TempDir(t, "work-queue-dispatch-token-")
 			dir = filepath.Join(dir, ".github", "workflows")
 			require.NoError(t, os.MkdirAll(dir, 0o700))
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "worker.md"), []byte("---\non: workflow_dispatch\ntools:\n  work-queue:\n    worker: true\n---\nProcess queue work.\n"), 0o600))
@@ -44,13 +42,8 @@ func TestWorkQueueDispatchCredentialActualCompilation(t *testing.T) {
 				entry.global + "  dispatch-workflow:\n    workflows: [worker]\n" + entry.dispatch + "---\nProcess queue work.\n"
 			require.NoError(t, os.WriteFile(filename, []byte(source), 0o600))
 			compiler := NewCompiler(WithVersion("integration"))
-			compiler.SetApprove(true)
-			err := compiler.CompileWorkflow(filename)
-			if entry.name == "broker" {
-				require.ErrorContains(t, err, "brokered dispatch cannot verify the installation token's App identity")
-				return
-			}
-			require.NoError(t, err)
+			compiler.approve = true
+			require.NoError(t, compiler.CompileWorkflow(filename))
 			content, err := os.ReadFile(filepath.Join(dir, "dispatcher.lock.yml"))
 			require.NoError(t, err)
 			var compiled struct {
@@ -59,49 +52,43 @@ func TestWorkQueueDispatchCredentialActualCompilation(t *testing.T) {
 						ID   string            `yaml:"id"`
 						With map[string]string `yaml:"with"`
 						Env  map[string]string `yaml:"env"`
+						Run  string            `yaml:"run"`
 					} `yaml:"steps"`
 				} `yaml:"jobs"`
 			}
 			require.NoError(t, yaml.Unmarshal(content, &compiled))
-			mint, controls, handlers := -1, -1, -1
+			controls, handlers := -1, -1
 			for index, step := range compiled.Jobs["safe_outputs"].Steps {
 				switch step.ID {
-				case workQueueDispatchAppTokenStepID:
-					mint = index
-					require.Equal(t, "write", step.With["permission-actions"])
-					require.NotContains(t, step.With, "permission-contents")
 				case "work_queue_controls":
 					controls = index
 					var config map[string]any
 					require.NoError(t, json.Unmarshal([]byte(step.Env["GH_AW_WORK_QUEUE_CONTROL_CONFIG"]), &config))
-					require.Equal(t, entry.token, config["github-token"])
-					credential := config["work_queue_dispatch_credential"].(map[string]any)
-					require.Equal(t, entry.kind, credential["kind"])
-					require.NotContains(t, credential, "principal")
-					require.NotEmpty(t, step.With["github-token"])
-					if entry.name == "pat" {
-						require.Equal(t, "${{ secrets.PUBLISHER_PAT }}", step.With["github-token"])
-					}
-					assertWorkQueueScriptSyntax(t, step.With["script"])
+					// The worker-launch credential reaches the CLI as its own variable.
+					require.NotContains(t, config, "github-token")
+					require.Equal(t, entry.token, step.Env["GH_AW_WORK_QUEUE_DISPATCH_TOKEN"])
+					require.Equal(t, entry.queueToken, step.Env["GH_AW_WORK_QUEUE_TOKEN"])
+					require.NotContains(t, config, "work_queue_dispatch_credential")
+					var policy map[string]any
+					require.NoError(t, json.Unmarshal([]byte(step.Env["GH_AW_WORK_QUEUE_POLICY"]), &policy))
+					require.EqualValues(t, workqueue.PolicyEnvVersion, policy["version"])
+					require.Contains(t, step.With["script"], `await main("controls"`)
 				case "process_safe_outputs":
 					handlers = index
 					var config map[string]any
 					require.NoError(t, json.Unmarshal([]byte(step.Env["GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG"]), &config))
 					dispatch := config["dispatch_workflow"].(map[string]any)
-					require.Equal(t, entry.token, dispatch["github-token"])
-					require.Equal(t, entry.kind, dispatch["work_queue_dispatch_credential"].(map[string]any)["kind"])
+					if entry.token == "" {
+						require.NotContains(t, dispatch, "github-token")
+					} else {
+						require.Equal(t, entry.token, dispatch["github-token"])
+					}
+					require.NotContains(t, dispatch, "work_queue_dispatch_credential")
 				}
 			}
 			require.GreaterOrEqual(t, controls, 0)
 			require.Greater(t, handlers, controls)
-			if entry.app {
-				require.GreaterOrEqual(t, mint, 0)
-				require.Less(t, mint, controls)
-			} else {
-				require.Equal(t, -1, mint)
-			}
-			require.Contains(t, string(content), "GH_AW_WORK_QUEUE_POLICY:")
-			require.Contains(t, string(content), `\"authorization\":\"aw\"`)
+			require.NotContains(t, string(content), "work-queue-dispatch-app-token")
 		})
 	}
 }
@@ -131,19 +118,19 @@ Compile each work-queue workflow phase.
 
 	compiler := NewCompiler(WithVersion("integration"))
 	compiler.gitRoot = dir
-	compiler.SetApprove(true)
+	compiler.approve = true
 	require.NoError(t, compiler.CompileWorkflow(workflowPath))
 
 	lockPath := filepath.Join(dir, "work-queue-worker.lock.yml")
 	lockContent, err := os.ReadFile(lockPath)
 	require.NoError(t, err)
-	assertWorkQueueProtectedOriginTransport(t, lockContent)
 	compiled := string(lockContent)
+	require.Contains(t, compiled, "concurrency:\n  group: \"gh-aw-work-queue-worker-${{ github.run_id }}\"")
 	require.NotContains(t, compiled, "GH_AW_WORK_QUEUE_STORAGE")
 	require.NotContains(t, compiled, "WORK_QUEUE_HMAC_SECRET")
 	require.NotContains(t, compiled, "GH_AW_WORK_QUEUE_ISSUES:")
 	require.Contains(t, compiled, `GH_AW_WORK_QUEUE_ROLE: "worker"`)
-	require.NotContains(t, compiled, "GH_AW_WORK_QUEUE_POLICY:")
+	require.Contains(t, compiled, "GH_AW_WORK_QUEUE_POLICY:")
 	require.Contains(t, compiled, "work_queue_assignment:")
 	require.Contains(t, compiled, workQueueWorkerRunName)
 	require.NotContains(t, compiled, "work_queue_claim:")
@@ -154,10 +141,11 @@ Compile each work-queue workflow phase.
 	require.Contains(t, activation, constants.WorkQueueSnapshotPath)
 
 	agent := extractJobSection(compiled, string(constants.AgentJobName))
+	require.NotContains(t, agent, "concurrency:")
 	require.Contains(t, agent, `"work-queue"`)
 	require.Contains(t, agent, constants.WorkQueueFinishIntentMount)
 	require.Contains(t, agent, constants.WorkQueueFinishIntentPath)
-	require.Contains(t, agent, "collect_work_queue_intents.cjs")
+	require.Contains(t, agent, `await main("collect-intents");`)
 	require.Contains(t, agent, "Collect work queue intents")
 	require.Equal(t, 1, strings.Count(agent, "id: redact_secrets\n"))
 	require.Less(t, strings.Index(agent, "Collect work queue intents"), strings.Index(agent, "Redact secrets in logs"))
@@ -170,82 +158,40 @@ Compile each work-queue workflow phase.
 	require.Contains(t, safeOutputs, constants.WorkQueueFinishIntentPath)
 	require.Contains(t, safeOutputs, constants.WorkQueueIntentPath)
 	require.Contains(t, safeOutputs, "Download activation artifact for work queue")
-	require.Contains(t, safeOutputs, "Reconcile work queue claim")
-	require.Contains(t, safeOutputs, "requireAssignment: true")
-	gate := "steps.work_queue_claim_reconciliation.outputs.authorized == 'true'"
-	require.NotContains(t, safeOutputs, gate)
+	require.Contains(t, safeOutputs, "Finish work queue claim")
+	require.Contains(t, safeOutputs, `await main("finish", { requireAssignment: true });`)
 	require.Contains(t, safeOutputs, "GH_AW_WORK_QUEUE_ENABLED")
-	require.Contains(t, safeOutputs, "GH_AW_CLAIM_FOOTER_LINKS: ${{ steps.work_queue_claim_reconciliation.outputs.claim_footer_links }}")
+	require.Contains(t, safeOutputs, "GH_AW_WORK_QUEUE_EFFECTS: "+constants.WorkQueueEffectsPath)
+	require.NotContains(t, safeOutputs, "GH_AW_CLAIM_FOOTER_LINKS")
 	require.Contains(t, compiled, "work_queue_scoped")
 	require.Contains(t, safeOutputs, "id: process_safe_outputs")
 	require.Less(t,
-		strings.Index(safeOutputs, "Reconcile work queue claim"),
 		strings.Index(safeOutputs, "id: process_safe_outputs"),
-		"claim reconciliation must precede ordinary safe-output handlers",
+		strings.Index(safeOutputs, "Finish work queue claim"),
+		"the finish commit records the effects applied by ordinary safe-output handlers",
 	)
-	handlerID := strings.Index(safeOutputs, "id: process_safe_outputs")
-	handlerStart := strings.LastIndex(safeOutputs[:handlerID], "      - name:")
-	require.GreaterOrEqual(t, handlerStart, 0)
-	handlerEnd := strings.Index(safeOutputs[handlerStart+len("      - name:"):], "      - name:")
-	if handlerEnd < 0 {
-		handlerEnd = len(safeOutputs) - handlerStart
-	} else {
-		handlerEnd += len("      - name:")
-	}
-
-	require.NotContains(t, safeOutputs[handlerStart:handlerStart+handlerEnd], gate)
+	processSafeOutputs := safeOutputs[strings.Index(safeOutputs, "id: process_safe_outputs"):strings.Index(safeOutputs, "Finish work queue claim")]
+	require.Contains(t, processSafeOutputs, "GH_AW_WORK_QUEUE_POLICY", "worker effect authorization resolves effect_scope from the compiled policy")
+	require.Contains(t, processSafeOutputs, "GH_AW_WORK_QUEUE_FINISH_INTENT: "+constants.WorkQueueFinishIntentPath, "worker effect authorization reads the finish intent the finish step commits")
+	require.Contains(t, safeOutputs, "needs.activation.outputs.work_queue_assignment_settled != 'true'")
+	require.Contains(t, agent, "needs.activation.outputs.work_queue_assignment_settled != 'true'")
+	require.Contains(t, activation, "work_queue_assignment_settled: ${{ steps.work_queue_snapshot.outputs.work_queue_assignment_settled }}")
 
 	conclusion := extractJobSection(compiled, "conclusion")
 	require.Contains(t, conclusion, "contents: write")
 	require.Contains(t, conclusion, "id: worker_termination\n        if: always()")
-	require.Contains(t, conclusion, "reconcile_work_queue_run.cjs")
+	require.Contains(t, conclusion, `await main("terminate");`)
 	require.Contains(t, conclusion, "Download activation artifact for work queue summary")
-	require.Contains(t, conclusion, "Summarize work queue activity\n        if: always()")
-	require.Contains(t, conclusion, "work_queue_summary.cjs")
-	require.Contains(t, conclusion, "snapshotPath: '${{ runner.temp }}/gh-aw-activation/work-queue.snapshot.json'")
-}
+	require.Contains(t, conclusion, "Summarize work queue activity\n        if: always() && needs.activation.result != 'skipped'")
+	require.Contains(t, conclusion, `await main("summary", { snapshot: '${{ runner.temp }}/gh-aw-activation/work-queue.snapshot.json' });`)
 
-func TestWorkQueueNamedProfileCompilation(t *testing.T) {
-	dir := testutil.TempDir(t, "work-queue-named-profile-")
-	path := filepath.Join(dir, "worker.md")
-	// Keep coverage of legacy explicit profiles without repository-level scheduling.
-	require.NoError(t, os.WriteFile(path, []byte(`---
-strict: false
-on: workflow_dispatch
-engine: claude
-tools:
-  work-queue:
-    worker: true
-work-queue-policy:
-  producers:
-    '777':
-      pools: [default]
-      priorities: [1, 2, 3, 4, 5]
-      fairness-keys: ['']
-  worker-profiles:
-    approved:
-      workflow: .github/workflows/worker.lock.yml
-      ref: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-      principal: '888'
-      trust-domain: trusted
-      credential-scope: repository
-      effect-scope: owner/repo
-safe-outputs:
-  noop:
----
-Use the explicitly approved profile without an implicit fallback worker.
-`), 0o600))
-	compiler := NewCompiler(WithVersion("integration"))
-	compiler.gitRoot = dir
-	compiler.SetApprove(true)
-	require.NoError(t, compiler.CompileWorkflow(path))
-	content, err := os.ReadFile(filepath.Join(dir, "worker.lock.yml"))
-	require.NoError(t, err)
-	compiled := string(content)
-	require.Contains(t, compiled, `\"default_profile\":\"approved\"`)
-	require.Contains(t, compiled, `\"principal\":\"888\"`)
-	require.NotContains(t, compiled, `\"default_profile\":\"default\"`)
-	require.NotContains(t, compiled, `\"profiles\":{\"default\":`)
+	// Queue steps run the setup action's JavaScript; no queue job installs the gh-aw binary.
+	require.NotContains(t, compiled, "gh-aw/gh-aw\" work-queue")
+	for name, job := range map[string]string{"activation": activation, "agent": agent, "safe_outputs": safeOutputs, "conclusion": conclusion} {
+		require.NotContains(t, job, "- name: Build gh-aw CLI\n", "job %s builds no gh-aw binary", name)
+		require.NotContains(t, job, "- name: Copy gh-aw binary for MCP Server\n", "job %s installs no gh-aw binary", name)
+	}
+	require.Contains(t, agent, `"entrypointArgs": ["${RUNNER_TEMP}/gh-aw/actions/work_queue_mcp_server.cjs"]`)
 }
 
 func TestWorkQueueGlobalPreviewCompilation(t *testing.T) {
@@ -264,8 +210,8 @@ safe-outputs:
 Preview the original Claim assignment without publishing facts or effects.
 `), 0o600))
 	compiler := NewCompiler(WithVersion("integration"))
-	compiler.SetApprove(true)
-	compiler.SetTrialMode(true)
+	compiler.approve = true
+	compiler.trialMode = true
 	require.NoError(t, compiler.CompileWorkflow(path))
 	content, err := os.ReadFile(filepath.Join(dir, "worker.lock.yml"))
 	require.NoError(t, err)
@@ -279,9 +225,9 @@ Preview the original Claim assignment without publishing facts or effects.
 	}
 	require.NoError(t, yaml.Unmarshal(content, &compiled))
 	want := map[string]bool{
-		"work_queue_claim_reconciliation": false,
-		"work_queue_controls":             false,
-		"process_safe_outputs":            false,
+		"work_queue_finish":    false,
+		"work_queue_controls":  false,
+		"process_safe_outputs": false,
 	}
 	for _, step := range compiled.Jobs[string(constants.SafeOutputsJobName)].Steps {
 		if _, required := want[step.ID]; required {
@@ -312,18 +258,17 @@ safe-outputs:
 Read the queue and publish an ordinary report.
 `), 0o600))
 	compiler := NewCompiler(WithVersion("integration"))
-	compiler.SetApprove(true)
+	compiler.approve = true
 	require.NoError(t, compiler.CompileWorkflow(workflowPath))
 	content, err := os.ReadFile(filepath.Join(dir, "observer.lock.yml"))
 	require.NoError(t, err)
 	compiled := string(content)
 	require.Contains(t, compiled, `GH_AW_WORK_QUEUE_ROLE: "observer"`)
-	require.Contains(t, compiled, "work_queue_origin: ${{ steps.work_queue_snapshot.outputs.work_queue_origin }}")
+	require.NotContains(t, compiled, "work_queue_origin")
 	require.NotContains(t, compiled, "GH_AW_WORK_QUEUE_POLICY:")
-	require.NotContains(t, compiled, "work_queue_claim_reconciliation")
+	require.NotContains(t, compiled, "work_queue_finish")
 	require.NotContains(t, compiled, "work_queue_controls")
-	require.NotContains(t, compiled, "GH_AW_WORK_QUEUE_INTENT_ORIGIN:")
-	require.Contains(t, compiled, `"tools": ["work_queue_read", "work_queue_explain"]`)
+	require.Contains(t, compiled, `"tools": ["work_queue_read"]`)
 	require.NotContains(t, compiled, constants.WorkQueueFinishIntentMount)
 	require.Contains(t, extractJobSection(compiled, "safe_outputs"), "Process Safe Outputs")
 	require.Contains(t, extractJobSection(compiled, "safe_outputs"), "issues: write")
@@ -337,7 +282,7 @@ func TestWorkQueueRepositoryObserverCompilation(t *testing.T) {
 			before, err := os.ReadFile(lockPath)
 			require.NoError(t, err)
 			compiler := NewCompiler(WithVersion("integration"), WithNoEmit(true), WithWorkflowIdentifier(name))
-			compiler.SetApprove(true)
+			compiler.approve = true
 			data, err := compiler.ParseWorkflowFile(source)
 			require.NoError(t, err)
 			require.Equal(t, "observer", workQueueRuntimeRole(data))
@@ -345,9 +290,10 @@ func TestWorkQueueRepositoryObserverCompilation(t *testing.T) {
 			require.False(t, isWorkQueueParticipant(data))
 			require.False(t, workQueueRequiresAssignment(data))
 			require.NotNil(t, data.SafeOutputs.CreateIssues)
-			require.NotContains(t, strings.Join(workQueuePolicyEnvironment(data), ""), "GH_AW_WORK_QUEUE_POLICY:")
-			require.Empty(t, compiler.buildWorkQueueClaimReconciliationStep(data))
-			controls, err := compiler.buildWorkQueueControlProcessingStep(data)
+			build := compiler.standaloneSteps()
+			require.NotContains(t, strings.Join(build.workQueuePolicyEnvironment(data), ""), "GH_AW_WORK_QUEUE_POLICY:")
+			require.Empty(t, build.buildWorkQueueFinishStep(build.engineBinding, data))
+			controls, err := build.buildWorkQueueControlProcessingStep(data)
 			require.NoError(t, err)
 			require.Empty(t, controls)
 			after, err := os.ReadFile(lockPath)
@@ -383,7 +329,7 @@ Read and finish assigned work.
 `
 			require.NoError(t, os.WriteFile(workflowPath, []byte(workflow), 0o600))
 			compiler := NewCompiler(WithVersion("integration"))
-			compiler.SetApprove(true)
+			compiler.approve = true
 			err := compiler.CompileWorkflow(workflowPath)
 			require.ErrorContains(t, err, "storage")
 			_, err = os.Stat(filepath.Join(dir, "worker.lock.yml"))
@@ -511,7 +457,7 @@ safe-outputs:
 Process original immutable Claims.
 `), 0o600))
 	compiler := NewCompiler(WithVersion("integration"))
-	compiler.SetApprove(true)
+	compiler.approve = true
 	require.NoError(t, compiler.CompileWorkflow(workflowPath))
 	content, err := os.ReadFile(filepath.Join(dir, "claim-worker.lock.yml"))
 	require.NoError(t, err)
@@ -528,25 +474,28 @@ Process original immutable Claims.
 		require.NotContains(t, job, "issues: write")
 		require.Contains(t, job, "path: /tmp/gh-aw/claims/")
 		require.Contains(t, job, "steps.redact_secrets.outcome == 'success'")
+		require.NotContains(t, job, "- name: Copy gh-aw binary for MCP Server\n", "job %s installs no gh-aw binary", name)
+		require.Contains(t, job, `await main("prepare-claim-adapter");`)
 	}
 	require.Contains(t, extractJobSection(compiled, "work_queue_prepare_prepared_0"), "PREPARER_MODE")
-	require.Contains(t, extractJobSection(compiled, "work_queue_prepare_scripted_0"), "work_queue_prepare_claim_script.cjs")
+	require.Contains(t, extractJobSection(compiled, "work_queue_prepare_scripted_0"), "claim_script_runner.cjs")
 	trusted := extractJobSection(compiled, "safe_outputs")
 	require.Contains(t, trusted, "checks: write")
 	require.Contains(t, trusted, "contents: write")
 	require.Contains(t, trusted, "pull-requests: write")
 	require.Contains(t, trusted, "git_tree")
-	require.Contains(t, trusted, "artifact-ids: ${{ needs.work_queue_prepare_code_15.outputs.artifact_id }}")
+	require.Contains(t, trusted, "artifact-ids: ${{ needs.work_queue_prepare_code_0.outputs.artifact_id }}")
+	require.NotContains(t, trusted, "work_queue_prepare_code_1")
 	require.NotContains(t, trusted, "node prepare-code.cjs")
 	require.Contains(t, trusted, "github_rest")
 	require.Contains(t, trusted, "github_graphql")
 	require.Contains(t, trusted, "discussions: write")
-	require.Contains(t, trusted, "artifact-ids: ${{ needs.work_queue_prepare_discussion_15.outputs.artifact_id }}")
+	require.Contains(t, trusted, "artifact-ids: ${{ needs.work_queue_prepare_discussion_0.outputs.artifact_id }}")
 	require.NotContains(t, trusted, "node prepare-discussion.cjs")
-	require.Contains(t, trusted, "work_queue_control_adapter.cjs")
-	require.Less(t, strings.Index(trusted, "finish_work_queue_claim.cjs"), strings.Index(trusted, "work_queue_control_adapter.cjs"))
+	require.Contains(t, trusted, `await main("controls"`)
+	require.Less(t, strings.Index(trusted, `await main("controls"`), strings.Index(trusted, `await main("finish"`))
 	require.Contains(t, trusted, "receipt_id")
-	require.Contains(t, trusted, "artifact-ids: ${{ needs.work_queue_prepare_checks_15.outputs.artifact_id }}")
+	require.Contains(t, trusted, "artifact-ids: ${{ needs.work_queue_prepare_checks_0.outputs.artifact_id }}")
 	require.NotContains(t, trusted, "node raw.cjs")
 	require.NotContains(t, trusted, "node prepare.cjs")
 	require.Contains(t, trusted, "Download Claim-scoped staged assets")
@@ -577,6 +526,7 @@ Process the assigned work.
 on: workflow_dispatch
 tools:
   work-queue: true
+  repo-memory: true
 safe-outputs:
   dispatch-workflow:
     workflows: [worker]
@@ -584,114 +534,21 @@ safe-outputs:
 Read the queue and dispatch an available Work identity.
 `), 0o600))
 	compiler := NewCompiler(WithVersion("integration"))
-	compiler.SetApprove(true)
+	compiler.approve = true
 	require.NoError(t, compiler.CompileWorkflow(dispatcherPath))
 	compiled, err := os.ReadFile(filepath.Join(workflowsDir, "dispatcher.lock.yml"))
 	require.NoError(t, err)
-	assertWorkQueueProtectedOriginTransport(t, compiled)
 	require.Contains(t, string(compiled), `work_queue_enabled`)
 	require.Contains(t, string(compiled), `work_queue_workflows`)
-	require.Contains(t, string(compiled), `work_queue`)
+	require.Contains(t, string(compiled), "push_repo_memory.cjs")
 	require.NotContains(t, string(compiled), "WORK_QUEUE_HMAC_SECRET")
+	require.NotContains(t, string(compiled), "capture_work_queue_intent_origin.cjs")
+	require.NotContains(t, string(compiled), "GH_AW_WORK_QUEUE_INTENT_ORIGIN")
 	require.Contains(t, string(compiled), "GH_AW_WORK_QUEUE_POLICY:")
-	require.Contains(t, string(compiled), `\"authorization\":\"aw\"`)
+	require.Contains(t, string(compiled), `\"version\":6`)
 	inputs, err := extractWorkflowDispatchInputs(filepath.Join(workflowsDir, "dispatcher.lock.yml"))
 	require.NoError(t, err)
 	require.NotContains(t, inputs, WorkQueueClaimInputName)
-}
-
-func assertWorkQueueProtectedOriginTransport(t *testing.T, content []byte) {
-	t.Helper()
-	var compiled struct {
-		Jobs map[string]struct {
-			Env     map[string]string `yaml:"env"`
-			Outputs map[string]string `yaml:"outputs"`
-			Steps   []struct {
-				ID   string            `yaml:"id"`
-				Name string            `yaml:"name"`
-				Env  map[string]string `yaml:"env"`
-				With map[string]any    `yaml:"with"`
-			} `yaml:"steps"`
-		} `yaml:"jobs"`
-	}
-	require.NoError(t, yaml.Unmarshal(content, &compiled))
-	activation := compiled.Jobs[string(constants.ActivationJobName)]
-	require.Equal(t, "${{ steps.work_queue_snapshot.outputs.work_queue_origin }}", activation.Outputs["work_queue_origin"])
-	agent := compiled.Jobs[string(constants.AgentJobName)]
-	require.Equal(t, "${{ steps.work_queue_intent_origin.outputs.work_queue_origin }}", agent.Outputs["work_queue_origin"])
-	downloadIndex, originIndex, executionIndex := -1, -1, -1
-	for index, step := range agent.Steps {
-		if step.Name == "Download activation artifact" {
-			downloadIndex = index
-		}
-		if step.ID == "work_queue_intent_origin" {
-			originIndex = index
-			script, ok := step.With["script"].(string)
-			require.True(t, ok)
-			require.Contains(t, script, "capture_work_queue_intent_origin.cjs")
-			require.Equal(t, 1, strings.Count(script, "const { setupGlobals }"))
-			require.Equal(t, 1, strings.Count(script, "setupGlobals(core, github, context, exec, io, getOctokit);"))
-			assertWorkQueueScriptSyntax(t, script)
-		}
-		if step.ID == "agentic_execution" {
-			executionIndex = index
-			require.NotEqual(t, -1, originIndex, "trusted origin capture must precede engine execution")
-		}
-		if step.Name == "User origin ordering marker" {
-			require.NotEqual(t, -1, originIndex, "trusted origin capture must precede user steps")
-		}
-	}
-	require.GreaterOrEqual(t, downloadIndex, 0)
-	require.Greater(t, originIndex, downloadIndex)
-	require.Greater(t, executionIndex, originIndex)
-	for _, name := range []constants.JobName{constants.AgentJobName, constants.SafeOutputsJobName} {
-		job := compiled.Jobs[string(name)]
-		expected := "${{ needs.activation.outputs.work_queue_origin }}"
-		if name == constants.SafeOutputsJobName {
-			expected = "${{ needs.agent.outputs.work_queue_origin }}"
-		}
-		require.Equal(t, expected, job.Env["GH_AW_WORK_QUEUE_INTENT_ORIGIN"], name)
-		for _, step := range job.Steps {
-			require.NotContains(t, step.Env, "GH_AW_WORK_QUEUE_INTENT_ORIGIN", "step %s must inherit its protected job-level origin rather than replacing it", step.ID)
-		}
-	}
-}
-
-func assertWorkQueueScriptSyntax(t *testing.T, script string) {
-	t.Helper()
-	node, err := exec.LookPath("node")
-	require.NoError(t, err)
-	command := exec.Command(node, "--check", "--input-type=commonjs")
-	command.Stdin = strings.NewReader("(async () => {\n" + script + "\n});")
-	output, err := command.CombinedOutput()
-	require.NoError(t, err, "%s", output)
-}
-
-func TestWorkQueueControlScriptSyntax(t *testing.T) {
-	for _, worker := range []bool{false, true} {
-		name := "dispatcher"
-		if worker {
-			name = "worker"
-		}
-		t.Run(name, func(t *testing.T) {
-			data := &WorkflowData{Tools: map[string]any{"work-queue": map[string]any{"worker": worker}}, SafeOutputs: &SafeOutputsConfig{}}
-			if !worker {
-				data.SafeOutputs.DispatchWorkflow = &DispatchWorkflowConfig{Workflows: []string{"worker"}}
-			}
-			require.NoError(t, validateWorkQueueConfiguration(data))
-			var steps []struct {
-				With struct {
-					Script string
-				}
-			}
-			controlSteps, err := NewCompiler().buildWorkQueueControlProcessingStep(data)
-			require.NoError(t, err)
-			require.NoError(t, yaml.Unmarshal([]byte(strings.Join(controlSteps, "")), &steps))
-			require.Len(t, steps, 1)
-			require.NotEmpty(t, steps[0].With.Script)
-			assertWorkQueueScriptSyntax(t, steps[0].With.Script)
-		})
-	}
 }
 
 func TestWorkQueueRepositoryObserversUseOrdinaryOutputs(t *testing.T) {
@@ -704,15 +561,16 @@ func TestWorkQueueRepositoryObserversUseOrdinaryOutputs(t *testing.T) {
 			require.False(t, workQueueRequiresAssignment(data))
 			require.NotNil(t, data.SafeOutputs)
 			require.NotNil(t, data.SafeOutputs.CreateIssues)
-			require.Empty(t, compiler.buildWorkQueueClaimReconciliationStep(data))
-			controlSteps, err := compiler.buildWorkQueueControlProcessingStep(data)
+			build := compiler.standaloneSteps()
+			require.Empty(t, build.buildWorkQueueFinishStep(build.engineBinding, data))
+			controlSteps, err := build.buildWorkQueueControlProcessingStep(data)
 			require.NoError(t, err)
 			require.Empty(t, controlSteps)
 			permissions, _ := safeOutputsJobPermissions(data)
 			require.Contains(t, permissions.RenderToYAML(), "issues: write")
 			require.NotContains(t, permissions.RenderToYAML(), "contents: write")
 			require.NotContains(t, permissions.RenderToYAML(), "actions: write")
-			require.Equal(t, []string{"work_queue_read", "work_queue_explain"}, workQueueMCPToolNames(data))
+			require.Equal(t, []string{"work_queue_read"}, workQueueMCPToolNames(data))
 			require.NoError(t, compiler.CompileWorkflow(filepath.Join("../../.github/workflows", name+".md")))
 		})
 	}
@@ -730,7 +588,7 @@ func TestWorkQueueRepositoryObserversEmitProtectedOrdinaryOutputs(t *testing.T) 
 			}
 			filename := filepath.Join(directory, name+".md")
 			compiler := NewCompiler(WithVersion("integration"), WithWorkflowIdentifier(name))
-			compiler.SetApprove(true)
+			compiler.approve = true
 			data, err := compiler.ParseWorkflowFile(filename)
 			require.NoError(t, err)
 			require.Equal(t, "observer", workQueueRuntimeRole(data))
@@ -741,10 +599,10 @@ func TestWorkQueueRepositoryObserversEmitProtectedOrdinaryOutputs(t *testing.T) 
 			require.Contains(t, compiled, `GH_AW_WORK_QUEUE_ROLE: "observer"`)
 			require.NotContains(t, compiled, "GH_AW_WORK_QUEUE_POLICY:")
 			require.NotContains(t, compiled, "GH_AW_WORK_QUEUE_INTENT_ORIGIN:")
-			require.NotContains(t, compiled, "work_queue_claim_reconciliation")
+			require.NotContains(t, compiled, "work_queue_finish")
 			require.NotContains(t, compiled, "work_queue_controls")
 			require.NotContains(t, compiled, constants.WorkQueueFinishIntentMount)
-			require.Contains(t, compiled, `"tools": ["work_queue_read", "work_queue_explain"]`)
+			require.Contains(t, compiled, `"tools": ["work_queue_read"]`)
 			safeOutputs := extractJobSection(compiled, string(constants.SafeOutputsJobName))
 			require.Contains(t, safeOutputs, "issues: write")
 			require.NotContains(t, safeOutputs, "contents: write")
@@ -831,4 +689,275 @@ func TestWorkQueueSmokeVerification(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCopilotWorkQueueWorkerFinishTransports(t *testing.T) {
+	memory, err := json.Marshal(workQueueMemoryFixture())
+	require.NoError(t, err)
+	const finish = "work-queue(work_queue_claim_finish)"
+	allowTool := regexp.MustCompile(`--allow-tool (?:'([^']*)'|(\S+))`)
+	for _, entry := range []struct {
+		cliProxy bool
+		native   bool
+	}{{false, true}, {true, false}} {
+		t.Run(fmt.Sprintf("cli-proxy=%t", entry.cliProxy), func(t *testing.T) {
+			lock := compileWorkflowAndReadLock(t, fmt.Sprintf(`---
+on: workflow_dispatch
+engine: copilot
+permissions:
+  contents: read
+  copilot-requests: write
+tools:
+  cli-proxy: %t
+  bash: [echo]
+  work-queue:
+    worker: true
+    require-assignment: true
+    memory: %s
+---`, entry.cliProxy, memory))
+			var compiled struct {
+				Jobs map[string]struct {
+					Steps []struct {
+						ID  string `yaml:"id"`
+						Run string `yaml:"run"`
+					} `yaml:"steps"`
+				} `yaml:"jobs"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(lock), &compiled))
+			var execution, gateway string
+			for _, step := range compiled.Jobs["agent"].Steps {
+				switch step.ID {
+				case "agentic_execution":
+					execution = step.Run
+				case "start-mcp-gateway":
+					gateway = step.Run
+				}
+			}
+			require.NotEmpty(t, execution)
+			require.NotEmpty(t, gateway)
+			require.NotContains(t, execution, "--allow-all-tools")
+
+			counts := map[string]int{}
+			for _, match := range allowTool.FindAllStringSubmatch(strings.ReplaceAll(execution, `'\''`, "'"), -1) {
+				counts[match[1]+match[2]]++
+			}
+			require.Equal(t, 1, counts["shell(echo)"])
+			require.Equal(t, 1, counts["shell(work-queue:*)"])
+			for value := range counts {
+				require.NotContains(t, []string{"shell", "work-queue", "work-queue(*)"}, value)
+				if strings.HasPrefix(value, "work-queue(") {
+					require.Equal(t, finish, value, "only the native finish tool may be granted")
+				}
+			}
+			excluded := false
+			if _, list, found := strings.Cut(gateway, "export GH_AW_MCP_CLI_SERVERS='"); found {
+				list, _, _ = strings.Cut(list, "'")
+				var servers []string
+				require.NoError(t, json.Unmarshal([]byte(list), &servers))
+				excluded = slices.Contains(servers, "work-queue")
+			}
+			if entry.native {
+				require.Equal(t, 1, counts[finish])
+				require.False(t, excluded)
+			} else {
+				require.Zero(t, counts[finish])
+				require.True(t, excluded)
+			}
+		})
+	}
+}
+
+func TestWorkQueueScheduledWorkerCompilation(t *testing.T) {
+	dir := testutil.TempDir(t, "work-queue-scheduled-worker-")
+	workflowPath := filepath.Join(dir, "work-queue-scheduled-worker.md")
+	const schedule = "  schedule:\n    - cron: \"17 9 * * *\"\n"
+	workflow := `---
+on:
+` + schedule + `  workflow_dispatch:
+  skip-if-match: "is:issue is:open in:title sentinel"
+engine: claude
+tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+safe-outputs:
+  create-issue:
+    max: 1
+---
+
+Run the scheduled mission.
+`
+	const schedulePool = "    schedule-pool: daily\n"
+	workflow = strings.Replace(workflow, "    require-assignment: true\n", "    require-assignment: true\n"+schedulePool, 1)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github", "workflows"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, RepoConfigFileName), []byte(`{"work_queue":{"pools":{"daily":{"concurrency":6}}}}`), 0o600))
+	compileErr := func(source string) error {
+		t.Helper()
+		require.NoError(t, os.WriteFile(workflowPath, []byte(source), 0o600))
+		compiler := NewCompiler(WithVersion("integration"))
+		compiler.gitRoot = dir
+		compiler.approve = true
+		return compiler.CompileWorkflow(workflowPath)
+	}
+	compile := func(source string) (string, map[string]any) {
+		t.Helper()
+		require.NoError(t, compileErr(source))
+		content, err := os.ReadFile(filepath.Join(dir, "work-queue-scheduled-worker.lock.yml"))
+		require.NoError(t, err)
+		var parsed map[string]any
+		require.NoError(t, yaml.Unmarshal(content, &parsed))
+		return string(content), parsed
+	}
+
+	compiled, parsed := compile(workflow)
+	require.Equal(t, "gh-aw-work-queue-scheduled-worker-${{ github.run_id }}", parsed["concurrency"].(map[string]any)["group"])
+
+	on := parsed["on"].(map[string]any)
+	require.Equal(t, "17 9 * * *", on["schedule"].([]any)[0].(map[string]any)["cron"])
+	require.Contains(t, on["workflow_dispatch"].(map[string]any)["inputs"].(map[string]any), "work_queue_assignment")
+
+	jobs := parsed["jobs"].(map[string]any)
+	require.NotContains(t, jobs[string(constants.AgentJobName)].(map[string]any), "concurrency")
+	scheduleJob := jobs[workQueueScheduleJobName].(map[string]any)
+	require.Equal(t, string(constants.PreActivationJobName), scheduleJob["needs"])
+	scheduleIf := scheduleJob["if"].(string)
+	require.Contains(t, scheduleIf, "github.event_name == 'schedule'")
+	require.Contains(t, scheduleIf, "needs.pre_activation.outputs.activated == 'true'")
+	require.Equal(t, map[string]any{"actions": "read", "contents": "write"}, scheduleJob["permissions"])
+	require.NotContains(t, scheduleJob, "environment")
+	scheduleSection := extractJobSection(compiled, workQueueScheduleJobName)
+	require.Contains(t, scheduleSection, `await main("schedule");`)
+	require.NotContains(t, scheduleSection, "- name: Copy gh-aw binary for MCP Server\n")
+	require.Contains(t, scheduleSection, `GH_AW_WORKFLOW_ID: "work-queue-scheduled-worker"`)
+	require.Contains(t, scheduleSection, `GH_AW_WORK_QUEUE_SCHEDULE_POOL: "daily"`)
+	require.Contains(t, scheduleSection, "GH_AW_WORK_QUEUE_POLICY")
+	require.NotContains(t, scheduleSection, "GH_AW_WORK_QUEUE_ROLE")
+
+	for name, value := range jobs {
+		condition, _ := value.(map[string]any)["if"].(string)
+		switch name {
+		case workQueueScheduleJobName:
+		case string(constants.PreActivationJobName):
+			require.NotContains(t, condition, "!= 'schedule'")
+		default:
+			require.True(t, strings.HasPrefix(condition, "${{ github.event_name != 'schedule'"), "jobs.%s.if = %q", name, condition)
+		}
+	}
+
+	guarded := strings.Replace(workflow, "  workflow_dispatch:\n", "  workflow_dispatch:\n  manual-approval: approvals\n  needs: [authorize]\n", 1)
+	guarded = strings.Replace(guarded, "safe-outputs:\n", `jobs:
+  activation:
+    needs: [authorize]
+    if: needs.authorize.result == 'success'
+  authorize:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo authorized
+safe-outputs:
+`, 1)
+	_, guardedParsed := compile(guarded)
+	guardedJobs := guardedParsed["jobs"].(map[string]any)
+	guardedSchedule := guardedJobs[workQueueScheduleJobName].(map[string]any)
+	require.Contains(t, guardedSchedule["needs"], "authorize")
+	require.Contains(t, guardedSchedule["if"], "needs.authorize.result == 'success'")
+	require.Equal(t, "approvals", guardedSchedule["environment"])
+	authorizationIf, _ := guardedJobs["authorize"].(map[string]any)["if"].(string)
+	require.NotContains(t, authorizationIf, "!= 'schedule'")
+
+	compiled, _ = compile(strings.Replace(workflow, schedulePool, "", 1))
+	require.Contains(t, extractJobSection(compiled, workQueueScheduleJobName), `GH_AW_WORK_QUEUE_SCHEDULE_POOL: "default"`)
+
+	_, parsed = compile(strings.Replace(workflow, "  workflow_dispatch:\n", "  workflow_dispatch:\n  manual-approval: approvers\n", 1))
+	approval := parsed["jobs"].(map[string]any)[workQueueScheduleJobName].(map[string]any)
+	require.Equal(t, parsed["jobs"].(map[string]any)["activation"].(map[string]any)["environment"], approval["environment"])
+	require.NotEmpty(t, approval["environment"])
+
+	err := compileErr(strings.Replace(workflow, "safe-outputs:\n", "jobs:\n  work_queue_schedule:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo injected\nsafe-outputs:\n", 1))
+	require.ErrorContains(t, err, "jobs.work_queue_schedule is compiler-owned and cannot be customized")
+
+	err = compileErr(strings.Replace(workflow, "engine: claude\n", "engine: claude\nif: github.event_name == 'schedule'\n", 1))
+	require.ErrorContains(t, err, "a condition on github.event_name or github.event.schedule cannot hold")
+	err = compileErr(strings.Replace(workflow, "schedule-pool: daily", "schedule-pool: weekly", 1))
+	require.ErrorContains(t, err, `tools.work-queue.schedule-pool: pool "weekly" is not configured in .github/workflows/aw.json work_queue.pools`)
+
+	err = compileErr(strings.Replace(workflow, schedule, "", 1))
+	require.ErrorContains(t, err, "tools.work-queue.schedule-pool: requires worker: true and on.schedule")
+
+	compiled, parsed = compile(strings.Replace(strings.Replace(workflow, schedule, "", 1), schedulePool, "", 1))
+	require.NotContains(t, parsed["jobs"].(map[string]any), workQueueScheduleJobName)
+	require.NotContains(t, compiled, "github.event_name != 'schedule'")
+}
+
+func TestWorkQueueBackoffCompilation(t *testing.T) {
+	dir := testutil.TempDir(t, "work-queue-backoff-")
+	workflowsDir := filepath.Join(dir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0o755))
+	compile := func(name, source string) (string, map[string]any) {
+		t.Helper()
+		path := filepath.Join(workflowsDir, name+".md")
+		require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
+		compiler := NewCompiler(WithVersion("integration"))
+		compiler.gitRoot = dir
+		compiler.approve = true
+		compiler.SetWorkflowIdentifier(name + ".md")
+		require.NoError(t, compiler.CompileWorkflow(path))
+		content, err := os.ReadFile(filepath.Join(workflowsDir, name+".lock.yml"))
+		require.NoError(t, err)
+		var parsed map[string]any
+		require.NoError(t, yaml.Unmarshal(content, &parsed))
+		return string(content), parsed
+	}
+
+	t.Run("scheduled worker gates its schedule job", func(t *testing.T) {
+		compiled, _ := compile("scheduled-worker", `---
+on:
+  schedule: daily
+  workflow_dispatch:
+engine: claude
+tools:
+  work-queue:
+    worker: true
+    backoff-size: 2
+    backoff-step: 1
+---
+Run the scheduled mission.
+`)
+		scheduleSection := extractJobSection(compiled, workQueueScheduleJobName)
+		require.Contains(t, scheduleSection, "GH_AW_WORK_QUEUE_BACKOFF")
+		require.Contains(t, scheduleSection, `\"size\":2,\"step\":1`)
+		require.NotContains(t, compiled, string(constants.CheckWorkQueueBackoffStepID))
+	})
+
+	t.Run("scheduled dispatcher gates pre_activation", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(workflowsDir, "worker.md"), []byte("---\non: workflow_dispatch\ntools:\n  work-queue:\n    worker: true\n---\nProcess queue work.\n"), 0o600))
+		compiled, parsed := compile("dispatcher", `---
+on:
+  schedule: daily around 12:00
+engine: claude
+tools:
+  work-queue:
+    backoff-size: 3
+safe-outputs:
+  dispatch-workflow:
+    workflows: [worker]
+---
+Dispatch queued work.
+`)
+		preActivation := parsed["jobs"].(map[string]any)[string(constants.PreActivationJobName)].(map[string]any)
+		var stepIDs []string
+		for _, step := range preActivation["steps"].([]any) {
+			if id, ok := step.(map[string]any)["id"].(string); ok {
+				stepIDs = append(stepIDs, id)
+			}
+		}
+		require.Contains(t, stepIDs, string(constants.CheckWorkQueueBackoffStepID))
+		permissions := preActivation["permissions"].(map[string]any)
+		require.Equal(t, "read", permissions["actions"])
+		require.Equal(t, "read", permissions["contents"])
+		require.Contains(t, preActivation["outputs"].(map[string]any)["activated"], "steps.check_work_queue_backoff.outputs.work_queue_backoff_ok == 'true'")
+		preActivationSection := extractJobSection(compiled, string(constants.PreActivationJobName))
+		require.NotContains(t, preActivationSection, "- name: Copy gh-aw binary for MCP Server\n")
+		require.Contains(t, preActivationSection, `await main("backoff");`)
+		require.Contains(t, preActivationSection, "GH_AW_WORK_QUEUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}")
+	})
 }

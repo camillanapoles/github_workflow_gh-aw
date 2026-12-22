@@ -8,28 +8,31 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 var consolidatedSafeOutputsEnvvarsLog = logger.New("workflow:compiler_safe_outputs_envvars")
 
 // buildJobLevelSafeOutputEnvVars builds environment variables that should be set at the job level
 // for the consolidated safe_outputs job. These are variables that are common to all safe output steps.
-func (c *Compiler) buildJobLevelSafeOutputEnvVars(data *WorkflowData, workflowID string) map[string]string {
+func (c *compilerInputs) buildJobLevelSafeOutputEnvVars(data *WorkflowData, markdownPath string) map[string]string {
 	envVars := c.addIssueLabelEnv(make(map[string]string))
 	addObjectPackLimitEnv(envVars)
 	addJobLevelWorkQueueEnvVars(envVars, data)
-	c.addJobLevelWorkflowMetadata(envVars, data, workflowID)
+	c.addJobLevelWorkflowMetadata(envVars, data, markdownPath)
 	addJobLevelEngineMetadata(envVars, data)
 	addJobLevelCommandMetadata(envVars, data)
 	c.addJobLevelSafeOutputConfig(envVars, data)
-	if data.SafeOutputs != nil && safeOutputAuthorizationEnabled(data.SafeOutputs) {
+	if data.SafeOutputs != nil && data.SafeOutputs.RequiresFreshReviewSnapshot() {
+		envVars["GH_AW_REVIEW_AGENT_RESULT"] = fmt.Sprintf("${{ needs.%s.result }}", constants.AgentJobName)
+	}
+	if data.SafeOutputs != nil && safeoutputs.SafeOutputAuthorizationEnabled(data.SafeOutputs) {
 		maps.Copy(envVars, safeOutputAuthorizationDefaultEnv(data.SafeOutputs))
-		envVars["GH_AW_AUTHORIZATION_WORKFLOW_HASH"] = fmt.Sprintf("%q", data.FrontmatterHash+":"+data.BodyHash)
+		envVars["GH_AW_AUTHORIZATION_WORKFLOW_HASH"] = fmt.Sprintf("%q", data.Document.FrontmatterHash+":"+data.Document.BodyHash)
 		config := make(map[string]any)
-		for name, builder := range handlerRegistry {
-			if builder(data.SafeOutputs) != nil {
-				config[name] = make(map[string]any)
-			}
+		for name := range safeoutputs.RuntimeSettings(data.SafeOutputs) {
+			config[name] = make(map[string]any)
 		}
 		if data.SafeOutputs.DispatchRepository != nil {
 			tools := make(map[string]any)
@@ -38,7 +41,7 @@ func (c *Compiler) buildJobLevelSafeOutputEnvVars(data *WorkflowData, workflowID
 			}
 			config["dispatch_repository"] = map[string]any{"tools": tools}
 		}
-		addSafeOutputAuthorizationRuntimeConfig(config, data.SafeOutputs)
+		safeoutputs.AddSafeOutputAuthorizationRuntimeConfig(config, data.SafeOutputs)
 		if encoded, err := json.Marshal(config); err == nil {
 			envVars["GH_AW_SAFE_OUTPUTS_AUTHORIZATION_CONFIG"] = fmt.Sprintf("%q", string(encoded))
 		}
@@ -46,8 +49,8 @@ func (c *Compiler) buildJobLevelSafeOutputEnvVars(data *WorkflowData, workflowID
 			envVars["GH_AW_SAFE_OUTPUTS_AUTHORIZATION_COVERAGE"] = fmt.Sprintf("%q", string(encoded))
 		}
 	}
-	for _, alias := range sliceutil.SortedKeys(data.Connectors) {
-		if plan := data.Connectors[alias].SafeOutputPlan; plan != "" {
+	for _, alias := range sliceutil.SortedKeys(data.Connectors.Resolved) {
+		if plan := data.Connectors.Resolved[alias].SafeOutputPlan; plan != "" {
 			envVars[connectorEnvPrefix(alias)+"PLAN"] = quoteYAMLEnvValue(plan)
 		}
 	}
@@ -58,16 +61,14 @@ func addJobLevelWorkQueueEnvVars(envVars map[string]string, data *WorkflowData) 
 	if isWorkQueueEnabled(data) {
 		envVars["GH_AW_WORK_QUEUE_ENABLED"] = `"true"`
 		envVars["GH_AW_WORK_QUEUE_ROLE"] = fmt.Sprintf("%q", workQueueRuntimeRole(data))
-		if isWorkQueueParticipant(data) {
-			envVars["GH_AW_WORK_QUEUE_INTENT_ORIGIN"] = `"${{ needs.agent.outputs.work_queue_origin }}"`
-		}
 		envVars["GH_AW_WORK_QUEUE_SNAPSHOT"] = fmt.Sprintf("%q", constants.WorkQueueSnapshotPath)
 	}
 }
 
-func (c *Compiler) addJobLevelWorkflowMetadata(envVars map[string]string, data *WorkflowData, workflowID string) {
+func (c *compilerInputs) addJobLevelWorkflowMetadata(envVars map[string]string, data *WorkflowData, markdownPath string) {
 	// Set GH_AW_WORKFLOW_ID to the workflow ID (filename without extension)
 	// This is used for branch naming in create_pull_request and other operations
+	workflowID := GetWorkflowIDFromPath(markdownPath)
 	envVars["GH_AW_WORKFLOW_ID"] = fmt.Sprintf("%q", workflowID)
 
 	// Set GH_AW_CALLER_WORKFLOW_ID to uniquely identify the calling workflow at runtime.
@@ -79,10 +80,10 @@ func (c *Compiler) addJobLevelWorkflowMetadata(envVars map[string]string, data *
 	envVars["GH_AW_CALLER_WORKFLOW_ID"] = fmt.Sprintf(`"${{ github.repository }}/%s"`, workflowID)
 
 	// Add workflow metadata that's common to all steps
-	envVars["GH_AW_WORKFLOW_NAME"] = fmt.Sprintf("%q", data.Name)
+	envVars["GH_AW_WORKFLOW_NAME"] = fmt.Sprintf("%q", data.DisplayName)
 
-	if data.FrontmatterEmoji != "" {
-		envVars["GH_AW_WORKFLOW_EMOJI"] = fmt.Sprintf("%q", data.FrontmatterEmoji)
+	if data.Emoji != "" {
+		envVars["GH_AW_WORKFLOW_EMOJI"] = fmt.Sprintf("%q", data.Emoji)
 	}
 
 	if data.Source != "" {
@@ -91,7 +92,7 @@ func (c *Compiler) addJobLevelWorkflowMetadata(envVars map[string]string, data *
 		if sourceURL != "" {
 			envVars["GH_AW_WORKFLOW_SOURCE_URL"] = fmt.Sprintf("%q", sourceURL)
 		}
-	} else if localURL := buildLocalWorkflowSourceURL(c.markdownPath); localURL != "" {
+	} else if localURL := buildLocalWorkflowSourceURL(markdownPath); localURL != "" {
 		// For local workflows (no external source), point to the markdown file in the repo
 		// so that failure issue links resolve to the workflow source rather than "#".
 		envVars["GH_AW_WORKFLOW_SOURCE_URL"] = fmt.Sprintf("%q", localURL)
@@ -110,21 +111,21 @@ func (c *Compiler) addJobLevelWorkflowMetadata(envVars map[string]string, data *
 
 func addJobLevelEngineMetadata(envVars map[string]string, data *WorkflowData) {
 	// Add engine metadata that's common to all steps
-	if data.EngineConfig != nil {
-		if data.EngineConfig.ID != "" {
-			envVars["GH_AW_ENGINE_ID"] = fmt.Sprintf("%q", data.EngineConfig.ID)
+	if data.Engine != nil {
+		if data.Engine.ID != "" {
+			envVars["GH_AW_ENGINE_ID"] = fmt.Sprintf("%q", data.Engine.ID)
 		}
-		if data.EngineConfig.Version != "" {
-			envVars["GH_AW_ENGINE_VERSION"] = fmt.Sprintf("%q", data.EngineConfig.Version)
+		if data.Engine.Version != "" {
+			envVars["GH_AW_ENGINE_VERSION"] = fmt.Sprintf("%q", data.Engine.Version)
 		}
 		// Prefer explicit compile-time model; fall back to the runtime model captured by the
 		// activation job so footers always show the actual model used for auditability.
-		if data.Model != "" && data.EngineConfig.ModelRouting == nil {
+		if data.Model != "" && data.Engine.ModelRouting == nil {
 			envVars["GH_AW_ENGINE_MODEL"] = fmt.Sprintf("%q", data.Model)
 		} else {
 			envVars["GH_AW_ENGINE_MODEL"] = fmt.Sprintf("${{ needs.%s.outputs.model }}", constants.AgentJobName)
 		}
-		if data.EngineConfig.ModelRouting != nil {
+		if data.Engine.ModelRouting != nil {
 			envVars["GH_AW_ENGINE_MODEL_EFFORT"] = fmt.Sprintf("${{ needs.%s.outputs.model_effort }}", constants.AgentJobName)
 			envVars["GH_AW_MODEL_ROUTING_STATUS"] = fmt.Sprintf("${{ needs.%s.outputs.model_routing_status }}", constants.AgentJobName)
 		}
@@ -136,28 +137,32 @@ func addJobLevelEngineMetadata(envVars map[string]string, data *WorkflowData) {
 }
 
 func addJobLevelCommandMetadata(envVars map[string]string, data *WorkflowData) {
+	cmds := data.Triggers.Commands
 	// Add slash command metadata so safe output handlers can render run-again footer hints.
-	if len(data.Command) > 0 {
-		if commandsJSON, err := json.Marshal(data.Command); err == nil {
+	if cmds.Slash.Enabled() {
+		if commandsJSON, err := json.Marshal(cmds.Slash.Names); err == nil {
 			envVars["GH_AW_COMMANDS"] = fmt.Sprintf("%q", string(commandsJSON))
 		}
-		if data.CommandPlaceholder != "" {
-			envVars["GH_AW_COMMAND_PLACEHOLDER"] = fmt.Sprintf("%q", data.CommandPlaceholder)
+		if cmds.Slash.Placeholder != "" {
+			envVars["GH_AW_COMMAND_PLACEHOLDER"] = fmt.Sprintf("%q", cmds.Slash.Placeholder)
 		}
 	}
 	// Add label command metadata so safe output handlers can render run-again footer hints.
-	if len(data.LabelCommand) > 0 {
-		if labelCommandsJSON, err := json.Marshal(data.LabelCommand); err == nil {
+	if cmds.Label.Enabled() {
+		if labelCommandsJSON, err := json.Marshal(cmds.Label.Names); err == nil {
 			envVars["GH_AW_LABEL_COMMANDS"] = fmt.Sprintf("%q", string(labelCommandsJSON))
 		}
 	}
 }
 
-func (c *Compiler) addJobLevelSafeOutputConfig(envVars map[string]string, data *WorkflowData) {
+func (c *compilerInputs) addJobLevelSafeOutputConfig(envVars map[string]string, data *WorkflowData) {
+	if addCommentHasKnownIssueTarget(data) {
+		envVars["GH_AW_ISSUE_ONLY"] = `"true"`
+	}
 	// Add safe output job environment variables (staged/target repo)
 	if data.SafeOutputs != nil {
 		if value := resolveSafeOutputsStagedValue(c.trialMode, data.SafeOutputs.Staged); value != nil {
-			if isExpression(*value) {
+			if conditions.IsExpression(*value) {
 				envVars["GH_AW_SAFE_OUTPUTS_STAGED"] = *value
 			} else {
 				envVars["GH_AW_SAFE_OUTPUTS_STAGED"] = "\"true\""
@@ -181,7 +186,7 @@ func (c *Compiler) addJobLevelSafeOutputConfig(envVars map[string]string, data *
 		}
 	}
 
-	// Note: GH_AW_CI_TRIGGER_TOKEN is added at the step level (in buildHandlerManagerStep)
+	// Note: GH_AW_CI_TRIGGER_TOKEN is added at the step level (in buildBoundHandlerManagerStep)
 	// rather than job level, since only the Process Safe Outputs step needs it,
 	// and only when create-pull-request or push-to-pull-request-branch is configured.
 
@@ -196,6 +201,8 @@ func (c *Compiler) addJobLevelSafeOutputConfig(envVars map[string]string, data *
 		envVars["GH_AW_DETECTION_CONCLUSION"] = fmt.Sprintf("${{ needs.%s.outputs.detection_conclusion }}", constants.DetectionJobName)
 		envVars["GH_AW_DETECTION_REASON"] = fmt.Sprintf("${{ needs.%s.outputs.detection_reason }}", constants.DetectionJobName)
 		envVars["GH_AW_DETECTION_THREAT_KINDS"] = fmt.Sprintf("${{ needs.%s.outputs.detection_threat_kinds }}", constants.DetectionJobName)
+		envVars["GH_AW_DETECTION_MODELS"] = fmt.Sprintf("${{ needs.%s.outputs.detection_models || '[]' }}", constants.DetectionJobName)
+		envVars["GH_AW_DETECTION_MODEL_NAMES_UNAVAILABLE"] = fmt.Sprintf("${{ needs.%s.outputs.detection_model_names_unavailable || 'false' }}", constants.DetectionJobName)
 		envVars["GH_AW_RUN_DETECTION"] = fmt.Sprintf("${{ needs.%s.outputs.run_detection }}", constants.DetectionJobName)
 		envVars["GH_AW_THREAT_DETECTION_AIC"] = fmt.Sprintf("${{ needs.%s.outputs.aic }}", constants.DetectionJobName)
 	}
@@ -206,7 +213,7 @@ func (c *Compiler) addJobLevelSafeOutputConfig(envVars map[string]string, data *
 	// For workflow_run triggers this prevents attribution drift when a new commit lands
 	// on the PR while the agent is running (the safe_outputs job runs after the agent job
 	// and pulls.get() would otherwise return the new HEAD sha).
-	if headSHAExpr := headSHAExpressionForTrigger(data.RawFrontmatter["on"]); headSHAExpr != "" {
+	if headSHAExpr := data.Triggers.HeadSHAExpression; headSHAExpr != "" {
 		envVars["GH_AW_HEAD_SHA"] = headSHAExpr
 	}
 }

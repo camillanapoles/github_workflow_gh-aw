@@ -29,8 +29,7 @@ engine: copilot
 `), 0644))
 	require.NoError(t, os.WriteFile(filepath.Join(workflowDir, "shared", "context.md"), []byte("Use ${{ github.repository }}."), 0644))
 
-	compiler := workflow.NewCompiler()
-	compiler.SetQuiet(true)
+	compiler := workflow.NewFileCompiler(workflow.CompilerOptions{Quiet: true})
 	absolutePath, err := filepath.Abs(mdPath)
 	require.NoError(t, err)
 	require.NoError(t, compiler.CompileWorkflow(absolutePath))
@@ -60,13 +59,13 @@ func TestStatusCompiledBodyHash(t *testing.T) {
 	t.Parallel()
 	for _, mode := range []string{"true", "full"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			tmpDir := t.TempDir()
 			mdPath := filepath.Join(tmpDir, "test.md")
 			lockPath := filepath.Join(tmpDir, "test.lock.yml")
 			content := "---\non:\n  workflow_dispatch:\n  stale-check: " + mode + "\nengine: copilot\n---\nOriginal body.\n"
 			require.NoError(t, os.WriteFile(mdPath, []byte(content), 0644))
-			compiler := workflow.NewCompiler()
-			compiler.SetQuiet(true)
+			compiler := workflow.NewFileCompiler(workflow.CompilerOptions{Quiet: true})
 			require.NoError(t, compiler.CompileWorkflow(mdPath))
 			assert.Equal(t, "Yes", isCompiledUpToDate(mdPath, lockPath))
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	checkoutslice "github.com/github/gh-aw/pkg/workflow/feature/checkout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -29,7 +30,7 @@ func TestRuntimeCheckoutAllowPrivateReposParsing(t *testing.T) {
 		_, err := checkoutConfigFromMap(map[string]any{"multi": true, "repository": "org/a", "allow-private-repos": allowed})
 		require.ErrorContains(t, err, "checkout.allow-private-repos requires checkout.allowed-repos")
 		_, err = NewCompiler().CompileToYAML(&WorkflowData{
-			CheckoutConfigs: []*CheckoutConfig{{Multi: true, Repository: "org/a", AllowPrivateRepos: &allowed}},
+			Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{Multi: true, Repository: "org/a", AllowPrivateRepos: &allowed}}},
 		}, filepath.Join(t.TempDir(), "worker.md"))
 		require.ErrorContains(t, err, "checkout.allow-private-repos requires checkout.allowed-repos")
 	}
@@ -58,8 +59,8 @@ func TestRuntimeCheckoutAllowPrivateReposMerging(t *testing.T) {
 				})
 			}
 			manager := NewCheckoutManager(configs)
-			require.Len(t, manager.ordered, 1)
-			assert.Equal(t, tt.expected, manager.ordered[0].allowPrivateRepos)
+			require.Len(t, manager.merged.Ordered, 1)
+			assert.Equal(t, tt.expected, manager.merged.Ordered[0].AllowPrivateRepos)
 		})
 	}
 }

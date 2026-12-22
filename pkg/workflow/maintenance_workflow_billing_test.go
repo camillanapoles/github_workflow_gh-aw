@@ -8,20 +8,23 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/workflow/maintenance"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 func TestAllCopilotWorkflowsUseOrgBilling(t *testing.T) {
-	orgBillingPermission := "permissions:\n  copilot-requests: write"
+	orgBillingPermission := permissions.NewFromMap(map[PermissionScope]PermissionLevel{PermissionCopilotRequests: PermissionWrite})
 
 	t.Run("empty list returns false", func(t *testing.T) {
-		result := allCopilotWorkflowsUseOrgBilling([]*WorkflowData{})
+		result := maintenance.AllCopilotWorkflowsUseOrgBilling(summarizeMaintenance([]*WorkflowData{}))
 		if result {
 			t.Error("Expected false for empty list")
 		}
 	})
 
 	t.Run("nil entries are skipped", func(t *testing.T) {
-		result := allCopilotWorkflowsUseOrgBilling([]*WorkflowData{nil, nil})
+		result := maintenance.AllCopilotWorkflowsUseOrgBilling(summarizeMaintenance([]*WorkflowData{nil, nil}))
 		if result {
 			t.Error("Expected false when all entries are nil")
 		}
@@ -29,64 +32,64 @@ func TestAllCopilotWorkflowsUseOrgBilling(t *testing.T) {
 
 	t.Run("single copilot workflow with org billing returns true", func(t *testing.T) {
 		data := []*WorkflowData{
-			{Name: "wf1", Permissions: orgBillingPermission},
+			{DisplayName: "wf1", Permissions: orgBillingPermission},
 		}
-		if !allCopilotWorkflowsUseOrgBilling(data) {
+		if !maintenance.AllCopilotWorkflowsUseOrgBilling(summarizeMaintenance(data)) {
 			t.Error("Expected true when single Copilot workflow has copilot-requests: write")
 		}
 	})
 
 	t.Run("single copilot workflow without org billing returns false", func(t *testing.T) {
 		data := []*WorkflowData{
-			{Name: "wf1"},
+			{DisplayName: "wf1"},
 		}
-		if allCopilotWorkflowsUseOrgBilling(data) {
+		if maintenance.AllCopilotWorkflowsUseOrgBilling(summarizeMaintenance(data)) {
 			t.Error("Expected false when Copilot workflow lacks copilot-requests: write")
 		}
 	})
 
 	t.Run("all copilot workflows with org billing returns true", func(t *testing.T) {
 		data := []*WorkflowData{
-			{Name: "wf1", Permissions: orgBillingPermission},
-			{Name: "wf2", Permissions: orgBillingPermission},
+			{DisplayName: "wf1", Permissions: orgBillingPermission},
+			{DisplayName: "wf2", Permissions: orgBillingPermission},
 		}
-		if !allCopilotWorkflowsUseOrgBilling(data) {
+		if !maintenance.AllCopilotWorkflowsUseOrgBilling(summarizeMaintenance(data)) {
 			t.Error("Expected true when all Copilot workflows have copilot-requests: write")
 		}
 	})
 
 	t.Run("mixed copilot workflows returns false", func(t *testing.T) {
 		data := []*WorkflowData{
-			{Name: "wf1", Permissions: orgBillingPermission},
-			{Name: "wf2"},
+			{DisplayName: "wf1", Permissions: orgBillingPermission},
+			{DisplayName: "wf2"},
 		}
-		if allCopilotWorkflowsUseOrgBilling(data) {
+		if maintenance.AllCopilotWorkflowsUseOrgBilling(summarizeMaintenance(data)) {
 			t.Error("Expected false when only some Copilot workflows have copilot-requests: write")
 		}
 	})
 
 	t.Run("non-copilot engines are ignored", func(t *testing.T) {
 		data := []*WorkflowData{
-			{Name: "wf1", Permissions: orgBillingPermission},
-			{Name: "wf2", EngineConfig: &EngineConfig{ID: "openai"}},
+			{DisplayName: "wf1", Permissions: orgBillingPermission},
+			{DisplayName: "wf2", Engine: &EngineConfig{ID: "openai"}},
 		}
-		if !allCopilotWorkflowsUseOrgBilling(data) {
+		if !maintenance.AllCopilotWorkflowsUseOrgBilling(summarizeMaintenance(data)) {
 			t.Error("Expected true when non-Copilot workflows are ignored and all Copilot workflows have org billing")
 		}
 	})
 
 	t.Run("only non-copilot engines returns false", func(t *testing.T) {
 		data := []*WorkflowData{
-			{Name: "wf1", EngineConfig: &EngineConfig{ID: "openai"}},
+			{DisplayName: "wf1", Engine: &EngineConfig{ID: "openai"}},
 		}
-		if allCopilotWorkflowsUseOrgBilling(data) {
+		if maintenance.AllCopilotWorkflowsUseOrgBilling(summarizeMaintenance(data)) {
 			t.Error("Expected false when no Copilot workflows found")
 		}
 	})
 }
 
 func TestGenerateMaintenanceWorkflow_CopilotOrgBilling(t *testing.T) {
-	orgBillingPermission := "permissions:\n  copilot-requests: write"
+	orgBillingPermission := permissions.NewFromMap(map[PermissionScope]PermissionLevel{PermissionCopilotRequests: PermissionWrite})
 	// SafeOutputs with Expires is required for the maintenance workflow to be generated.
 	safeOutputsWithExpires := &SafeOutputsConfig{
 		CreateIssues: &CreateIssuesConfig{Expires: 48},
@@ -95,7 +98,7 @@ func TestGenerateMaintenanceWorkflow_CopilotOrgBilling(t *testing.T) {
 	t.Run("org billing mode sets GH_AW_COPILOT_ORG_BILLING in secret-validation step", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		workflowDataList := []*WorkflowData{
-			{Name: "wf1", Permissions: orgBillingPermission, SafeOutputs: safeOutputsWithExpires},
+			{DisplayName: "wf1", Permissions: orgBillingPermission, SafeOutputs: safeOutputsWithExpires},
 		}
 		err := GenerateMaintenanceWorkflow(context.Background(), GenerateMaintenanceWorkflowOptions{
 			WorkflowDataList: workflowDataList,
@@ -118,7 +121,7 @@ func TestGenerateMaintenanceWorkflow_CopilotOrgBilling(t *testing.T) {
 	t.Run("non-org billing mode does not set GH_AW_COPILOT_ORG_BILLING", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		workflowDataList := []*WorkflowData{
-			{Name: "wf1", SafeOutputs: safeOutputsWithExpires},
+			{DisplayName: "wf1", SafeOutputs: safeOutputsWithExpires},
 		}
 		err := GenerateMaintenanceWorkflow(context.Background(), GenerateMaintenanceWorkflowOptions{
 			WorkflowDataList: workflowDataList,
@@ -141,8 +144,8 @@ func TestGenerateMaintenanceWorkflow_CopilotOrgBilling(t *testing.T) {
 	t.Run("mixed billing mode does not set GH_AW_COPILOT_ORG_BILLING", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		workflowDataList := []*WorkflowData{
-			{Name: "wf1", Permissions: orgBillingPermission, SafeOutputs: safeOutputsWithExpires},
-			{Name: "wf2", SafeOutputs: safeOutputsWithExpires},
+			{DisplayName: "wf1", Permissions: orgBillingPermission, SafeOutputs: safeOutputsWithExpires},
+			{DisplayName: "wf2", SafeOutputs: safeOutputsWithExpires},
 		}
 		err := GenerateMaintenanceWorkflow(context.Background(), GenerateMaintenanceWorkflowOptions{
 			WorkflowDataList: workflowDataList,

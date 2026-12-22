@@ -3,20 +3,17 @@ package workflow
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
-	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/model"
 )
 
 type ConnectorToken struct {
 	Secret string `json:"secret"`
 }
 
-type ConnectorGitHubOIDC struct {
-	Audience string `json:"audience"`
-	phase    string
-}
+type ConnectorGitHubOIDC = model.ConnectorGitHubOIDC
 
 func validateConnectorOIDC(alias string, registration ConnectorRegistration) error {
 	for name, oidc := range registration.OIDCTokens {
@@ -40,87 +37,54 @@ func validateConnectorOIDC(alias string, registration ConnectorRegistration) err
 				return errors.New("connector github-oidc.audience cannot contain control characters")
 			}
 		}
-		oidc.phase = credential.Phase
+		oidc.Phase = credential.Phase
 	}
 	return nil
 }
 
-func connectorMintCondition(c *Compiler, data *WorkflowData, phase string) (string, bool) {
-	if phase != "safe-output" {
-		return "", true
-	}
-	if c.dryRun || c.trialMode || c.forceStaged || templatableBoolIsTrue(data.SafeOutputs.Staged) {
-		return "", false
-	}
-	if templatableBoolEnvVarValue(data.SafeOutputs.Staged) != nil {
-		return "        if: ${{ env.GH_AW_CONNECTOR_STAGED != 'true' }}\n", true
-	}
-	return "", true
-}
-
-func (c *Compiler) connectorOIDCSteps(data *WorkflowData, phase string) []string {
-	_, mint := connectorMintCondition(c, data, phase)
-	if !mint {
-		return nil
-	}
+func (c *compilation) connectorOIDCSteps(data *WorkflowData, routes []connectorRoute) []string {
 	var steps []string
-	for _, alias := range sliceutil.SortedKeys(data.Connectors) {
-		config := data.Connectors[alias]
-		plan := config.Agent
-		if phase == "safe-output" {
-			plan = config.SafeOutputs
+	for _, route := range routes {
+		oidc := data.Connectors.Resolved[route.alias].OIDCTokens[route.name]
+		steps = append(steps,
+			fmt.Sprintf("      - name: Mint connector GitHub OIDC token %s/%s\n", route.alias, route.name),
+			"        id: "+connectorAppStepID(route.secret)+"\n")
+		if route.condition != "" {
+			steps = append(steps, route.condition)
 		}
-		if plan == nil {
-			continue
+		steps = append(steps,
+			"        uses: "+c.getActionPin("actions/github-script")+"\n",
+			"        env:\n",
+			formatYAMLEnv("          ", "GH_AW_CONNECTOR_OIDC_AUDIENCE", oidc.Audience))
+		if route.condition != "" {
+			steps = append(steps, formatYAMLEnv("          ", "GH_AW_CONNECTOR_STAGED", route.staged))
 		}
-		for _, name := range sliceutil.SortedKeys(config.OIDCTokens) {
-			oidc := config.OIDCTokens[name]
-			secret := connectorAppSecret(alias, name)
-			if oidc.phase != phase || !slices.Contains(plan.Secrets(), secret) {
-				continue
-			}
-			condition, staged, enabled := connectorCredentialMintCondition(c, data, config, secret, phase)
-			if !enabled {
-				continue
-			}
-			steps = append(steps,
-				fmt.Sprintf("      - name: Mint connector GitHub OIDC token %s/%s\n", alias, name),
-				"        id: "+connectorAppStepID(secret)+"\n")
-			if condition != "" {
-				steps = append(steps, condition)
-			}
-			steps = append(steps,
-				"        uses: "+c.getActionPin("actions/github-script")+"\n",
-				"        env:\n",
-				formatYAMLEnv("          ", "GH_AW_CONNECTOR_OIDC_AUDIENCE", oidc.Audience))
-			if condition != "" {
-				steps = append(steps, formatYAMLEnv("          ", "GH_AW_CONNECTOR_STAGED", staged))
-			}
-			steps = append(steps,
-				"        with:\n",
-				"          script: |\n",
-				"            const token = await core.getIDToken(process.env.GH_AW_CONNECTOR_OIDC_AUDIENCE);\n",
-				"            core.setSecret(token);\n",
-				"            core.setOutput('token', token);\n")
-		}
+		steps = append(steps,
+			"        with:\n",
+			"          script: |\n",
+			"            const token = await core.getIDToken(process.env.GH_AW_CONNECTOR_OIDC_AUDIENCE);\n",
+			"            core.setSecret(token);\n",
+			"            core.setOutput('token', token);\n")
 	}
 	return steps
 }
 
-func (c *Compiler) ensureConnectorOIDCJobPermissions(data *WorkflowData) {
-	for _, job := range c.jobManager.GetAllJobs() {
-		for _, config := range data.Connectors {
-			for name := range config.OIDCTokens {
-				stepID := "id: " + connectorAppStepID(connectorAppSecret(config.Alias, name)) + "\n"
-				for _, step := range job.Steps {
-					if !strings.Contains(step, stepID) {
-						continue
-					}
-					permissions := NewPermissionsParser(job.Permissions).ToPermissions()
-					permissions.Set(PermissionIdToken, PermissionWrite)
-					job.Permissions = permissions.RenderToYAML()
-				}
-			}
+func (c *compilation) ensureConnectorOIDCJobPermissions(jobs *JobManager, data *WorkflowData) {
+	for jobName, job := range jobs.ordered {
+		phase := "agent"
+		switch jobName {
+		case string(constants.AgentJobName):
+		case string(constants.SafeOutputsJobName):
+			phase = "safe-output"
+		default:
+			continue
 		}
+		routes := c.routesForJob(data, phase)
+		job.steps.Append(c.connectorAzureBrokerCleanupSteps(data, phase, routes.brokers)...)
+		if (phase != "agent" || !usesConnectorInferenceOIDC(data)) &&
+			len(routes.oidc)+len(routes.brokers) == 0 {
+			continue
+		}
+		job.ensurePermissions().Set(PermissionIdToken, PermissionWrite)
 	}
 }

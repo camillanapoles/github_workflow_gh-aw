@@ -20,7 +20,7 @@ permissions:
   pull-requests: read
   copilot-requests: write
 name: Smoke DeepSeek Harness
-model: copilot/auto
+model: copilot/claude-haiku-5.5
 engine:
   id: deepseek-harness
 strict: true
@@ -60,7 +60,7 @@ safe-outputs:
     expires: 2h
     close-older-issues: true
     close-older-key: "smoke-deepseek-harness"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
   add-labels:
     allowed: [smoke-deepseek-harness]
   messages:
@@ -69,8 +69,6 @@ safe-outputs:
     run-success: "[{workflow_name}]({run_url}) DeepSeek Harness delivered."
     run-failure: "[{workflow_name}]({run_url}) {status}. DeepSeek Harness encountered an unexpected failure."
 timeout-minutes: 15
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf

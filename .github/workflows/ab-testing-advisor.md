@@ -17,6 +17,8 @@ network:
   allowed:
   - defaults
   - go
+  - packagefeedproxy.microsoft.io
+  - registry.npmjs.org
 imports:
 - shared/lock-safe-pull-request.md
 - shared/otlp.md
@@ -43,6 +45,8 @@ engine:
   model-provider: github
 steps:
   - name: Provision disposable Go validation caches
+    network:
+      allowed: []
     run: mkdir -p /tmp/gh-aw/agent/go-build-cache /tmp/gh-aw/agent/go-mod-cache
 strict: true
 timeout-minutes: 30
@@ -57,8 +61,6 @@ tools:
     - default
     - actions
 tracker-id: ab-testing-advisor
-features:
-  gh-aw-detection: true
 evals:
   - id: experiment_issue_created
     question: Did the agent implement a validated A/B experiment campaign pull request for a selected workflow?
@@ -256,7 +258,7 @@ evals:
 
 ### Workflow Changes Required
 
-List the exact changes needed in the workflow markdown body to implement the experiment using handlebars conditional blocks. **Always compare against a specific variant value** — the correct syntax is `{{#if experiments.<name> == "<variant>" }}...{{else}}...{{/if}}`. The compiler automatically expands `experiments.<name>` references at compile time; never write the internal env-var form (`__GH_AW_EXPERIMENTS__<NAME>___<variant>`) directly.
+List the exact changes needed in the workflow markdown body to implement the experiment using handlebars conditional blocks. **Always compare against a specific variant value** — the correct syntax is `{{#if experiments.<name> == "<variant>" }}...{{#else}}...{{/if}}`. The compiler automatically expands `experiments.<name>` references at compile time; never write the internal env-var form (`__GH_AW_EXPERIMENTS__<NAME>___<variant>`) directly.
 
 Show the concrete before/after diff.
 

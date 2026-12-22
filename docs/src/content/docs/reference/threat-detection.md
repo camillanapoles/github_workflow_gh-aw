@@ -8,9 +8,38 @@ disable-agentic-editing: true
 
 GitHub Agentic Workflows includes automatic threat detection to analyze agent output and code changes for potential security issues before they are applied. When safe outputs are configured, a threat detection job automatically runs to identify prompt injection attempts, secret leaks, and malicious code patches.
 
+> [!NOTE]
+> **External detector deprecated:** [github/gh-aw-threat-detection](https://github.com/github/gh-aw-threat-detection) is no longer used by workflows compiled with gh-aw [v1.4.1](https://github.com/github/gh-aw/releases/tag/v1.4.1) or later. Threat detection now uses the JavaScript detector bundled with the gh-aw setup action. Recompile existing workflows to replace the separately downloaded `threat-detect` binary.
+
 ## How It Works
 
 Threat detection provides an additional security layer by analyzing agent output for malicious content, scanning code changes for suspicious patterns, using workflow context to distinguish legitimate actions from threats, and running automatically after the main job completes but before safe outputs are applied.
+
+Detection takes workflow intent from the activation job's prompt, not the agent
+artifact. Context added later in the agent job is not part of that reference.
+If the activation prompt is unavailable, the detection job fails and safe
+outputs are blocked even in warn mode. The same applies when the setup action
+revision (for example one pinned with `features.action-tag`) does not stage
+the activation prompt as detection input. Recompile and redeploy existing workflow
+locks with the updated compiler to use this behavior. If a compiled workflow
+has no activation job, detection runs with the workflow intent marked
+unavailable; it never falls back to the agent's copy of the prompt.
+
+When the prompt references outputs of jobs that run between activation and the
+agent, the activation prompt keeps `__GH_AW_DEFERRED_*__` placeholders. The
+detection job reads the same job outputs the agent received and stages them
+separately as untrusted runtime inputs, so the detector inspects them without
+treating them as workflow intent.
+
+With bundled detection, the execution step streams
+the harness’s stdout and stderr to the live Actions log. GitHub Actions applies its
+registered masks. The gh-aw credential-pattern redactor applies to saved files only.
+The supervisor emits each stdout or stderr line together so interleaved writes
+preserve registered mask values. It omits individual lines over 8 MiB with a
+notice and continues streaming the session. Unregistered values can appear in
+the live log, including values the detector reads from a patch or bundle.
+The saved `detection.log` holds the terminal status. The detection artifact
+excludes the harness transcript.
 
 Detection sanitizes its files after firewall-log collection and custom post-steps,
 before accounting reads or renders them. A second redaction pass covers newly
@@ -77,15 +106,27 @@ safe-outputs:
   threat-detection: false  # Disable threat detection entirely
 ```
 
-The `features.gh-aw-detection` flag controls the detection implementation, not
-whether threat detection runs. The external `threat-detect` implementation is
-the default; set `features.gh-aw-detection: false` to select the legacy inline
-engine implementation. Compiled workflows embed the reviewed detector release
-tag and per-architecture SHA-256 digests. Installation verifies the downloaded
-binary against those compiler-controlled pins instead of a runtime checksum file.
-If installation does not complete verification, the detection job neither runs nor
-concludes with a detector binary: analysis is skipped and the conclusion is reported
-as an `agent_failure` (a warning in warn mode, a hard failure in strict mode).
+The sandbox runs the JavaScript detector bundled with the setup action, and the
+host reads its staged verdict. There is no separate detector release to download.
+
+`features.gh-aw-detection` is deprecated and ignored. After recompilation,
+omitted, `true`, and `false` all select bundled detection. Previously, `false`
+selected inline detection; it did not disable detection. Remove the flag: the
+compiler warns whenever it is present, and a future version may reject it.
+Existing locks pinned to older actions keep their behavior until recompiled.
+
+`safe-outputs.threat-detection: false` and `safe-outputs.threat-detection.enabled: false`
+still disable the detection job. The runtime guard still skips analysis when
+there are no agent outputs or patches. `engine: false` still allows custom
+steps without an AI detector.
+
+When migrating an inline workflow, check the [engine requirements](#custom-engine-configuration)
+and any custom artifact readers: bundled detection publishes `detection_result.json` and usage evidence
+instead of the inline `detection.log` artifact. Raw transcripts and engine
+step summaries are excluded from the artifact. Select a
+supported detector explicitly with `safe-outputs.threat-detection.engine` if the
+main engine does not meet bundled detection requirements. Definition-level
+`engine.detection-engine` no longer supplies an inline fallback.
 
 > [!NOTE]
 > When a workflow explicitly sets `threat-detection: false`, that setting takes precedence over any imported fragments. Imported shared workflows that configure safe outputs without a `threat-detection` key will not re-enable threat detection in the importing workflow.
@@ -116,13 +157,35 @@ safe-outputs:
 | `prompt` | string | Custom instructions appended to default detection prompt |
 | `engine` | string/object/false | AI engine config (`"copilot"`, full config object, or `false` for no AI) |
 | `ca-cert` | string/false | Absolute host path to a CA certificate for the detection API proxy. Inherits `sandbox.agent.ca-cert` when unset or empty and the detection engine matches the agent engine; set to `false` to disable inheritance. Requires AWF v0.28.10 or later. |
-| `runs-on` | string/array/object | Runner for the detection job (default: GitHub-hosted `ubuntu-latest`; does not inherit the workflow `runs-on`) |
-| `artifact-base-url` | string | HTTPS base URL for a mirror of the pinned detector release assets. The compiler appends the pinned release tag and asset name; the embedded digest cannot be overridden. |
+| `runs-on` | string/array/object | Runner for the detection job (default: GitHub-hosted `ubuntu-latest`; does not inherit workflow `runs-on`, `runs-on-slim`, or `safe-outputs.runs-on`) |
 | `steps` | array | Additional GitHub Actions steps to run **before** AI analysis (pre-steps) |
 | `post-steps` | array | Additional GitHub Actions steps to run **after** AI analysis (post-steps) |
 | `max-ai-credits` | integer | AI Credits cap for the detection run, independent of the main agent budget. Defaults to `400` when unset, with runtime override via `vars.GH_AW_DEFAULT_DETECTION_MAX_AI_CREDITS`. Accepts plain integers; `-1` disables the detection budget. |
 | `continue-on-error` | boolean | When `true` (default), detected threats and detection engine failures apply the warn-mode policy (annotate reviewable outputs, convert branch pushes, abort non-reviewable outputs) instead of blocking all safe outputs. When `false`, they fail the detection job and safe outputs are not applied. |
 | `report-as-issue` | boolean | When `true` (default), detection warnings/failures create or update the `[aw] Detection Runs` tracking issue. Set to `false` to keep threat detection and its enforcement enabled while skipping the tracking issue; results remain visible in the GitHub Actions run logs. |
+
+### Detector network isolation
+
+Bundled detector sandboxes do not inherit the main workflow’s `network.allowed` grants, vendor sets, tool domains, or runtime ecosystems. They use fixed transport policies and reach inference endpoints through AWF’s API proxy. The compiler does not add custom inference endpoints to detector allow-lists. AWF v0.29.24 independently adds custom API targets to its runtime allow-list, so complete custom-target isolation requires a firewall update. Main-workflow `network.blocked` restrictions still apply. There is no detector-specific general network allow-list.
+
+The npm metadata feature below is a separate trusted runner operation. Its network authorization does not grant the model registry access.
+
+### npm lockfile verification
+
+To check lockfile updates for specific public packages with the default JavaScript detector, name the packages and allow the npm registry:
+
+```yaml
+network:
+  allowed: [registry.npmjs.org]
+safe-outputs:
+  create-pull-request:
+  threat-detection:
+    npm-lockfile-packages: [semver, "@types/node"]
+```
+
+On runs with a patch, a runner step requests metadata for the named packages (up to eight). It never sends patch contents, requests tarballs, uses npm credentials, or follows redirects. The detector compares visible `version`, `resolved`, and `integrity` values offline. The model receives comparison results, not registry access. The `node` network grant also permits these lookups; blocked registry access or custom firewall restrictions leave verification unavailable.
+
+Verification covers up to 32 changed tuples visible in individual diff hunks of standard npm v2/v3 `package-lock.json` files, including inspectable bundle diffs. Incomplete hunks, unsupported formats, oversized metadata, and failed lookups do not establish that an update is malicious. A match confirms the recorded metadata, not that the package is safe. Without `npm-lockfile-packages` the verifier makes no requests.
 
 ### Issue reporting permissions
 
@@ -165,61 +228,6 @@ safe-outputs:
 
 AWF versions before v0.28.10 silently omit `apiProxy.caCert` from the configuration instead of failing compilation. The custom certificate is therefore not used, and connections that require it may fail TLS verification.
 
-### Use an artifact mirror
-
-Set `artifact-base-url` when detector binaries must be downloaded through an
-approved HTTPS mirror:
-
-```yaml wrap
-safe-outputs:
-  create-issue:
-  threat-detection:
-    artifact-base-url: https://artifacts.example.com/gh-aw-threat-detection/releases/download
-```
-
-The configured URL is the base of this required layout:
-
-```text
-<artifact-base-url>/<version>/threat-detect-linux-amd64
-<artifact-base-url>/<version>/threat-detect-linux-arm64
-```
-
-For example, the current `v0.5.2` pin resolves the amd64 asset to
-`https://artifacts.example.com/gh-aw-threat-detection/releases/download/v0.5.2/threat-detect-linux-amd64`.
-
-The mirrored bytes must exactly match the SHA-256 digests embedded by the
-compiler. The mirror changes only the source of the bytes; it cannot override
-the release tag or expected digest. The mirror must be reachable from the
-threat-detection runner. `artifact-base-url` currently has no documented
-authentication mechanism, so use a runner-accessible HTTPS endpoint that does
-not require credentials.
-
-Update the mirror contents whenever a gh-aw release changes the pinned detector
-version or digests. Populate the new `<version>` directory with both Linux assets
-before compiling workflows that use the new gh-aw release.
-
-### Maintain detector release pins
-
-Review the promoted `gh-aw-threat-detection` release, then run the updater from
-the gh-aw repository root:
-
-```bash
-make update-threat-detect-pins THREAT_DETECT_VERSION=<version>
-```
-
-For example, `<version>` is `v0.5.2` for the current pin. The updater downloads
-the release `checksums.txt` and all four Linux and Darwin assets. It rejects
-malformed, missing, duplicate, or unexpected manifest entries, verifies every
-download against the manifest, and atomically updates
-`DefaultThreatDetectVersion` with the complete `DefaultThreatDetectSHA256`
-matrix and synchronizes the reviewed-literal compiler test. It does not update
-source files if any validation fails.
-
-The make target also runs `make fmt` and `make recompile` so the generated
-workflow locks carry the new Linux digests. Review
-`pkg/constants/version_constants.go`, `pkg/constants/version_constants_test.go`,
-and the generated lock-file diff in the same pull request.
-
 ## Detection Budget
 
 Threat-detection runs have their own AI Credits budget, separate from the main agent's `max-ai-credits`. Detection does **not** inherit the main agent's budget — both caps apply independently to their respective jobs.
@@ -252,7 +260,7 @@ By default, threat detection uses the same AI engine as your main workflow to an
 on: push
 safe-outputs:
   create-pull-request:
-  threat-detection: true  # Uses Claude for analysis
+  threat-detection: true  # Uses the workflow's engine for analysis
 ---
 
 # Code Review Agent
@@ -297,7 +305,11 @@ The custom prompt is appended to the default threat detection instructions, prov
 
 ## Custom Engine Configuration
 
-Override the main workflow engine for threat detection:
+Bundled detection uses the same engine as the main agent by default: Copilot, Claude, Codex, Pi, Gemini, Agy, or a compatible imported engine. Provider selection does not substitute a different detector. Use `safe-outputs.threat-detection.engine` to override that choice.
+
+Copilot, Claude, and Codex can replace a different main engine. Pi, Gemini, and Agy can currently detect only for the same main engine; requesting them as a cross-engine replacement is a compile-time error. Imported replacement engines must meet the requirements below. An unsupported selection fails compilation instead of silently falling back.
+
+This default changes on recompilation. To retain the old detector engine, explicitly select it in `safe-outputs.threat-detection.engine`.
 
 When the resolved detection engine matches the main engine, detection inherits `engine.env`, `api-target`, and model aliases. Detection-specific environment values take precedence, including empty values.
 
@@ -339,21 +351,73 @@ safe-outputs:
           ./security-scan.sh
 ```
 
-### Workflows Using a Custom Engine
+Custom-only scanners can write a verdict to `/tmp/gh-aw/threat-detection/detection_result.json` or a `THREAT_DETECTION_RESULT:` line in `/tmp/gh-aw/threat-detection/detection.log`. The conclusion step reads that verdict and applies `continue-on-error`; no AI detector or paired `detection_result_full.json` is required. Custom-only verdict files and raw logs are not uploaded as detection artifacts.
 
-Threat detection only runs on the built-in engines. When a workflow uses a custom engine, detection runs on `copilot` by default (so it needs Copilot credentials) and the compiler emits a warning. Set `safe-outputs.threat-detection.engine` to another built-in engine, or to `false` to skip AI analysis.
+### Pi with a BYOK Provider
 
-Custom engine definitions can ship their own default with the `detection-engine` key (`copilot`, `claude`, or `codex`), which removes the warning for every workflow using that engine:
+When the main engine is Pi, bundled detection also uses Pi. Pi uses the same provider resolution and AWF API proxy as the main agent, including custom endpoints. For example, this configuration uses OpenRouter credentials for both jobs:
 
 ```yaml wrap
 engine:
-  id: my-engine
-  detection-engine: claude
-  behaviors:
-    # ...
+  id: pi
+  model: openrouter/vendor/model
+  model-provider: openai
+  model-catalog: false
+  env:
+    OPENAI_BASE_URL: https://openrouter.ai/api/v1
+    CODEX_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+safe-outputs:
+  noop:
+  threat-detection:
+    engine:
+      id: pi
+      model-provider: openai
+      model-catalog: false
 ```
 
-An explicit `safe-outputs.threat-detection.engine` in a workflow always wins over `detection-engine`.
+Replace `vendor/model` with the provider's model ID. `model-catalog: false` passes that ID through without catalog lookup. Detection inherits the main Pi model and environment; set `safe-outputs.threat-detection.model` to use a different model. Pi cannot currently be selected as a detector for a different main engine. Copilot credentials are not required for this configuration.
+
+Pi detection runs a fresh SDK session with the detector's prompt and reporting tool. Main-agent prompts, sessions, skills, and custom drivers are not reused. Omit the detection engine override to inherit Pi automatically.
+
+### Verdicts and compatibility
+
+Newly compiled AI detection jobs use only the bundled detector. Its reporting tool writes structured verdict files; conclusion validates those files before publishing detection outputs. Missing or malformed verdicts are detection failures, never clean results.
+
+The bundled detector inspects at most four Git bundles. If there are more bundles, or the replayed checkouts cannot supply a prerequisite commit for an incremental bundle, the detector fails without issuing a verdict. The configured `continue-on-error` policy still determines how safe outputs are handled.
+
+When the agent produces a patch, detection tries to restore each recorded checkout. Skipped checkouts are not replayed. If preparation of a runtime repository list fails, detection skips the local checkout action and its finalization step. Restoration is best effort, but credential verification runs even after failure and must succeed before the detector runs.
+
+Checkout replay uses independent job credentials. If the agent's checkout token comes from a step output, configure `checkout.detection-github-token` or `checkout.detection-github-app` without changing agent or safe-output authentication. See [Threat Detection Checkout Authentication](/gh-aw/reference/checkout/#threat-detection-checkout-authentication) for scope, environment expressions, and migration examples.
+
+The local `detection.log` remains available for redaction, usage accounting, and failure diagnostics, including the bundled `THREAT_DETECTION_STATUS:` marker. It is not uploaded as a detection artifact. The `THREAT_DETECTION_RESULT:` log contract remains supported for custom-only scanners (`engine: false`), and audit/log readers continue to understand artifacts from historical inline runs. Existing locks pinned to older actions keep their original behavior until recompiled.
+
+### Workflows Using a Custom Engine
+
+Bundled detection selects the imported main engine automatically. Its definition must declare `behaviors.harness-script`, `behaviors.execution.command-name`, and `behaviors.secret-strategy: universal-llm-consumer`, without direct-auth bindings. The definition must be imported so the compiler can capture its runtimes and setup prerequisites. Missing requirements fail compilation with guidance to choose a supported replacement or disable AI detection.
+
+For imported harnesses using the shared automatic selector, including Aider and OpenCode, an explicit or inherited `copilot/auto` resolves through AWF before detection starts when the model catalogue is enabled and the proxy advertises `/select-model`. Selection uses the detector's provider and the harness's supported endpoint and effort. An unavailable selection stops detector startup. This tier selection is independent of main-agent task routing and does not overwrite main-agent model-resolution records.
+
+Use a provider-qualified model such as `copilot/gpt-5.2` unless the definition supplies the provider prefix. The compiler also validates setup dependencies and rejects incomplete model selection. Existing imported replacement detectors remain supported when these requirements are satisfied.
+
+The definition-level `detection-engine` field does not select or opt into bundled detection; it is accepted for compatibility and ignored. The workflow-level `safe-outputs.threat-detection.engine` is the bundled path's only selection override.
+
+The harness receives its normal executable and arguments, reads the assessment from the file named by `GH_AW_PROMPT`, and records a verdict with `threat_detection_result` on `PATH`. The detection job installs the selected engine's prerequisites; it doesn't rerun the consuming workflow's `pre-agent-steps`.
+
+A positive `safe-outputs.threat-detection.max-turns` also caps AWF API proxy requests across retries. A lower detection-engine proxy limit still applies. When `max-turns` is omitted or zero, Pi, Gemini, Agy, and imported engines use a proxy ceiling of 50; Copilot, Claude, and Codex retain their normal proxy limit. The proxy does not count local tool calls.
+
+> [!CAUTION]
+> The sandbox submits a candidate report. Only the host writes the final verdict, after a successful sandbox run and a separate eligibility check against the original staged evidence. This protects verdict publication; it does not restrict which tools the imported harness offers the model or establish that a structurally valid judgment is correct.
+
+For an imported engine that cannot perform detection, configure the replacement in the consuming workflow:
+
+```yaml wrap
+safe-outputs:
+  create-issue:
+  threat-detection:
+    engine: claude
+```
+
+See the [Bundled Detection Engine Specification](/gh-aw/specs/bundled-detection-engine-specification/) for the support contract and requirements for adding engines.
 
 ## Custom Detection Steps
 
@@ -443,8 +507,9 @@ safe-outputs:
             ]);
 
             const result = JSON.parse(response.stdout);
-            const isSafe = result.message?.content.toLowerCase().includes('safe');
-            if (!isSafe) core.setFailed('LlamaGuard detected threat');
+            const verdict = (result.message?.content ?? '').trim().toLowerCase();
+            const isSafe = verdict === 'safe';
+            if (!isSafe) core.setFailed('LlamaGuard did not return a safe verdict');
 
 timeout-minutes: 20
 ---
@@ -499,7 +564,9 @@ safe-outputs:
 
 **Threat Findings and Detector Failures:**
 
-A detected threat has reason `threat_detected`. A detector execution failure (for example a provider outage or retired model) has reason `agent_failure`; an invalid result has reason `parse_error`. The latter two mean the security assessment is incomplete, not that a threat was found or that the output is clean. For all three outcomes, enforcement depends on `safe-outputs.threat-detection.continue-on-error`:
+A detected threat has reason `threat_detected`. A detector execution failure (for example a provider outage or retired model) has reason `agent_failure`; an invalid result has reason `parse_error`. The latter two mean the security assessment is incomplete, not that a threat was found or that the output is clean.
+
+For detected threats, detector failures, and invalid results, enforcement depends on `safe-outputs.threat-detection.continue-on-error`:
 
 - **Warn mode** (`continue-on-error: true`, the default): the run continues and detection concludes `warning`. Safe outputs get the warn-mode policy from the [safe outputs specification](/gh-aw/specs/safe-outputs-specification/) instead of being applied as if detection passed:
   - Reviewable outputs (such as `create-issue`, `add-comment`, `create-pull-request`) carry a `[!CAUTION]` block, `agentic threat detected` label string, and `<!-- gh-aw-threat-detected -->` marker for an actual threat; detector failures use a `[!WARNING]` block, `Threat detection engine error` label string, and `<!-- gh-aw-threat-engine-error -->` marker.
@@ -527,6 +594,15 @@ safe-outputs:
 ```
 
 Detection still runs, `continue-on-error` behavior is unchanged, and results remain available in GitHub Actions diagnostics and logs.
+
+For a diagnostic-only conclusion job, disable all issue reporting at once:
+
+```aw wrap
+safe-outputs:
+  report-issues: false
+```
+
+This overrides the individual conclusion reporting settings without disabling detection. Issue-backed work queue workers, steering, issue-writing status comments or reaction cleanup, and explicit `jobs.conclusion.permissions` requesting `issues: write` are incompatible and cause compilation errors. Other safe-output jobs retain their own permissions. The conclusion job still uses `actions: read` to collect job timing data.
 
 ## Supply Chain Protection (Protected Files)
 

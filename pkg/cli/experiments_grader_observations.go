@@ -23,11 +23,14 @@ const (
 	exclusionDuplicateAssignment          = "duplicate assignment"
 	exclusionGraderFailed                 = "grader failed"
 	exclusionGraderMissing                = "grader missing"
+	exclusionGraderObserved               = "grader uses observed evidence"
 	exclusionGraderUnavailable            = "grader unavailable"
 	exclusionInvalidValue                 = "value invalid"
 	exclusionMalformedArtifact            = "artifact malformed"
 	exclusionRunCancelled                 = "run cancelled"
 	exclusionRunIncomplete                = "run incomplete"
+	exclusionRunNotDispatched             = "run not dispatched"
+	exclusionRunSkipped                   = "run skipped"
 	exclusionRunUnavailable               = "run unavailable"
 )
 
@@ -74,8 +77,12 @@ type graderArtifactRun struct {
 type graderArtifactResult struct {
 	ID             string                       `json:"id"`
 	Status         string                       `json:"status"`
+	Unit           string                       `json:"unit"`
 	Value          json.RawMessage              `json:"value"`
 	Implementation graderArtifactImplementation `json:"implementation"`
+	Metrics        []struct {
+		ID string `json:"id"`
+	} `json:"metrics,omitempty"`
 }
 
 type graderArtifactImplementation struct {
@@ -485,6 +492,8 @@ func extractGraderObservation(artifact *graderResultsArtifact, runID, variant, g
 		return GraderMetricObservation{}, exclusionGraderFailed
 	case "unavailable":
 		return GraderMetricObservation{}, exclusionGraderUnavailable
+	case "observed":
+		return GraderMetricObservation{}, exclusionGraderObserved
 	case "pass", "fail":
 	default:
 		return GraderMetricObservation{}, exclusionMalformedArtifact

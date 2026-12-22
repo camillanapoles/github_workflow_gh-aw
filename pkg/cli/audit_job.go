@@ -11,7 +11,7 @@ import (
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/fileutil"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 // auditJobRunOptions holds parameters for auditJobRun.
@@ -55,8 +55,8 @@ func fetchAuditJobLog(ctx context.Context, opts auditJobRunOptions) (string, str
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Fetching logs for job %d...", opts.jobID)))
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Executing: gh "+strings.Join(args, " ")))
 	}
-	cmd := workflow.ExecGHContext(ctx, args...)
-	workflow.SetGHHostEnv(cmd, opts.hostname)
+	cmd := ghcli.ExecGHContext(ctx, args...)
+	ghcli.SetGHHostEnv(cmd, opts.hostname)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -126,7 +126,7 @@ func renderAuditJobSummary(opts auditJobRunOptions, jobLogPath string) error {
 		absOutputDir = abs
 	}
 	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Job audit complete. Logs saved to "+absOutputDir))
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("\nDownloaded files:"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("\nDownloaded files:"))
 	fmt.Fprintf(os.Stderr, "  - %s (full job log)\n", jobLogPath)
 	if opts.stepNumber > 0 {
 		renderRequestedStepSummary(opts)

@@ -65,6 +65,12 @@ strict: false
 
 Omitting `runtime` is equivalent to `runtime: docker`, which keeps the secure default.
 
+The runtime determines whether the agent can reach the host. Cloud Hypervisor needs elevated privileges to start the VM, but the guest does not gain host access. The execution role determines which supporting services join the isolated network. For example, a threat detector can run on an isolated network without attaching the main agent's MCP services.
+
+On a dedicated self-hosted runner, set `runs-on` to the runner pool and explicitly select `cloud-hypervisor` or `nvx` for the **primary agent**. Both require AWF `v0.29.26` or newer and attested runtime assets matching the selected AWF release. A runner label routes the job; it does not select a microVM or establish that the host is eligible. AWF checks the actual runner and fails without starting a Docker agent if the self-hosted microVM prerequisites are not met.
+
+The operator must provision Ubuntu 24.04 x86_64, usable `/dev/kvm` and `/dev/net/tun`, writable cgroup v2 with `cpu`, `memory`, and `pids`, non-interactive sudo, and local rootful Docker with Compose v2 sharing the runner filesystem. Cloud Hypervisor also needs Landlock; NVX needs seccomp `kill_process` and a workload-specific guest layer. ARC/DinD and containerized jobs are not supported. AWF through `v0.29.30` requires GitHub-hosted runners for [Cloud Hypervisor enclaves](/gh-aw/experimental/enclaves/). See [Self-hosted microVM requirements](/gh-aw/reference/agent-runtimes/#self-hosted-microvm-requirements).
+
 Privileged profiles invoke the system-installed AWF binary and preserve exported runner variables by name, including on `sudo-rs` hosts that ignore `sudo -E`. AWF's agent credential exclusions still apply; preserving the launcher environment does not grant those credentials to the agent.
 
 Prefer `nvx` for workflows that untrusted actors can trigger, such as those with `on.roles: all`. The default Docker runtime runs the agent as the runner's user and shares the runner's `/tmp`, so a sandbox escape can reach runner processes and their tokens. The [`untrusted-roles-detection`](/gh-aw/reference/workflow-linters/) linter recommends `nvx` when such workflows also disable threat detection.
@@ -239,7 +245,7 @@ The version and pin propagate to AWF installations in agent, threat-detection, a
 
 #### Model fallback (`sandbox.agent.model-fallback`)
 
-AWF's API proxy resolves unrecognized model selections against its built-in model catalog and may rewrite them. Set `model-fallback: false` to pass the configured model through to the provider verbatim:
+On AWF v0.29.22 and newer, the API proxy automatically recovers from retired or unavailable models using same-provider coding-tier ordering when no explicit `fallback-models` chain is configured. Recovery keeps model-policy and budget guards. Legacy `middle_power` selection is removed; its `strategy` field is accepted as a deprecated no-op. Set `model-fallback: false` to disable automatic recovery:
 
 ```yaml wrap
 sandbox:
@@ -247,7 +253,7 @@ sandbox:
     model-fallback: false
 ```
 
-This is required for providers whose model identifiers are not in the built-in catalog (BYOK Azure OpenAI deployment names, self-hosted routers), where rewriting causes HTTP 404 `model_not_found`. When an [`OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` custom endpoint](/gh-aw/reference/engines/#custom-api-endpoints-via-environment-variables) is configured in `engine.env`, model fallback is disabled automatically; set this field explicitly to override that default.
+Older AWF releases may rewrite unrecognized model IDs using their built-in catalog. Disable fallback for provider-specific identifiers such as BYOK Azure OpenAI deployment names and self-hosted routers. When an [`OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` custom endpoint](/gh-aw/reference/engines/#custom-api-endpoints-via-environment-variables) is configured in `engine.env`, automatic fallback is disabled; set this field explicitly to override that default. Explicit fallback chains and connector inference always disable automatic substitution.
 
 #### Token steering (`sandbox.agent.token-steering`)
 
@@ -261,13 +267,13 @@ sandbox:
 
 With notices on, AWF adds a notice to the next eligible model request after the run crosses 80, 90, 95 or 99% of its AI-credit budget or its runtime deadline. With AWF releases after v0.29.11, each conversation in the run, sub-agents included, gets the latest notice once rather than every notice: if several thresholds pass before its next request, only the newest is sent. The notice states how much budget or time is left, then says what to do, and a further notice comes when about five requests' worth of credits, or about five minutes, remain. On those releases, notices stay on when [`max-ai-credits: -1`](/gh-aw/reference/frontmatter/#ai-credits-guardrail-max-ai-credits) removes the budget, unless `token-steering: false` is set: time notices use the agent deadline and credit notices use AWF's hard cap. The hard cap is 10,000 AI credits by default; the runner operator can change it with `AWF_AI_CREDITS_HARD_CAP` (gh-aw does not set it), and AWF clamps any larger budget to it. Up to AWF v0.29.11, notices are on only when gh-aw enables them in the AWF config, which it does for every workflow with a credit budget. This setting does not apply to threat-detection runs, whose notices always follow these defaults.
 
-Runtime notices need an agent deadline, which gh-aw sends with AWF v0.28.51 or newer on runtimes other than Cloud Hypervisor and NVX:
+Runtime notices need an agent deadline, which gh-aw sends for all runtimes with AWF v0.28.51 or newer:
 
-- **Literal `timeout-minutes`** (for example `timeout-minutes: 30`): the AWF config gets `container.agentTimeout` set to that value.
-- **Expression timeout**, including the default that workflows without `timeout-minutes` compile to (`${{ fromJSON(vars.GH_AW_DEFAULT_TIMEOUT_MINUTES || '20') }}`): the agent step gets the step timeout in `GH_AW_ENGINE_STEP_TIMEOUT_MINUTES`, and `awf` receives it at run time as `--agent-timeout`. The AWF config has no `agentTimeout`.
-- **AWF older than v0.28.51**: neither is emitted, so no runtime notices are sent. Cloud Hypervisor and NVX keep their existing `container.agentTimeout` on every AWF version.
+- **Literal `timeout-minutes`** (for example `timeout-minutes: 30`): the AWF config gets `container.agentTimeout` set to that value and `GH_AW_TIMEOUT_MINUTES` stays at that value, while the GitHub Actions `agentic_execution` step `timeout-minutes` receives 2 minutes of teardown headroom (for example `32`) so AWF can stop the container, persist its host-owned timeout outcome, and finish cleanup before Actions cancels the step. The implicit default `agent` job timeout reserves 10 minutes above the padded step for setup and artifact upload within runner limits.
+- **Expression timeout**, including the default that workflows without `timeout-minutes` compile to (`${{ fromJSON(vars.GH_AW_DEFAULT_TIMEOUT_MINUTES || '20') }}`): the agent step gets the step timeout in `GH_AW_ENGINE_STEP_TIMEOUT_MINUTES`, and `awf` receives it at run time as `--agent-timeout`. The AWF config has no `agentTimeout`, and the step `timeout-minutes` passes through unchanged without teardown headroom.
+- **AWF older than v0.28.51**: other runtimes receive neither timeout. Cloud Hypervisor and NVX retain their runtime limit using the same literal or expression handling, but those releases do not have the same guaranteed steering support.
 
-The deadline is never shorter than the agent step timeout, and AWF counts it from agent start, after the step has started. The GitHub Actions step timeout therefore fires before AWF's deadline (AWF exit code 124), so a notice whose next eligible model request would come after the step timeout is never delivered. The threat-detection run uses its own job timeout. Delivered notices are listed in `gh aw audit` and `gh aw logs --json` (see [Artifacts](/gh-aw/reference/artifacts/)); when the unified session cannot be read, these outputs report `steering_notices_unavailable: true` instead of an empty list.
+Explicit `jobs.agent.timeout-minutes` caps and GitHub Actions limits (such as the 360-minute step limit, standard GitHub-hosted runners' 360-minute job limit, or `ubuntu-slim`'s 15-minute cap) are honored without shrinking `GH_AW_TIMEOUT_MINUTES` or `container.agentTimeout`. When an explicit job cap, runner limit, or expression-based timeout leaves insufficient headroom, host-timeout deadline ordering is not guaranteed and GitHub Actions can cancel the step or job before AWF's deadline (AWF exit code 124), possibly before a notice is sent. A notice cannot interrupt an in-progress tool or guarantee another eligible model request. The threat-detection run uses its own job timeout without extra step headroom. Delivered notices are listed in `gh aw audit` and `gh aw logs --json` (see [Artifacts](/gh-aw/reference/artifacts/)); when the unified session cannot be read, these outputs report `steering_notices_unavailable: true` instead of an empty list.
 
 #### Custom infrastructure images (`sandbox.agent.images`)
 

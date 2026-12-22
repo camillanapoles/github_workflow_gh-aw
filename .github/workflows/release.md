@@ -18,6 +18,14 @@ on:
           - patch
           - minor
           - major
+  steps:
+    - &reject_release_rerun
+      name: Reject release reruns
+      if: github.run_attempt != 1
+      shell: bash
+      run: |
+        echo "::error::Release reruns are not supported. Check for an existing tag or prerelease before starting a new release run."
+        exit 1
 permissions:
   contents: read
   pull-requests: read
@@ -35,6 +43,8 @@ network:
 safe-outputs:
   update-release:
   threat-detection: false
+  steps:
+    - *reject_release_rerun
 imports:
   - shared/community-attribution.md
   - shared/otlp.md
@@ -43,6 +53,7 @@ jobs:
     needs: ["pre_activation", "activation"]
     runs-on: ubuntu-latest
     steps:
+      - *reject_release_rerun
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
         with:
@@ -109,6 +120,7 @@ jobs:
     outputs:
       release_tag: ${{ steps.compute_config.outputs.release_tag }}
     steps:
+      - *reject_release_rerun
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
         with:
@@ -236,6 +248,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - *reject_release_rerun
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
         with:
@@ -312,6 +325,7 @@ jobs:
     needs: ["pre_activation", "activation", "config", "push_tag"]
     runs-on: windows-latest
     steps:
+      - *reject_release_rerun
       - name: Download release binaries
         uses: actions/download-artifact@v8.0.2
         with:
@@ -584,6 +598,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: gh-aw-actions-release
     steps:
+      - *reject_release_rerun
       - name: Await manual approval
         run: echo "Manual approval received. Continuing release."
 
@@ -598,6 +613,7 @@ jobs:
     outputs:
       release_id: ${{ steps.get_release.outputs.release_id }}
     steps:
+      - *reject_release_rerun
       - name: Verify tag exists in gh-aw-actions
         env:
           RELEASE_TAG: ${{ needs.config.outputs.release_tag }}
@@ -622,6 +638,40 @@ jobs:
         with:
           name: release-binaries-${{ needs.config.outputs.release_tag }}
           path: dist/
+
+      - name: Verify release asset checksums
+        working-directory: dist
+        shell: bash
+        run: |
+          if [[ ! -f checksums.txt || -L checksums.txt ]]; then
+            echo "::error::Missing or invalid release checksum manifest"
+            exit 1
+          fi
+          assets=()
+          for asset in *; do
+            [[ "$asset" == checksums.txt ]] && continue
+            if [[ ! -f "$asset" || -L "$asset" ]]; then
+              echo "::error::Unexpected entry in release assets: $asset"
+              exit 1
+            fi
+            assets+=("$asset")
+          done
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "::error::No release assets to verify"
+            exit 1
+          fi
+          # Check both the digests and the complete set of files about to be published.
+          actual=$(sha256sum -- "${assets[@]}" | LC_ALL=C sort)
+          expected=$(LC_ALL=C sort checksums.txt)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Release asset checksums do not match checksums.txt"
+            exit 1
+          fi
+
+      - name: Attest release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
 
       - name: Create GitHub release
         id: get_release
@@ -784,12 +834,13 @@ jobs:
           provenance: mode=max
 
   comment_release_prs:
-    needs: ["agent", "config", "release"]
+    needs: ["agent", "config", "release", "safe_outputs"]
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
       issues: write
     steps:
+      - *reject_release_rerun
       - name: Comment on pull requests included in release
         uses: actions/github-script@v9.0.0
         env:
@@ -926,6 +977,7 @@ jobs:
             core.info(`Release PR commenting complete: commented=${commentedCount}, skipped=${skippedCount}, total=${mergedPrs.length}`);
 
 steps:
+  - *reject_release_rerun
   - name: Setup release environment
     env:
       RELEASE_ID: ${{ needs.release.outputs.release_id }}
@@ -1053,6 +1105,8 @@ evals:
 sandbox:
   agent:
     runtime: docker
+features:
+  system-prompt: lazy
 ---
 
 # Release Highlights Generator

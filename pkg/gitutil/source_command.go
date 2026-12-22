@@ -4,16 +4,27 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/cli/go-gh/v2/pkg/auth"
 	"github.com/github/gh-aw/pkg/errorutil"
+	"github.com/github/gh-aw/pkg/fileutil"
 )
+
+// ConfigureRemoteCancellation bounds waits for pipes inherited by Git transport helpers.
+func ConfigureRemoteCancellation(ctx context.Context, cmd *exec.Cmd) {
+	if ctx.Done() != nil {
+		cmd.WaitDelay = time.Second
+		configureGitProcessGroup(cmd)
+	}
+}
 
 // SourceCommandContext constructs Git commands for disposable source downloads.
 // Use it for every operation on those clones, not for development checkouts.
@@ -26,30 +37,38 @@ func SourceCommandContext(ctx context.Context, remoteURL string, args ...string)
 
 // SourceCommandOutputContext runs an isolated source-download Git command and
 // retries without credentials if the remote rejects the configured token.
+// Stdout is capped at maxSourceCommandOutputBytes; exceeding the cap returns
+// errSourceCommandOutputTooLarge so callers can fall back instead of buffering it.
 func SourceCommandOutputContext(ctx context.Context, remoteURL string, args ...string) ([]byte, error) {
 	cmd, hasCredentials := sourceCommandContext(ctx, remoteURL, true, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	output, err := cmd.Output()
-	if err == nil || !hasCredentials || !isSourceAuthenticationError(stderr.String()) {
-		return output, err
+	output, err := runSourceCommandOutput(cmd, maxSourceCommandOutputBytes)
+	if err != nil {
+		var exitErr *exec.ExitError
+		if hasCredentials && errors.As(err, &exitErr) && isSourceAuthenticationError(string(exitErr.Stderr)) {
+			anonymousCmd, _ := sourceCommandContext(ctx, remoteURL, false, args...)
+			return runSourceCommandOutput(anonymousCmd, maxSourceCommandOutputBytes)
+		}
 	}
-
-	anonymousCmd, _ := sourceCommandContext(ctx, remoteURL, false, args...)
-	return anonymousCmd.Output()
+	return output, err
 }
 
 // SourceCommandCombinedOutputContext runs an isolated source-download Git
 // command and retries without credentials if the remote rejects the token.
+// Output is bounded to the first and last maxSourceCommandStderrBytes bytes,
+// with the middle omitted, because remote servers control sideband text.
 func SourceCommandCombinedOutputContext(ctx context.Context, remoteURL string, args ...string) ([]byte, error) {
 	cmd, hasCredentials := sourceCommandContext(ctx, remoteURL, true, args...)
-	output, err := cmd.CombinedOutput()
+	output, err := runSourceCommandCombinedOutput(cmd)
 	if err == nil || !hasCredentials || !isSourceAuthenticationError(string(output)) {
 		return output, err
 	}
 
 	anonymousCmd, _ := sourceCommandContext(ctx, remoteURL, false, args...)
-	return anonymousCmd.CombinedOutput()
+	anonymousOutput, anonymousErr := runSourceCommandCombinedOutput(anonymousCmd)
+	if anonymousErr != nil {
+		return append(output, anonymousOutput...), anonymousErr
+	}
+	return anonymousOutput, nil
 }
 
 func sourceCommandContext(ctx context.Context, remoteURL string, includeCredentials bool, args ...string) (*exec.Cmd, bool) {
@@ -67,11 +86,27 @@ func sourceCommandContext(ctx context.Context, remoteURL string, includeCredenti
 		"-c", "submodule.recurse=false",
 	}
 	cmdDir := sourceCommandWorkingDirectory()
-	gitPath := trustedGitPath()
+	gitPath, err := exec.LookPath("git")
+	if err == nil && !filepath.IsAbs(gitPath) {
+		gitPath, err = filepath.Abs(gitPath)
+	}
+	if err == nil {
+		var validatedGitPath string
+		validatedGitPath, err = fileutil.ValidateExecutablePath(gitPath)
+		if err == nil {
+			_, err = fileutil.ValidateAbsolutePath(validatedGitPath)
+		}
+	}
+	if err != nil {
+		cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
+		cmd.Err = fmt.Errorf("resolve git executable: %w", err)
+		return cmd, false
+	}
 	cmd := exec.CommandContext(ctx, gitPath, append(base, args...)...)
+	ConfigureRemoteCancellation(ctx, cmd)
 	cmd.Dir = cmdDir
 	cmd.Env = sourceCommandEnvironment(cmdDir)
-	if gitExecPath := trustedGitExecPath(gitPath, cmdDir, cmd.Env); gitExecPath != "" {
+	if gitExecPath := trustedGitExecPath(ctx, gitPath, cmdDir, cmd.Env); gitExecPath != "" {
 		cmd.Env = append(cmd.Env, "GIT_EXEC_PATH="+gitExecPath)
 	}
 	hasCredentials := false
@@ -127,28 +162,17 @@ func sourceCommandWorkingDirectory() string {
 	return safeDir
 }
 
-func trustedGitPath() string {
-	gitPath, err := exec.LookPath("git")
-	if err != nil {
-		return "git"
-	}
-	if !filepath.IsAbs(gitPath) {
-		if absolutePath, absErr := filepath.Abs(gitPath); absErr == nil {
-			return absolutePath
-		}
-	}
-	return gitPath
-}
-
-func trustedGitExecPath(gitPath, cmdDir string, env []string) string {
-	cmd := exec.Command(gitPath, "--exec-path")
+func trustedGitExecPath(ctx context.Context, gitPath, cmdDir string, env []string) string {
+	// gitPath is the validated absolute PATH entry for the fixed name "git".
+	cmd := exec.CommandContext(ctx, gitPath, "--exec-path")
+	ConfigureRemoteCancellation(ctx, cmd)
 	cmd.Dir = cmdDir
 	cmd.Env = env
-	output, err := cmd.Output()
+	output, err := cmd.Output() //nolint:execcommandoutputerrdiscard // A failed optional probe simply omits the override.
 	if err != nil {
 		return ""
 	}
-	execPath := strings.TrimSpace(string(output))
+	execPath := string(bytes.TrimSpace(output))
 	if execPath == "" {
 		return ""
 	}
@@ -173,6 +197,116 @@ func isSourceAuthenticationError(output string) bool {
 		strings.Contains(lowerOutput, "returned error: 403") ||
 		strings.Contains(lowerOutput, "could not read username") ||
 		strings.Contains(lowerOutput, "authentication failed")
+}
+
+const (
+	// maxSourceCommandOutputBytes caps stdout from source-download Git commands.
+	// Archive requests return a single file, so this leaves ample room for workflow
+	// and include files while bounding how much memory a remote can make us hold.
+	maxSourceCommandOutputBytes = 64 << 20
+	// maxSourceCommandStderrBytes is the size of each stderr end retained by
+	// exec.Cmd.Output in ExitError.Stderr.
+	maxSourceCommandStderrBytes = 32 << 10
+)
+
+// errSourceCommandOutputTooLarge reports that a source-download command wrote more
+// stdout than allowed. The command is stopped rather than buffered further.
+var errSourceCommandOutputTooLarge = errors.New("source command output exceeds size limit")
+
+// runSourceCommandOutput behaves like cmd.Output but caps stdout at limit bytes.
+// Stderr retains the same prefix and suffix as cmd.Output for authentication detection.
+func runSourceCommandOutput(cmd *exec.Cmd, limit int) ([]byte, error) {
+	stdout := &boundedBuffer{limit: limit}
+	stderr := &sourceCommandStderrBuffer{limit: maxSourceCommandStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	if stdout.overflowed {
+		return nil, errSourceCommandOutputTooLarge
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		exitErr.Stderr = stderr.Bytes()
+	}
+	return stdout.buf.Bytes(), err
+}
+
+// runSourceCommandCombinedOutput behaves like cmd.CombinedOutput but retains only a
+// bounded prefix and suffix of the merged stdout and stderr stream.
+func runSourceCommandCombinedOutput(cmd *exec.Cmd) ([]byte, error) {
+	combined := &sourceCommandStderrBuffer{limit: maxSourceCommandStderrBytes}
+	// Sharing one writer makes exec use a single pipe and serialize writes.
+	cmd.Stdout = combined
+	cmd.Stderr = combined
+	err := cmd.Run()
+	return combined.Bytes(), err
+}
+
+// sourceCommandStderrBuffer retains a prefix and a circular suffix, discarding the middle.
+type sourceCommandStderrBuffer struct {
+	limit     int
+	prefix    []byte
+	suffix    []byte
+	suffixOff int
+	total     int64
+}
+
+func (b *sourceCommandStderrBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	b.total += int64(n)
+	prefixLen := min(len(p), b.limit-len(b.prefix))
+	b.prefix = append(b.prefix, p[:prefixLen]...)
+	p = p[prefixLen:]
+	if len(p) >= b.limit {
+		b.suffix = append(b.suffix[:0], p[len(p)-b.limit:]...)
+		b.suffixOff = 0
+		return n, nil
+	}
+	if len(b.suffix) < b.limit {
+		count := min(len(p), b.limit-len(b.suffix))
+		b.suffix = append(b.suffix, p[:count]...)
+		p = p[count:]
+	}
+	for len(p) > 0 {
+		count := copy(b.suffix[b.suffixOff:], p)
+		p = p[count:]
+		b.suffixOff = (b.suffixOff + count) % b.limit
+	}
+	return n, nil
+}
+
+func (b *sourceCommandStderrBuffer) Bytes() []byte {
+	var result bytes.Buffer
+	result.Write(b.prefix)
+	if omitted := b.total - int64(len(b.prefix)+len(b.suffix)); omitted > 0 {
+		fmt.Fprintf(&result, "\n... omitting %d bytes ...\n", omitted)
+	}
+	result.Write(b.suffix[b.suffixOff:])
+	result.Write(b.suffix[:b.suffixOff])
+	return result.Bytes()
+}
+
+// boundedBuffer retains at most limit bytes. Without discardExcess, a write past the
+// limit fails, which makes exec stop copying and the producing process receive SIGPIPE.
+// With discardExcess, excess bytes are dropped and the write always succeeds.
+type boundedBuffer struct {
+	buf           bytes.Buffer
+	limit         int
+	discardExcess bool
+	overflowed    bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	room := b.limit - b.buf.Len()
+	if len(p) <= room {
+		return b.buf.Write(p)
+	}
+	b.buf.Write(p[:room])
+	if b.discardExcess {
+		return len(p), nil
+	}
+	b.overflowed = true
+	return room, errSourceCommandOutputTooLarge
 }
 
 // CreateSourceTempDir makes an absolute directory for disposable source downloads.

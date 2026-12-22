@@ -3,7 +3,6 @@
 package workflow
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,7 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
 
 	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -113,7 +115,7 @@ func TestCompileWorkflowPreservesUnknownSHALabel(t *testing.T) {
 				if strings.Contains(string(lock), "uses: Swatinem/rust-cache@"+sha+" # "+sha) {
 					t.Fatal("lock file uses SHA as version comment")
 				}
-				manifest, err := ExtractGHAWManifestFromLockFile(string(lock))
+				manifest, err := lockmanifest.Extract(string(lock))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -223,7 +225,7 @@ Import steps.
 			t.Errorf("lock file missing %q", reference)
 		}
 	}
-	manifest, err := ExtractGHAWManifestFromLockFile(lockContent)
+	manifest, err := lockmanifest.Extract(lockContent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,26 +383,21 @@ jobs:
 		t.Fatalf("Failed to write lock file: %v", err)
 	}
 
-	// Create a cache and pre-populate it with entries
-	cache := NewActionCache(testDir)
-	cache.Set("actions/checkout", "v5", "93cb6efe18208431cddfb8368fd83d5badbf9bfd")
+	// Seed a newer SHA so validation detects an update without a network lookup.
+	const latest = "2222222222222222222222222222222222222222"
+	cache := actioncache.NewActionCache(testDir)
+	cache.Set("actions/checkout", "v5", latest)
+	require.NoFileExists(t, cache.GetCachePath())
+	require.NoError(t, ValidateActionSHAsInLockFile(t.Context(), lockFile, cache, false))
+	saved := actioncache.NewActionCache(testDir)
+	require.NoError(t, saved.Load())
+	require.Equal(t, latest, saved.Entries["actions/checkout@v5"].SHA)
 
-	// Verify cache file doesn't exist before validation
-	cachePath := filepath.Join(testDir, ".github", "aw", CacheFileName)
-	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
-		os.RemoveAll(filepath.Join(testDir, ".github"))
-	}
-
-	// Run validation - even if no updates are detected, this exercises the code path
-	// In a real scenario with network access, this would detect and save updates
-	err := ValidateActionSHAsInLockFile(context.Background(), lockFile, cache, false)
-	if err != nil {
-		t.Fatalf("Validation failed: %v", err)
-	}
-
-	// The test verifies the code compiles and runs without errors
-	// In CI with gh CLI access, the cache would be saved if updates were found
-	t.Logf("Validation completed successfully")
+	// A failed save is non-fatal, unlike a failed lock file read.
+	unwritable := actioncache.NewActionCache(lockFile)
+	unwritable.Set("actions/checkout", "v5", latest)
+	require.NoError(t, ValidateActionSHAsInLockFile(t.Context(), lockFile, unwritable, false))
+	require.ErrorIs(t, ValidateActionSHAsInLockFile(t.Context(), lockFile+".missing", cache, false), os.ErrNotExist)
 }
 
 func TestCompiledWorkflowAppliesActionPinPrefixes(t *testing.T) {

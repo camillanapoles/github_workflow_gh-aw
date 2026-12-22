@@ -16,7 +16,7 @@ const { generateGitPatch } = require("./generate_git_patch.cjs");
 const { getExcludedFiles, WORKFLOW_COMPILATION_NOTICE } = require("./workflow_file_exclusions.cjs");
 const { generateGitBundle } = require("./generate_git_bundle.cjs");
 const { createObjectPack, canRecoverPatch, traceObjectPack } = require("./object_pack_transport.cjs");
-const { isStagedMode } = require("./safe_output_helpers.cjs");
+const { isStagedMode, parseAllowedBranchPatterns } = require("./safe_output_helpers.cjs");
 const { hasMergeCommitsInRange, execLocalGitSync: execGitSync, ensureSafeDirectoryTrust, stageRawGitFiles } = require("./git_helpers.cjs");
 const { enforceCommentLimits, MAX_COMMENT_INPUT_LENGTH } = require("./comment_limit_helpers.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
@@ -25,7 +25,7 @@ const { findRepoCheckout } = require("./find_repo_checkout.cjs");
 const { resolveTargetRepoConfig, resolveAndValidateRepo, isSideRepoTarget, patchWorkspaceTargetsRepo } = require("./repo_helpers.cjs");
 const { generateTemporaryId, getOrGenerateTemporaryId } = require("./temporary_id.cjs");
 const { parseAllowedExtensionsEnv } = require("./allowed_extensions_helpers.cjs");
-const { buildExcludePathspecs, getStagedPatchDiffSizeBytes } = require("./git_patch_utils.cjs");
+const { buildExcludePathspecs, getStagedPatchDiffSizeBytes, getPatchPathForBranchInRepo, transportWritePath } = require("./git_patch_utils.cjs");
 const { sanitizeTitle, applyTitlePrefix } = require("./sanitize_title.cjs");
 const { parseDeduplicateByTitle, normalizeTitleForDedup, normalizeDeduplicationLabels, hasDeduplicationLabels, findDuplicateIssue } = require("./issue_title_dedup.cjs");
 const { sanitizeLabelContent } = require("./sanitize_label_content.cjs");
@@ -33,13 +33,16 @@ const { isProbingNoopMessage, validateCreatePullRequestIntent, validatePushToPul
 const { globPatternToRegex } = require("./glob_pattern_helpers.cjs");
 const { resolveInvocationContext } = require("./invocation_context_helpers.cjs");
 const { lstatGuard, normalizeGuardedPath, resolveWorkspaceOrTmpPath, validateUploadSourcePath, readGuardedFile, writeGuardedFile } = require("./symlink_guard.cjs");
-const { resolveIssueArtifactPaths } = require("./issue_artifacts.cjs");
+const { resolveIssueArtifactPaths, resolveCreateIssueArtifactMax } = require("./issue_artifacts.cjs");
+const { resolvePullRequestArtifactFiles, resolveCreatePullRequestArtifacts } = require("./pull_request_artifact_files.cjs");
+const { isAllowedArtifactType } = require("./pull_request_artifact_limits.cjs");
 const { validateValueAgainstSchema } = require("./schema-validation.cjs");
 const { resolveDataSchema } = require("./data_schema_normalizer.cjs");
 const { normalizeBlankOptionalFields } = require("./optional_field_normalizer.cjs");
 const { clearValidationMarker, formatJSONFiles, runCustomMemoryValidation, writeValidationMarker } = require("./memory_custom_validation.cjs");
 const { compileFileGlobPatterns, isMemoryFileEligible } = require("./memory_file_eligibility.cjs");
-const { normalizeRuntimeMessage, readClaimScopeContext, withClaimExecution, currentClaimHandle, claimArtifactPath } = require("./work_queue_claim_scope.cjs");
+const { copyFileExclusive, copyDirectoryExclusive } = require("./staging_conflicts.cjs");
+const { normalizeRuntimeMessage, readClaimScopeContext, withClaimExecution, currentClaimHandle, claimArtifactPath } = require("./work_queue_client.cjs");
 const { createSubmissionTracker, isDependencyUnsupportedType } = require("./safe_output_submission.cjs");
 
 function createEligibleMemoryValidationView(memoryDir, isEligibleFile) {
@@ -119,6 +122,7 @@ function resolvePRHeadBaselineForPush(branchName, repoSlug, prNumber, server) {
   const headRepo = (process.env.GH_AW_PR_HEAD_REPO || "").trim();
 
   if (!baselineBranch || baselineBranch !== branchName || (!baselineRef && !baselineSha)) {
+    server.debug(`Ignoring PR-head baseline: recorded branch present=${Boolean(baselineBranch)}, branch matches=${Boolean(baselineBranch) && baselineBranch === branchName}, ref or SHA present=${Boolean(baselineRef || baselineSha)}`);
     return null;
   }
 
@@ -143,6 +147,40 @@ function resolvePRHeadBaselineForPush(branchName, repoSlug, prNumber, server) {
     sha: baselineSha,
     headRepo,
   };
+}
+
+function resolvePRBaseEvidence(context, repoSlug, prNumber) {
+  const sameRepo = value => typeof value === "string" && value.toLowerCase() === repoSlug.toLowerCase();
+  const pr = context.payload?.pull_request;
+  const payloadBase = prNumber != null && pr?.number === prNumber && sameRepo(pr.base?.repo?.full_name) ? pr.base : undefined;
+  let recordedBase;
+  if (process.env.RUNNER_TEMP && prNumber != null) {
+    const baselinePath = path.join(process.env.RUNNER_TEMP, "gh-aw", "safeoutputs", "pr-base-baseline.json");
+    try {
+      if (fs.lstatSync(baselinePath).isFile()) {
+        const baseline = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
+        if (baseline.pr_number === prNumber && sameRepo(baseline.base_repo)) {
+          recordedBase = { ref: baseline.base_ref, sha: baseline.base_sha };
+        }
+      }
+    } catch {
+      // Missing or malformed evidence must not authorize an exclusion.
+    }
+  }
+  return [payloadBase, recordedBase];
+}
+
+function resolveVerifiedBaseSha(context, repoSlug, baseBranch, prNumber) {
+  const validSha = value => typeof value === "string" && /^[0-9a-f]{40}$/i.test(value);
+  const sameRepo = value => typeof value === "string" && value.toLowerCase() === repoSlug.toLowerCase();
+  const matchingBases = resolvePRBaseEvidence(context, repoSlug, prNumber).filter(base => base?.ref === baseBranch);
+  const verified = matchingBases.find(base => validSha(base.sha));
+  if (verified) return verified.sha;
+  const matchesPRBase = matchingBases.length > 0;
+  if (matchesPRBase && sameRepo(process.env.GITHUB_REPOSITORY) && process.env.GITHUB_REF === `refs/heads/${baseBranch}` && validSha(process.env.GITHUB_SHA)) {
+    return process.env.GITHUB_SHA;
+  }
+  return undefined;
 }
 
 /**
@@ -287,24 +325,6 @@ function normalizeCombinedTitleBodyArgs(args) {
 }
 
 /**
- * Parse branch pattern configuration from array or comma-separated string.
- * @param {string[]|string|undefined} value
- * @returns {string[]}
- */
-function parseAllowedBranchPatterns(value) {
-  if (Array.isArray(value)) {
-    return value.map(item => String(item).trim()).filter(Boolean);
-  }
-  if (typeof value === "string") {
-    return value
-      .split(",")
-      .map(item => item.trim())
-      .filter(Boolean);
-  }
-  return [];
-}
-
-/**
  * Parse trusted comment IDs supplied by workflow configuration.
  * @param {unknown} value
  * @returns {Set<string>}
@@ -383,10 +403,6 @@ function isAllowedBranch(branch, allowedPatterns) {
     if (branch === pattern) {
       return true;
     }
-    if (pattern === "*") {
-      // Add this fast-path
-      return true;
-    }
     if (pattern.includes("*") && globPatternToRegex(pattern, { pathMode: true, caseSensitive: true }).test(branch)) {
       return true;
     }
@@ -461,6 +477,10 @@ function createHandlers(server, appendSafeOutput, config = {}) {
    */
   function getExplicitMax(type) {
     const toolConfig = getSafeOutputsToolConfig(config, type);
+    if (type === "create_issue_artifact") {
+      if (typeof toolConfig?.max === "string" && toolConfig.max.trim() === "") return 5;
+      return resolveCreateIssueArtifactMax(toolConfig?.max);
+    }
     if (!toolConfig || typeof toolConfig !== "object") return null;
     if (!("max" in toolConfig)) return null;
     const maxVal = toolConfig.max;
@@ -519,6 +539,9 @@ function createHandlers(server, appendSafeOutput, config = {}) {
    */
   const isIgnoredProbingEntry = entry => entry?.type === "noop" && isProbingNoopMessage(entry?.message);
 
+  /** Transport identifiers whose artifacts were published in the safe-output queue. */
+  const retainedTransportIds = new Set();
+
   const appendSafeOutputCounted = entry => {
     if (isIgnoredProbingEntry(entry)) {
       server.debug(`Ignoring probing noop call (not recorded, does not consume the noop budget): ${JSON.stringify(entry?.message)}`);
@@ -527,6 +550,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     const type = entry?.type;
     if (type) enforcePerTypeMax(type);
     submissions.append(entry, appendSafeOutput);
+    if (type === "create_pull_request" && entry.transport_artifact_id) retainedTransportIds.add(entry.transport_artifact_id);
     if (type) operationCounts.set(scopedKey(type), (operationCounts.get(scopedKey(type)) || 0) + 1);
   };
 
@@ -688,7 +712,18 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     }
     const temporaryField = getSafeOutputsToolConfig(config, type)?.temporary_id_field;
     if (temporaryField && entry[temporaryField] === undefined) entry[temporaryField] = generateTemporaryId();
-    const largeContentResponse = maybeHandleLargeContent(entry);
+    if (type === "create_pull_request_artifact") {
+      const policy = getSafeOutputsToolConfig(config, type);
+      if (!isAllowedArtifactType(entry.artifact_type, policy.allowed_types)) return buildIntentErrorResponse("create_pull_request_artifact: artifact_type is not permitted by allowed-types");
+      if (entry.pull_request_number !== undefined && (!Number.isSafeInteger(entry.pull_request_number) || entry.pull_request_number < 1))
+        return buildIntentErrorResponse("create_pull_request_artifact requires a positive pull_request_number");
+      try {
+        entry = resolvePullRequestArtifactFiles(entry, undefined, policy);
+      } catch (error) {
+        return buildIntentErrorResponse(getErrorMessage(error));
+      }
+    }
+    const largeContentResponse = type === "create_pull_request_artifact" ? null : maybeHandleLargeContent(entry);
     if (largeContentResponse) {
       if (temporaryField) largeContentResponse.content.push({ type: "text", text: JSON.stringify({ temporary_id: entry[temporaryField] }) });
       return largeContentResponse;
@@ -754,7 +789,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     throw new Error(`${ERR_VALIDATION}: ${getErrorMessage(error)}`, { cause: error });
   }
   const createIssueTitlePrefix = createIssueConfig.title_prefix ?? "";
-  /** @type {Map<string, Array<{title: string, normalizedTitle: string}>>} */
+  /** @type {Map<string, Array<import("./issue_title_dedup.cjs").TitleCandidate>>} */
   const seenIssueTitlesByRepo = new Map();
 
   /**
@@ -881,12 +916,48 @@ function createHandlers(server, appendSafeOutput, config = {}) {
    * Supports multi-repo scenarios via the optional 'repo' parameter
    */
   const createPullRequestHandler = async args => {
+    /** @type {{id: string, repo: string, branch: string}[]} */
+    const generatedArtifacts = [];
+    try {
+      return await generatePullRequestTransport(args, generatedArtifacts);
+    } finally {
+      // Artifacts are uploaded and scanned, so any generated for a call that was not
+      // queued (failure, rejection, thrown error) must not be left behind.
+      for (const { id, repo, branch } of generatedArtifacts) {
+        if (retainedTransportIds.has(id)) continue;
+        const patchPath = transportWritePath(getPatchPathForBranchInRepo(branch, repo, id));
+        for (const artifact of [patchPath, patchPath.replace(/\.patch$/, ".bundle")]) {
+          try {
+            fs.rmSync(artifact, { force: true, recursive: true });
+          } catch (cleanupError) {
+            server.debug(`Failed to remove unpublished transport artifact: ${getErrorMessage(cleanupError)}`);
+          }
+        }
+      }
+    }
+  };
+
+  /**
+   * @param {any} args
+   * @param {{id: string, repo: string, branch: string}[]} generatedArtifacts
+   */
+  const generatePullRequestTransport = async (args, generatedArtifacts) => {
     /** @type {any} */
     const normalizedArgs = normalizeCombinedTitleBodyArgs(args);
     /** @type {any} */
     const entry = { ...normalizedArgs, type: "create_pull_request" };
+    delete entry.transport_artifact_id;
+    enforcePerTypeMax("create_pull_request");
     if (config.create_pull_request?.require_temporary_id === true && !entry.temporary_id) {
       return buildIntentErrorResponse(buildMissingTemporaryIdError("create_pull_request", "create-pull-request"));
+    }
+    if (entry.artifacts !== undefined) {
+      try {
+        entry.artifacts = resolveCreatePullRequestArtifacts(entry.artifacts, config.create_pull_request || {});
+      } catch (error) {
+        return buildIntentErrorResponse(getErrorMessage(error));
+      }
+      if (entry.artifacts.length === 0) delete entry.artifacts;
     }
 
     // Resolve target repo configuration and validate the target repo early
@@ -1118,7 +1189,9 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     const useBundle = patchFormat === "bundle";
 
     // Build common options for both patch and bundle generation
-    const transportOptions = { repoSlug: repoResult.repo };
+    entry.transport_artifact_id = crypto.randomBytes(16).toString("hex");
+    generatedArtifacts.push({ id: entry.transport_artifact_id, repo: repoResult.repo, branch: entry.branch });
+    const transportOptions = { repoSlug: repoResult.repo, artifactId: entry.transport_artifact_id };
     if (repoCwd) {
       transportOptions.cwd = repoCwd;
     }
@@ -1188,9 +1261,8 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     // prettier-ignore
     server.debug(`Patch generated successfully: ${patchResult.patchPath} (${patchResult.patchSize} bytes, ${patchResult.patchLines} lines)`);
 
-    // Patch/bundle paths are not transmitted via the safe-output entry: the
-    // privileged safe_outputs job re-derives them from the (validated) branch name
-    // using resolve_transport_paths.
+    // The privileged job derives paths from the branch, repository and invocation
+    // identifier rather than accepting paths from the safe-output entry.
 
     // Store the base commit SHA so the create_pull_request handler can use it
     // directly in the fallback path (the From <sha> header in format-patch output
@@ -1270,10 +1342,6 @@ function createHandlers(server, appendSafeOutput, config = {}) {
           };
         }
       }
-
-      // Bundle path is not transmitted via the safe-output entry: the privileged
-      // safe_outputs job re-derives it from the (validated) branch name using
-      // resolve_transport_paths.
 
       // Prefer the base_commit captured from format-patch generation (used by
       // patch-based fallback/apply paths). Only fall back to bundle base commit
@@ -1425,17 +1493,36 @@ function createHandlers(server, appendSafeOutput, config = {}) {
       server.debug(`Selected checkout folder for ${itemRepo}: ${repoCwd}`);
     }
 
+    // Resolve the effective target before selecting trusted PR base evidence.
+    const pushTarget = String(pushConfig.target || "triggering");
+    let effectivePushPRNumber;
+    if (pushTarget === "triggering") {
+      const pushInvocationContext = resolveInvocationContext(context);
+      const { effectivePayload: pushEffectivePayload } = resolveEffectiveContext(pushInvocationContext, context);
+      effectivePushPRNumber = pushEffectivePayload?.pull_request?.number || pushEffectivePayload?.issue?.number || undefined;
+    } else {
+      const targetNumber = pushTarget === "*" ? entry.pull_request_number : pushTarget;
+      if (/^#?[1-9]\d*$/.test(String(targetNumber))) {
+        const parsed = Number(String(targetNumber).replace(/^#/, ""));
+        if (Number.isSafeInteger(parsed)) effectivePushPRNumber = parsed;
+      }
+    }
+
     // Get base branch for the resolved target repository.
     // Priority:
     //   1. Explicit `base-branch` from the workflow config (no I/O, no fetch).
-    //   2. Checkout manifest written by the workflow's setup phase (no network).
-    //   3. Local origin/HEAD metadata in the side-repo checkout (when available).
-    //   4. Payload / GitHub API fallbacks via getBaseBranch.
+    //   2. Matching PR payload or recorded checkout evidence.
+    //   3. Checkout manifest written by the workflow's setup phase (no network).
+    //   4. Local origin/HEAD metadata or getBaseBranch fallbacks.
     let baseBranch;
     const configuredBaseBranch = typeof pushConfig.base_branch === "string" ? pushConfig.base_branch.trim() : "";
+    const trustedBase = resolvePRBaseEvidence(context, itemRepo, effectivePushPRNumber).find(base => typeof base?.ref === "string" && base.ref.trim());
     if (configuredBaseBranch) {
       baseBranch = configuredBaseBranch;
       server.debug(`Using configured base_branch for push_to_pull_request_branch: ${baseBranch}`);
+    } else if (trustedBase) {
+      baseBranch = trustedBase.ref;
+      server.debug(`Using trusted PR base ref for ${itemRepo}: ${baseBranch}`);
     } else {
       const manifestEntry = lookupCheckout(itemRepo);
       if (manifestEntry && manifestEntry.default_branch) {
@@ -1517,16 +1604,6 @@ function createHandlers(server, appendSafeOutput, config = {}) {
       return buildIntentErrorResponse(intentValidationError);
     }
 
-    // Resolve the effective target PR number so a recorded PR-head baseline can be
-    // validated against it: branch name + repo alone don't uniquely identify a fork PR
-    // (two forks can open identically-named branches against the same base repo).
-    let effectivePushPRNumber = entry.pull_request_number != null ? parseInt(String(entry.pull_request_number), 10) : undefined;
-    if (effectivePushPRNumber == null || Number.isNaN(effectivePushPRNumber)) {
-      const pushInvocationContext = resolveInvocationContext(context);
-      const { effectivePayload: pushEffectivePayload } = resolveEffectiveContext(pushInvocationContext, context);
-      effectivePushPRNumber = pushEffectivePayload?.pull_request?.number || pushEffectivePayload?.issue?.number || undefined;
-    }
-
     const prHeadBaseline = resolvePRHeadBaselineForPush(entry.branch, itemRepo, effectivePushPRNumber, server);
     const pushRecoveryAllowed = context.payload?.pull_request?.number === effectivePushPRNumber && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(context.payload?.pull_request?.head?.sha || "");
     traceObjectPack("target-resolution", { eligible: pushRecoveryAllowed, incremental: true });
@@ -1547,7 +1624,8 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     }
 
     // Build common options for both patch and bundle generation
-    const pushTransportOptions = { mode: "incremental", repoSlug: repoResult.repo, baseBranch };
+    const verifiedBaseSha = resolveVerifiedBaseSha(context, itemRepo, baseBranch, effectivePushPRNumber);
+    const pushTransportOptions = { mode: "incremental", repoSlug: repoResult.repo, baseBranch, verifiedBaseSha };
     if (prHeadBaseline) {
       if (prHeadBaseline.ref) {
         pushTransportOptions.incrementalBaseRef = prHeadBaseline.ref;
@@ -1654,7 +1732,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
             .filter(Boolean);
 
           if (agentFiles.length > 0) {
-            const allowedPatterns = pushConfig.allowed_files.map(p => globPatternToRegex(p));
+            const allowedPatterns = pushConfig.allowed_files.map(p => globPatternToRegex(p, { zeroDirectorySegments: true }));
             const uniqueFiles = [...new Set(agentFiles)];
             const disallowedFiles = uniqueFiles.filter(f => !allowedPatterns.some(re => re.test(f)));
 
@@ -1692,7 +1770,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     // even when bundle transport is selected for apply-time commit transport.
     server.debug(`Generating incremental patch for push_to_pull_request_branch with branch: ${entry.branch}, baseBranch: ${baseBranch}`);
     /** @type {Record<string, any>} */
-    const pushPatchOptions = { ...pushTransportOptions };
+    const pushPatchOptions = { ...pushTransportOptions, bundlePreview: useBundle };
     if (pushPatchWorkspaceMatchesTargetRepo) {
       pushPatchOptions.workspacePath = pushPatchWorkspacePath;
     }
@@ -1723,7 +1801,9 @@ function createHandlers(server, appendSafeOutput, config = {}) {
             text: JSON.stringify({
               result: "error",
               error: errorMsg,
-              details: "No commits were found to push to the pull request branch. Make sure you have committed your changes using git add and git commit before calling push_to_pull_request_branch.",
+              ...(patchResult.errorCode === "no_new_commits" || patchResult.errorCode === "no_changes"
+                ? { details: "No commits were found to push to the pull request branch. Make sure you have committed your changes using git add and git commit before calling push_to_pull_request_branch." }
+                : {}),
             }),
           },
         ],
@@ -1774,7 +1854,6 @@ function createHandlers(server, appendSafeOutput, config = {}) {
               text: JSON.stringify({
                 result: "error",
                 error: errorMsg,
-                details: "No commits were found to push to the pull request branch. Make sure you have committed your changes using git add and git commit before calling push_to_pull_request_branch.",
               }),
             },
           ],
@@ -2267,6 +2346,9 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     resolvedTitle = applyTitlePrefix(sanitizeTitle(resolvedTitle, createIssueTitlePrefix), createIssueTitlePrefix);
 
     if (deduplicateByTitle.enabled || deduplicateByLabels.length > 0) {
+      const tempIdResult = getOrGenerateTemporaryId(entry, "issue");
+      if (tempIdResult.error) return buildIntentErrorResponse(tempIdResult.error);
+      entry.temporary_id = tempIdResult.temporaryId;
       const normalizedTitle = normalizeTitleForDedup(resolvedTitle);
       const seenTitles = seenIssueTitlesByRepo.get(scopedKey(resolvedRepo)) || [];
       const duplicate = findDuplicateIssue(normalizedTitle, seenTitles, deduplicateByTitle);
@@ -2277,6 +2359,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
           _dedup_source: "mcp-within-run",
           _duplicate_title: duplicate.title,
           _duplicate_distance: duplicate.distance,
+          ...(duplicate.temporaryId ? { _duplicate_temporary_id: duplicate.temporaryId } : {}),
         };
         const largeContentResponse = maybeHandleLargeContent(droppedEntry);
         if (!largeContentResponse) {
@@ -2300,7 +2383,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
         .map(label => sanitizeLabelContent(String(label).trim()).slice(0, 64))
         .filter(Boolean);
       if (hasDeduplicationLabels(labels, deduplicateByLabels)) {
-        seenTitles.push({ title: resolvedTitle, normalizedTitle });
+        seenTitles.push({ title: resolvedTitle, normalizedTitle, temporaryId: entry.temporary_id });
         seenIssueTitlesByRepo.set(scopedKey(resolvedRepo), seenTitles);
       }
     }
@@ -2607,14 +2690,29 @@ function createHandlers(server, appendSafeOutput, config = {}) {
    * @param {string} srcDir - Absolute source directory path
    * @param {string} destDir - Absolute destination directory path
    */
-  function copyDirectoryRecursive(srcDir, destDir) {
-    if (!fs.existsSync(destDir)) {
+  function copyDirectoryRecursive(srcDir, destDir, transactional = true) {
+    if (transactional) {
+      let copyResult;
       try {
-        fs.mkdirSync(destDir, { recursive: true });
+        copyResult = copyDirectoryExclusive(srcDir, destDir, tempDir => copyDirectoryRecursive(srcDir, tempDir, false));
       } catch (err) {
-        throw new Error(`${ERR_SYSTEM}: Failed to create directory ${destDir}: ${getErrorMessage(err)}`, { cause: err });
+        throw new Error(`${ERR_SYSTEM}: Failed to stage directory ${srcDir} to ${destDir}: ${getErrorMessage(err)}`, { cause: err });
       }
+      if (copyResult === "conflict") {
+        throw {
+          code: -32602,
+          message: `${ERR_VALIDATION}: upload_artifact: staging name conflict for ${path.basename(destDir)}; rename the directory or use a distinct path`,
+        };
+      }
+      return;
     }
+
+    try {
+      fs.mkdirSync(destDir, { recursive: true });
+    } catch (err) {
+      throw new Error(`${ERR_SYSTEM}: Failed to create directory ${destDir}: ${getErrorMessage(err)}`, { cause: err });
+    }
+
     let entries;
     try {
       entries = fs.readdirSync(srcDir, { withFileTypes: true });
@@ -2639,8 +2737,8 @@ function createHandlers(server, appendSafeOutput, config = {}) {
             message: `${ERR_VALIDATION}: upload_artifact: ${sensitiveErr}`,
           };
         }
-        copyDirectoryRecursive(srcPath, destPath);
-      } else if (ent.isFile() && !ent.isSymbolicLink() && !fs.existsSync(destPath)) {
+        copyDirectoryRecursive(srcPath, destPath, false);
+      } else if (ent.isFile() && !ent.isSymbolicLink()) {
         // Revalidate each file's canonical path before copying.
         let canonicalSrcPath;
         try {
@@ -2655,11 +2753,17 @@ function createHandlers(server, appendSafeOutput, config = {}) {
             message: `${ERR_VALIDATION}: upload_artifact: ${sensitiveErr}`,
           };
         }
+        let copyResult;
         try {
-          fs.copyFileSync(srcPath, destPath);
-          fs.chmodSync(destPath, 0o600);
+          copyResult = copyFileExclusive(srcPath, destPath);
         } catch (err) {
           throw new Error(`${ERR_SYSTEM}: Failed to copy file ${srcPath} to ${destPath}: ${getErrorMessage(err)}`, { cause: err });
+        }
+        if (copyResult === "conflict") {
+          throw {
+            code: -32602,
+            message: `${ERR_VALIDATION}: upload_artifact: staging name conflict for ${path.basename(destPath)}; rename the file or use a distinct path`,
+          };
         }
       }
       // Skip symlinks, sockets, pipes, block/char devices — non-regular file types.
@@ -2786,16 +2890,47 @@ function createHandlers(server, appendSafeOutput, config = {}) {
 
       if (!alreadyStaged) {
         if (stat.isDirectory()) {
+          const validateDirectorySourcePaths = dir => {
+            let entries;
+            try {
+              entries = fs.readdirSync(dir, { withFileTypes: true });
+            } catch (err) {
+              throw new Error(`${ERR_SYSTEM}: Failed to read directory ${dir}: ${getErrorMessage(err)}`, { cause: err });
+            }
+            for (const ent of entries) {
+              if (!ent.isDirectory() && !ent.isFile()) continue;
+              const sourcePath = path.join(dir, ent.name);
+              let canonicalSourcePath;
+              try {
+                canonicalSourcePath = fs.realpathSync(sourcePath);
+              } catch (err) {
+                throw new Error(`${ERR_SYSTEM}: Failed to resolve canonical path for ${sourcePath}: ${getErrorMessage(err)}`, { cause: err });
+              }
+              const sensitiveError = validateUploadSourcePath(canonicalSourcePath);
+              if (sensitiveError) {
+                throw {
+                  code: -32602,
+                  message: `${ERR_VALIDATION}: upload_artifact: ${sensitiveError}`,
+                };
+              }
+              if (ent.isDirectory()) validateDirectorySourcePaths(sourcePath);
+            }
+          };
+          validateDirectorySourcePaths(filePath);
           copyDirectoryRecursive(filePath, path.join(stagingDir, destName));
         } else {
           const destPath = path.join(stagingDir, destName);
-          if (!fs.existsSync(destPath)) {
-            try {
-              fs.copyFileSync(filePath, destPath);
-              fs.chmodSync(destPath, 0o600);
-            } catch (err) {
-              throw new Error(`${ERR_SYSTEM}: Failed to copy file ${filePath} to ${destPath}: ${getErrorMessage(err)}`, { cause: err });
-            }
+          let copyResult;
+          try {
+            copyResult = copyFileExclusive(filePath, destPath);
+          } catch (err) {
+            throw new Error(`${ERR_SYSTEM}: Failed to copy file ${filePath} to ${destPath}: ${getErrorMessage(err)}`, { cause: err });
+          }
+          if (copyResult === "conflict") {
+            throw {
+              code: -32602,
+              message: `${ERR_VALIDATION}: upload_artifact: staging name conflict for ${destName}; rename the file or use a distinct path`,
+            };
           }
         }
 
@@ -2834,15 +2969,16 @@ function createHandlers(server, appendSafeOutput, config = {}) {
    * safe-outputs-upload-code-coverage artifact by the agent job and downloaded by the
    * dedicated upload_code_coverage job that invokes actions/upload-code-coverage.
    *
-   * For requests with an absolute path, the handler also rewrites entry.file to the
-   * staging-relative basename so upload_code_coverage.cjs on the safe_outputs runner
-   * resolves the file from staging rather than trying the (non-existent) absolute path.
-   * A bare filename already in staging is passed through unchanged.
+   * The handler stages reports at the root of the applicable directory, including
+   * reports in staging subdirectories, and records only the basename for downstream
+   * upload. Ordinary uploads cannot read the reserved Claim subtree. Copying requires
+   * Linux; a file already at the staging root does not need to be copied.
    */
   const uploadCodeCoverageHandler = args => {
     const entry = { ...(args || {}), type: "upload_code_coverage" };
     const stagingRoot = path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw", "safeoutputs", "upload-code-coverage");
-    const stagingDir = currentClaimHandle() ? claimArtifactPath(stagingRoot, currentClaimHandle()) : stagingRoot;
+    const claimHandle = currentClaimHandle();
+    const stagingDir = claimHandle ? claimArtifactPath(stagingRoot, claimHandle) : stagingRoot;
     const coverageRoot = process.env.GITHUB_WORKSPACE ? path.join(process.env.GITHUB_WORKSPACE, "coverage") : "";
 
     if (typeof entry.file === "string") {
@@ -2911,7 +3047,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
         };
       }
 
-      // Enforce allowed canonical source roots: staging dir and GITHUB_WORKSPACE/coverage.
+      // Enforce allowed canonical source roots: this staging dir and GITHUB_WORKSPACE/coverage.
       const allowedRoots = [canonicalizeAllowedRoot(stagingDir)];
       if (coverageRoot) {
         allowedRoots.push(canonicalizeAllowedRoot(coverageRoot));
@@ -2924,6 +3060,15 @@ function createHandlers(server, appendSafeOutput, config = {}) {
         };
       }
 
+      const canonicalStagingRoot = canonicalizeAllowedRoot(stagingRoot);
+      const claimArtifactsRoot = path.join(canonicalStagingRoot, "claims");
+      if (!claimHandle && (canonicalFilePath === claimArtifactsRoot || canonicalFilePath.startsWith(claimArtifactsRoot + path.sep))) {
+        throw {
+          code: -32602,
+          message: `${ERR_VALIDATION}: upload_code_coverage: ordinary uploads cannot use Claim-scoped staging files`,
+        };
+      }
+
       if (!fs.existsSync(stagingDir)) {
         try {
           fs.mkdirSync(stagingDir, { recursive: true });
@@ -2933,15 +3078,23 @@ function createHandlers(server, appendSafeOutput, config = {}) {
       }
 
       const canonicalStagingDir = canonicalizeAllowedRoot(stagingDir);
-      const alreadyStaged = canonicalFilePath === canonicalStagingDir || canonicalFilePath.startsWith(canonicalStagingDir + path.sep);
       const destName = path.basename(filePath);
-      const destPath = path.join(stagingDir, destName);
-      if (!alreadyStaged && !fs.existsSync(destPath)) {
+      const destPath = path.join(canonicalStagingDir, destName);
+      if (canonicalFilePath !== destPath) {
+        if (process.platform !== "linux") {
+          throw new Error(`${ERR_SYSTEM}: Copying coverage reports into staging requires Linux; on macOS and Windows, place the report at the root of the applicable upload-code-coverage staging directory`);
+        }
+        let copyResult;
         try {
-          fs.copyFileSync(filePath, destPath);
-          fs.chmodSync(destPath, 0o600);
+          copyResult = copyFileExclusive(canonicalFilePath, destPath);
         } catch (err) {
           throw new Error(`${ERR_SYSTEM}: Failed to copy file ${filePath} to ${destPath}: ${getErrorMessage(err)}`, { cause: err });
+        }
+        if (copyResult === "conflict") {
+          throw {
+            code: -32602,
+            message: `${ERR_VALIDATION}: upload_code_coverage: staging name conflict for ${destName}; use a different file basename`,
+          };
         }
       }
 
@@ -3081,18 +3234,17 @@ function createHandlers(server, appendSafeOutput, config = {}) {
   // Per Safe Outputs Specification MCE1: these handlers validate that the
   // required triggering context (PR, issue, or discussion) is available
   // BEFORE writing to NDJSON. When a tool targets a triggering entity
-  // (no explicit item number supplied) on a scheduled or workflow_dispatch
+  // on a scheduled or workflow_dispatch
   // run that has no such context, the agent receives an actionable error
   // immediately rather than a downstream processing hard-failure.
   //
-  // Pattern: if an explicit target number is provided, bypass the context
-  // check and let the downstream handler resolve it normally. Only when the
-  // number is absent do we gate on triggering-context availability.
+  // Some handlers allow an explicit target number to bypass the context check;
+  // discussion handlers always require context when target is "triggering".
 
   /**
    * Build a handler that validates triggering context before recording to NDJSON.
-   * Used for tools that fall back to triggering entity context when no explicit
-   * target number is supplied (e.g. close_pull_request, close_issue, add_labels).
+   * Used for tools that target triggering entities (e.g. close_pull_request,
+   * close_issue, add_labels, update_discussion).
    *
    * Context validation only runs when the tool's configured `target` is `"triggering"`
    * (the default). When `target` is a fixed number (e.g. `"42"`) or `"*"` (wildcard),
@@ -3102,7 +3254,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
    * @param {Object} opts
    * @param {string} opts.toolName - Normalised tool name (e.g. "close_pull_request")
    * @param {string[]} opts.explicitNumberFields - Args fields that constitute an explicit target
-   *   (if any is present the context check is skipped)
+   *   (if any is present the context check is skipped; empty to always check)
    * @param {"pr"|"issue"|"issue_or_pr"|"discussion"} opts.contextType - Required triggering context
    * @param {(eventName: string) => string} opts.buildErrorMessage - Returns the error string to
    *   surface when the required context is missing
@@ -3178,6 +3330,18 @@ function createHandlers(server, appendSafeOutput, config = {}) {
       `The close-pull-request handler auto-targets the pull request that triggered this workflow. ` +
       `To close a specific pull request, supply pull_request_number explicitly.`,
   });
+
+  const recordIssueArtifact = createTriggeringContextHandler({
+    toolName: "create_issue_artifact",
+    explicitNumberFields: [],
+    contextType: "issue",
+    buildErrorMessage: eventName => `create_issue_artifact requires a triggering issue; "${eventName}" is not an issue event. Configure a fixed target or target: '*' with issue_number.`,
+  });
+  const createIssueArtifactHandler = args => {
+    const artifactConfig = getSafeOutputsToolConfig(config, "create_issue_artifact");
+    const [artifact] = resolveIssueArtifactPaths([args?.artifact], 1, artifactConfig.max_size, "create_issue_artifact", artifactConfig.allowed_types);
+    return recordIssueArtifact({ ...args, artifact });
+  };
 
   /**
    * Handler for merge_pull_request tool.
@@ -3286,32 +3450,32 @@ function createHandlers(server, appendSafeOutput, config = {}) {
 
   /**
    * Handler for update_discussion tool.
-   * Per Safe Outputs Specification MCE1: validates discussion context on egress when no
-   * explicit discussion_number is supplied.
+   * Per Safe Outputs Specification MCE1: validates discussion context on egress
+   * whenever the target is triggering.
    */
   const updateDiscussionHandler = createTriggeringContextHandler({
     toolName: "update_discussion",
-    explicitNumberFields: ["discussion_number"],
+    explicitNumberFields: [],
     contextType: "discussion",
     buildErrorMessage: eventName =>
       `update_discussion requires a discussion context but the workflow is running on a "${eventName}" event. ` +
       `The update-discussion handler auto-targets the discussion that triggered this workflow. ` +
-      `To update a specific discussion, supply discussion_number explicitly.`,
+      `To update a specific discussion, configure update-discussion: target: '*' and supply discussion_number explicitly.`,
   });
 
   /**
    * Handler for close_discussion tool.
-   * Per Safe Outputs Specification MCE1: validates discussion context on egress when no
-   * explicit discussion_number is supplied.
+   * Per Safe Outputs Specification MCE1: validates discussion context on egress
+   * whenever the target is triggering.
    */
   const closeDiscussionHandler = createTriggeringContextHandler({
     toolName: "close_discussion",
-    explicitNumberFields: ["discussion_number"],
+    explicitNumberFields: [],
     contextType: "discussion",
     buildErrorMessage: eventName =>
       `close_discussion requires a discussion context but the workflow is running on a "${eventName}" event. ` +
       `The close-discussion handler auto-targets the discussion that triggered this workflow. ` +
-      `To close a specific discussion, supply discussion_number explicitly.`,
+      `To close a specific discussion, configure close-discussion: target: '*' and supply discussion_number explicitly.`,
   });
 
   const handlers = {
@@ -3331,6 +3495,7 @@ function createHandlers(server, appendSafeOutput, config = {}) {
     submitPullRequestReviewHandler,
     dismissPullRequestReviewHandler,
     updateIssueHandler,
+    createIssueArtifactHandler,
     updatePullRequestHandler,
     closePullRequestHandler,
     mergePullRequestHandler,
@@ -3372,4 +3537,5 @@ module.exports = {
   buildIntentErrorResponse,
   createHandlers,
   hasUpdatePullRequestFields,
+  resolveVerifiedBaseSha,
 };

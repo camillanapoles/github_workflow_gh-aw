@@ -7,28 +7,26 @@ const { createHash } = require("node:crypto");
 const { isDeepStrictEqual } = require("node:util");
 const { iterateJsonlEvents } = require("./jsonl_helpers.cjs");
 const { maskedValueMatches, overlappingMatchGroups } = require("./mask_value_matcher.cjs");
+const { collectEnvironmentSecretValues, redactDiagnosticSecrets } = require("./redact_secrets.cjs");
 
 /** Refuse credentials rather than redacting and corrupting restorable session state. */
 function assertNoSecrets(value, env = process.env) {
   const text = JSON.stringify(value);
-  for (const [name, secret] of Object.entries(env)) {
-    if (name !== "GH_AW_SECRET_NAMES" && /(?:TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)/i.test(name) && secret && secret.length >= 6 && text.includes(JSON.stringify(secret).slice(1, -1))) {
-      throw new Error("Durable session contains a credential; refusing persistence");
-    }
-  }
-  if (/\b(?:gh[pousr]_|ghs_|github_pat_)[A-Za-z0-9._-]{12,}|\bsk-(?:proj-|ant-api03-)?[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{8,}/i.test(text)) {
+  const screeningEnv = env.PWD === process.cwd() ? { ...env, PWD: undefined } : env;
+  if (redactDiagnosticSecrets(text, collectEnvironmentSecretValues(screeningEnv), { includeBuiltIn: false, screening: true }).redactionCount) {
     throw new Error("Durable session contains a credential; refusing persistence");
   }
 }
 
 function configuration(root) {
+  root = path.resolve(root);
   const files = JSON.parse(process.env.GH_AW_DURABLE_FILES || "[]");
   const bundle = path.join(root, "durable/bundle");
   if (!Array.isArray(files) || !files.length || !process.env.GH_AW_DURABLE_ENGINE) throw new Error("Durable execution requires engine-declared files");
   for (const [index, file] of files.entries()) {
     if (
       typeof file !== "string" ||
-      !file.startsWith(root + path.sep) ||
+      !file.startsWith(root.endsWith(path.sep) ? root : root + path.sep) ||
       path.normalize(file) !== file ||
       file === path.dirname(bundle) ||
       file === bundle ||
@@ -42,7 +40,8 @@ function configuration(root) {
 }
 
 function noSymlinks(file, root) {
-  for (let current = file; current.startsWith(root); current = path.dirname(current)) {
+  root = path.resolve(root);
+  for (let current = file; current === root || current.startsWith(root.endsWith(path.sep) ? root : root + path.sep); current = path.dirname(current)) {
     if (fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("Durable files must not contain symlinks");
     if (current === root) break;
   }

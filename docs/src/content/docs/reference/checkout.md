@@ -9,7 +9,7 @@ The `checkout:` frontmatter field controls how `actions/checkout` runs in the ag
 
 By default, the agent checks out the workflow's repository with a shallow fetch (`fetch-depth: 1`). On `pull_request` events it also checks out the PR's selected commit (see [PR Revision Binding](#pr-revision-binding)). On `pull_request_target` events, automatic PR checkout is **disabled by default**, and `pull-request-floating-head` does not enable it. Most workflows need no `checkout:` configuration.
 
-Activation separately checks out workflow configuration to load runtime imports and skills. On `pull_request`, `pull_request_review`, and `pull_request_review_comment` events, this sparse checkout uses the PR **base SHA**. On other events it uses the normal activation ref. `checkout:` options do not override this activation checkout. For reusable `workflow_call` workflows, it uses the resolved callee SHA when no PR event is active, and skips cross-repository checkout if authentication may fall back to the caller's `GITHUB_TOKEN`.
+Activation separately checks out workflow configuration to load runtime imports and skills. When a base configuration restore or Copilot SDK agent staging needs a snapshot, it uses a full, shallow checkout so symlink targets anywhere in the repository are available; otherwise it uses a sparse checkout. Sparse checkout includes in-repository symlink targets found at compile time, which may differ from the runtime ref. On `pull_request`, `pull_request_review`, and `pull_request_review_comment` events, this checkout uses the PR **base SHA**, unless `on.activation-context: current` is set (see [Activation Context](#activation-context)). On other events it uses the normal activation ref. `checkout:` options do not override this activation checkout. For reusable `workflow_call` workflows, it uses the resolved callee SHA when no PR event is active, and skips cross-repository checkout if authentication may fall back to the caller's `GITHUB_TOKEN`.
 
 Use `checkout:` to check out additional branches or repositories, or set `checkout: false` for workflows that access code only through GitHub tools.
 
@@ -49,6 +49,27 @@ steps:
 `data-only` is an author acknowledgement. It does not enforce isolation, prove the ref is trusted, or change checkout behavior, credentials, permissions, or other diagnostics. The compiler does not infer data-only use from `working-directory`, because commands can run code outside that directory. Host tooling must not execute scripts, hooks, plugins, or configuration from the data checkout, including through validators or package managers. Use non-overlapping checkout paths.
 
 The option defaults to `false` and accepts only literal booleans. If imports or repeated entries target the same checkout, every merged request must set `data-only: true`.
+
+## Activation Context
+
+`on.activation-context` selects the commit the activation checkout uses on `pull_request`, `pull_request_review`, and `pull_request_review_comment` events. Other events are unaffected.
+
+| Value | Activation checkout |
+|---|---|
+| `base` (default) | The PR base SHA. The PR author cannot change the prompt, runtime imports, skills, or agent configuration used to process their own PR. |
+| `current` | The run's own commit, which is the PR merge commit, the same commit GitHub Actions loads the workflow file from. |
+
+Use `current` when the PR introduces the workflow or its configuration, for example a workflow added in a stacked PR whose base branch does not contain it yet. With `base`, activation fails with `ENOENT` because the workflow file is missing at the base SHA.
+
+```yaml wrap
+on:
+  pull_request:
+    types: [opened, synchronize]
+  activation-context: current
+```
+
+> [!WARNING]
+> With `current`, the PR author controls the agent's instructions: the workflow prompt, runtime imports, skills, and agent files. The configuration snapshot saved for the agent job's restore also comes from the PR, so it no longer replaces PR changes to agent configuration. Only use `current` when everyone who can open PRs that trigger the workflow is trusted to control those instructions.
 
 ## PR Revision Binding
 
@@ -126,7 +147,7 @@ checkout:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `pull-request` | boolean | Set `false` to disable automatic PR checkout and its base-config snapshot/restore steps. The normal repository checkout stays enabled. |
+| `pull-request` | boolean | Set `false` to disable automatic PR checkout and its associated base-config restore. Dynamic workflows or Copilot SDK staging can still require a snapshot. The normal repository checkout stays enabled. |
 | `pull-request-floating-head` | boolean | Select the current API head instead of event/review revision evidence. Defaults to `false`; literal boolean only. Applies workflow-wide. See [Allow Floating Head](#allow-floating-head). |
 | `repository` | string | Explicit repository in `owner/repo` format, or a newline-separated list with `multi: true`. Without `multi`, expressions must resolve to exactly one repository and need no allowlist. No wildcards. Defaults to the current repository. |
 | `repo` | string | Alias for `repository`; specify only one. |
@@ -140,6 +161,8 @@ checkout:
 | `github-token` | string | Token for authentication. Use `${{ secrets.MY_TOKEN }}` syntax. |
 | `github-app` | object | GitHub App credentials (`client-id` or `app-id` (deprecated), `private-key`, optional `owner`, `repositories`). Mutually exclusive with `github-token`. `app` is a deprecated alias. Run `gh aw fix` to migrate `app-id` to `client-id`. |
 | `safe-outputs-github-app` | object | App credentials used only for safe-outputs git operations on this checkout target. Does not change agent or activation checkout auth. See [Cross-Organization safe_outputs Authentication](#cross-organization-safe_outputs-authentication-safe-outputs-github-app). |
+| `detection-github-token` | string | Token used only to replay this checkout in threat detection. Mutually exclusive with `detection-github-app`. |
+| `detection-github-app` | object | App credentials minted independently for threat detection. Defaults to the recorded repository and `contents: read`. Does not change agent or safe-output authentication. |
 | `fetch-depth` | integer | Commits to fetch. `0` = full history, `1` = shallow clone (default). |
 | `fetch` | string \| string[] | Additional Git refs to fetch after checkout. See [Fetching Additional Refs](#fetching-additional-refs). |
 | `sparse-checkout` | string | Newline-separated patterns for sparse checkout (e.g., `.github/\nsrc/`). |
@@ -265,7 +288,7 @@ For body-only review loops, a bot listed in `on.bots` can trigger PR checkout th
 
 ## Disabling the PR Branch Checkout
 
-To keep the normal repository checkout but suppress the "Checkout PR branch" step and its base-config snapshot and restore steps, set `pull-request: false`:
+To keep the normal repository checkout but suppress the "Checkout PR branch" step and its associated base-config restore, set `pull-request: false`:
 
 ```yaml wrap
 checkout:
@@ -370,6 +393,8 @@ Each `allowed-checkouts` entry requires a literal `owner/repository` and a non-e
 
 When a workflow in a central repository targets a different repository, `current: true` tells the agent which repository is its primary target. The agent uses it as the default for GitHub operations such as creating issues, opening PRs, and reading content, unless the prompt says otherwise. Without it, the agent defaults to the repository where the workflow runs.
 
+The primary target does not change which repository owns the triggering issue, discussion, or pull request. With runtime system prompts, checkout expressions are shown only when their values can be resolved during activation. Values available only in the agent job are not shown as verified checkout details.
+
 ```yaml wrap
 checkout:
   - repository: org/target-repo
@@ -399,6 +424,30 @@ checkout:
     submodules: recursive
     force-clean-git-credentials: true
 ```
+
+## Threat Detection Checkout Authentication
+
+Detection replays the agent's recorded repositories and commits to inspect Git bundles offline. By default, it reuses each checkout's authentication configuration and mints its own App tokens when needed. Tokens produced by agent-job steps cannot be reused in the separate detection job.
+
+Set `detection-github-token` or `detection-github-app` on a checkout to provide independent detection credentials. These mutually exclusive overrides replace that checkout's authentication only in detection; agent, activation, and safe-output credentials remain unchanged.
+
+```aw wrap
+checkout:
+  repository: ${{ inputs.target_repo }}
+  current: true
+  github-token: ${{ steps.target_read_credential.outputs.token }}
+  detection-github-app:
+    client-id: ${{ vars.READ_APP_ID }}
+    private-key: ${{ secrets.READ_APP_KEY }}
+```
+
+Here, an authored agent setup step supplies `target_read_credential`. Detection independently mints an App token for the repository recorded before agent execution. An override App defaults to that repository's owner and short name, with `contents: read`; explicit `owner`, `repositories`, and `permissions` settings override those defaults. A `.wiki` suffix is removed from the App repository scope only for a `wiki: true` checkout, not for an ordinary repository whose name ends in `.wiki`. Runtime repository-list checkouts (`multi: true`) require explicit App `owner` and `repositories`. For a preconfigured token, use `detection-github-token: ${{ secrets.DETECTION_READ_TOKEN }}` instead.
+
+Authentication expressions may reference secrets, variables, inputs, and declared workflow-level `env` values. Workflow environment values must themselves be independent of job-local contexts. Variables created by steps through `GITHUB_ENV`, step outputs, `github.job`, and job/matrix/strategy contexts are not replayable. `github.job` changes from `agent` to `detection`, so branching on it could silently select a different credential; use an independent detection override instead. References in unused expression branches are still validated. A workflow-level variable evaluates from its declaration in detection; agent-step changes to it are not transferred.
+
+Credential expressions can also use declared custom-job outputs. Both `needs.select.outputs.use_app` and `needs['select'].outputs.use_app` add `select` as a direct dependency of detection.
+
+Detection custom `steps` run after checkout and cannot provision checkout credentials. Authored `actions/checkout` steps needing an override should be migrated to declarative `checkout` entries. Git credentials are removed and verified before detector execution; App tokens retain the shared checkout machinery's automatic end-of-job revocation. `ignore-if-missing` retains the standard checkout token fallback, not the agent's overridden credential.
 
 ## Cross-Organization safe_outputs Authentication (`safe-outputs-github-app`)
 
@@ -430,9 +479,50 @@ safe-outputs:
 
 In this configuration:
 - The agent job checks out `OrgB/target-repo` with the app token scoped to `OrgB`.
-- The safe-outputs job checks out `OrgB/target-repo` with the `safe-outputs-github-app` token.
+- The safe-outputs job can use the `safe-outputs-github-app` token for Git operations on `OrgB/target-repo`.
 - The safe-outputs job checks out the **workflow repository** with `GITHUB_TOKEN`, avoiding the cross-org authentication failure.
-- `safe-outputs.github-app` is used only for PR creation and push operations, not for checkout.
+- `safe-outputs.github-app` supplies the API credential for PR operations and signed pushes, not for this checkout.
+
+For an unsigned push (`signed-commits: false`) by `create-pull-request` or
+`push-to-pull-request-branch`, name the destination in `target-repo` or
+`allowed-repos`, including an authorized pattern matching that destination.
+The safe-outputs job requests `contents: write`
+for the destination checkout's App token and retains that token for Git. The
+write token is limited to the destination repository, even if the App is
+installed on more repositories. The App installation must grant Contents
+write access. The PR API client, signed pushes, explicit handler token overrides,
+and agent and threat-detection checkout permissions are unchanged.
+`allow-workflows: true` on the matching unsigned handler additionally requests
+`workflows: write`; it is not requested by default.
+
+The compiler selects one eligible checkout path per destination and uses that
+same path for handler routing and credential retention, even when another
+checkout contains the same repository. The destination token is never exported
+as the shared `GITHUB_TOKEN`. An independently configured global App or PAT
+remains available to prepare other allowed repositories at runtime. Both fetch
+and push remote identities are checked before retaining credentials.
+
+Checkout token minting is skipped when there is no PR output to process;
+`ignore-if-missing` guards and fallback behavior remain in effect. Retained
+destination credentials are removed immediately after handler processing,
+including on failure. App tokens retain the action's end-of-job revocation.
+
+A `multi: true` checkout or an expression in `checkout.repository` can also
+receive an unsigned push. The handler retains an explicitly configured checkout
+`github-token` when in use, or a successfully minted destination-scoped checkout
+write token. Ordinary checkout App mints do not establish a write grant.
+Otherwise, it uses its PR API credential, which must have Contents write access
+to the destination. An optional checkout App mint that is skipped does not count
+as a minted token. The handler verifies the checkout's
+remote and uses the credential only for that push without changing persisted
+Git configuration. No `safe-outputs-github-app` or
+literal singleton allowlist is required for this temporary credential swap.
+This credential swap is not supported for LFS-enabled runtime checkouts because
+it disables Git hooks, including the LFS upload hook.
+
+The separate checkout-scoped App grant still requires a known, unambiguous
+path, an App that covers the destination, and, for `multi: true`, a literal
+singleton allowlist. It is not applied to checkouts with submodules or LFS.
 
 ## Checkout Merging
 

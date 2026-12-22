@@ -7,28 +7,17 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
 )
 
 var compilerYamlArtifactsLog = logger.New("workflow:compiler_yaml_artifacts")
-
-// generateExtractAccessLogs is a legacy method that no longer does anything
-// Network filtering is now handled at the workflow level
-func (c *Compiler) generateExtractAccessLogs(yaml *strings.Builder, tools map[string]any) {
-	// No proxy tools anymore - network filtering is handled at workflow level
-}
-
-// generateUploadAccessLogs is a legacy method that no longer does anything
-// Network filtering is now handled at the workflow level
-func (c *Compiler) generateUploadAccessLogs(yaml *strings.Builder, tools map[string]any) {
-	// No proxy tools anymore - network filtering is handled at workflow level
-}
 
 // generateUnifiedArtifactUpload generates a single step that uploads all agent job artifacts
 // This consolidates multiple individual upload steps into one, improving workflow readability
 // and reliability. The step always runs (even on cancellation) and ignores missing files.
 // Uploads require successful built-in and custom secret redaction.
 // prefix is prepended to the artifact name to avoid clashes in workflow_call context.
-func (c *Compiler) generateUnifiedArtifactUpload(yaml *strings.Builder, paths []string, prefix string, data *WorkflowData, protectedSessionCapture bool) {
+func (c *compilerInputs) generateUnifiedArtifactUpload(order *StepOrderTracker, yaml *strings.Builder, paths []string, prefix string, data *WorkflowData, protectedSessionCapture bool) {
 	if len(paths) == 0 {
 		compilerYamlArtifactsLog.Print("No paths to upload, skipping unified artifact upload")
 		return
@@ -40,7 +29,7 @@ func (c *Compiler) generateUnifiedArtifactUpload(yaml *strings.Builder, paths []
 
 	// Record the unified upload so the step-order validator can verify it comes after
 	// secret redaction, covering all collected paths in a single check.
-	c.stepOrderTracker.RecordArtifactUpload("Upload agent artifacts", paths)
+	order.RecordArtifactUpload("Upload agent artifacts", paths)
 
 	yaml.WriteString("      - name: Upload agent artifacts\n")
 	condition := "always() && " + secretRedactionSuccessCondition(data)
@@ -65,18 +54,17 @@ func (c *Compiler) generateUnifiedArtifactUpload(yaml *strings.Builder, paths []
 	compilerYamlArtifactsLog.Printf("Generated unified artifact upload step with %d paths", len(paths))
 }
 
-func (c *Compiler) generateTrackedSecretRedactionStep(yaml *strings.Builder, yamlContent string, data *WorkflowData, stagedDurableFiles bool) {
-	var step strings.Builder
-	c.generateSecretRedactionStep(&step, yamlContent, data, stagedDurableFiles)
-	yaml.WriteString(strings.Replace(step.String(),
-		"      - name: Redact secrets in logs\n",
-		"      - name: Redact secrets in logs\n        id: redact_secrets\n",
-		1))
-	generateRecoveryEnvelopeValidationStep(yaml, "validate_recovery_envelopes", data, c.getActionPin)
+func (c *compilation) generateTrackedSecretRedactionStep(order *StepOrderTracker, yaml *strings.Builder, yamlContent string, data *WorkflowData, stagedPlan *DurableExecutionPlan) tokenFields {
+	return c.writeTrackedSecretRedactionStep(order, yaml, jobsteps.ScanSecrets(yamlContent), data, stagedPlan)
+}
+func (c *compilation) writeTrackedSecretRedactionStep(order *StepOrderTracker, yaml *strings.Builder, refs jobsteps.References, data *WorkflowData, stagedPlan *DurableExecutionPlan) tokenFields {
+	fields := c.writeSecretRedactionStep(order, yaml, refs, data, stagedPlan)
+	generateRecoveryEnvelopeValidationStep(yaml, "validate_recovery_envelopes", "staging uploads", data, c.getActionPin)
+	return fields
 }
 
-func generateRecoveryEnvelopeValidationStep(yaml *strings.Builder, id string, data *WorkflowData, pinAction func(string) string, additionalRoots ...string) {
-	yaml.WriteString("      - name: Validate recovery envelopes before upload\n")
+func generateRecoveryEnvelopeValidationStep(yaml *strings.Builder, id, target string, data *WorkflowData, pinAction func(string) string, additionalRoots ...string) {
+	yaml.WriteString("      - name: Validate recovery envelopes for " + target + "\n")
 	yaml.WriteString("        id: " + id + "\n")
 	yaml.WriteString("        if: always() && " + secretMaskingSuccessCondition(data) + "\n")
 	yaml.WriteString("        uses: " + pinAction("actions/github-script") + "\n")
@@ -103,7 +91,10 @@ func recoveryArtifactScanRoots(paths []string) []string {
 		if strings.HasPrefix(artifactPath, "!") {
 			continue
 		}
-		if artifactPath == conditionalOTLPMetricsArtifactPath {
+		if artifactPath == conditionalOTLPMetricsArtifactPath || artifactPath == conditionalArcDindOTLPMetricsArtifactPath {
+			continue
+		}
+		if artifactPath == buildConditionalAWFReflectArtifactPath(false) || artifactPath == buildConditionalAWFReflectArtifactPath(true) {
 			continue
 		}
 		if wildcard := strings.IndexAny(artifactPath, "*?["); wildcard >= 0 {
@@ -115,14 +106,15 @@ func recoveryArtifactScanRoots(paths []string) []string {
 }
 
 // generateAgentOutputFallbackUpload generates a small, dedicated artifact upload containing
-// processed agent output and accounting evidence. These files are also part of the unified
-// "agent" artifact, but that artifact is large and its upload is best-effort
-// (continue-on-error). When the upload times out, downstream jobs cannot download the agent
-// artifact and every safe output is silently dropped. Uploading the few-KB payload separately
-// gives those jobs a reliable fallback source.
+// processed agent output, accounting evidence, and routing verdict recovery signals. These
+// files are also part of the unified "agent" artifact (or derived from it), but that artifact
+// is large and its upload is best-effort (continue-on-error). When the upload times out,
+// downstream jobs cannot download the agent artifact and safe outputs or routing observations
+// are dropped or misclassified. Uploading the small payload separately gives those jobs a
+// reliable fallback source.
 // prefix is prepended to the artifact name to avoid clashes in workflow_call context.
-func (c *Compiler) generateAgentOutputFallbackUpload(yaml *strings.Builder, data *WorkflowData, prefix string, protectedSessionCapture bool) {
-	if data.SafeOutputs == nil || data.SafeOutputs.AutoInjectedCreateIssue {
+func (c *compilerInputs) generateAgentOutputFallbackUpload(order *StepOrderTracker, yaml *strings.Builder, data *WorkflowData, prefix string, protectedSessionCapture bool) {
+	if (data.SafeOutputs == nil || data.SafeOutputs.AutoInjectedCreateIssue) && !c.adaptiveRoutingActive(data) {
 		return
 	}
 
@@ -131,18 +123,26 @@ func (c *Compiler) generateAgentOutputFallbackUpload(yaml *strings.Builder, data
 		constants.TmpGhAwDirSlash + constants.SafeOutputsFilename.String(),
 		agentExecutionEvidencePath,
 		agentExecutionExitCodePath,
+		constants.TmpGhAwDirSlash + "agent-errors.jsonl",
 		constants.TmpGhAwDirSlash + "agent_usage.jsonl",
 		constants.TmpGhAwDirSlash + "agent_usage.json",
 		constants.TmpGhAwDirSlash + "agent/harness_retry.json",
 		constants.TmpGhAwDirSlash + "agent/model-endpoint-mismatch.json",
+		constants.TmpGhAwDirSlash + "agent/routing-refusal.json",
+		constants.TmpGhAwDirSlash + "agent/upstream-errors-fallback.jsonl",
 		constants.TmpGhAwDirSlash + "sandbox/firewall-audit-logs/api-proxy-logs/token-usage.jsonl",
 		constants.TmpGhAwDirSlash + "sandbox/firewall-audit-logs/api-proxy-logs/model-routing.jsonl",
+		constants.TmpGhAwDirSlash + "sandbox/firewall-audit-logs/api-proxy-logs/adaptive-selection.jsonl",
 		path.Join(constants.AWFProxyLogsDir.String(), "api-proxy-logs/token-usage.jsonl"),
 		path.Join(constants.AWFProxyLogsDir.String(), "api-proxy-logs/model-routing.jsonl"),
+		path.Join(constants.AWFProxyLogsDir.String(), "api-proxy-logs/adaptive-selection.jsonl"),
+		path.Join(constants.AWFProxyLogsDir.String(), "api-proxy-logs/agent-runtime/host-outcome.json"),
 		path.Join(constants.AWFAuditDir.String(), "api-proxy-logs/token-usage.jsonl"),
 		path.Join(constants.AWFAuditDir.String(), "api-proxy-logs/model-routing.jsonl"),
+		path.Join(constants.AWFAuditDir.String(), "api-proxy-logs/adaptive-selection.jsonl"),
+		path.Join(constants.AWFAuditDir.String(), "api-proxy-logs/agent-runtime/host-outcome.json"),
 	}
-	if isFirewallEnabled(data) {
+	if workflowFirewallEnabled(data) {
 		paths = append(paths, constants.AWFResolvedConfigFilePath.String())
 	}
 
@@ -150,7 +150,7 @@ func (c *Compiler) generateAgentOutputFallbackUpload(yaml *strings.Builder, data
 		paths = rewriteTmpGhAwPathsForArcDind(paths)
 	}
 
-	c.stepOrderTracker.RecordArtifactUpload("Upload agent output fallback artifact", paths)
+	order.RecordArtifactUpload("Upload agent output fallback artifact", paths)
 
 	yaml.WriteString("      # Small dedicated copy of the agent output so safe-output processing\n")
 	yaml.WriteString("      # survives a failed or timed-out upload of the larger agent artifact\n")

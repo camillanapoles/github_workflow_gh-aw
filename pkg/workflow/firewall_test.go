@@ -5,7 +5,28 @@ package workflow
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestEffectiveFirewallConfig(t *testing.T) {
+	var data WorkflowData
+	require.Nil(t, effectiveFirewallConfig(data.Sandbox, data.Network))
+	data.Sandbox.Agent = &AgentSandboxConfig{Version: "v0.29.22", Disabled: true}
+	require.Equal(t, &FirewallConfig{Version: "v0.29.22"}, effectiveFirewallConfig(data.Sandbox, data.Network))
+
+	data.Sandbox.Agent.Disabled = false
+	data.Sandbox.Agent.Args = []string{"--debug"}
+	data.Network.Firewall = &FirewallConfig{Version: "v0.29.10", Args: []string{"--verbose"}}
+	require.Equal(t, &FirewallConfig{Version: "v0.29.22", Args: []string{"--verbose"}}, getFirewallConfig(&data))
+	require.Empty(t, getAWFVersionForSetup(&data))
+	require.Equal(t, []string{"--debug", "--verbose"}, customAWFArgs(&data))
+	getFirewallConfig(&data).Args[0] = "--changed"
+	getAgentConfig(&data).Args[0] = "--changed"
+	require.Equal(t, []string{"--debug"}, data.Sandbox.Agent.Args)
+	require.Equal(t, []string{"--verbose"}, data.Network.Firewall.Args)
+	require.Equal(t, "v0.29.10", data.Network.Firewall.Version)
+}
 
 // TestValidateLogLevel tests the ValidateLogLevel function with various inputs
 func TestValidateLogLevel(t *testing.T) {
@@ -120,7 +141,7 @@ func TestValidateFirewallConfig(t *testing.T) {
 		{
 			name: "valid log-level: debug",
 			workflowData: &WorkflowData{
-				NetworkPermissions: &NetworkPermissions{
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled:  true,
 						LogLevel: "debug",
@@ -132,7 +153,7 @@ func TestValidateFirewallConfig(t *testing.T) {
 		{
 			name: "valid log-level: info",
 			workflowData: &WorkflowData{
-				NetworkPermissions: &NetworkPermissions{
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled:  true,
 						LogLevel: "info",
@@ -144,7 +165,7 @@ func TestValidateFirewallConfig(t *testing.T) {
 		{
 			name: "valid log-level: warn",
 			workflowData: &WorkflowData{
-				NetworkPermissions: &NetworkPermissions{
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled:  true,
 						LogLevel: "warn",
@@ -156,7 +177,7 @@ func TestValidateFirewallConfig(t *testing.T) {
 		{
 			name: "valid log-level: error",
 			workflowData: &WorkflowData{
-				NetworkPermissions: &NetworkPermissions{
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled:  true,
 						LogLevel: "error",
@@ -168,7 +189,7 @@ func TestValidateFirewallConfig(t *testing.T) {
 		{
 			name: "empty log-level (allowed)",
 			workflowData: &WorkflowData{
-				NetworkPermissions: &NetworkPermissions{
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled:  true,
 						LogLevel: "",
@@ -180,7 +201,7 @@ func TestValidateFirewallConfig(t *testing.T) {
 		{
 			name: "no firewall config (allowed)",
 			workflowData: &WorkflowData{
-				NetworkPermissions: &NetworkPermissions{},
+				Network: NetworkPermissions{},
 			},
 			expectErr: false,
 		},
@@ -192,7 +213,7 @@ func TestValidateFirewallConfig(t *testing.T) {
 		{
 			name: "invalid log-level: verbose",
 			workflowData: &WorkflowData{
-				NetworkPermissions: &NetworkPermissions{
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled:  true,
 						LogLevel: "verbose",
@@ -205,7 +226,7 @@ func TestValidateFirewallConfig(t *testing.T) {
 		{
 			name: "invalid log-level: trace",
 			workflowData: &WorkflowData{
-				NetworkPermissions: &NetworkPermissions{
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled:  true,
 						LogLevel: "trace",
@@ -218,7 +239,7 @@ func TestValidateFirewallConfig(t *testing.T) {
 		{
 			name: "invalid log-level: DEBUG (uppercase)",
 			workflowData: &WorkflowData{
-				NetworkPermissions: &NetworkPermissions{
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled:  true,
 						LogLevel: "DEBUG",
@@ -288,8 +309,8 @@ func TestValidateFirewallConfigIntegration(t *testing.T) {
 
 	// Test that valid log-level passes through compilation validation
 	validWorkflow := &WorkflowData{
-		Name: "test-workflow",
-		NetworkPermissions: &NetworkPermissions{
+		DisplayName: "test-workflow",
+		Network: NetworkPermissions{
 			Firewall: &FirewallConfig{
 				Enabled:  true,
 				LogLevel: "debug",
@@ -304,8 +325,8 @@ func TestValidateFirewallConfigIntegration(t *testing.T) {
 
 	// Test that invalid log-level is caught during compilation validation
 	invalidWorkflow := &WorkflowData{
-		Name: "test-workflow",
-		NetworkPermissions: &NetworkPermissions{
+		DisplayName: "test-workflow",
+		Network: NetworkPermissions{
 			Firewall: &FirewallConfig{
 				Enabled:  true,
 				LogLevel: "verbose",

@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
@@ -34,7 +35,7 @@ Workflow specifications:
   - Version can be tag, branch, or SHA (for remote workflows)
 
 The -n flag allows you to specify a custom name for the workflow file (not allowed when adding multiple workflows at once).
-The --dir flag allows you to specify the workflow directory (default: .github/workflows).
+The --dir flag allows you to specify the workflow directory (default: $GH_AW_WORKFLOWS_DIR or .github/workflows).
 The --create-pull-request flag creates a pull request with the workflow changes.
 The --force flag overwrites existing workflow files.
 When a package contains .github/workflows/aw.json, its project settings are
@@ -90,7 +91,9 @@ type AddOptions struct {
 	// the workflow frontmatter, explicitly selecting PAT-based Copilot authentication.
 	// Set by the add-wizard only when the user actively selects PAT auth.
 	AddCopilotRequestsNonePermission bool
+	initializedFiles                 []addInitializedFile
 	addWizard                        *addWizardOptions
+	splitDeploy                      *splitDeployment
 }
 
 type addWizardOptions struct {
@@ -103,11 +106,12 @@ type addWizardOptions struct {
 }
 
 func (opts AddOptions) wizardInitializedPaths() []string {
-	if opts.addWizard == nil {
-		return nil
+	files := opts.initializedFiles
+	if opts.addWizard != nil {
+		files = append(slices.Clone(files), opts.addWizard.initializedFiles...)
 	}
-	paths := make([]string, 0, len(opts.addWizard.initializedFiles))
-	for _, file := range opts.addWizard.initializedFiles {
+	paths := make([]string, 0, len(files))
+	for _, file := range files {
 		paths = append(paths, file.path)
 	}
 	return paths
@@ -197,10 +201,7 @@ func runAddCommand(cmd *cobra.Command, args []string, validateEngine func(string
 	if err := rejectBootstrapProfileForRegularAdd(args, resolved.BootstrapProfile); err != nil {
 		return err
 	}
-	if err := ensureAddRepositoryInitialized(cmd.Context(), engineOverride, verbose, noGitattributes); err != nil {
-		return err
-	}
-	if _, err := AddResolvedWorkflows(cmd.Context(), args, resolved, opts); err != nil {
+	if err := addResolvedWorkflowsWithInitialization(cmd.Context(), args, resolved, opts); err != nil {
 		addLog.Printf("Add command failed while installing resolved workflows: %v", err)
 		return err
 	}

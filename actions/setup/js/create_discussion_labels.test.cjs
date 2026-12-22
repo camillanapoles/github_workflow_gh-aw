@@ -70,7 +70,6 @@ describe("create_discussion with labels", () => {
         return {
           addLabelsToLabelable: {
             labelable: {
-              id: "D_discussion123",
               labels: {
                 nodes: [{ name: "automation" }, { name: "report" }],
               },
@@ -142,6 +141,7 @@ describe("create_discussion with labels", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     // Restore environment by mutating process.env in place
     for (const key of Object.keys(process.env)) {
       if (!(key in originalEnv)) {
@@ -152,6 +152,48 @@ describe("create_discussion with labels", () => {
 
     // Clear mocks
     vi.clearAllMocks();
+  });
+
+  it.each([true, false])("creates and closes older discussions with the same client (handler token: %s)", async useHandlerToken => {
+    const slug = useHandlerToken ? "other-owner/other-repo" : "test-owner/test-repo";
+    const oldDiscussion = {
+      id: "D_old",
+      number: 12,
+      url: `https://github.com/${slug}/discussions/12`,
+      body: "<!-- gh-aw-close-key: report -->",
+      category: { id: "DIC_test456" },
+      closed: false,
+    };
+    const graphql = mockGithub.graphql;
+    const createGraphql = graphql.getMockImplementation();
+    graphql.mockImplementation(async (query, variables) => {
+      if (query.includes("type: DISCUSSION")) return { search: { nodes: [oldDiscussion] } };
+      if (query.includes("addDiscussionComment")) return { addDiscussionComment: { comment: { id: "DC_old" } } };
+      if (query.includes("closeDiscussion")) return { closeDiscussion: { discussion: { ...oldDiscussion, closed: true } } };
+      return createGraphql(query, variables);
+    });
+    const denied = vi.fn().mockRejectedValue(Object.assign(new Error("Not Found"), { status: 404 }));
+    if (useHandlerToken) {
+      vi.stubGlobal("getOctokit", vi.fn().mockReturnValue(mockGithub));
+      global.github = { graphql: denied };
+    }
+
+    const handler = await createDiscussionMain({
+      category: "general",
+      close_older_discussions: true,
+      close_older_key: "report",
+      ...(useHandlerToken && { "github-token": "handler-token", "target-repo": slug }),
+    });
+    const result = await handler({ title: "New report", body: "Report body" }, {});
+
+    expect(result).toMatchObject({ success: true, number: 42 });
+    const [owner, repo] = slug.split("/");
+    expect(graphql).toHaveBeenCalledWith(expect.stringContaining("discussionCategories"), { owner, repo });
+    expect(graphql).toHaveBeenCalledWith(expect.stringContaining("createDiscussion"), expect.objectContaining({ repositoryId: "R_test123", title: "New report" }));
+    expect(graphql).toHaveBeenCalledWith(expect.stringContaining("type: DISCUSSION"), { searchTerms: expect.stringContaining(`repo:${slug} is:open "gh-aw-close-key: report"`), first: 50 });
+    expect(graphql).toHaveBeenCalledWith(expect.stringContaining("addDiscussionComment"), { dId: "D_old", body: expect.any(String) });
+    expect(graphql).toHaveBeenCalledWith(expect.stringContaining("closeDiscussion"), { dId: "D_old" });
+    if (useHandlerToken) expect(denied).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -198,11 +240,11 @@ describe("create_discussion with labels", () => {
       ]
     );
     expect(result.success).toBe(true);
-    expect(result.temporaryIdMap.aw_discuss).toEqual({ repo: "test-owner/test-repo", number: 42 });
+    expect(result.temporaryIdMap.aw_discuss).toEqual({ repo: "test-owner/test-repo", number: 42, producerType: "create_discussion" });
     expect(consumer).toHaveBeenCalledTimes(2);
     expect(consumer.mock.calls[0][1]).toEqual({});
     expect(await consumer.mock.results[0].value).toEqual({ success: false, deferred: true });
-    expect(consumer.mock.calls[1][1]).toEqual({ aw_discuss: { repo: "test-owner/test-repo", number: 42 } });
+    expect(consumer.mock.calls[1][1]).toEqual({ aw_discuss: { repo: "test-owner/test-repo", number: 42, producerType: "create_discussion" } });
     expect(result.results).toHaveLength(2);
     expect(result.results[0]).toMatchObject({
       type: "add_comment",
@@ -265,11 +307,14 @@ describe("create_discussion with labels", () => {
     // Verify labels were applied
     const labelsApplyCall = mockGithub.graphql.mock.calls.find(call => call[0].includes("addLabelsToLabelable"));
     expect(labelsApplyCall).toBeDefined();
-    expect(labelsApplyCall[1].labelIds).toEqual(["LA_label1", "LA_label2"]);
+    expect(labelsApplyCall[0]).not.toMatch(/labelable\s*\{\s*id\b/);
+    expect(labelsApplyCall[1].labelableId).toBe("D_discussion123");
+    expect(labelsApplyCall[1].addLabelIds).toEqual(["LA_label1", "LA_label2"]);
 
     // Verify info messages
     expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Applying 2 labels to discussion"));
     expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Applied labels: automation, report"));
+    expect(mockCore.warning).not.toHaveBeenCalled();
   });
 
   it("should merge config labels with message-specific labels", async () => {
@@ -295,7 +340,7 @@ describe("create_discussion with labels", () => {
     // Verify all three labels were applied
     const labelsApplyCall = mockGithub.graphql.mock.calls.find(call => call[0].includes("addLabelsToLabelable"));
     expect(labelsApplyCall).toBeDefined();
-    expect(labelsApplyCall[1].labelIds).toEqual(["LA_label1", "LA_label2", "LA_label3"]);
+    expect(labelsApplyCall[1].addLabelIds).toEqual(["LA_label1", "LA_label2", "LA_label3"]);
   });
 
   it("should handle labels not found in repository", async () => {
@@ -348,11 +393,7 @@ describe("create_discussion with labels", () => {
     expect(mockCore.warning).toHaveBeenCalledWith(expect.stringMatching(/Could not find label IDs for/));
   });
 
-  // Note: This test is disabled because the label application failure path
-  // is difficult to test with the current mock setup. The important behavior
-  // (discussion creation succeeds even when label application fails) is implicitly
-  // tested by the graceful error handling in applyLabelsToDiscussion.
-  it.skip("should handle label application failure gracefully", async () => {
+  it("should handle label application failure gracefully", async () => {
     // Override mockGithub.graphql to simulate label application failure
     mockGithub.graphql.mockImplementation(async (query, variables) => {
       if (query.includes("discussionCategories")) {
@@ -434,6 +475,26 @@ describe("create_discussion with labels", () => {
     const warningCalls = mockCore.warning.mock.calls.map(call => call[0]);
     const hasLabelWarning = warningCalls.some(msg => msg && msg.includes("Failed to apply labels"));
     expect(hasLabelWarning).toBe(true);
+    expect(mockCore.info).not.toHaveBeenCalledWith(expect.stringContaining("✓ Applied labels:"));
+  });
+
+  it("should warn when the label mutation response is incomplete without duplicating the discussion", async () => {
+    const originalGraphql = mockGithub.graphql.getMockImplementation();
+    mockGithub.graphql.mockImplementation(async (query, variables) => {
+      if (query.includes("addLabelsToLabelable")) {
+        return { addLabelsToLabelable: { labelable: null } };
+      }
+      return originalGraphql(query, variables);
+    });
+
+    const handler = await createDiscussionMain({ category: "general", labels: ["automation"] });
+    const result = await handler({ title: "Report", body: "Discussion body" }, {});
+
+    expect(result).toMatchObject({ success: true, number: 42 });
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("Failed to apply labels to discussion: Failed to read labels"));
+    expect(mockCore.info).not.toHaveBeenCalledWith(expect.stringContaining("✓ Applied labels:"));
+    expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+    expect(mockGithub.graphql.mock.calls.filter(call => call[0].includes("createDiscussion"))).toHaveLength(1);
   });
 
   it("should not apply labels when none are configured", async () => {
@@ -486,7 +547,7 @@ describe("create_discussion with labels", () => {
     // Verify only 2 unique labels were applied (automation, report)
     const labelsApplyCall = mockGithub.graphql.mock.calls.find(call => call[0].includes("addLabelsToLabelable"));
     expect(labelsApplyCall).toBeDefined();
-    expect(labelsApplyCall[1].labelIds).toEqual(["LA_label1", "LA_label2"]);
+    expect(labelsApplyCall[1].addLabelIds).toEqual(["LA_label1", "LA_label2"]);
   });
 
   it("should enforce max labels limit (SEC-003)", async () => {
@@ -562,7 +623,7 @@ describe("create_discussion with labels", () => {
       if (query.includes("addLabelsToLabelable")) {
         return {
           addLabelsToLabelable: {
-            labelable: { id: "D_discussion123", labels: { nodes: [{ name: "automation" }] } },
+            labelable: { labels: { nodes: [{ name: "automation" }] } },
           },
         };
       }
@@ -630,6 +691,6 @@ describe("create_discussion with labels", () => {
     // Verify the page-2 label was correctly applied
     const labelsApplyCall = mockGithub.graphql.mock.calls.find(call => call[0].includes("addLabelsToLabelable"));
     expect(labelsApplyCall).toBeDefined();
-    expect(labelsApplyCall[1].labelIds).toEqual(["LA_page2_1"]);
+    expect(labelsApplyCall[1].addLabelIds).toEqual(["LA_page2_1"]);
   });
 });

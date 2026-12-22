@@ -24,7 +24,7 @@ safe-outputs:
     expires: 2h
     close-older-issues: true
     close-older-key: smoke-mini-swe-agent
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
 timeout-minutes: 10
 max-turns: 20
 sandbox:
@@ -33,6 +33,8 @@ sandbox:
 post-steps:
   - name: Verify mini-SWE-agent smoke evidence
     if: always()
+    network:
+      allowed: []
     run: |
       python3 -I - <<'PY'
       import json

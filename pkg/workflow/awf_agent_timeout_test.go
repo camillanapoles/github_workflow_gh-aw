@@ -55,13 +55,13 @@ func TestBuildAWFConfigJSON_AgentTimeoutDockerRuntime(t *testing.T) {
 			jsonStr, err := BuildAWFConfigJSON(AWFCommandConfig{
 				EngineName:     "copilot",
 				AllowedDomains: "github.com",
-				WorkflowData: &WorkflowData{
-					EngineConfig:   &EngineConfig{ID: "copilot"},
+				Run: NewMainEngineRun(&WorkflowData{
+					Engine:         &EngineConfig{ID: "copilot"},
 					TimeoutMinutes: tt.timeoutMinutes,
-					NetworkPermissions: &NetworkPermissions{
+					Network: NetworkPermissions{
 						Firewall: &FirewallConfig{Enabled: true, Version: tt.version},
 					},
-				},
+				}),
 			})
 			require.NoError(t, err)
 			got, present := awfConfigAgentTimeout(t, jsonStr)
@@ -76,21 +76,49 @@ func TestResolveAWFAgentTimeoutMinutesNeverBelowStepTimeout(t *testing.T) {
 	firewall := &FirewallConfig{Enabled: true, Version: string(constants.AWFAgentTimeoutSteeringMinVersion)}
 
 	t.Run("raised to the literal step timeout", func(t *testing.T) {
-		timeout := TemplatableInt32("60")
 		data := &WorkflowData{
-			TimeoutMinutes:    "timeout-minutes: 30",
-			ParsedFrontmatter: &FrontmatterConfig{TimeoutMinutes: &timeout},
+			TimeoutMinutes: "timeout-minutes: 60",
 		}
-		assert.Equal(t, 60, resolveAWFAgentTimeoutMinutes(data, firewall))
+		assert.Equal(t, 60, resolveAWFAgentTimeoutMinutes(NewMainEngineRun(data), firewall))
 	})
 
 	t.Run("omitted when the step timeout is an expression", func(t *testing.T) {
-		timeout := TemplatableInt32("${{ inputs.timeout }}")
 		data := &WorkflowData{
-			TimeoutMinutes:    "timeout-minutes: 30",
-			ParsedFrontmatter: &FrontmatterConfig{TimeoutMinutes: &timeout},
+			TimeoutMinutes: "timeout-minutes: ${{ inputs.timeout }}",
 		}
-		assert.Zero(t, resolveAWFAgentTimeoutMinutes(data, firewall))
+		assert.Zero(t, resolveAWFAgentTimeoutMinutes(NewMainEngineRun(data), firewall))
+	})
+}
+
+func TestResolveAWFAgentTimeoutMinutesUsesEffectiveStepTimeout(t *testing.T) {
+	for _, runtime := range []AgentRuntime{"", AgentRuntimeCloudHypervisor, AgentRuntimeNVX} {
+		name := string(runtime)
+		if name == "" {
+			name = "docker"
+		}
+		t.Run(name, func(t *testing.T) {
+			firewall := &FirewallConfig{Enabled: true, Version: string(constants.AWFAgentTimeoutSteeringMinVersion)}
+			data := &WorkflowData{
+				TimeoutMinutes: "timeout-minutes: 30",
+				Network: NetworkPermissions{
+					Firewall: firewall,
+				},
+				Sandbox: SandboxConfig{Agent: &AgentSandboxConfig{ID: "awf", Runtime: runtime}},
+			}
+
+			assert.Equal(t, 30, resolveAWFAgentTimeoutMinutes(NewMainEngineRun(data), firewall))
+
+			expression := "${{ fromJSON(vars.AGENT_TIMEOUT || '30') }}"
+			data.TimeoutMinutes = "timeout-minutes: " + expression
+			assert.Zero(t, resolveAWFAgentTimeoutMinutes(NewMainEngineRun(data), firewall))
+			assert.Equal(t, expression, awfRuntimeAgentTimeoutExpression(NewMainEngineRun(data)))
+		})
+	}
+
+	t.Run("step default is independent of the compiler environment", func(t *testing.T) {
+		t.Setenv(compilerenv.DefaultTimeoutMinutes, "45")
+		firewall := &FirewallConfig{Enabled: true, Version: string(constants.AWFAgentTimeoutSteeringMinVersion)}
+		assert.Equal(t, 20, resolveAWFAgentTimeoutMinutes(NewMainEngineRun(&WorkflowData{}), firewall))
 	})
 }
 
@@ -116,18 +144,18 @@ func TestBuildAWFConfigJSON_AgentTimeoutThreatDetection(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			source := &WorkflowData{
-				AI:             "copilot",
+				Engine:         &EngineConfig{ID: "copilot"},
 				TimeoutMinutes: "timeout-minutes: 45",
 				Jobs:           tt.jobs,
-				NetworkPermissions: &NetworkPermissions{
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{Enabled: true, Version: tt.version},
 				},
 			}
-			detection := buildThreatDetectionWorkflowData(source, "copilot")
+			detection := newDetectionBase(source, "copilot", actionPinServices{})
 			jsonStr, err := BuildAWFConfigJSON(AWFCommandConfig{
 				EngineName:     "copilot",
 				AllowedDomains: "github.com",
-				WorkflowData:   detection,
+				Run:            detection,
 			})
 			require.NoError(t, err)
 			got, present := awfConfigAgentTimeout(t, jsonStr)
@@ -245,6 +273,81 @@ sandbox:
 			}
 			assert.Contains(t, agentStep, agentTimeoutArg, "awf should receive the runtime step timeout")
 			assert.Contains(t, agentStep, "GH_AW_ENGINE_STEP_TIMEOUT_MINUTES: "+stepTimeoutExpr, "agent step env should carry the runtime step timeout")
+		})
+	}
+}
+
+func TestCompileWorkflow_AgentTimeoutExpressionMicroVM(t *testing.T) {
+	defaultExpression := compilerenv.BuildTimeoutMinutesExpression(compilerenv.DefaultTimeoutMinutes, int(constants.DefaultAgenticWorkflowTimeout.Minutes()))
+	const customExpression = "${{ fromJSON(vars.AGENT_TIMEOUT || '35') }}"
+	const agentTimeoutArg = `${GH_AW_ENGINE_STEP_TIMEOUT_MINUTES:+--agent-timeout "$GH_AW_ENGINE_STEP_TIMEOUT_MINUTES"}`
+	const nvxConfig = `
+    nvx:
+      preview: true
+      network-isolation: true
+      api-proxy: true
+      layer-path: /tmp/nvx/guest-layer
+      openvmm-path: /tmp/nvx/openvmm
+      kernel-path: /tmp/nvx/vmlinux
+      initramfs-path: /tmp/nvx/initramfs.cpio.gz
+      artifact-manifest-path: /tmp/nvx/nvx-test-x86_64.manifest.json
+      artifact-manifest-bundle-path: /tmp/nvx/nvx-test-x86_64.manifest.sigstore.jsonl`
+
+	tests := []struct {
+		name        string
+		runtime     string
+		version     string
+		extra       string
+		timeoutLine string
+		expression  string
+	}{
+		{name: "cloud default", runtime: "cloud-hypervisor", version: "v0.29.23", expression: defaultExpression},
+		{name: "cloud explicit expression", runtime: "cloud-hypervisor", version: "v0.29.23", timeoutLine: "timeout-minutes: " + customExpression, expression: customExpression},
+		{name: "cloud legacy hard timeout", runtime: "cloud-hypervisor", version: "v0.28.11", expression: defaultExpression},
+		{name: "nvx default", runtime: "nvx", version: "v0.29.23", extra: nvxConfig, expression: defaultExpression},
+		{name: "nvx explicit expression", runtime: "nvx", version: "v0.29.23", extra: nvxConfig, timeoutLine: "timeout-minutes: " + customExpression, expression: customExpression},
+		{name: "nvx legacy hard timeout", runtime: "nvx", version: "v0.28.49", extra: nvxConfig, expression: defaultExpression},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(compilerenv.DefaultTimeoutMinutes, "")
+			workflowsDir := t.TempDir()
+			markdown := `---
+on:
+  workflow_dispatch:
+engine:
+  id: copilot
+  model-routing: false
+strict: false
+` + tt.timeoutLine + `
+sandbox:
+  agent:
+    id: awf
+    runtime: ` + tt.runtime + `
+    version: ` + tt.version + tt.extra + `
+---
+
+# Test runtime agentTimeout
+`
+			testFile := filepath.Join(workflowsDir, "test-agent-timeout.md")
+			require.NoError(t, os.WriteFile(testFile, []byte(markdown), 0o644))
+			require.NoError(t, NewCompiler().CompileWorkflow(testFile))
+
+			lockBytes, err := os.ReadFile(filepath.Join(workflowsDir, "test-agent-timeout.lock.yml"))
+			require.NoError(t, err)
+			lockContent := string(lockBytes)
+			agentStepStart := strings.Index(lockContent, "id: agentic_execution")
+			require.NotEqual(t, -1, agentStepStart)
+			agentStep := lockContent[agentStepStart:]
+			if next := strings.Index(agentStep, "\n      - name:"); next != -1 {
+				agentStep = agentStep[:next]
+			}
+
+			assert.Contains(t, agentStep, "timeout-minutes: "+tt.expression, "agent step should use its timeout expression")
+			assert.NotRegexp(t, `\\"agentTimeout\\":\d+`, agentStep)
+			assert.Contains(t, agentStep, "GH_AW_ENGINE_STEP_TIMEOUT_MINUTES: "+tt.expression, "agent step should expose the timeout expression")
+			assert.Contains(t, agentStep, agentTimeoutArg, "AWF should receive the resolved timeout")
 		})
 	}
 }

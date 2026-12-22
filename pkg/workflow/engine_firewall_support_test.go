@@ -209,11 +209,9 @@ func TestValidateCopilotWebToolsSupport(t *testing.T) {
 	}
 	tests := []testCase{
 		{
-			name:        "non-strict web-fetch is rejected",
-			engine:      NewCopilotEngine(),
-			tools:       map[string]any{"web-fetch": nil},
-			wantErr:     true,
-			errContains: []string{"tools.web-fetch", "offline BYOK mode", "copilot-sdk: true"},
+			name:   "non-strict web-fetch can use the MCP fallback",
+			engine: NewCopilotEngine(),
+			tools:  map[string]any{"web-fetch": nil},
 		},
 		{
 			name:        "non-strict web-search is rejected",
@@ -227,15 +225,13 @@ func TestValidateCopilotWebToolsSupport(t *testing.T) {
 			engine:      NewCopilotEngine(),
 			tools:       map[string]any{"web-fetch": true, "web-search": true},
 			wantErr:     true,
-			errContains: []string{"tools.web-fetch", "tools.web-search"},
+			errContains: []string{"tools.web-search"},
 		},
 		{
-			name:        "strict enabled fetch produces error",
-			engine:      NewCopilotEngine(),
-			tools:       map[string]any{"web-fetch": true},
-			strictMode:  true,
-			wantErr:     true,
-			errContains: []string{"tools.web-fetch", "offline BYOK mode"},
+			name:       "strict web-fetch can use the MCP fallback",
+			engine:     NewCopilotEngine(),
+			tools:      map[string]any{"web-fetch": true},
+			strictMode: true,
 		},
 		{
 			name:       "strict enabled tools produce errors",
@@ -244,7 +240,6 @@ func TestValidateCopilotWebToolsSupport(t *testing.T) {
 			strictMode: true,
 			wantErr:    true,
 			errContains: []string{
-				"tools.web-fetch",
 				"tools.web-search",
 				"offline BYOK mode",
 				"COPILOT_OFFLINE=true",
@@ -279,10 +274,10 @@ func TestValidateCopilotWebToolsSupport(t *testing.T) {
 			tools:       map[string]any{"web-fetch": nil, "web-search": nil},
 			strictMode:  true,
 			wantErr:     true,
-			errContains: []string{"tools.web-fetch", "tools.web-search"},
+			errContains: []string{"tools.web-search"},
 		},
 		{
-			name:         "SDK custom fetch is allowed",
+			name:         "SDK MCP fetch is allowed",
 			engine:       NewCopilotEngine(),
 			engineConfig: &EngineConfig{CopilotSDK: true},
 			tools:        map[string]any{"web-fetch": nil},
@@ -312,7 +307,7 @@ func TestValidateCopilotWebToolsSupport(t *testing.T) {
 			compiler := NewCompiler(WithFailFast(false))
 			compiler.strictMode = tt.strictMode
 
-			err := compiler.validateCopilotWebToolsSupport(tt.engine, &WorkflowData{EngineConfig: tt.engineConfig, Tools: tt.tools})
+			err := compiler.validateCopilotWebToolsSupport(tt.engine, &WorkflowData{Engine: tt.engineConfig, Tools: NewTools(tt.tools)})
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -322,7 +317,7 @@ func TestValidateCopilotWebToolsSupport(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			assert.Equal(t, tt.wantWarnings, compiler.GetWarningCount())
+			assert.Equal(t, tt.wantWarnings, compiler.BatchReport().WarningCount)
 		})
 	}
 }
@@ -347,16 +342,14 @@ Test firewall-bound tool validation.
 	t.Run("non-strict mode rejects unavailable tools", func(t *testing.T) {
 		compiler := NewCompiler(WithFailFast(false))
 		_, err := compiler.ParseWorkflowString(workflow("copilot", false), "non-strict-tools.md")
-		require.ErrorContains(t, err, "tools.web-fetch")
 		require.ErrorContains(t, err, "tools.web-search")
-		assert.Equal(t, 0, compiler.GetWarningCount())
+		assert.Equal(t, 0, compiler.BatchReport().WarningCount)
 	})
 
 	t.Run("strict mode rejects Copilot web tools", func(t *testing.T) {
 		compiler := NewCompiler(WithFailFast(false))
 		_, err := compiler.ParseWorkflowString(workflow("copilot", true), "strict-copilot-tools.md")
 		require.Error(t, err)
-		require.ErrorContains(t, err, "tools.web-fetch")
 		require.ErrorContains(t, err, "tools.web-search")
 		require.ErrorContains(t, err, "offline BYOK mode")
 		require.NotContains(t, err.Error(), "engine: claude")
@@ -407,7 +400,7 @@ Test Copilot firewall-bound engine validation.
 		compiler := NewCompiler()
 		_, err := compiler.ParseWorkflowString(workflow(false), "non-strict-copilot.md")
 		require.NoError(t, err)
-		assert.Equal(t, 0, compiler.GetWarningCount())
+		assert.Equal(t, 0, compiler.BatchReport().WarningCount)
 	})
 
 	t.Run("strict mode accepts Copilot when web tools are disabled", func(t *testing.T) {
@@ -524,8 +517,8 @@ func TestGenerateFirewallLogParsingStepFixesFirewallPermissions(t *testing.T) {
 
 func TestGenerateFirewallLogParsingStepNetworkIsolationOmitsSudo(t *testing.T) {
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		SandboxConfig: &SandboxConfig{
+		DisplayName: "test-workflow",
+		Sandbox: SandboxConfig{
 			Agent: &AgentSandboxConfig{
 				ID: "awf",
 			},
@@ -542,8 +535,8 @@ func TestGenerateFirewallLogParsingStepNetworkIsolationOmitsSudo(t *testing.T) {
 
 func TestGenerateFirewallLogParsingStepWithPrivilegedRuntime(t *testing.T) {
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		SandboxConfig: &SandboxConfig{
+		DisplayName: "test-workflow",
+		Sandbox: SandboxConfig{
 			Agent: &AgentSandboxConfig{
 				ID:      "awf",
 				Runtime: AgentRuntimeCloudHypervisor,
@@ -567,8 +560,8 @@ func TestGenerateFirewallLogParsingStepLegacySecurityOmitsRootless(t *testing.T)
 	// log parsing script must use plain sudo (no --rootless), even though
 	// NetworkIsolation defaults to true.
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		SandboxConfig: &SandboxConfig{
+		DisplayName: "test-workflow",
+		Sandbox: SandboxConfig{
 			Agent: &AgentSandboxConfig{
 				ID:      "awf",
 				Runtime: AgentRuntimeDockerSudoIptables,

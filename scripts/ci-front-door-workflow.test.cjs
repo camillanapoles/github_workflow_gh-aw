@@ -12,7 +12,7 @@ const catalog = require("../.github/ci/suite-catalog.json");
 
 const workflow = fs.readFileSync(path.join(__dirname, "../.github/workflows/cgo.yml"), "utf8");
 const jobs = Object.fromEntries([...workflow.split("\njobs:\n")[1].matchAll(/^  ([\w-]+):\n([\s\S]*?)(?=^  [\w-]+:\n|$(?![\s\S]))/gm)].map(match => [match[1], match[2]]));
-const infrastructure = ["checkout-cache", "front-door-decision", "summarize-timing"];
+const infrastructure = ["checkout-cache", "front-door-decision", "summarize-timing", "test-pageindex-workflow", "langgraph-smoke"];
 const decision = jobs["front-door-decision"];
 const decisionSteps = decision.split(/^    - name: /m).slice(1);
 const validator = decisionSteps.find(step => step.startsWith("Validate suite outputs\n"));
@@ -28,10 +28,11 @@ function condition(job) {
   return job.match(/^    if: (.+)$/m)?.[1];
 }
 
-function evaluate(expression, { event = "pull_request", ref = "refs/pull/1/merge", result = "success", suites = "[]", results = {}, cancelled = false } = {}) {
+function evaluate(expression, { event = "pull_request", ref = "refs/pull/1/merge", result = "success", suites = "[]", results = {}, cancelled = false, lspLanguages = "[]" } = {}) {
   const needs = Object.fromEntries(Object.keys(jobs).map(id => [id, { result: results[id] || "success" }]));
   needs["front-door-decision"] = { result, outputs: { suite_ids: suites } };
-  return vm.runInNewContext(expression.replace(/\bneeds\.([\w-]+)/g, 'needs["$1"]'), {
+  needs["checkout-cache"].outputs = { "lsp-languages": lspLanguages };
+  return vm.runInNewContext(expression.replace(/\bneeds\.([\w-]+)/g, 'needs["$1"]').replace(/\.outputs\.([\w-]+)/g, '.outputs["$1"]'), {
     github: { event_name: event, ref },
     needs,
     always: () => true,
@@ -64,10 +65,10 @@ function validatedSuites(raw, outcome = "success") {
   return output.slice("suite_ids=".length, -1);
 }
 
-test("the selector catalog covers every CGO check job", () => {
+test("the selector catalog covers every CGO check job eligible for PRs", () => {
   assert.deepEqual(
     Object.keys(jobs)
-      .filter(id => !infrastructure.includes(id))
+      .filter(id => !infrastructure.includes(id) && id !== "canary-go")
       .sort(),
     [...SUITE_IDS].sort()
   );
@@ -81,6 +82,72 @@ test("the selector catalog covers every CGO check job", () => {
   assert.doesNotMatch(jobs["cross-platform-build"], /matrix:[\s\S]*outputs\.suite_ids/);
   assert.equal(condition(decision), "github.event_name == 'pull_request'");
   assert.equal(condition(jobs["summarize-timing"]), "always()");
+});
+
+test("LSP integration jobs run per language from the deterministic filter or the front door", () => {
+  const { LANGUAGES } = require("./lsp-integration.cjs");
+  const lspJobs = Object.keys(jobs).filter(id => id.startsWith("lsp-integration-"));
+  assert.deepEqual(
+    lspJobs,
+    Object.keys(LANGUAGES).map(language => `lsp-integration-${language}`)
+  );
+  assert.match(jobs["checkout-cache"], /^      lsp-languages: \$\{\{ steps\.lsp\.outputs\.lsp-languages \|\| '\[\]' \}\}$/m);
+  assert.match(jobs["checkout-cache"], /^      run: node scripts\/lsp-integration\.cjs select$/m);
+  assert.match(jobs["front-door-conformance"], /^        node --test scripts\/lsp-integration\.test\.cjs$/m);
+  for (const [language, { structural, mcp, prefixes }] of Object.entries(LANGUAGES)) {
+    const id = `lsp-integration-${language}`;
+    const job = jobs[id];
+    const other = language === "go" ? "rust" : "go";
+    // The filter is additive: a model selection that omits the job cannot suppress it.
+    assert.equal(evaluate(condition(job), { suites: '["test"]', lspLanguages: JSON.stringify([language]) }), true, id);
+    assert.equal(evaluate(condition(job), { suites: '["test"]', lspLanguages: JSON.stringify([other]) }), false, id);
+    assert.equal(evaluate(condition(job), { suites: JSON.stringify(["test", id]) }), true, id);
+    assert.equal(evaluate(condition(job), { event: "push", suites: "" }), true, id);
+    assert.match(job, new RegExp(`^      run: node scripts/lsp-integration\\.cjs plan ${language}$`, "m"), id);
+    for (const command of ["provision", "run"]) {
+      assert.equal(new RegExp(`^      run: node scripts/lsp-integration\\.cjs ${command} ${language}$`, "m").test(job), prefixes.length > 0, id);
+    }
+    assert.equal(new RegExp(`lsp-integration\\.cjs structural ${language}$`, "m").test(job), structural, id);
+    assert.equal(new RegExp(`lsp-integration\\.cjs mcp ${language}$`, "m").test(job), mcp, id);
+    assert.doesNotMatch(job, /continue-on-error/, id);
+  }
+  const triggers = workflow.split("\njobs:\n")[0];
+  for (const event of ["push", "pull_request"]) {
+    const trigger = triggers.match(new RegExp(`^  ${event}:\\n((?: {4}.*\\n)+)`, "m"))[1];
+    for (const pattern of ["actions/setup/js/lsp_*", "actions/setup/js/fixtures/lsp_*", "actions/setup/typescript-lsp/**", "actions/setup/yaml-lsp/**"]) {
+      assert.ok(trigger.includes(`    - '${pattern}'\n`), `${event}: ${pattern}`);
+    }
+  }
+});
+
+test("PageIndex lock and source changes trigger an independent hash-locked install check", () => {
+  const triggers = workflow.split("\njobs:\n")[0];
+  for (const event of ["push", "pull_request"]) {
+    const trigger = triggers.match(new RegExp(`^  ${event}:\\n((?: {4}.*\\n)+)`, "m"))[1];
+    assert.match(trigger, /^    - '\.github\/workflows\/requirements-pageindex\.txt'$/m);
+    assert.match(trigger, /^    - '\.github\/workflows\/shared\/pageindex\.md'$/m);
+  }
+  const job = jobs["test-pageindex-workflow"];
+  assert.deepEqual(dependencies(job), []);
+  assert.equal(condition(job), undefined);
+  assert.doesNotMatch(job, /continue-on-error:/);
+  assert.match(job, /^      run: make test-pageindex-workflow$/m);
+});
+
+test("LangGraph source and lock changes trigger independent agent and detector pinned-wheel smokes", () => {
+  const triggers = workflow.split("\njobs:\n")[0];
+  for (const event of ["push", "pull_request"]) {
+    const trigger = triggers.match(new RegExp(`^  ${event}:\\n((?: {4}.*\\n)+)`, "m"))[1];
+    assert.match(trigger, /^    - '\.github\/workflows\/requirements-langgraph\.txt'$/m);
+    assert.match(trigger, /^    - '\.github\/workflows\/shared\/langgraph\.md'$/m);
+  }
+  const job = jobs["langgraph-smoke"];
+  assert.deepEqual(dependencies(job), []);
+  assert.equal(condition(job), undefined);
+  assert.doesNotMatch(job, /continue-on-error:/);
+  assert.match(job, /^        python-version: "3\.12"$/m);
+  assert.match(job, /^        GH_AW_LANGGRAPH_REAL_SMOKE: "1"$/m);
+  assert.match(job, /^      run: go test \.\/pkg\/workflow -run '\^TestLangGraph\(PinnedPackageSmoke\|DetectionScratch\)\$' -count=1 -timeout=10m$/m);
 });
 
 test("CGO unit tests use 12 disjoint shards with complete test-name coverage", () => {
@@ -160,7 +227,7 @@ test("PR decisions keep the fast baseline and control optional jobs through the 
   }
 });
 
-test("invalid outputs and missing, failed or skipped decisions run every check job", () => {
+test("invalid outputs and missing, failed or skipped decisions run every PR check job", () => {
   for (const raw of ["", "not-json", "null", "{}", '["unknown"]', JSON.stringify([...SUITE_IDS, "unknown"]), '["build","build"]', '["go-tests"]', ...Object.keys(JOB_DEPENDENCIES).map(id => JSON.stringify([id]))]) {
     assert.equal(validatedSuites(raw), "", raw);
   }
@@ -175,6 +242,27 @@ test("invalid outputs and missing, failed or skipped decisions run every check j
   }
   for (const outcome of ["failure", "skipped", "cancelled", ""]) assert.equal(validatedSuites("[]", outcome), "", outcome);
   assert.match(decision, /suite_ids: \$\{\{ steps\.validated\.outputs\.suite_ids \}\}/);
+});
+
+test("the coverage canary never runs on PRs and still requires both unit suites on non-PR runs", () => {
+  const job = jobs["canary-go"];
+  const expression = condition(job);
+  assert.equal(dependencies(job).includes("front-door-decision"), false);
+  const legacySuites = '["verify-integration-build","test","test-slow","canary-go"]';
+  assert.equal(validatedSuites(legacySuites), '["verify-integration-build","test","test-slow"]');
+  assert.equal(validatedSuites('["verify-integration-build","test","canary-go","canary-go"]'), "");
+  assert.equal(evaluate(expression, { suites: legacySuites }), false);
+  assert.equal(evaluate(expression, { suites: validatedSuites(legacySuites) }), false);
+  assert.equal(evaluate(expression, { suites: "" }), false);
+  assert.equal(evaluate(expression, { result: "failure" }), false);
+  for (const event of ["push", "schedule", "workflow_dispatch"]) {
+    const context = { event, ref: "refs/heads/main", result: "skipped" };
+    assert.equal(evaluate(expression, context), true, event);
+    assert.equal(evaluate(expression, { ...context, cancelled: true }), false, event);
+    for (const id of ["checkout-cache", "test", "test-slow"]) {
+      assert.equal(evaluate(expression, { ...context, results: { [id]: "failure" } }), false, `${event}: ${id}`);
+    }
+  }
 });
 
 test("selected prerequisite jobs match the CGO graph and dependency failures still block consumers", () => {
@@ -219,7 +307,7 @@ test("benchmarks are isolated from PR checks, including selector fallback", () =
   }
 });
 
-test("benchmark shards cover every benchmark package once and bound expensive replay iterations", t => {
+test("benchmark shards cover every benchmark package once", t => {
   const benchmarks = fs.readFileSync(path.join(__dirname, "../.github/workflows/benchmarks.yml"), "utf8");
   const script = benchmarks
     .split("    - name: Run benchmarks\n")[1]
@@ -235,7 +323,7 @@ test("benchmark shards cover every benchmark package once and bound expensive re
   const files = execFileSync(realGit, ["grep", "-l", "^func Benchmark", "--", "pkg/*_test.go"], { cwd: root, encoding: "utf8" }).trim().split("\n");
   const expected = [...new Set(files.map(file => `./${path.dirname(file)}`))].sort();
   const selected = [];
-  for (const shard of ["cli", "workflow", "workqueue", "other"]) {
+  for (const shard of ["cli", "workflow", "other"]) {
     const capture = path.join(directory, `${shard}.args`);
     execFileSync("bash", ["-c", script], {
       cwd: directory,
@@ -248,9 +336,40 @@ test("benchmark shards cover every benchmark package once and bound expensive re
         .slice("BENCH_PACKAGES=".length)
         .split(" ")
     );
-    assert.ok(args.includes(`BENCH_TIME=${shard === "workqueue" ? "1x" : "3x"}`));
+    assert.ok(args.includes("BENCH_TIME=100ms"));
+    assert.ok(args.includes("BENCH_COUNT=6"));
   }
   assert.deepEqual(selected.sort(), expected);
+});
+
+test("benchmark gate ignores noisy geomeans and fails significant regressions over 10%", t => {
+  const benchmarks = fs.readFileSync(path.join(__dirname, "../.github/workflows/benchmarks.yml"), "utf8");
+  const script = benchmarks
+    .split("    - name: Run benchstat regression check\n")[1]
+    .split("      run: |\n")[1]
+    .split("\n    - name:")[0]
+    .replace(/^        /gm, "");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "benchmark-gate-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(directory, "benchstat"), '#!/bin/bash\nprintf "%s\\n" "$BENCHSTAT_OUTPUT"\n', { mode: 0o755 });
+  const output = [
+    "        │ sec/op │ sec/op vs base │",
+    "Parse-4   57.57µ   64.40µ ~ (p=1.000 n=1)",
+    "geomean   57.57µ   64.40µ +11.87%",
+    "Boundary-4 10n 11n +10.00% (p=0.002 n=6)",
+    "        │ B/s │ B/s vs base │",
+    "Replay-4 10M 12M +20.00% (p=0.002 n=6)",
+  ].join("\n");
+  const run = data =>
+    spawnSync("bash", ["-c", script], {
+      cwd: directory,
+      env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, BENCHSTAT_OUTPUT: data, SHARD: "other", GITHUB_STEP_SUMMARY: path.join(directory, "summary") },
+      encoding: "utf8",
+    });
+  assert.equal(run(output).status, 0);
+  const regression = run(`${output}\n        │ B/op │ B/op vs base │\nParse-4  100  112  +12.00% (p=0.002 n=6)`);
+  assert.equal(regression.status, 1);
+  assert.match(regression.stdout, /::error::Performance regression >10%: Parse-4/);
 });
 
 test("make bench preserves Go failures through tee", t => {

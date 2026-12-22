@@ -4,6 +4,12 @@ engine:
   detection-engine: copilot
   version: "1.54.0"
   display-name: Goose
+  options:
+    model-selection:
+      endpoints: ["/chat/completions"]
+      allow-endpoint-override: false
+      supported-efforts: null
+      selector-providers: [copilot]
   description: Goose CLI with headless execution and MCP support
   experimental: true
   provider:
@@ -13,6 +19,7 @@ engine:
     capabilities:
       max-turns: true
       tools-allowlist: true
+      web-fetch-fallback: true
     manifest:
       files:
         - .goosehints
@@ -20,11 +27,7 @@ engine:
         - .goose/
     network:
       defaults:
-        - host.docker.internal
-        - github.com
-        - raw.githubusercontent.com
-        - api.github.com
-        - objects.githubusercontent.com
+        - gh-aw-native-engine
         - release-assets.githubusercontent.com # GitHub release download redirects
       provider-domains:
         copilot: api.githubcopilot.com
@@ -46,7 +49,7 @@ engine:
       config-path: .goose/mcp.json
       config-adapter: |
         const path = require("path");
-        const { loadGatewayContext, filterAndTransformServers, normalizeGatewayEntry, writeSecureOutput } = require("./convert_gateway_config_shared.cjs");
+        const { loadGatewayContext, filterAndTransformServers, normalizeGatewayEntry, writeSecureOutput, addWebFetchMCPServer } = require("./convert_gateway_config_shared.cjs");
         const context = loadGatewayContext({ extraRequiredEnv: ["GITHUB_WORKSPACE"] });
         // The harness executes inside AWF, so use the container-facing gateway domain.
         const servers = filterAndTransformServers(context.servers, context.cliServers, (name, entry) => {
@@ -57,6 +60,7 @@ engine:
             transformed.type = typeof entry.url === "string" ? "streamable_http" : "stdio";
           });
         });
+        addWebFetchMCPServer(servers, config => ({ ...config, type: "stdio" }));
         writeSecureOutput(path.join(context.extraEnv.GITHUB_WORKSPACE, ".goose", "mcp.json"), JSON.stringify({ mcpServers: servers }, null, 2));
     harness-script: |
       const { createHash } = require("crypto");
@@ -65,6 +69,7 @@ engine:
       const { delimiter, join } = require("path");
       const { spawnSync } = require("child_process");
       const { fetchAWFReflect, resolveOpenAICompatibleEndpointFromReflect } = require("./awf_reflect.cjs");
+      const { selectDeclarativeModelFromAWF } = require("./awf_model_routing.cjs");
 
       const [command, ...commandArgs] = process.argv.slice(2);
       const installDir = mkdtempSync(join(tmpdir(), "goose-"));
@@ -119,8 +124,10 @@ engine:
         env.GOOSE_PATH_ROOT = join(installDir, "runtime");
         env.GOOSE_DISABLE_KEYRING = "1";
         env.PATH = [installDir, env.PATH].filter(Boolean).join(delimiter);
-        env.GOOSE_MODEL = env.GOOSE_MODEL?.replace(/^[^/]+\//, "");
+        const configuredModel = env.GOOSE_MODEL;
+        env.GOOSE_MODEL = configuredModel?.replace(/^[^/]+\//, "");
         if (!env.GOOSE_MODEL) throw new Error("GOOSE_MODEL is required");
+        let tierSelection = null;
         if (env.AWF_REFLECT_ENABLED === "1") {
           const result = await fetchAWFReflect({ logger: log });
           if (!result.ok || !result.reflectData) {
@@ -137,6 +144,21 @@ engine:
           env.OPENAI_HOST = endpoint.host;
           env.OPENAI_BASE_PATH = endpoint.basePath;
           log(`configured Goose endpoint for provider=${endpoint.provider}: ${endpoint.host}/${endpoint.basePath}`);
+          const selectionResult = await selectDeclarativeModelFromAWF({
+            engine: "goose",
+            configuredModel,
+            provider: env.GH_AW_LLM_PROVIDER,
+            reflectData: result.reflectData,
+            logger: log,
+          });
+          if (selectionResult.status === "selected") {
+            tierSelection = selectionResult;
+            env.GOOSE_MODEL = selectionResult.selection.wire_model;
+            for (const key of ["GOOSE_THINKING_EFFORT", "CLAUDE_THINKING_TYPE", "CLAUDE_THINKING_ENABLED", "GEMINI3_THINKING_LEVEL"]) {
+              delete env[key];
+            }
+            log(`inference routing: mode=awf-tier-selector model=${selectionResult.selection.wire_model} effort=${selectionResult.selection.effort || "(unset)"} endpoint=${selectionResult.selection.endpoint}`);
+          }
         }
         const extensions = {};
         for (const [name, server] of Object.entries(mcpServers)) {
@@ -163,6 +185,9 @@ engine:
           args.push("--max-turns", env.GH_AW_MAX_TURNS);
         }
         args.push("--instructions", promptPath);
+        if (tierSelection) {
+          tierSelection.publish();
+        }
         fail(spawnSync(binary, args, { stdio: "inherit", env }), "Goose execution");
         } finally {
           if (existsSync(installDir)) rmSync(installDir, { recursive: true, force: true });
@@ -194,6 +219,19 @@ The harness runs inside AWF, discovers the selected OpenAI-compatible endpoint
 through `/reflect`, and passes `OPENAI_HOST` and the complete `OPENAI_BASE_PATH`
 to Goose's `openai` provider. Workflow models use `provider/model`; only the
 first provider prefix is removed, preserving slashes in the model ID.
+On GitHub Copilot inside AWF v0.29.23+ with the model catalogue enabled, an
+unshadowed automatic model such as `copilot/auto` uses the shared
+`selectDeclarativeModelFromAWF` helper (`POST /select-model`) with Goose's
+`/chat/completions` endpoint and `supported_efforts: null` declared above for
+model-only tier selection (omitting reasoning effort because Goose's `openai`
+chat-completions adapter does not apply `GOOSE_THINKING_EFFORT` uniformly across
+Copilot model families), binds the selected wire model in `GOOSE_MODEL`, clears
+inherited effort env vars, and records selection provenance (`effort: null`) in
+`usage/aw_session.jsonl`. On AWF v0.29.22, `supported_efforts: null` keeps that
+release's strict omitted-effort selection behavior. Concrete pins, shadowed
+`models.auto` aliases, non-Copilot providers, `engine.model-catalog: false`, and
+older AWF proxies without `/select-model` keep their existing passthrough
+behavior.
 `permissions: { copilot-requests: write }` uses the workflow's GitHub token for
 Copilot inference without a PAT or `COPILOT_GITHUB_TOKEN` secret.
 
@@ -205,6 +243,5 @@ Configuration and session state are isolated in a temporary `GOOSE_PATH_ROOT`,
 and keyring access is disabled for unattended execution. Goose's CLI HTTP
 extension flag cannot carry headers, so the harness writes an owner-only native
 config overlay instead. Native JSONL events provide tool calls and token usage.
-Goose has no gh-aw-native `web-fetch` tool; workflows must supply an MCP tool
-or explicitly use their shell capability for web access.
+Declare `tools.web-fetch` to use the built-in fetch MCP server inside AWF.
 -->

@@ -8,29 +8,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWorkQueuePolicySchema(t *testing.T) {
-	for _, tool := range []any{true, nil, map[string]any{}, map[string]any{"worker": true}} {
+func TestWorkQueueToolSchema(t *testing.T) {
+	for _, tool := range []any{true, nil, map[string]any{}, map[string]any{"worker": true}, map[string]any{"worker": true, "allow-submit": false}} {
 		require.NoError(t, ValidateMainWorkflowFrontmatterWithSchemaAndLocation(map[string]any{
 			"on": "workflow_dispatch", "tools": map[string]any{"work-queue": tool},
 		}, "worker.md"))
 	}
 
-	for _, tool := range []any{false, map[string]any{"storage": "git"}, map[string]any{"storage": "issues"}, map[string]any{"storage": nil}, map[string]any{"scheduler": false}} {
+	for _, tool := range []any{false, map[string]any{"storage": "git"}, map[string]any{"storage": "issues"}, map[string]any{"storage": nil}, map[string]any{"scheduler": false}, map[string]any{"worker": true, "allow-submit": "false"}} {
 		require.Error(t, ValidateMainWorkflowFrontmatterWithSchemaAndLocation(map[string]any{
 			"on": "workflow_dispatch", "tools": map[string]any{"work-queue": tool},
 		}, "worker.md"))
 	}
-	for _, policy := range []any{false, map[string]any{"mode": "disabled"}, map[string]any{"class-weights": []any{1}}, map[string]any{"outstanding": map[string]any{"claims": 0}}} {
-		require.Error(t, ValidateMainWorkflowFrontmatterWithSchemaAndLocation(map[string]any{
-			"on": "workflow_dispatch", "work-queue-policy": policy,
-		}, "worker.md"))
-	}
-	require.NoError(t, ValidateMainWorkflowFrontmatterWithSchemaAndLocation(map[string]any{
-		"on": "workflow_dispatch", "work-queue-policy": map[string]any{
-			"mode": "weighted-priority", "class-weights": []any{8, 4, 2, 1, 1},
-			"accounting-weights": map[string]any{"project-a": 2},
-			"outstanding":        map[string]any{"claims": 8, "dispatches": 4},
-		},
+}
+
+func TestWorkQueuePolicyFrontmatterRemoved(t *testing.T) {
+	require.Error(t, ValidateMainWorkflowFrontmatterWithSchemaAndLocation(map[string]any{
+		"on": "workflow_dispatch", "work-queue-policy": map[string]any{"outstanding": map[string]any{"claims": 8}},
 	}, "worker.md"))
 }
 
@@ -44,35 +38,6 @@ func TestWorkQueueSchemaRejectsAllowedTools(t *testing.T) {
 	}
 }
 
-func TestWorkQueuePolicyRepositorySchema(t *testing.T) {
-	for _, repository := range []string{"owner/repo", "${{ github.repository }}", "${{ inputs.repository }}", "${{ github.event.repository.full_name }}", "not-a-repository"} {
-		t.Run(repository, func(t *testing.T) {
-			err := ValidateMainWorkflowFrontmatterWithSchemaAndLocation(map[string]any{
-				"on": "workflow_dispatch",
-				"work-queue-policy": map[string]any{
-					"pools": map[string]any{
-						"default": map[string]any{
-							"default-profile": "worker",
-							"profiles": map[string]any{
-								"worker": map[string]any{
-									"workflow": ".github/workflows/worker.lock.yml", "ref": strings.Repeat("a", 40),
-									"principal": "12345", "trust-domain": "worker", "credential-scope": "repository", "effect-scope": "${{ github.repository }}",
-								},
-							},
-							"logical-limit": 3, "native-limit": 3, "allowed-repositories": []any{repository},
-						},
-					},
-				},
-			}, "dispatcher.md")
-			if repository == "owner/repo" || repository == "${{ github.repository }}" {
-				require.NoError(t, err)
-			} else {
-				require.Error(t, err)
-			}
-		})
-	}
-}
-
 func TestWorkQueueMemorySchema(t *testing.T) {
 	memory := map[string]any{"path": "memory.json", "target-repo": "owner/repo", "base-revision": strings.Repeat("a", 40), "branch-prefix": "memory/runs", "schema": map[string]any{"type": "object"}}
 	validate := func(config map[string]any) error {
@@ -81,7 +46,9 @@ func TestWorkQueueMemorySchema(t *testing.T) {
 		}, "worker.md")
 	}
 	require.NoError(t, validate(memory))
-	for _, field := range []string{"path", "target-repo", "base-revision", "branch-prefix", "schema"} {
+	delete(memory, "base-revision")
+	require.NoError(t, validate(memory))
+	for _, field := range []string{"path", "target-repo", "branch-prefix", "schema"} {
 		invalid := maps.Clone(memory)
 		delete(invalid, field)
 		require.Error(t, validate(invalid))

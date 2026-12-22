@@ -24,16 +24,14 @@ permissions:
   actions: read
 name: Smoke Copilot - AOAI (Entra)
 environment: aoai-model
-model: o4-mini-aw
+model: gpt-6-luna
 engine:
   id: copilot
   max-continuations: 2
   bare: true
   env:
     COPILOT_PROVIDER_BASE_URL: ${{ secrets.FOUNDRY_OPENAI_ENDPOINT }}
-    # o4-mini is a reasoning (o-series) model: the Copilot CLI defaults custom
-    # providers to the legacy "completions" wire API, which the Azure o4-mini
-    # deployment rejects with HTTP 400. Force the "responses" wire API instead.
+    # Use the Responses API explicitly for the Azure OpenAI deployment.
     COPILOT_PROVIDER_WIRE_API: responses
   auth:
     type: github-oidc
@@ -78,7 +76,7 @@ tools:
   cli-proxy: true
 runtimes:
   go:
-    version: "1.27.4"
+    version: "1.27.5"
 safe-outputs:
     allowed-domains: [default-safe-outputs]
     upload-artifact:
@@ -94,7 +92,7 @@ safe-outputs:
       group: true
       close-older-issues: true
       close-older-key: "smoke-copilot-aoai-entra"
-      labels: [automation, testing]
+      labels: [automation, testing, "backlog:smoke-tests"]
     create-discussion:
       category: announcements
       labels: [ai-generated]
@@ -163,8 +161,6 @@ max-ai-credits: 60
 experiments:
   caveman: [yes, no]
   subagent_model: [small, large]
-features:
-  gh-aw-detection: false
 evals:
   - id: caveman_goal_met
     question: Does the agent output show that the objective for experiment caveman was successfully completed?

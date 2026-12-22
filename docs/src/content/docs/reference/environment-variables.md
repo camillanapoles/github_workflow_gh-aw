@@ -111,7 +111,7 @@ The built-in Copilot, Claude, and Codex harnesses expose a small set of runtime 
 | `GH_AW_HARNESS_MAX_RETRIES` | `engine.harness.max-retries` | `3` | retry attempts after the initial run; minimum `0`, maximum `100` | Maximum retries. `0` disables retries. Invalid values use the default; values above `100` are clamped. |
 | `GH_AW_HARNESS_INITIAL_DELAY_MS` | `engine.harness.initial-delay-ms` | `5000` | milliseconds; minimum `1` | Delay before the first retry. Invalid values use the default. |
 | `GH_AW_HARNESS_BACKOFF_MULTIPLIER` | `engine.harness.backoff-multiplier` | `2` | decimal multiplier; minimum `1` | Multiplier applied after each retry. Invalid values use the default. |
-| `GH_AW_HARNESS_MAX_DELAY_MS` | `engine.harness.max-delay-ms` | `60000` | milliseconds; minimum `1` | Maximum retry delay. Invalid values use the default. Values below `GH_AW_HARNESS_INITIAL_DELAY_MS` are clamped up to it. |
+| `GH_AW_HARNESS_MAX_DELAY_MS` | `engine.harness.max-delay-ms` | `60000` | milliseconds; minimum `1` | Maximum exponential backoff delay; does not cap provider `Retry-After` waits, which have a separate 60-second fallback limit if the timeout is unset or invalid. Invalid values use the default. Values below `GH_AW_HARNESS_INITIAL_DELAY_MS` are clamped up to it. |
 
 ### Shared post-result watchdog
 
@@ -151,7 +151,7 @@ Warnings repeat each interval while the silence continues. A `stall watchdog: ou
 | `GH_AW_HARNESS_LONG_RUN_TOKEN_THRESHOLD` | Copilot | `10000` | tokens; minimum `0` | Token threshold for classifying a partial execution as `long_run_exit` rather than a generic partial. Invalid or negative values use the default. |
 | `GH_AW_HARNESS_STARTUP_RETRIES` | All engine harnesses | `1` | retry attempts; range `0`-`2` | Extra fresh-run retries for startup failures, before session progress is recorded. Invalid values use the default; out-of-range integers are clamped. `GH_AW_CLAUDE_STARTUP_RETRIES` is a fallback when this variable is unset. |
 | `GH_AW_CLAUDE_ALLOW_FRESH_RESTART` | Claude harness | `false` | exact string `true` enables | Lets replay-safe workflows restart from the original prompt when a partial run cannot resume. Filesystem changes and staged outputs are kept, so work may repeat. |
-| `CLAUDE_CODE_MAX_RETRIES` | Claude CLI | `0` for primary/evals execution | retry attempts | Native CLI transient-error retries. gh-aw disables them by default because its harness owns the retry loop. Explicit `engine.env` values override this; external detection keeps the CLI default. |
+| `CLAUDE_CODE_MAX_RETRIES` | Claude CLI | `0` for primary/evals execution | retry attempts | Native CLI transient-error retries. gh-aw disables them by default because its harness owns the retry loop. Explicit `engine.env` values override this; bundled detection keeps the CLI default. |
 
 Copilot SDK driver settings such as `COPILOT_SDK_SEND_TIMEOUT_MS` are documented in [Copilot SDK Support](/gh-aw/reference/engines/copilot/#copilot-sdk-support) and the [Copilot SDK Driver Specification](/gh-aw/specs/copilot-sdk-driver-specification/).
 
@@ -213,6 +213,7 @@ These variables configure the `gh aw` CLI tool. Set them in your local shell env
 | `GH_AW_ACTION_MODE` | auto-detected | Overrides how JavaScript is embedded in compiled workflows. Valid values: `dev`, `release`, `script`, `action`. When unset, the CLI auto-detects the appropriate mode. |
 | `GH_AW_FEATURES` | empty | Comma-separated list of experimental feature flags to enable globally. Values in workflow `features:` frontmatter take precedence over this variable. |
 | `GH_AW_MAX_CONCURRENT_DOWNLOADS` | `10` | Maximum number of parallel log and artifact downloads for `gh aw logs`. Valid range: `1`–`100`. |
+| `GH_AW_MAX_RAW_DOWNLOAD_BYTES` | `10485760` (10 MiB) | Maximum response body size for the `raw.githubusercontent.com` file download fallback. Accepts a positive integer in bytes. Unset or invalid values use the default. Does not apply to GitHub API or Git downloads. |
 | `GH_AW_MCP_SERVER` | unset | Disables the automatic update check. Set automatically when `gh aw` runs as an MCP server subprocess. |
 
 **Enabling debug logging:**
@@ -268,7 +269,7 @@ OTLP metrics are on by default when configured. Set `default_otel_metrics: false
 | `GH_AW_MODEL_DETECTION_CLAUDE` | Anthropic Claude |
 | `GH_AW_MODEL_DETECTION_CODEX` | OpenAI Codex |
 
-For inline and external detection, an explicit `safe-outputs.threat-detection.engine.model` overrides the inherited workflow model. Otherwise, detection resolves in this order: compile-time `GH_AW_DEFAULT_DETECTION_MODEL`, then `vars.GH_AW_MODEL_DETECTION_<ENGINE>`, then `vars.GH_AW_DEFAULT_MODEL_<ENGINE>`, then the engine's built-in detection default. The detection engine can differ from the main engine, and these variables follow it.
+For bundled detection, an explicit `safe-outputs.threat-detection.model` overrides the compatible inherited workflow model. When neither supplies a model, detection defaults resolve in this order: compile-time `GH_AW_DEFAULT_DETECTION_MODEL`, then `vars.GH_AW_MODEL_DETECTION_<ENGINE>`, then `vars.GH_AW_DEFAULT_MODEL_<ENGINE>`, then the engine's built-in detection default. The detection engine can differ from the main engine, and these variables follow it.
 
 Claude and Codex have no engine-specific detection default, so they use the firewall's `detection` alias. That alias is resolved at runtime and is not pinned. Copilot's built-in fallback is cost-optimized (currently a mini model). To pin a specific model, set an explicit detection model or a model override variable. This does not change the [threat detection failure policy](/gh-aw/reference/threat-detection/).
 

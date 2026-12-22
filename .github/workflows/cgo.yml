@@ -12,8 +12,21 @@ on:
     - 'go.sum'
     - 'Makefile'
     - 'actions/setup/sh/**'
+    - 'actions/setup/js/lsp_*'
+    - 'actions/setup/js/fixtures/lsp_*'
+    - 'actions/setup/js/structural_diff_limits.cjs'
+    - 'actions/setup/js/symlink_guard.cjs'
+    - 'actions/setup/js/package.json'
+    - 'actions/setup/js/package-lock.json'
+    - 'actions/setup/js/vitest.config.mjs'
+    - 'actions/setup/typescript-lsp/**'
+    - 'actions/setup/yaml-lsp/**'
     - '.github/workflows/ci.yml'
     - '.github/workflows/cgo.yml'
+    - '.github/workflows/requirements-pageindex.txt'
+    - '.github/workflows/shared/pageindex.md'
+    - '.github/workflows/requirements-langgraph.txt'
+    - '.github/workflows/shared/langgraph.md'
     - '.github/workflows/CWI.yml'
     - '.github/workflows/license-check.yml'
     - '.github/aw/releases.json'
@@ -34,8 +47,21 @@ on:
     - 'go.sum'
     - 'Makefile'
     - 'actions/setup/sh/**'
+    - 'actions/setup/js/lsp_*'
+    - 'actions/setup/js/fixtures/lsp_*'
+    - 'actions/setup/js/structural_diff_limits.cjs'
+    - 'actions/setup/js/symlink_guard.cjs'
+    - 'actions/setup/js/package.json'
+    - 'actions/setup/js/package-lock.json'
+    - 'actions/setup/js/vitest.config.mjs'
+    - 'actions/setup/typescript-lsp/**'
+    - 'actions/setup/yaml-lsp/**'
     - '.github/workflows/ci.yml'
     - '.github/workflows/cgo.yml'
+    - '.github/workflows/requirements-pageindex.txt'
+    - '.github/workflows/shared/pageindex.md'
+    - '.github/workflows/requirements-langgraph.txt'
+    - '.github/workflows/shared/langgraph.md'
     - '.github/workflows/CWI.yml'
     - '.github/workflows/license-check.yml'
     - '.github/aw/releases.json'
@@ -50,6 +76,56 @@ on:
     - cron: '23 4 * * 1'
   workflow_dispatch:
 jobs:
+  langgraph-smoke:
+    name: LangGraph pinned-wheel smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Set up Python 3.12
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.12"
+    - name: Set up uv
+      # zizmor: ignore[github_action_from_unverified_creator_used]
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.13.14"
+        enable-cache: false
+    - name: Run LangGraph regression smoke
+      env:
+        GH_AW_LANGGRAPH_REAL_SMOKE: "1"
+      run: go test ./pkg/workflow -run '^TestLangGraph(PinnedPackageSmoke|DetectionScratch)$' -count=1 -timeout=10m
+  test-pageindex-workflow:
+    name: PageIndex hash-locked install and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Set up uv
+      # zizmor: ignore[github_action_from_unverified_creator_used]
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.13.7"
+        enable-cache: false
+    - name: Verify locked install and run PageIndex workflow tests
+      run: make test-pageindex-workflow
+
   checkout-cache:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -57,6 +133,7 @@ jobs:
       contents: read
     outputs:
       dependencies-changed: ${{ steps.dependencies.outputs.changed }}
+      lsp-languages: ${{ steps.lsp.outputs.lsp-languages || '[]' }}
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
@@ -73,6 +150,10 @@ jobs:
         else
           echo "changed=true" >> "$GITHUB_OUTPUT"
         fi
+    - name: Select LSP integration languages
+      id: lsp
+      # Deterministic path filter; the front door may add jobs but never removes these.
+      run: node scripts/lsp-integration.cjs select
     - name: Verify CGO/CJS workflow purity
       run: bash scripts/check-cgo-cjs-workflow-purity.sh
     - name: Test workflow timing summaries
@@ -130,15 +211,18 @@ jobs:
       run: |
         node <<'NODE'
         const fs = require('node:fs');
-        const known = ['front-door-conformance', 'verify-integration-build', 'test', 'test-slow', 'canary-go', 'impacted-go-tests', 'native-javascript-tests', 'build', 'build-wasm', 'validate-yaml', 'check-validator-sizes', 'lint-go-format', 'lint-go-golangci', 'lint-go-govulncheck', 'lint-go-custom', 'lint-error-messages', 'actions-build', 'fuzz', 'security', 'security-scan', 'mcp-server-compile-test', 'cross-platform-build', 'alpine-container-test', 'safe-outputs-conformance'];
-        const dependencies = {test: ['verify-integration-build'], 'test-slow': ['verify-integration-build'], 'canary-go': ['test', 'test-slow'], security: ['build'], 'security-scan': ['build'], 'cross-platform-build': ['build']};
+        const known = ['front-door-conformance', 'verify-integration-build', 'test', 'test-slow', 'impacted-go-tests', 'native-javascript-tests', 'build', 'build-wasm', 'validate-yaml', 'check-validator-sizes', 'lint-go-format', 'lint-go-golangci', 'lint-go-govulncheck', 'lint-go-custom', 'lint-error-messages', 'actions-build', 'fuzz', 'security', 'security-scan', 'mcp-server-compile-test', 'cross-platform-build', 'alpine-container-test', 'safe-outputs-conformance', 'lsp-integration-go', 'lsp-integration-typescript', 'lsp-integration-javascript', 'lsp-integration-python', 'lsp-integration-yaml', 'lsp-integration-markdown', 'lsp-integration-java', 'lsp-integration-rust', 'lsp-integration-csharp'];
+        const dependencies = {test: ['verify-integration-build'], 'test-slow': ['verify-integration-build'], security: ['build'], 'security-scan': ['build'], 'cross-platform-build': ['build']};
         let suiteIds = '';
         try {
-          const ids = JSON.parse(process.env.RAW_SUITE_IDS);
-          if (process.env.SELECTOR_OUTCOME === 'success' && Array.isArray(ids) &&
-              ids.includes('test') && ids.length <= known.length && new Set(ids).size === ids.length &&
-              ids.every(id => known.includes(id) && (dependencies[id] || []).every(dependency => ids.includes(dependency)))) {
-            suiteIds = JSON.stringify(ids);
+          const raw = JSON.parse(process.env.RAW_SUITE_IDS);
+          if (process.env.SELECTOR_OUTCOME === 'success' && Array.isArray(raw) && new Set(raw).size === raw.length) {
+            // The trusted PR base can still return the retired PR suite during rollout.
+            const ids = raw.filter(id => id !== 'canary-go');
+            if (ids.includes('test') && ids.length <= known.length &&
+                ids.every(id => known.includes(id) && (dependencies[id] || []).every(dependency => ids.includes(dependency)))) {
+              suiteIds = JSON.stringify(ids);
+            }
           }
         } catch (error) {
           if (!(error instanceof SyntaxError)) throw error;
@@ -166,6 +250,7 @@ jobs:
         node --test scripts/ci-front-door-researcher.test.cjs
         node --test scripts/ci-front-door-workflow.test.cjs
         node --test scripts/go-unit-suite.test.cjs
+        node --test scripts/lsp-integration.test.cjs
 
   verify-integration-build:
     needs: [checkout-cache, front-door-decision]
@@ -194,7 +279,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -254,6 +339,26 @@ jobs:
         # go undetected until the fuzz job runs on main.
         go test -run='^$' -exec=true -tags=integration ./...
 
+    - name: Install CycloneDX CLI
+      run: |
+        set -euo pipefail
+        version=0.33.1
+        checksum=bfc8b2538da86fe239bc53658bbb63c1c8c510a293c1e6891aa5bea5d3c58746
+        install_dir="$RUNNER_TEMP/cyclonedx-cli"
+        binary="$install_dir/cyclonedx"
+        mkdir -p "$install_dir"
+        # runner-guard:ignore RGS-018 -- SHA-256 checked before execution.
+        curl --fail --location --silent --show-error --retry 3 \
+          "https://github.com/CycloneDX/cyclonedx-cli/releases/download/v${version}/cyclonedx-linux-x64" \
+          --output "$binary"
+        echo "$checksum  $binary" | sha256sum --check --status
+        chmod +x "$binary"
+        "$binary" --version
+        echo "$install_dir" >> "$GITHUB_PATH"
+
+    - name: Validate generated SBOM with CycloneDX CLI
+      run: go test -count=1 -tags=integration ./pkg/cli -run '^TestGeneratedSBOMPassesCycloneDXValidation$'
+
   test:
     name: Fast unit tests (${{ matrix.name }})
     if: always() && !cancelled() && needs.checkout-cache.result == 'success' && needs.verify-integration-build.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'test'))
@@ -267,7 +372,7 @@ jobs:
       contents: read
     env:
       UNIT_TEST_SUITE: fast
-      UNIT_TEST_TIMEOUT: 3m
+      UNIT_TEST_TIMEOUT: 4m
     strategy:
       fail-fast: false
       matrix:
@@ -328,7 +433,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -395,15 +500,20 @@ jobs:
         # List all test dependencies to ensure they're in the cache
         # This will fail fast if any dependencies are missing
         echo "Checking test dependencies for all packages..."
-        if go list -test -deps ./... >/dev/null 2>&1; then
-          echo "✅ All test dependencies are available"
-        else
-          echo "❌ Failed to resolve test dependencies"
-          echo ""
-          echo "Attempting to show which dependencies are missing:"
-          go list -test -deps ./... 2>&1 || true
-          exit 1
-        fi
+        max_retries=3
+        retry_delay=5
+        for ((attempt = 1; attempt <= max_retries; attempt++)); do
+          if go list -test -deps ./... >/dev/null; then
+            echo "✅ All test dependencies are available"
+            break
+          fi
+          if [ "$attempt" -eq "$max_retries" ]; then
+            echo "❌ Failed to resolve test dependencies after $max_retries attempts"
+            exit 1
+          fi
+          echo "⚠️ Dependency resolution failed; retrying in ${retry_delay}s..."
+          sleep "$retry_delay"
+        done
 
         echo ""
         echo "Module cache statistics:"
@@ -515,8 +625,7 @@ jobs:
     - checkout-cache
     - test
     - test-slow
-    - front-door-decision
-    if: always() && !cancelled() && needs.checkout-cache.result == 'success' && needs.test.result == 'success' && needs.test-slow.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'canary-go'))
+    if: always() && !cancelled() && github.event_name != 'pull_request' && needs.checkout-cache.result == 'success' && needs.test.result == 'success' && needs.test-slow.result == 'success'
     permissions:
       contents: read
     steps:
@@ -593,6 +702,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: read
     concurrency:
       group: ci-${{ github.ref }}-impacted-go-tests
@@ -613,7 +723,7 @@ jobs:
         persist-credentials: false
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -649,7 +759,7 @@ jobs:
         fetch-depth: 2
         persist-credentials: false
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -712,7 +822,7 @@ jobs:
         fi
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -801,7 +911,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -1419,7 +1529,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -1481,7 +1591,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -1597,7 +1707,7 @@ jobs:
         persist-credentials: false
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -1653,7 +1763,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -1669,8 +1779,15 @@ jobs:
       # Enforce selected production custom analyzers without blocking on unrelated
       # legacy custom analyzer findings in tests or other analyzer families.
       # Note: -test=false intentionally scopes this gate to production code only.
-    - name: Run custom linters
-      run: make golint-custom LINTER_FLAGS="-errstringmatch -panicinlibrarycode -manualmutexunlock -osexitinlibrary -rawloginlib -logfatallibrary -regexpcompileinfunction -fprintlnsprintf -strconvparseignorederror -jsonmarshalignoredeerror -uncheckedtypeassertion -fmterrorfnoverbs -tolowerequalfold -httpnoctx -httprespbodyclose -httpstatuscode -timeafterleak -errortypeassertion -execcommandwithoutcontext -sprintfint -stringsindexcontains -stringscountcontains -bytesbufferstring -ioutildeprecated -mapclearloop -mapdeletecheck -sprintfbool -appendoneelement -timenowsub -stringsjoinone -writebytestring -lenstringsplit -stringreplaceminusone -osgetenvlibrary -ossetenvlibrary -stringsindexhasprefix -contextcancelnotdeferred -ctxbackground -wgdonenotdeferred -goroutinemissingrecover -trimleftright -walkfuncerrshadow -uncheckedflushreturn -bytescomparestring -nilctxpassed -stringbytesroundtrip -fileclosenotdeferred -timesleepnocontext -sprintferrorsnew -globwalkignorederror -appendbytestring -slicemakezerolength -sortslice -deferinloop -regexpdynamicpattern -generatedyamlheredoc -test=false"
+      # Analyzers are split into fast/slow tiers (pkg/linters/tiers.go) so each
+      # step has its own time budget and slow analyzers cannot starve the rest.
+    - name: Run custom linters (fast tier)
+      timeout-minutes: 8
+      run: make golint-custom LINTER_TIER=fast LINTER_FLAGS="-errstringmatch -panicinlibrarycode -manualmutexunlock -osexitinlibrary -regexpcompileinfunction -fprintlnsprintf -strconvparseignorederror -jsonmarshalignoredeerror -fmterrorfnoverbs -httpnoctx -httprespbodyclose -httpstatuscode -timeafterleak -errortypeassertion -execcommandwithoutcontext -sprintfint -stringsindexcontains -stringscountcontains -bytesbufferstring -mapclearloop -mapdeletecheck -sprintfbool -appendoneelement -timenowsub -stringsjoinone -writebytestring -lenstringsplit -stringreplaceminusone -osgetenvlibrary -ossetenvlibrary -stringsindexhasprefix -contextcancelnotdeferred -ctxbackground -wgdonenotdeferred -trimleftright -walkfuncerrshadow -uncheckedflushreturn -bytescomparestring -nilctxpassed -stringbytesroundtrip -fileclosenotdeferred -timesleepnocontext -sprintferrorsnew -globwalkignorederror -appendbytestring -slicemakezerolength -sortslice -deferinloop -regexpdynamicpattern -generatedyamlheredoc -test=false"
+
+    - name: Run custom linters (slow tier)
+      timeout-minutes: 8
+      run: make golint-custom LINTER_TIER=slow LINTER_FLAGS="-rawloginlib -logfatallibrary -uncheckedtypeassertion -tolowerequalfold -ioutildeprecated -goroutinemissingrecover -test=false"
 
     - name: Check console stderr formatting
       run: make golint-custom LINTER_FLAGS="-consolestderr -test=false"
@@ -1698,8 +1815,13 @@ jobs:
           fi
         done < "$log_file"
 
-    - name: Run custom linters (wasm)
-      run: GOOS=js GOARCH=wasm make golint-custom LINTER_FLAGS="-errstringmatch -panicinlibrarycode -manualmutexunlock -osexitinlibrary -rawloginlib -logfatallibrary -regexpcompileinfunction -fprintlnsprintf -strconvparseignorederror -jsonmarshalignoredeerror -uncheckedtypeassertion -fmterrorfnoverbs -tolowerequalfold -httpnoctx -httprespbodyclose -httpstatuscode -timeafterleak -errortypeassertion -execcommandwithoutcontext -sprintfint -stringsindexcontains -stringscountcontains -bytesbufferstring -ioutildeprecated -mapclearloop -mapdeletecheck -sprintfbool -appendoneelement -timenowsub -stringsjoinone -writebytestring -lenstringsplit -stringreplaceminusone -osgetenvlibrary -ossetenvlibrary -stringsindexhasprefix -contextcancelnotdeferred -ctxbackground -wgdonenotdeferred -goroutinemissingrecover -trimleftright -walkfuncerrshadow -uncheckedflushreturn -bytescomparestring -nilctxpassed -stringbytesroundtrip -fileclosenotdeferred -timesleepnocontext -sprintferrorsnew -globwalkignorederror -appendbytestring -slicemakezerolength -sortslice -deferinloop -regexpdynamicpattern -generatedyamlheredoc -test=false" LINTER_PACKAGES="./pkg/console ./pkg/parser ./pkg/styles ./pkg/tty ./pkg/workflow"
+    - name: Run custom linters (wasm, fast tier)
+      timeout-minutes: 8
+      run: GOOS=js GOARCH=wasm make golint-custom LINTER_TIER=fast LINTER_FLAGS="-errstringmatch -panicinlibrarycode -manualmutexunlock -osexitinlibrary -regexpcompileinfunction -fprintlnsprintf -strconvparseignorederror -jsonmarshalignoredeerror -fmterrorfnoverbs -httpnoctx -httprespbodyclose -httpstatuscode -timeafterleak -errortypeassertion -execcommandwithoutcontext -sprintfint -stringsindexcontains -stringscountcontains -bytesbufferstring -mapclearloop -mapdeletecheck -sprintfbool -appendoneelement -timenowsub -stringsjoinone -writebytestring -lenstringsplit -stringreplaceminusone -osgetenvlibrary -ossetenvlibrary -stringsindexhasprefix -contextcancelnotdeferred -ctxbackground -wgdonenotdeferred -trimleftright -walkfuncerrshadow -uncheckedflushreturn -bytescomparestring -nilctxpassed -stringbytesroundtrip -fileclosenotdeferred -timesleepnocontext -sprintferrorsnew -globwalkignorederror -appendbytestring -slicemakezerolength -sortslice -deferinloop -regexpdynamicpattern -generatedyamlheredoc -test=false" LINTER_PACKAGES="./pkg/console ./pkg/parser ./pkg/styles ./pkg/tty ./pkg/workflow"
+
+    - name: Run custom linters (wasm, slow tier)
+      timeout-minutes: 8
+      run: GOOS=js GOARCH=wasm make golint-custom LINTER_TIER=slow LINTER_FLAGS="-rawloginlib -logfatallibrary -uncheckedtypeassertion -tolowerequalfold -ioutildeprecated -goroutinemissingrecover -test=false" LINTER_PACKAGES="./pkg/console ./pkg/parser ./pkg/styles ./pkg/tty ./pkg/workflow"
 
     - name: Check console stderr formatting (wasm)
       run: GOOS=js GOARCH=wasm make golint-custom LINTER_FLAGS="-consolestderr -test=false" LINTER_PACKAGES="./pkg/console ./pkg/parser ./pkg/styles ./pkg/tty ./pkg/workflow"
@@ -1734,7 +1856,7 @@ jobs:
         persist-credentials: false
 
     - name: Set up Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -1771,7 +1893,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -1839,8 +1961,9 @@ jobs:
             FuzzRuntimeImportProcessExpressions:./pkg/parser/
         - group: Workflow-Core
           tests: >-
-            FuzzExpressionParser:./pkg/workflow/
+            FuzzExpressionParser:./pkg/workflow/conditions/
             FuzzBashCommandParserModel:./pkg/workflow/
+            FuzzSkipIfQueryParser:./pkg/workflow/
             FuzzMentionsFiltering:./pkg/workflow/
             FuzzSanitizeOutput:./pkg/workflow/
             FuzzSanitizeIncomingText:./pkg/workflow/
@@ -1853,15 +1976,15 @@ jobs:
             FuzzInputValidation:./pkg/workflow/
             FuzzNetworkPermissions:./pkg/workflow/
             FuzzSafeJobConfig:./pkg/workflow/
-            FuzzParseLabelTriggerShorthand:./pkg/workflow/
+            FuzzParseLabelTriggerShorthand:./pkg/workflow/triggers/
         - group: Workflow-Triggers
           tests: >-
-            FuzzExpandLabelTriggerShorthand:./pkg/workflow/
+            FuzzExpandLabelTriggerShorthand:./pkg/workflow/triggers/
             FuzzValidateNoTemplateInjection:./pkg/workflow/
             FuzzRemoveHeredocContent:./pkg/workflow/
             FuzzMarkdownCodeRegionBalancer:./pkg/workflow/
-            FuzzParseTriggerShorthand:./pkg/workflow/
-            FuzzTriggerIRToYAMLMap:./pkg/workflow/
+            FuzzParseTriggerShorthand:./pkg/workflow/triggers/
+            FuzzTriggerIRToYAMLMap:./pkg/workflow/triggers/
             FuzzParseInputDefinition:./pkg/workflow/
             FuzzParseInputDefinitions:./pkg/workflow/
     steps:
@@ -1881,7 +2004,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -2025,7 +2148,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -2144,7 +2267,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -2322,7 +2445,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -2722,7 +2845,7 @@ jobs:
 
     - name: Set up Go
       id: setup-go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v6
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
       with:
         go-version-file: go.mod
         cache: true
@@ -2909,11 +3032,459 @@ jobs:
         path: conformance-output.txt
         retention-days: 7
 
+  lsp-integration-go:
+    name: LSP integration (Go)
+    needs: [checkout-cache, front-door-decision]
+    if: always() && !cancelled() && needs.checkout-cache.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'lsp-integration-go') || contains(fromJSON(needs.checkout-cache.outputs.lsp-languages), 'go'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-lsp-integration-go
+      cancel-in-progress: true
+    steps:
+    - name: Restore checkout
+      id: restore-checkout
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+      with:
+        path: .
+        key: checkout-cgo-${{ github.run_id }}-${{ github.sha }}
+    - name: Checkout on cache miss
+      if: steps.restore-checkout.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1   # v6
+      with:
+        node-version: "24"
+        cache: npm
+        cache-dependency-path: actions/setup/js/package-lock.json
+    - name: Install JavaScript test dependencies
+      run: npm ci --prefix actions/setup/js --no-audit --no-fund
+    - name: Compile LSP fixtures with gh-aw
+      id: lsp-plan
+      run: node scripts/lsp-integration.cjs plan go
+    - name: Set up compiled Go runtime
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
+      with:
+        go-version: ${{ steps.lsp-plan.outputs.go-version }}
+        cache: false
+    - name: Provision pinned Go language server from compiled steps
+      run: node scripts/lsp-integration.cjs provision go
+    - name: Run required real-server tests
+      run: node scripts/lsp-integration.cjs run go
+    - name: Replay structural capture and offline analysis
+      run: node scripts/lsp-integration.cjs structural go
+    - name: Replay read-only LSP MCP container
+      run: node scripts/lsp-integration.cjs mcp go
+
+  lsp-integration-typescript:
+    name: LSP integration (TypeScript)
+    needs: [checkout-cache, front-door-decision]
+    if: always() && !cancelled() && needs.checkout-cache.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'lsp-integration-typescript') || contains(fromJSON(needs.checkout-cache.outputs.lsp-languages), 'typescript'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-lsp-integration-typescript
+      cancel-in-progress: true
+    steps:
+    - name: Restore checkout
+      id: restore-checkout
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+      with:
+        path: .
+        key: checkout-cgo-${{ github.run_id }}-${{ github.sha }}
+    - name: Checkout on cache miss
+      if: steps.restore-checkout.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1   # v6
+      with:
+        node-version: "24"
+        cache: npm
+        cache-dependency-path: actions/setup/js/package-lock.json
+    - name: Install JavaScript test dependencies
+      run: npm ci --prefix actions/setup/js --no-audit --no-fund
+    - name: Compile LSP fixtures with gh-aw
+      # Fails if the compiled toolchain pins diverge from the runner set up above.
+      run: node scripts/lsp-integration.cjs plan typescript
+    - name: Provision pinned TypeScript language server from compiled steps
+      run: node scripts/lsp-integration.cjs provision typescript
+    - name: Run required real-server tests
+      run: node scripts/lsp-integration.cjs run typescript
+    - name: Replay structural capture and offline analysis
+      run: node scripts/lsp-integration.cjs structural typescript
+    - name: Replay read-only LSP MCP container
+      env:
+        DEBUG: lsp:workspace
+      run: node scripts/lsp-integration.cjs mcp typescript
+
+  lsp-integration-javascript:
+    name: LSP integration (JavaScript)
+    needs: [checkout-cache, front-door-decision]
+    if: always() && !cancelled() && needs.checkout-cache.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'lsp-integration-javascript') || contains(fromJSON(needs.checkout-cache.outputs.lsp-languages), 'javascript'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-lsp-integration-javascript
+      cancel-in-progress: true
+    steps:
+    - name: Restore checkout
+      id: restore-checkout
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+      with:
+        path: .
+        key: checkout-cgo-${{ github.run_id }}-${{ github.sha }}
+    - name: Checkout on cache miss
+      if: steps.restore-checkout.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1   # v6
+      with:
+        node-version: "24"
+        cache: npm
+        cache-dependency-path: actions/setup/js/package-lock.json
+    - name: Install JavaScript test dependencies
+      run: npm ci --prefix actions/setup/js --no-audit --no-fund
+    - name: Compile LSP fixtures with gh-aw
+      # Fails if the compiled toolchain pins diverge from the runner set up above.
+      run: node scripts/lsp-integration.cjs plan javascript
+    - name: Provision pinned JavaScript language server from compiled steps
+      run: node scripts/lsp-integration.cjs provision javascript
+    - name: Run required real-server tests
+      run: node scripts/lsp-integration.cjs run javascript
+    - name: Replay structural capture and offline analysis
+      run: node scripts/lsp-integration.cjs structural javascript
+    - name: Replay read-only LSP MCP container
+      env:
+        DEBUG: lsp:workspace
+      run: node scripts/lsp-integration.cjs mcp javascript
+
+  lsp-integration-python:
+    name: LSP integration (Python)
+    needs: [checkout-cache, front-door-decision]
+    if: always() && !cancelled() && needs.checkout-cache.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'lsp-integration-python') || contains(fromJSON(needs.checkout-cache.outputs.lsp-languages), 'python'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-lsp-integration-python
+      cancel-in-progress: true
+    steps:
+    - name: Restore checkout
+      id: restore-checkout
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+      with:
+        path: .
+        key: checkout-cgo-${{ github.run_id }}-${{ github.sha }}
+    - name: Checkout on cache miss
+      if: steps.restore-checkout.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1   # v6
+      with:
+        node-version: "24"
+        cache: npm
+        cache-dependency-path: actions/setup/js/package-lock.json
+    - name: Install JavaScript test dependencies
+      run: npm ci --prefix actions/setup/js --no-audit --no-fund
+    - name: Compile LSP fixtures with gh-aw
+      # Fails if the compiled toolchain pins diverge from the runner set up above.
+      run: node scripts/lsp-integration.cjs plan python
+    - name: Provision pinned Python language server from compiled steps
+      run: node scripts/lsp-integration.cjs provision python
+    - name: Run required real-server tests
+      run: node scripts/lsp-integration.cjs run python
+    - name: Replay structural capture and offline analysis
+      run: node scripts/lsp-integration.cjs structural python
+    - name: Replay read-only LSP MCP container
+      run: node scripts/lsp-integration.cjs mcp python
+
+  lsp-integration-yaml:
+    name: LSP integration (YAML)
+    needs: [checkout-cache, front-door-decision]
+    if: always() && !cancelled() && needs.checkout-cache.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'lsp-integration-yaml') || contains(fromJSON(needs.checkout-cache.outputs.lsp-languages), 'yaml'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-lsp-integration-yaml
+      cancel-in-progress: true
+    steps:
+    - name: Restore checkout
+      id: restore-checkout
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+      with:
+        path: .
+        key: checkout-cgo-${{ github.run_id }}-${{ github.sha }}
+    - name: Checkout on cache miss
+      if: steps.restore-checkout.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1   # v6
+      with:
+        node-version: "24"
+        cache: npm
+        cache-dependency-path: actions/setup/js/package-lock.json
+    - name: Install JavaScript test dependencies
+      run: npm ci --prefix actions/setup/js --no-audit --no-fund
+    - name: Compile LSP fixtures with gh-aw
+      # Fails if the compiled toolchain pins diverge from the runner set up above.
+      run: node scripts/lsp-integration.cjs plan yaml
+    - name: Provision pinned YAML language server from compiled steps
+      run: node scripts/lsp-integration.cjs provision yaml
+    - name: Run required real-server tests
+      run: node scripts/lsp-integration.cjs run yaml
+    - name: Replay structural capture and offline analysis
+      run: node scripts/lsp-integration.cjs structural yaml
+    - name: Replay read-only LSP MCP container
+      run: node scripts/lsp-integration.cjs mcp yaml
+
+  lsp-integration-markdown:
+    name: LSP integration (Markdown)
+    needs: [checkout-cache, front-door-decision]
+    if: always() && !cancelled() && needs.checkout-cache.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'lsp-integration-markdown') || contains(fromJSON(needs.checkout-cache.outputs.lsp-languages), 'markdown'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-lsp-integration-markdown
+      cancel-in-progress: true
+    steps:
+    - name: Restore checkout
+      id: restore-checkout
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+      with:
+        path: .
+        key: checkout-cgo-${{ github.run_id }}-${{ github.sha }}
+    - name: Checkout on cache miss
+      if: steps.restore-checkout.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1   # v6
+      with:
+        node-version: "24"
+        cache: npm
+        cache-dependency-path: actions/setup/js/package-lock.json
+    - name: Install JavaScript test dependencies
+      run: npm ci --prefix actions/setup/js --no-audit --no-fund
+    - name: Compile LSP fixtures with gh-aw
+      # Fails if the compiled toolchain pins diverge from the runner set up above.
+      run: node scripts/lsp-integration.cjs plan markdown
+    - name: Provision pinned Markdown language server from compiled steps
+      run: node scripts/lsp-integration.cjs provision markdown
+    - name: Run required real-server tests
+      run: node scripts/lsp-integration.cjs run markdown
+    - name: Replay structural capture and offline analysis
+      run: node scripts/lsp-integration.cjs structural markdown
+    - name: Replay read-only LSP MCP container
+      run: node scripts/lsp-integration.cjs mcp markdown
+
+  lsp-integration-java:
+    name: LSP integration (Java)
+    needs: [checkout-cache, front-door-decision]
+    if: always() && !cancelled() && needs.checkout-cache.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'lsp-integration-java') || contains(fromJSON(needs.checkout-cache.outputs.lsp-languages), 'java'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-lsp-integration-java
+      cancel-in-progress: true
+    steps:
+    - name: Restore checkout
+      id: restore-checkout
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+      with:
+        path: .
+        key: checkout-cgo-${{ github.run_id }}-${{ github.sha }}
+    - name: Checkout on cache miss
+      if: steps.restore-checkout.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1   # v6
+      with:
+        node-version: "24"
+        cache: npm
+        cache-dependency-path: actions/setup/js/package-lock.json
+    - name: Install JavaScript test dependencies
+      run: npm ci --prefix actions/setup/js --no-audit --no-fund
+    - name: Compile LSP fixtures with gh-aw
+      # Fails if the compiled toolchain pins diverge from the runner set up above.
+      run: node scripts/lsp-integration.cjs plan java
+    - name: Provision pinned Java language server from compiled steps
+      run: node scripts/lsp-integration.cjs provision java
+    - name: Run required real-server tests
+      run: node scripts/lsp-integration.cjs run java
+    - name: Replay read-only LSP MCP container
+      run: node scripts/lsp-integration.cjs mcp java
+
+  lsp-integration-rust:
+    name: LSP integration (Rust)
+    needs: [checkout-cache, front-door-decision]
+    if: always() && !cancelled() && needs.checkout-cache.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'lsp-integration-rust') || contains(fromJSON(needs.checkout-cache.outputs.lsp-languages), 'rust'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-lsp-integration-rust
+      cancel-in-progress: true
+    steps:
+    - name: Restore checkout
+      id: restore-checkout
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+      with:
+        path: .
+        key: checkout-cgo-${{ github.run_id }}-${{ github.sha }}
+    - name: Checkout on cache miss
+      if: steps.restore-checkout.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1   # v6
+      with:
+        node-version: "24"
+        cache: npm
+        cache-dependency-path: actions/setup/js/package-lock.json
+    - name: Install JavaScript test dependencies
+      run: npm ci --prefix actions/setup/js --no-audit --no-fund
+    - name: Compile LSP fixtures with gh-aw
+      # Fails if the compiled toolchain pins diverge from the runner set up above.
+      run: node scripts/lsp-integration.cjs plan rust
+    - name: Provision rustup and pinned Rust language servers from compiled steps
+      run: node scripts/lsp-integration.cjs provision rust
+    - name: Run required real-server tests
+      run: node scripts/lsp-integration.cjs run rust
+    - name: Replay read-only LSP MCP container
+      run: node scripts/lsp-integration.cjs mcp rust
+
+  lsp-integration-csharp:
+    name: LSP integration (C#)
+    needs: [checkout-cache, front-door-decision]
+    if: always() && !cancelled() && needs.checkout-cache.result == 'success' && (github.event_name != 'pull_request' || needs.front-door-decision.result != 'success' || !needs.front-door-decision.outputs.suite_ids || contains(fromJSON(needs.front-door-decision.outputs.suite_ids), 'lsp-integration-csharp') || contains(fromJSON(needs.checkout-cache.outputs.lsp-languages), 'csharp'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ github.ref }}-lsp-integration-csharp
+      cancel-in-progress: true
+    steps:
+    - name: Restore checkout
+      id: restore-checkout
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9   # v6.1.0
+      with:
+        path: .
+        key: checkout-cgo-${{ github.run_id }}-${{ github.sha }}
+    - name: Checkout on cache miss
+      if: steps.restore-checkout.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        fetch-depth: 2
+        persist-credentials: false
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5   # v6
+      with:
+        go-version-file: go.mod
+        cache: true
+    - name: Set up Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1   # v6
+      with:
+        node-version: "24"
+    - name: Compile LSP fixtures with gh-aw
+      run: node scripts/lsp-integration.cjs plan csharp
+    - name: Replay structural capture and offline analysis
+      run: node scripts/lsp-integration.cjs structural csharp
+    - name: Replay read-only LSP MCP container
+      run: node scripts/lsp-integration.cjs mcp csharp
+
   summarize-timing:
     name: Summarize workflow timing
     needs:
     - front-door-decision
     - front-door-conformance
+    - test-pageindex-workflow
+    - langgraph-smoke
     - checkout-cache
     - verify-integration-build
     - test
@@ -2938,6 +3509,15 @@ jobs:
     - cross-platform-build
     - alpine-container-test
     - safe-outputs-conformance
+    - lsp-integration-go
+    - lsp-integration-typescript
+    - lsp-integration-javascript
+    - lsp-integration-python
+    - lsp-integration-yaml
+    - lsp-integration-markdown
+    - lsp-integration-java
+    - lsp-integration-rust
+    - lsp-integration-csharp
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -2984,8 +3564,11 @@ jobs:
               per_page: 100,
             });
           } catch (error) {
-            if (error.status !== 429 && (error.status !== 403 || !/rate limit exceeded|exceeded a secondary rate limit/i.test(error.message))) throw error;
-            const message = 'Workflow timing is unavailable because the GitHub Actions API rate limit was exceeded. Build and test results are unchanged; see the individual job logs.';
+            const rateLimited = error.status === 429 || (error.status === 403 && /rate limit exceeded|exceeded a secondary rate limit/i.test(error.message));
+            const serverError = Number.isInteger(error.status) && error.status >= 500 && error.status < 600;
+            if (!rateLimited && !serverError) throw error;
+            const reason = rateLimited ? 'rate limit was exceeded' : `returned HTTP ${error.status} after retries`;
+            const message = `Workflow timing is unavailable because the GitHub Actions API ${reason}. Build and test results are unchanged; see the individual job logs.`;
             core.warning(message);
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Workflow timing summary\n\n${message}\n`);
             return;

@@ -3,13 +3,13 @@ package workflow
 import (
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/workflow/actionslanguageservice"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 var knownNeedsLog = logger.New("workflow:known_needs")
@@ -55,7 +55,7 @@ func generateKnownNeedsExpressions(data *WorkflowData, preActivationJobCreated b
 
 		// Only include "matched_command" when the workflow has a command trigger,
 		// since matched_command is only declared in the pre_activation job outputs for command workflows.
-		if len(data.Command) > 0 {
+		if data.Triggers.Commands.Slash.Enabled() {
 			matchedCmdExpr := fmt.Sprintf("needs.%s.outputs.%s", constants.PreActivationJobName, constants.MatchedCommandOutput)
 			matchedCmdEnvVar := fmt.Sprintf("GH_AW_NEEDS_%s_OUTPUTS_%s",
 				normalizeJobNameForEnvVar(string(constants.PreActivationJobName)),
@@ -110,7 +110,7 @@ func knownNeedsOutputNames(jobConfig any) []string {
 	for output := range outputsMap {
 		outputs = append(outputs, output)
 	}
-	sort.Strings(outputs)
+	slices.Sort(outputs)
 	return outputs
 }
 
@@ -236,7 +236,7 @@ func getCustomJobsBeforeActivation(data *WorkflowData) []string {
 	}
 
 	// Sort for consistent output
-	sort.Strings(jobNames)
+	slices.Sort(jobNames)
 
 	return jobNames
 }
@@ -248,7 +248,7 @@ func parseNeedsField(needsField any) []string {
 	if s, ok := needsField.(string); ok {
 		return []string{s}
 	}
-	result := parseStringSliceAny(needsField, nil)
+	result := safeoutputs.ParseStringSliceAny(needsField, nil)
 	if result == nil {
 		return []string{}
 	}

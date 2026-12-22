@@ -320,6 +320,29 @@ describe("detect_agent_errors.cjs", () => {
       expect(MODEL_NOT_SUPPORTED_PATTERN.test("model 'claude-3-5-sonnet@20241022' not found")).toBe(true);
     });
 
+    it("does not mistake an unavailable model catalogue for a model name", () => {
+      const outage = "[ERROR] Fatal error: Model routing failed (provider_unavailable): The selected provider model catalogue is unavailable";
+      for (const message of [outage, "The selected provider model catalog is not available", "MODEL CATALOGUE IS UNAVAILABLE", "Error: Model catalog: unavailable"]) {
+        expect(MODEL_NOT_SUPPORTED_PATTERN.test(message)).toBe(false);
+        expect(detectErrors(message).modelNotSupportedError).toBe(false);
+      }
+
+      expect(agentErrorDiagnosticText(outage)).toBe(outage);
+      expect(detectErrors(agentErrorDiagnosticText(outage)).modelNotSupportedError).toBe(false);
+      expect(agentErrorDiagnosticText("Error: Model catalog: unavailable")).toBe("");
+      for (const error of [
+        "model 'claude-fake' is unavailable",
+        "The requested model is not supported",
+        "model 'catalogue' is unavailable",
+        "model catalogue-v1 is unavailable",
+        "model catalog:v1 is unavailable",
+        "model name catalog is not supported",
+      ]) {
+        expect(detectErrors(agentErrorDiagnosticText(error)).modelNotSupportedError).toBe(true);
+        expect(detectErrors(`${outage}\n${error}`).modelNotSupportedError).toBe(true);
+      }
+    });
+
     it("matches the Copilot SDK driver policy-enablement error", () => {
       const errorOutput = "[copilot-sdk-driver] [sdk-driver] error: Execution failed: Error: No model available. Check policy enablement under GitHub Settings > Copilot";
       expect(MODEL_NOT_SUPPORTED_PATTERN.test(errorOutput)).toBe(true);
@@ -1030,6 +1053,31 @@ commentary" has no AI credits pricing`;
         "[copilot-harness] attempt 2: process closed exitCode=1 signal=SIGTERM duration=20m 0s hasOutput=true watchdogFired=false",
       ].join("\n");
       expect(isAgenticEngineTimeout(log)).toBe(true);
+    });
+
+    it("returns false for a validated Copilot soft-timeout late-exit suppression on that attempt", () => {
+      const log = [
+        "[copilot-harness] attempt 1: runtime guard requested termination (Copilot execution reached its soft deadline) (SIGTERM)",
+        "[copilot-harness] attempt 1: process closed exitCode=143 signal=SIGTERM duration=18m 30s stdout=120B stderr=0B hasOutput=true runtimeGuardFired=true",
+        "[copilot-harness] attempt 1: soft-timeout guard stopped process after terminal safe-output was emitted — treating as success (late-activity exit suppressed)",
+      ].join("\n");
+      expect(isAgenticEngineTimeout(log, true)).toBe(false);
+      expect(isAgenticEngineTimeout(log, false)).toBe(true);
+    });
+
+    it("returns true when an attempt has a soft-timeout SIGTERM without late-exit suppression or another attempt times out", () => {
+      const unsuppressed = [
+        "[copilot-harness] attempt 1: runtime guard requested termination (Copilot execution reached its soft deadline) (SIGTERM)",
+        "[copilot-harness] attempt 1: process closed exitCode=143 signal=SIGTERM duration=18m 30s stdout=120B stderr=0B hasOutput=true runtimeGuardFired=true",
+      ].join("\n");
+      expect(isAgenticEngineTimeout(unsuppressed, true)).toBe(true);
+
+      const mixedAttempts = [
+        "[copilot-harness] attempt 1: process closed exitCode=143 signal=SIGTERM duration=10m 0s hasOutput=true runtimeGuardFired=true",
+        "[copilot-harness] attempt 1: soft-timeout guard stopped process after terminal safe-output was emitted — treating as success (late-activity exit suppressed)",
+        "[copilot-harness] attempt 2: process closed exitCode=143 signal=SIGTERM duration=20m 0s hasOutput=true",
+      ].join("\n");
+      expect(isAgenticEngineTimeout(mixedAttempts, true)).toBe(true);
     });
 
     it("returns false for empty log", () => {

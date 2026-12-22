@@ -3,6 +3,7 @@
 package linters_test
 
 import (
+	"flag"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -31,6 +32,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/errortypeassertion"
 	"github.com/github/gh-aw/pkg/linters/errstringmatch"
 	"github.com/github/gh-aw/pkg/linters/excessivefuncparams"
+	"github.com/github/gh-aw/pkg/linters/execcommandoutputerrdiscard"
 	"github.com/github/gh-aw/pkg/linters/execcommandwithoutcontext"
 	"github.com/github/gh-aw/pkg/linters/fileclosenotdeferred"
 	"github.com/github/gh-aw/pkg/linters/filepathwalkpreferwalkdir"
@@ -43,6 +45,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/goroutinemissingrecover"
 	"github.com/github/gh-aw/pkg/linters/goroutineresourceleak"
 	"github.com/github/gh-aw/pkg/linters/hardcodedfilepath"
+	"github.com/github/gh-aw/pkg/linters/hasprefixdotdotpathescape"
 	"github.com/github/gh-aw/pkg/linters/httpclientnotimeout"
 	"github.com/github/gh-aw/pkg/linters/httpnoctx"
 	"github.com/github/gh-aw/pkg/linters/httprespbodyclose"
@@ -50,6 +53,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/ignoredlocalerror"
 	"github.com/github/gh-aw/pkg/linters/ioutildeprecated"
 	"github.com/github/gh-aw/pkg/linters/jsondecodertrailingdataunchecked"
+	"github.com/github/gh-aw/pkg/linters/jsondecoderunknownfields"
 	"github.com/github/gh-aw/pkg/linters/jsonmarshalignoredeerror"
 	"github.com/github/gh-aw/pkg/linters/jsonunmarshalbytesconversion"
 	"github.com/github/gh-aw/pkg/linters/largefunc"
@@ -61,6 +65,8 @@ import (
 	"github.com/github/gh-aw/pkg/linters/mapclearloop"
 	"github.com/github/gh-aw/pkg/linters/mapdeletecheck"
 	"github.com/github/gh-aw/pkg/linters/nilctxpassed"
+	osstatignoredeerrorderef "github.com/github/gh-aw/pkg/linters/os-stat-ignored-error-deref"
+	"github.com/github/gh-aw/pkg/linters/osexitafterdefer"
 	"github.com/github/gh-aw/pkg/linters/osexitinlibrary"
 	"github.com/github/gh-aw/pkg/linters/osgetenvlibrary"
 	"github.com/github/gh-aw/pkg/linters/osisnotexist"
@@ -75,6 +81,7 @@ import (
 	reflectdeepequalusage "github.com/github/gh-aw/pkg/linters/reflect-deepequal-usage"
 	"github.com/github/gh-aw/pkg/linters/regexpcompileinfunction"
 	"github.com/github/gh-aw/pkg/linters/regexpdynamicpattern"
+	"github.com/github/gh-aw/pkg/linters/regexpmatchstringinfunction"
 	"github.com/github/gh-aw/pkg/linters/seenmapbool"
 	"github.com/github/gh-aw/pkg/linters/slicemakezerolength"
 	"github.com/github/gh-aw/pkg/linters/sortbasicslices"
@@ -98,8 +105,10 @@ import (
 	"github.com/github/gh-aw/pkg/linters/timeafterleak"
 	"github.com/github/gh-aw/pkg/linters/timenowsub"
 	"github.com/github/gh-aw/pkg/linters/timesleepnocontext"
+	"github.com/github/gh-aw/pkg/linters/timeurlparseignorederror"
 	"github.com/github/gh-aw/pkg/linters/tolowerequalfold"
 	"github.com/github/gh-aw/pkg/linters/trimleftright"
+	"github.com/github/gh-aw/pkg/linters/trimspacestringbytes"
 	"github.com/github/gh-aw/pkg/linters/typeassertionnil"
 	"github.com/github/gh-aw/pkg/linters/typeassertionokdiscarded"
 	unchecked_deferredclose "github.com/github/gh-aw/pkg/linters/unchecked-deferred-close"
@@ -110,6 +119,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/walkfuncerrshadow"
 	"github.com/github/gh-aw/pkg/linters/wgdonenotdeferred"
 	"github.com/github/gh-aw/pkg/linters/writebytestring"
+	"github.com/github/gh-aw/pkg/linters/writefilepublicpermsensitive"
 )
 
 // TestSpec tests derive from pkg/linters/README.md. They enforce the documented
@@ -125,20 +135,20 @@ type docAnalyzer struct {
 }
 
 // documentedAnalyzers returns the analyzer subpackages documented in the README
-// "Public API > Subpackages" table. The README documents 99 analyzer
+// "Public API > Subpackages" table. The README documents 107 analyzer
 // subpackages (the non-analyzer `internal` helper subpackage is excluded because
 // it exposes no Analyzer).
 //
 // Spec (README "Public API > Subpackages"):
 //
 //	appendbytestring, appendoneelement, blankassigncomma, blankassignedcleanuperror, bufferresetbeforereuse, bufioscannererunchecked, bytesbufferstring, bytescomparestring, closeerrorunchecked, contextcancelnotdeferred, ctxbackground, deferinloop, deferrerrorunchecked, errorfwrapv, excessivefuncparams, errormessage, errorsnewerrorstring,
-//	errortypeassertion, errstringmatch, execcommandwithoutcontext, fileclosenotdeferred, filepathwalkpreferwalkdir, fmterrorfnoverbs, formatintitoa, fprintferrorunchecked, fprintlnsprintf,
-//	generatedyamlheredoc, globwalkignorederror, goroutinemissingrecover, goroutineresourceleak, hardcodedfilepath, httpclientnotimeout, httpnoctx, httprespbodyclose, httpstatuscode, ignoredlocalerror, ioutildeprecated, jsondecodertrailingdataunchecked, jsonmarshalignoredeerror, jsonunmarshalbytesconversion, largefunc, lenstringsplit, lenstringzero,
-//	logfatallibrary, manualmutexunlock, manualpathconcat, mapclearloop, mapdeletecheck, nilctxpassed, osexitinlibrary, osgetenvlibrary, osisnotexist, osopenreadallpreferreadfile, osremoveuncheckedcleanup, ossetenvlibrary, packagelevelmutableslicemap, panic-in-library-code, prefercutprefix, rawloginlib,
-//	readerstringconv, reflectdeepequalusage, regexpcompileinfunction, regexpdynamicpattern, seenmapbool, slicemakezerolength, sortbasicslices, sortslice, splitindexzero, splitlines-on-newline, sprintferrdot, sprintferrorsnew, sprintfbool, sprintfint, ssljson,
+//	errortypeassertion, errstringmatch, execcommandoutputerrdiscard, execcommandwithoutcontext, fileclosenotdeferred, filepathwalkpreferwalkdir, fmterrorfnoverbs, formatintitoa, fprintferrorunchecked, fprintlnsprintf,
+//	generatedyamlheredoc, globwalkignorederror, goroutinemissingrecover, goroutineresourceleak, hardcodedfilepath, hasprefixdotdotpathescape, httpclientnotimeout, httpnoctx, httprespbodyclose, httpstatuscode, ignoredlocalerror, ioutildeprecated, jsondecodertrailingdataunchecked, jsondecoderunknownfields, jsonmarshalignoredeerror, jsonunmarshalbytesconversion, largefunc, lenstringsplit, lenstringzero,
+//	logfatallibrary, manualmutexunlock, manualpathconcat, mapclearloop, mapdeletecheck, nilctxpassed, osexitafterdefer, osexitinlibrary, osgetenvlibrary, osisnotexist, osopenreadallpreferreadfile, osremoveuncheckedcleanup, osstatignoredeerrorderef, ossetenvlibrary, packagelevelmutableslicemap, panicinlibrarycode, prefercutprefix, rawloginlib,
+//	readerstringconv, reflectdeepequalusage, regexpcompileinfunction, regexpdynamicpattern, regexpmatchstringinfunction, seenmapbool, slicemakezerolength, sortbasicslices, sortslice, splitindexzero, splitlinesonnewline, sprintferrdot, sprintferrorsnew, sprintfbool, sprintfint, ssljson,
 //	strconvparseignorederror, stringbytesroundtrip, stringreplaceminusone, stringsconcatloop, stringscountcontains, stringsindexcontains, stringsindexhasprefix, stringsjoinone, stringssplitfirst,
-//	timeafterleak, timesleepnocontext, timenowsub,
-//	tolowerequalfold, trimleftright, typeassertionnil, typeassertionokdiscarded, unchecked_deferredclose, uncheckedflushreturn, uncheckedsliceindex, uncheckedtypeassertion, walkdirignoredeerror, walkfuncerrshadow, wgdonenotdeferred, writebytestring
+//	timeafterleak, timesleepnocontext, timenowsub, timeurlparseignorederror,
+//	tolowerequalfold, trimleftright, trimspacestringbytes, typeassertionnil, typeassertionokdiscarded, unchecked_deferredclose, uncheckedflushreturn, uncheckedsliceindex, uncheckedtypeassertion, walkdirignoredeerror, walkfuncerrshadow, wgdonenotdeferred, writebytestring, writefilepublicpermsensitive
 func documentedAnalyzers() []docAnalyzer {
 	return []docAnalyzer{
 		{"appendbytestring", appendbytestring.Analyzer},
@@ -161,6 +171,7 @@ func documentedAnalyzers() []docAnalyzer {
 		{"errorsnewerrorstring", errorsnewerrorstring.Analyzer},
 		{"errortypeassertion", errortypeassertion.Analyzer},
 		{"errstringmatch", errstringmatch.Analyzer},
+		{"execcommandoutputerrdiscard", execcommandoutputerrdiscard.Analyzer},
 		{"execcommandwithoutcontext", execcommandwithoutcontext.Analyzer},
 		{"fileclosenotdeferred", fileclosenotdeferred.Analyzer},
 		{"filepathwalkpreferwalkdir", filepathwalkpreferwalkdir.Analyzer},
@@ -173,6 +184,7 @@ func documentedAnalyzers() []docAnalyzer {
 		{"goroutinemissingrecover", goroutinemissingrecover.Analyzer},
 		{"goroutineresourceleak", goroutineresourceleak.Analyzer},
 		{"hardcodedfilepath", hardcodedfilepath.Analyzer},
+		{"hasprefixdotdotpathescape", hasprefixdotdotpathescape.Analyzer},
 		{"httpclientnotimeout", httpclientnotimeout.Analyzer},
 		{"httpnoctx", httpnoctx.Analyzer},
 		{"httprespbodyclose", httprespbodyclose.Analyzer},
@@ -180,6 +192,7 @@ func documentedAnalyzers() []docAnalyzer {
 		{"ignoredlocalerror", ignoredlocalerror.Analyzer},
 		{"ioutildeprecated", ioutildeprecated.Analyzer},
 		{"jsondecodertrailingdataunchecked", jsondecodertrailingdataunchecked.Analyzer},
+		{"jsondecoderunknownfields", jsondecoderunknownfields.Analyzer},
 		{"jsonmarshalignoredeerror", jsonmarshalignoredeerror.Analyzer},
 		{"jsonunmarshalbytesconversion", jsonunmarshalbytesconversion.Analyzer},
 		{"largefunc", largefunc.Analyzer},
@@ -191,26 +204,29 @@ func documentedAnalyzers() []docAnalyzer {
 		{"mapclearloop", mapclearloop.Analyzer},
 		{"mapdeletecheck", mapdeletecheck.Analyzer},
 		{"nilctxpassed", nilctxpassed.Analyzer},
+		{"osexitafterdefer", osexitafterdefer.Analyzer},
 		{"osexitinlibrary", osexitinlibrary.Analyzer},
 		{"osgetenvlibrary", osgetenvlibrary.Analyzer},
 		{"osisnotexist", osisnotexist.Analyzer},
 		{"osopenreadallpreferreadfile", osopenreadallpreferreadfile.Analyzer},
 		{"osremoveuncheckedcleanup", osremoveuncheckedcleanup.Analyzer},
+		{"osstatignoredeerrorderef", osstatignoredeerrorderef.Analyzer},
 		{"ossetenvlibrary", ossetenvlibrary.Analyzer},
 		{"packagelevelmutableslicemap", packagelevelmutableslicemap.Analyzer},
-		{"panic-in-library-code", panicinlibrarycode.Analyzer},
+		{"panicinlibrarycode", panicinlibrarycode.Analyzer},
 		{"prefercutprefix", prefercutprefix.Analyzer},
 		{"rawloginlib", rawloginlib.Analyzer},
 		{"readerstringconv", readerstringconv.Analyzer},
 		{"reflectdeepequalusage", reflectdeepequalusage.Analyzer},
 		{"regexpcompileinfunction", regexpcompileinfunction.Analyzer},
 		{"regexpdynamicpattern", regexpdynamicpattern.Analyzer},
+		{"regexpmatchstringinfunction", regexpmatchstringinfunction.Analyzer},
 		{"seenmapbool", seenmapbool.Analyzer},
 		{"slicemakezerolength", slicemakezerolength.Analyzer},
 		{"sortbasicslices", sortbasicslices.Analyzer},
 		{"sortslice", sortslice.Analyzer},
 		{"splitindexzero", splitindexzero.Analyzer},
-		{"splitlines-on-newline", splitlinesonnewline.Analyzer},
+		{"splitlinesonnewline", splitlinesonnewline.Analyzer},
 		{"sprintferrdot", sprintferrdot.Analyzer},
 		{"sprintferrorsnew", sprintferrorsnew.Analyzer},
 		{"sprintfbool", sprintfbool.Analyzer},
@@ -228,8 +244,10 @@ func documentedAnalyzers() []docAnalyzer {
 		{"timeafterleak", timeafterleak.Analyzer},
 		{"timesleepnocontext", timesleepnocontext.Analyzer},
 		{"timenowsub", timenowsub.Analyzer},
+		{"timeurlparseignorederror", timeurlparseignorederror.Analyzer},
 		{"tolowerequalfold", tolowerequalfold.Analyzer},
 		{"trimleftright", trimleftright.Analyzer},
+		{"trimspacestringbytes", trimspacestringbytes.Analyzer},
 		{"typeassertionnil", typeassertionnil.Analyzer},
 		{"typeassertionokdiscarded", typeassertionokdiscarded.Analyzer},
 		{"unchecked_deferredclose", unchecked_deferredclose.Analyzer},
@@ -240,6 +258,7 @@ func documentedAnalyzers() []docAnalyzer {
 		{"walkfuncerrshadow", walkfuncerrshadow.Analyzer},
 		{"wgdonenotdeferred", wgdonenotdeferred.Analyzer},
 		{"writebytestring", writebytestring.Analyzer},
+		{"writefilepublicpermsensitive", writefilepublicpermsensitive.Analyzer},
 	}
 }
 
@@ -361,4 +380,81 @@ func TestSpec_PublicAPI_All(t *testing.T) {
 		"linters.All() has %d analyzers but documentedAnalyzers() has %d; "+
 			"keep both in sync when adding or removing a linter",
 		len(allAnalyzers), len(documented))
+}
+
+// TestSpec_Constants_TierNames derives from README "Analyzer tiers" and
+// "Performance tiers and profiling", which document fast, slow, and all.
+func TestSpec_Constants_TierNames(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name  string
+		value string
+	}{
+		{"all", linters.TierAll},
+		{"fast", linters.TierFast},
+		{"slow", linters.TierSlow},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.name, tt.value, "tier constant must match the documented selector")
+		})
+	}
+}
+
+// TestSpec_PublicAPI_SelectTierPreservesFlags derives from README
+// "Performance tiers and profiling": excluded analyzers retain their flags.
+func TestSpec_PublicAPI_SelectTierPreservesFlags(t *testing.T) {
+	t.Parallel()
+	for _, tier := range []string{linters.TierAll, linters.TierFast, linters.TierSlow} {
+		t.Run(tier, func(t *testing.T) {
+			selected, err := linters.SelectTier(tier, nil)
+			require.NoError(t, err, "documented tier %q must be accepted", tier)
+			byName := make(map[string]*analysis.Analyzer, len(selected))
+			for _, analyzer := range selected {
+				require.NotNil(t, analyzer, "selected tier %q must contain usable analyzers", tier)
+				byName[analyzer.Name] = analyzer
+			}
+			for _, documented := range documentedAnalyzers() {
+				analyzer := byName[documented.analyzer.Name]
+				require.NotNil(t, analyzer, "tier %q must retain analyzer %q for shared flags", tier, documented.label)
+				documented.analyzer.Flags.VisitAll(func(original *flag.Flag) {
+					retained := analyzer.Flags.Lookup(original.Name)
+					require.NotNil(t, retained, "tier %q must retain %s.%s", tier, documented.label, original.Name)
+					assert.Equal(t, original.DefValue, retained.DefValue,
+						"tier %q must preserve the documented analyzer flag default", tier)
+				})
+			}
+		})
+	}
+}
+
+// TestSpec_PublicAPI_SelectTierRejectsExcludedAnalyzer derives from README
+// "Analyzer tiers": explicitly enabling an out-of-tier analyzer is an error.
+func TestSpec_PublicAPI_SelectTierRejectsExcludedAnalyzer(t *testing.T) {
+	t.Parallel()
+	for _, documented := range documentedAnalyzers() {
+		t.Run(documented.label, func(t *testing.T) {
+			included, excluded := linters.TierFast, linters.TierSlow
+			if linters.IsSlow(documented.analyzer.Name) {
+				included, excluded = excluded, included
+			}
+			for _, tt := range []struct {
+				name    string
+				tier    string
+				wantErr bool
+			}{
+				{"own tier", included, false},
+				{"all tiers", linters.TierAll, false},
+				{"other tier", excluded, true},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					_, err := linters.SelectTier(tt.tier, []string{"-" + documented.analyzer.Name})
+					if tt.wantErr {
+						assert.Error(t, err, "explicitly enabling %q outside its tier must fail", documented.label)
+					} else {
+						require.NoError(t, err, "explicitly enabling %q in an included tier must succeed", documented.label)
+					}
+				})
+			}
+		})
+	}
 }

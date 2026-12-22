@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -159,6 +160,7 @@ This is a test workflow.
 }
 
 func TestMCPAddTransportFlagDescriptionUsesLowercaseValues(t *testing.T) {
+	t.Parallel()
 	cmd := NewMCPAddSubcommand()
 	transportFlag := cmd.Flags().Lookup("transport")
 	if transportFlag == nil {
@@ -492,7 +494,85 @@ func TestCreateMCPToolConfig_StdioTransport(t *testing.T) {
 	}
 }
 
+func TestCreateMCPToolConfig_StdioCommandAndArgs(t *testing.T) {
+	tests := []struct {
+		name   string
+		server MCPRegistryServerForProcessing
+		want   map[string]any
+	}{
+		{
+			name: "nil config uses runtime hint and combines arguments",
+			server: MCPRegistryServerForProcessing{
+				RuntimeHint: "node", Command: "fallback",
+				RuntimeArguments: []string{"--runtime"}, Args: []string{"server.js"},
+			},
+			want: map[string]any{"command": "node", "args": []string{"--runtime", "server.js"}},
+		},
+		{
+			name: "config without container uses runtime hint and combines arguments",
+			server: MCPRegistryServerForProcessing{
+				RuntimeHint: "node", Command: "fallback",
+				RuntimeArguments: []string{"--runtime"}, Args: []string{"server.js"},
+				Config: map[string]any{"env": map[string]any{"TOKEN": "${TOKEN}"}},
+			},
+			want: map[string]any{
+				"command": "node", "args": []string{"--runtime", "server.js"},
+				"env": map[string]string{"TOKEN": "${{ secrets.TOKEN }}"},
+			},
+		},
+		{
+			name:   "nil config falls back to command",
+			server: MCPRegistryServerForProcessing{Command: "npx", Args: []string{"server"}},
+			want:   map[string]any{"command": "npx", "args": []string{"server"}},
+		},
+		{
+			name:   "nil config omits empty command and args",
+			server: MCPRegistryServerForProcessing{},
+			want:   map[string]any{},
+		},
+		{
+			name:   "config without container omits empty command and args",
+			server: MCPRegistryServerForProcessing{Config: map[string]any{}},
+			want:   map[string]any{},
+		},
+		{
+			name: "non-string container does not fall back",
+			server: MCPRegistryServerForProcessing{
+				Command: "npx", Args: []string{"server"},
+				Config: map[string]any{"container": 42, "env": map[string]any{"TOKEN": "${TOKEN}"}},
+			},
+			want: map[string]any{},
+		},
+		{
+			name: "string container keeps container behavior",
+			server: MCPRegistryServerForProcessing{
+				Command: "npx", Args: []string{"server"},
+				Config: map[string]any{"container": "image", "env": map[string]any{"TOKEN": "${TOKEN}"}},
+			},
+			want: map[string]any{"container": "image", "env": map[string]string{"TOKEN": "${{ secrets.TOKEN }}"}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.server.Name = "test-server"
+			tt.server.Transport = "stdio"
+			config, err := createMCPToolConfig(&tt.server, "", "https://example.com", false)
+			if err != nil {
+				t.Fatalf("createMCPToolConfig failed: %v", err)
+			}
+			tt.want["type"] = "stdio"
+			tt.want["registry"] = "https://example.com/servers/test-server"
+			want := map[string]any{"mcp": tt.want}
+			if !reflect.DeepEqual(config, want) {
+				t.Errorf("config = %#v, want %#v", config, want)
+			}
+		})
+	}
+}
+
 func TestCreateMCPToolConfig_PreferredTransport(t *testing.T) {
+	t.Parallel()
 	server := &MCPRegistryServerForProcessing{
 		Name:      "io.github.example/test-server",
 		Transport: "stdio",
@@ -573,6 +653,7 @@ func TestListAvailableServers(t *testing.T) {
 }
 
 func TestCleanMCPToolID(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name     string
 		input    string
@@ -622,6 +703,7 @@ func TestCleanMCPToolID(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			result := stringutil.SanitizeToolID(tt.input)
 			if result != tt.expected {
 				t.Errorf("stringutil.SanitizeToolID(%s) = %s, expected %s", tt.input, result, tt.expected)

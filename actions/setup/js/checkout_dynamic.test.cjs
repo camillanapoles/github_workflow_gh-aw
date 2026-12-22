@@ -87,11 +87,48 @@ describe("runtime repository checkout", () => {
     expect(JSON.stringify(entries)).not.toContain("secret-token");
   });
 
+  it("replays captured repository selections and SHAs without relaxing checkout policy", async () => {
+    const snapshot = [
+      { repository: "org/b", path: "targets/org/b", sha: "b".repeat(40), refs: [{ name: "refs/remotes/origin/main", sha: "c".repeat(40) }] },
+      { repository: "org/a", path: "targets/org/a", sha: "a".repeat(40), refs: [{ name: "refs/remotes/origin/release", sha: "d".repeat(40) }] },
+    ];
+    vi.stubEnv("GH_AW_DYNAMIC_CHECKOUT_STATE", JSON.stringify(snapshot));
+    const entries = await prepare(runtime);
+    expect(entries).toMatchObject(snapshot);
+    const action = JSON.parse(fs.readFileSync(path.join(workspace, ".gh-aw/checkouts/0/action.yml"), "utf8"));
+    expect(action.runs.steps).toMatchObject(
+      snapshot.map(({ repository, path, sha }) => ({
+        with: { repository, path, ref: sha, "persist-credentials": "${{ env.GH_AW_DYNAMIC_PERSIST }}" },
+      }))
+    );
+  });
+
+  it.each([
+    { repository: "outside/repo", path: "targets/outside/repo", sha: "b".repeat(40) },
+    { repository: "org/a", path: "wrong/path", sha: "b".repeat(40) },
+    { repository: "org/a", path: "targets/org/a", sha: "main" },
+  ])("rejects captured checkouts outside the configured policy: %j", async entry => {
+    vi.stubEnv("GH_AW_DYNAMIC_CHECKOUT_STATE", JSON.stringify([entry]));
+    await expect(prepare(runtime)).rejects.toThrow();
+  });
+
   it("handles an empty scheduled batch without expanding to all allowed repositories", async () => {
     vi.stubEnv("GH_AW_DYNAMIC_REPOSITORIES", "\n");
     expect(await prepare(runtime)).toEqual([]);
     const action = JSON.parse(fs.readFileSync(path.join(workspace, ".gh-aw/checkouts/0/action.yml"), "utf8"));
     expect(action.runs.steps).toEqual([{ shell: "bash", run: "true" }]);
+  });
+
+  it("rejects a repository-provided local action during detection preparation", async () => {
+    vi.stubEnv("GH_AW_DYNAMIC_CHECKOUT_STATE", JSON.stringify([{ repository: "org/a", path: "targets/org/a", sha: "b".repeat(40) }]));
+    const actionDir = path.join(workspace, ".gh-aw/checkouts/0");
+    fs.mkdirSync(actionDir, { recursive: true });
+    const manifest = "name: repository-controlled\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo must-not-run\n";
+    fs.writeFileSync(path.join(actionDir, "action.yml"), manifest);
+    await expect(prepare(runtime)).rejects.toThrow("destination already exists");
+    expect(fs.readFileSync(path.join(actionDir, "action.yml"), "utf8")).toBe(manifest);
+    expect(fs.existsSync(path.join(runnerTemp, "gh-aw/dynamic-checkouts/0.json"))).toBe(false);
+    // The compiler regression verifies that this failure gates both uses: and finish.
   });
 
   it.each([
@@ -397,8 +434,36 @@ describe("runtime repository checkout", () => {
     expect(entries).toHaveLength(2);
     const runGH = vi.fn();
     const result = buildCheckoutManifest(entries, { runnerTemp, workspace, runGH });
-    expect(result.manifest["org/b"]).toEqual({ repository: "org/b", path: "targets/org/b", default_branch: "main" });
+    expect(result.manifest["org/b"]).toEqual({
+      repository: "org/b",
+      path: "targets/org/b",
+      default_branch: "main",
+      runtime_selected: true,
+    });
     expect(runGH).not.toHaveBeenCalled();
+  });
+
+  it("marks only the runtime repository with a compiler-selected push grant", async () => {
+    await prepare(runtime);
+    vi.stubEnv("GH_AW_DYNAMIC_CHECKOUT_INDEXES", "0");
+    vi.stubEnv("GH_AW_CHECKOUT_MANIFEST_COUNT", "0");
+    vi.stubEnv("GH_AW_DYNAMIC_PUSH_REPO_0", "ORG/A");
+    vi.stubEnv("GH_AW_DYNAMIC_PUSH_MINTED_0", "true");
+    const entries = readManifestEntriesFromEnv();
+    const result = buildCheckoutManifest(entries, { runnerTemp, workspace, runGH: vi.fn() });
+    expect(result.manifest["org/a"]).toMatchObject({ runtime_selected: true, scoped_push_credential: true });
+    expect(result.manifest["org/b"]).toMatchObject({ runtime_selected: true });
+    expect(result.manifest["org/b"]).not.toHaveProperty("scoped_push_credential");
+  });
+
+  it("does not mark a skipped optional mint as a scoped credential", async () => {
+    await prepare(runtime);
+    vi.stubEnv("GH_AW_DYNAMIC_CHECKOUT_INDEXES", "0");
+    vi.stubEnv("GH_AW_CHECKOUT_MANIFEST_COUNT", "0");
+    vi.stubEnv("GH_AW_DYNAMIC_PUSH_REPO_0", "org/a");
+    vi.stubEnv("GH_AW_DYNAMIC_PUSH_MINTED_0", "false");
+    const result = buildCheckoutManifest(readManifestEntriesFromEnv(), { runnerTemp, workspace, runGH: vi.fn() });
+    expect(result.manifest["org/a"]).not.toHaveProperty("scoped_push_credential");
   });
 
   it("rejects a missing runtime checkout plan instead of writing an incomplete manifest", () => {
@@ -433,6 +498,34 @@ describe("runtime repository checkout", () => {
       throw new Error("secret-token");
     });
     await expect(finish({ runGit })).rejects.toThrow("Unable to finalize runtime checkout of org/a");
+  });
+
+  it.each(["valid", "fetch-rewrite", "push-url", "no-origin", "no-checkout"])("verifies selected checkout remotes before fetching: %s", async mode => {
+    vi.stubEnv("GH_AW_DYNAMIC_REPOSITORIES", "org/a");
+    vi.stubEnv("GH_AW_DYNAMIC_VERIFY_REMOTE", "true");
+    vi.stubEnv("GH_AW_DYNAMIC_FETCH_COUNT", "1");
+    vi.stubEnv("GH_AW_DYNAMIC_FETCH_0", "main");
+    vi.stubEnv("HOME", temp);
+    const [entry] = await prepare(runtime);
+    const target = path.join(workspace, entry.path);
+    fs.mkdirSync(target, { recursive: true });
+    const actionsDir = path.join(runnerTemp, "gh-aw/actions");
+    fs.mkdirSync(actionsDir, { recursive: true });
+    fs.copyFileSync(path.join(__dirname, "../sh/configure_git_credentials.sh"), path.join(actionsDir, "configure_git_credentials.sh"));
+    if (mode !== "no-checkout") {
+      execFileSync("git", ["init", target], { stdio: "ignore" });
+      if (mode !== "no-origin") execFileSync("git", ["-C", target, "remote", "add", "origin", "https://github.com/org/a.git"]);
+      if (mode === "fetch-rewrite") execFileSync("git", ["-C", target, "config", "url.https://github.com/other/.insteadOf", "https://github.com/org/"]);
+      if (mode === "push-url") execFileSync("git", ["-C", target, "remote", "set-url", "--push", "origin", "https://github.com/other/a.git"]);
+    }
+    const runGit = vi.fn().mockReturnValue("abc\trefs/heads/main\n");
+    if (mode === "valid") {
+      await finish({ runGit });
+      expect(runGit).toHaveBeenCalledTimes(2);
+    } else {
+      await expect(finish({ runGit })).rejects.toThrow("Unable to verify runtime checkout identity");
+      expect(runGit).not.toHaveBeenCalled();
+    }
   });
 
   it.each(["missing", "missing/*", "refs/pulls/open/*"])("skips zero-match pattern %s while fetching other refs", async missing => {

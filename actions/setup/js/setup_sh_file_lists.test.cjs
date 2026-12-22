@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync, existsSync, mkdirSync, rmSync, copyFileSync } from "fs";
+import { readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, copyFileSync } from "fs";
 import { execFileSync } from "child_process";
+import { tmpdir } from "os";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 
@@ -84,6 +85,13 @@ describe("setup.sh Copilot runtime files", () => {
     expect(getDirectLocalRequires("copilot_harness.cjs")).toContain("copilot_routing_effort.cjs");
     expect(getDirectLocalRequires("copilot_sdk_driver.cjs")).toContain("copilot_routing_effort.cjs");
   });
+
+  it("deploys shared evidence policy with host threat assessment and publisher scripts", () => {
+    const dependencies = collectTransitiveDeps(["threat_assessment.cjs", "publish_threat_detection.cjs"]);
+    expect(dependencies.has("threat_artifacts.cjs")).toBe(true);
+    expect(setupShContent).toContain('for file in "${JS_SOURCE_DIR}"/*.cjs; do');
+    for (const dependency of dependencies) expect(existsSync(resolve(__dirname, dependency)), dependency).toBe(true);
+  });
 });
 
 /**
@@ -145,6 +153,44 @@ const safeOutputsFiles = parseSetupShArray("SAFE_OUTPUTS_FILES");
 // Its deps must also be covered by SAFE_OUTPUTS_FILES
 const safeOutputsRoots = [...safeOutputsFiles, "safe-outputs-mcp-server.cjs"];
 
+describe("setup.sh deployed staged blob inspection", () => {
+  it.each([
+    ["mcp-scripts", "# Copy mcp-scripts files", "# Copy safe-outputs files"],
+    ["safeoutputs", "# Copy safe-outputs files", "# Copy configure_git_credentials.sh"],
+  ])("counts staged JSON and binary payloads from the %s bundle", (bundle, start, end) => {
+    const runnerRoot = mkdtempSync(resolve(tmpdir(), "setup-staged-blobs-"));
+    try {
+      const deploymentBlock = setupShContent.slice(setupShContent.indexOf(start), setupShContent.indexOf(end));
+      execFileSync("bash", ["-ec", `create_dir() { mkdir -p "$1"; }\ndebug_log() { :; }\n${deploymentBlock}`], {
+        env: { ...process.env, GH_AW_ROOT: runnerRoot, JS_SOURCE_DIR: __dirname, DESTINATION: __dirname },
+      });
+      const output = execFileSync(
+        process.execPath,
+        [
+          "-e",
+          `
+            const { writeFileSync } = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const { getStagedPatchDiffSizeBytes } = require("./git_patch_utils.cjs");
+            const { execLocalGitSync } = require("./git_helpers.cjs");
+            execFileSync("git", ["init", "--quiet"]);
+            writeFileSync("latest.json", '{"count":1}\\n');
+            const binary = Buffer.alloc(20000, 65);
+            binary[15000] = 0;
+            writeFileSync("payload.bin", binary);
+            execFileSync("git", ["add", "--", "latest.json", "payload.bin"]);
+            process.stdout.write(String(getStagedPatchDiffSizeBytes({ execGitSyncFn: execLocalGitSync, cwd: process.cwd() })));
+          `,
+        ],
+        { cwd: resolve(runnerRoot, bundle), encoding: "utf8" }
+      );
+      expect(Number(output)).toBe(20000 + Buffer.byteLength('+{"count":1}\n'));
+    } finally {
+      rmSync(runnerRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("setup.sh bundled connector execution", () => {
   it("deploys trusted connector content formatting and its dependencies", () => {
     const listed = new Set([...safeOutputsFiles, "safe_outputs_tools.json"]);
@@ -157,27 +203,13 @@ describe("setup.sh bundled connector execution", () => {
     ["MCP_SCRIPTS_FILES", mcpScriptsFiles],
     ["SAFE_OUTPUTS_FILES", safeOutputsFiles],
   ])("deploys the connector host and its local dependencies in %s", (_name, files) => {
-    for (const file of ["connector_runtime.cjs", "connector_regex.cjs", "connector_effect_bindings.cjs"]) {
+    for (const file of ["connector_runtime.cjs", "connector_regex.cjs", "connector_effect_bindings.cjs", "connector_azure_oidc.cjs", "connector_credential_broker.cjs"]) {
       expect(files).toContain(file);
       expect(existsSync(resolve(__dirname, file))).toBe(true);
     }
     for (const dependency of collectTransitiveDeps(["connector_runtime.cjs", "connector_effect_bindings.cjs"])) {
       expect(files).toContain(dependency);
     }
-  });
-});
-
-describe("work queue pool-install packaging", () => {
-  it.each([
-    ["MCP_SCRIPTS_FILES", mcpScriptsFiles],
-    ["SAFE_OUTPUTS_FILES", safeOutputsFiles],
-  ])("deploys the pool-install module in %s", (_name, files) => {
-    expect(files).toContain("work_queue_pool_install.cjs");
-  });
-
-  it("embeds the pool-install module for standalone bundles", () => {
-    const sources = readFileSync(resolve(__dirname, "../session_parsers.go"), "utf8");
-    expect(sources).toMatch(/^\/\/go:embed .*js\/work_queue_pool_install\.cjs(?:\s|$)/m);
   });
 });
 
@@ -215,18 +247,10 @@ describe("setup.sh MCP_SCRIPTS_FILES", () => {
             assert.equal(createServer({ name: "mcpscripts", version: "test" }).serverInfo.name, "mcpscripts");
             assert.equal(normalizeSafeOutputName("missing_tool"), "report_missing_tool");
             const manifest = require("./safe_output_manifest.cjs");
-            const summary = require("./work_queue_summary_renderer.cjs");
-            const native = require("./work_queue_native.cjs");
-            const delivery = require("./work_queue_native_creation_delivery.cjs");
-            const provisioning = require("./work_queue_provisioning.cjs");
             const { normalizeWebhookContext } = require("./webhook_context.cjs");
             const payload = { url: "https://api.github.com/orgs/org/projectsV2/1/items/123", type: ["edited"] };
             assert.equal(normalizeWebhookContext({ webhook: { event: "projects_v2_item", deliveries: [{ delivery_id: "d", payload }] } }).items[0].item_number, "123");
             assert.throws(() => normalizeWebhookContext({ webhook: { event: "projects_v2_item", deliveries: [{ delivery_id: "d", payload: { ...payload, body: "private" } }] } }), /accepts only/);
-            assert.equal(typeof summary.renderWorkQueue, "function");
-            assert.equal(typeof native.authenticatePublisher, "function");
-            assert.equal(typeof delivery.captureDiscussionDelivery, "function");
-            assert.equal(typeof provisioning.verifiedDefaultReference, "function");
             const token = "ghp_" + "a".repeat(36);
             assert.equal(
               manifest.redactManifestValue(token + " fixture-custom-secret", ["fixture-custom-secret"]),
@@ -246,11 +270,6 @@ describe("setup.sh MCP_SCRIPTS_FILES", () => {
     const allDeps = collectTransitiveDeps(mcpScriptsFiles);
     const missing = [...allDeps].filter(f => !listed.has(f));
     expect(missing).toEqual([]);
-  });
-
-  it("deploys the queue workflow-dispatch transport", () => {
-    expect(getDirectLocalRequires("work_queue_native.cjs")).toContain("dispatch_workflow_transport.cjs");
-    expect(mcpScriptsFiles).toContain("dispatch_workflow_transport.cjs");
   });
 
   it("all listed files exist in js/", () => {
@@ -302,20 +321,13 @@ describe("setup.sh SAFE_OUTPUTS_FILES", () => {
             const formatted = formatConnectorArguments(plan, "publish", { text: "Hello @everyone" });
             assert.ok(formatted.text.includes("Generated by"));
             assert.ok(formatted.text.includes("gh-aw-agentic-workflow"));
-            const { withClaimExecution } = require("./work_queue_claim_scope.cjs");
-            const native = require("./work_queue_native.cjs");
-            const delivery = require("./work_queue_native_creation_delivery.cjs");
-            const provisioning = require("./work_queue_provisioning.cjs");
+            const { withClaimExecution } = require("./work_queue_client.cjs");
             const { normalizeWebhookContext } = require("./webhook_context.cjs");
             const payload = { url: "https://api.github.com/orgs/org/projectsV2/1/items/123", type: ["edited"] };
             assert.equal(normalizeWebhookContext({ webhook: { event: "projects_v2_item", deliveries: [{ delivery_id: "d", payload }] } }).items[0].item_number, "123");
             assert.throws(() => normalizeWebhookContext({ webhook: { event: "projects_v2_item", deliveries: [{ delivery_id: "d", payload: { ...payload, body: "private" } }] } }), /accepts only/);
-            assert.equal(typeof native.authenticatePublisher, "function");
-            assert.equal(typeof delivery.captureDiscussionDelivery, "function");
-            assert.equal(typeof provisioning.verifiedDefaultReference, "function");
             const assignment = {
-              version: 3, dispatch_id: "dispatch", request_id: "request", commit_id: "commit",
-              policy_epoch: "policy", pool: "default", worker_profile: "default",
+              dispatch_id: "dispatch",
               claims: [{ handle: "h1", claim_id: "claim-one", work_id: "work-one", work: {}, result_refs: [] }],
             };
             const context = { workflowName: "Worker", runUrl: "https://github.com/owner/repo/actions/runs/123" };
@@ -331,7 +343,8 @@ describe("setup.sh SAFE_OUTPUTS_FILES", () => {
     }
   });
 
-  it("deploys the queue workflow-dispatch transport", () => {
+  it("deploys the workflow-dispatch transport", () => {
+    expect(getDirectLocalRequires("dispatch_workflow.cjs")).toContain("dispatch_workflow_transport.cjs");
     expect(safeOutputsFiles).toContain("dispatch_workflow_transport.cjs");
   });
 
@@ -339,23 +352,9 @@ describe("setup.sh SAFE_OUTPUTS_FILES", () => {
     expect(setupShContent).toContain('create_dir "${SAFE_OUTPUTS_DEST}/work-queue"');
   });
 
-  it("includes the work queue replay module", () => {
-    expect(safeOutputsFiles).toContain("work_queue_replay.cjs");
-    expect(safeOutputsFiles).toContain("work_queue_store.cjs");
-    expect(safeOutputsFiles).toContain("work_queue_logging.cjs");
-  });
-
-  it("deploys checked transport and Issue binding dependencies with the queue runtime", () => {
-    expect(getDirectLocalRequires("work_queue_store.cjs")).toContain("work_queue_checked_transport.cjs");
-    expect(getDirectLocalRequires("work_queue_replay.cjs")).toContain("work_queue_issue_contract.cjs");
-    expect(safeOutputsFiles).toContain("work_queue_checked_transport.cjs");
-    expect(safeOutputsFiles).toContain("work_queue_issue_contract.cjs");
-  });
-
-  it("deploys Claim authority and worker route provisioning dependencies", () => {
-    expect(getDirectLocalRequires("safe_outputs_handlers.cjs")).toContain("work_queue_claim_scope.cjs");
-    expect(readFileSync(resolve(__dirname, "work_queue_provisioning.cjs"), "utf8")).not.toContain("readDocumentMetadata");
-    for (const file of ["work_queue_claim_scope.cjs", "finish_work_queue_claim.cjs", "work_queue_resource_scope.cjs", "work_queue_effect_client.cjs"]) {
+  it("deploys Claim authority dependencies", () => {
+    expect(getDirectLocalRequires("safe_outputs_handlers.cjs")).toContain("work_queue_client.cjs");
+    for (const file of ["work_queue_client.cjs", "strict_json.cjs", "github_host.cjs", "github_request_log.cjs", "claim_script_runner.cjs", "continuation_admission_authorizer.cjs"]) {
       expect(safeOutputsFiles).toContain(file);
     }
   });

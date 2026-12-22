@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/lsp"
+	"github.com/github/gh-aw/pkg/workflow/feature/runtimes"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -106,7 +108,10 @@ func TestLSPManagerGenerateInstallSteps(t *testing.T) {
 	require.Len(t, steps, 1)
 	content := strings.Join(steps[0], "\n")
 	assert.Contains(t, content, "Install TypeScript LSP dependencies")
-	assert.Contains(t, content, "npm install -g typescript@5.8.3 typescript-language-server@4.3.3")
+	assert.Regexp(t, `bash "[^"]+/install_typescript_lsp\.sh" [a-f0-9]{64} [a-f0-9]{64}`, content)
+	assert.NotContains(t, content, `"lockfileVersion"`)
+	assert.NotContains(t, content, "npm install")
+	assert.NotContains(t, content, "NPM_CONFIG_REGISTRY")
 	assert.NotContains(t, content, "--ignore-scripts")
 	assert.Contains(t, content, fmt.Sprintf("        env:\n          NPM_CONFIG_IGNORE_SCRIPTS: 'true'\n          NPM_CONFIG_MIN_RELEASE_AGE: '%d'", npmDefaultCooldownDays))
 }
@@ -122,12 +127,12 @@ func TestLSPManagerGenerateInstallSteps_RunInstallScripts(t *testing.T) {
 		},
 	})
 	workflowData := &WorkflowData{
-		RunInstallScripts: true,
+		Runtimes: runtimes.Resolved{RunInstallScripts: true},
 	}
 	steps := manager.GenerateInstallSteps(workflowData)
 	require.Len(t, steps, 1)
 	content := strings.Join(steps[0], "\n")
-	assert.Contains(t, content, "npm install -g typescript@5.8.3 typescript-language-server@4.3.3")
+	assert.Contains(t, content, "/install_typescript_lsp.sh")
 	assert.NotContains(t, content, "--ignore-scripts")
 	assert.NotContains(t, content, "NPM_CONFIG_IGNORE_SCRIPTS")
 	assert.Contains(t, content, fmt.Sprintf("        env:\n          NPM_CONFIG_MIN_RELEASE_AGE: '%d'", npmDefaultCooldownDays))
@@ -145,11 +150,7 @@ func TestLSPManagerGenerateInstallSteps_CooldownDisabled(t *testing.T) {
 	})
 	falseVal := false
 	workflowData := &WorkflowData{
-		ParsedFrontmatter: &FrontmatterConfig{
-			RuntimesTyped: &RuntimesConfig{
-				Node: &RuntimeConfig{Cooldown: &falseVal},
-			},
-		},
+		Runtimes: runtimes.Resolved{Merged: map[string]runtimes.Entry{"node": {Cooldown: &falseVal}}},
 	}
 	steps := manager.GenerateInstallSteps(workflowData)
 	require.Len(t, steps, 1)
@@ -168,17 +169,12 @@ func TestLSPManagerGenerateInstallSteps_RunInstallScriptsAndCooldownDisabled(t *
 	})
 	falseVal := false
 	workflowData := &WorkflowData{
-		RunInstallScripts: true,
-		ParsedFrontmatter: &FrontmatterConfig{
-			RuntimesTyped: &RuntimesConfig{
-				Node: &RuntimeConfig{Cooldown: &falseVal},
-			},
-		},
+		Runtimes: runtimes.Resolved{RunInstallScripts: true, Merged: map[string]runtimes.Entry{"node": {Cooldown: &falseVal}}},
 	}
 	steps := manager.GenerateInstallSteps(workflowData)
 	require.Len(t, steps, 1)
 	content := strings.Join(steps[0], "\n")
-	assert.Contains(t, content, "npm install -g typescript@5.8.3 typescript-language-server@4.3.3")
+	assert.Contains(t, content, "/install_typescript_lsp.sh")
 	assert.NotContains(t, content, "--ignore-scripts")
 	assert.NotContains(t, content, "NPM_CONFIG_IGNORE_SCRIPTS")
 	assert.NotContains(t, content, "NPM_CONFIG_MIN_RELEASE_AGE")
@@ -202,19 +198,16 @@ func TestLSPManagerGenerateInstallSteps_DefaultVersionPinning(t *testing.T) {
 func TestLSPManagerGenerateInstallSteps_VersionOverride(t *testing.T) {
 	// A Version field in the frontmatter overrides the pinned default for the primary package.
 	manager := NewLSPManager(map[string]LSPServerConfig{
-		"typescript": {
-			Command:        "typescript-language-server",
-			Version:        "5.0.0",
-			FileExtensions: map[string]string{".ts": "typescript"},
+		"yaml": {
+			Command:        "yaml-language-server",
+			Version:        "1.16.0",
+			FileExtensions: map[string]string{".yaml": "yaml"},
 		},
 	})
 	steps := manager.GenerateInstallSteps(nil)
 	require.Len(t, steps, 1)
 	content := strings.Join(steps[0], "\n")
-	// typescript-language-server is the primary (last) package; its version is overridden.
-	assert.Contains(t, content, "typescript-language-server@5.0.0")
-	// typescript (secondary package) retains its default version.
-	assert.Contains(t, content, "typescript@5.8.3")
+	assert.Contains(t, content, "yaml-language-server@1.16.0")
 }
 
 func TestLSPManagerGenerateInstallSteps_GoDefaultVersion(t *testing.T) {
@@ -225,7 +218,7 @@ func TestLSPManagerGenerateInstallSteps_GoDefaultVersion(t *testing.T) {
 	steps := manager.GenerateInstallSteps(nil)
 	require.Len(t, steps, 1)
 	content := strings.Join(steps[0], "\n")
-	assert.Contains(t, content, "go install golang.org/x/tools/gopls@v0.18.1")
+	assert.Contains(t, content, "go install golang.org/x/tools/gopls@v"+goplsVersion)
 }
 
 func TestLSPManagerGenerateInstallSteps_GoVersionOverride(t *testing.T) {
@@ -251,30 +244,8 @@ func TestLSPManagerGenerateInstallSteps_GoVersionOverride_VPrefix(t *testing.T) 
 	assert.NotContains(t, content, "@vv")
 }
 
-func TestLSPManagerGenerateInstallSteps_RubyDefaultVersion(t *testing.T) {
-	// solargraph is installed with its pinned default version.
-	manager := NewLSPManager(map[string]LSPServerConfig{
-		"ruby": {Command: "solargraph", FileExtensions: map[string]string{".rb": "ruby"}},
-	})
-	steps := manager.GenerateInstallSteps(nil)
-	require.Len(t, steps, 1)
-	content := strings.Join(steps[0], "\n")
-	assert.Contains(t, content, "gem install solargraph -v 0.50.0")
-}
-
-func TestLSPManagerGenerateInstallSteps_RubyVersionOverride(t *testing.T) {
-	// A Version field overrides solargraph gem install version.
-	manager := NewLSPManager(map[string]LSPServerConfig{
-		"ruby": {Command: "solargraph", Version: "0.48.0", FileExtensions: map[string]string{".rb": "ruby"}},
-	})
-	steps := manager.GenerateInstallSteps(nil)
-	require.Len(t, steps, 1)
-	content := strings.Join(steps[0], "\n")
-	assert.Contains(t, content, "gem install solargraph -v 0.48.0")
-}
-
 func TestLSPManagerRuntimeRequirements_NodeBased(t *testing.T) {
-	// Node.js-based LSP servers (typescript, python/pyright, bash, php, yaml) should all
+	// Node.js-based LSP servers should all
 	// resolve to the "node" runtime — deduplicated to a single requirement.
 	manager := NewLSPManager(map[string]LSPServerConfig{
 		"typescript": {Command: "typescript-language-server", FileExtensions: map[string]string{".ts": "typescript"}},
@@ -293,16 +264,6 @@ func TestLSPManagerRuntimeRequirements_GoLSP(t *testing.T) {
 	reqs := manager.RuntimeRequirements()
 	require.Len(t, reqs, 1)
 	assert.Equal(t, "go", reqs[0].Runtime.ID)
-}
-
-func TestLSPManagerRuntimeRequirements_RubyLSP(t *testing.T) {
-	// solargraph requires the Ruby runtime.
-	manager := NewLSPManager(map[string]LSPServerConfig{
-		"ruby": {Command: "solargraph", FileExtensions: map[string]string{".rb": "ruby"}},
-	})
-	reqs := manager.RuntimeRequirements()
-	require.Len(t, reqs, 1)
-	assert.Equal(t, "ruby", reqs[0].Runtime.ID)
 }
 
 func TestLSPManagerRuntimeRequirements_RustLSP(t *testing.T) {
@@ -342,9 +303,9 @@ func TestLSPManagerRuntimeRequirements_MultipleRuntimes(t *testing.T) {
 func TestDetectRuntimeRequirements_LSPServers(t *testing.T) {
 	// DetectRuntimeRequirements should pick up runtime requirements from LSP config.
 	data := &WorkflowData{
-		LSP: map[string]LSPServerConfig{
+		Tools: &ToolsConfig{LSP: lsp.Resolved{AgentServers: map[string]LSPServerConfig{
 			"go": {Command: "gopls", FileExtensions: map[string]string{".go": "go"}},
-		},
+		}}},
 	}
 	reqs := DetectRuntimeRequirements(data)
 	found := false

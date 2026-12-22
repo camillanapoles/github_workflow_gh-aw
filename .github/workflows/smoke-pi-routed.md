@@ -44,10 +44,8 @@ safe-outputs:
     group: true
     close-older-issues: true
     close-older-key: "smoke-pi-routed"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
 timeout-minutes: 10
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf
@@ -66,6 +64,7 @@ post-steps:
           engine: "pi",
           executionOutcome: process.env.SMOKE_EXECUTION,
           allowedModels: ["gpt-5.6-luna"],
+          expectedSelectionSource: "router",
           subAgents: [
             { name: "haiku-whoami", model: "claude-haiku-4.5", endpoint: "/v1/messages" },
             { name: "mini-whoami", model: "gpt-5.3-codex", endpoint: "/responses" },

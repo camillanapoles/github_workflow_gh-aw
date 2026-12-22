@@ -3,14 +3,18 @@ package workflow
 import (
 	"fmt"
 	"path"
-	"sort"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/agentrun"
 )
 
 var prLog = logger.New("workflow:pr")
+var directPRRepoExpression = regexp.MustCompile(`^\$\{\{\s*(?:inputs(?:\.[A-Za-z_][A-Za-z0-9_-]*|\['[A-Za-z_][A-Za-z0-9_-]*'\])|vars\.[A-Za-z_][A-Za-z0-9_]*|github\.repository)\s*\}\}$`)
+var directPRTargetExpression = regexp.MustCompile(`^\$\{\{\s*(?:inputs|github\.event\.inputs)(?:\.pull_request_number|\['pull_request_number'\])\s*\}\}$`)
 
 // ShouldGeneratePRCheckoutStep returns true if the checkout-pr step should be generated
 // based on the workflow permissions and checkout configuration.
@@ -20,24 +24,20 @@ var prLog = logger.New("workflow:pr")
 // checkout_pr_branch.cjs fetches refs/pull/<n>/head (the untrusted PR head),
 // which replaces any safe base-SHA checkout and is inaccessible for fork PRs.
 func ShouldGeneratePRCheckoutStep(data *WorkflowData) bool {
-	if data.CheckoutDisabled || data.IsPullRequestTarget || isPRCheckoutDisabled(data) {
+	if data.Checkout.Disabled || data.Triggers.PullRequestTargetOnly() || isPRCheckoutDisabled(data) {
 		return false
 	}
 	if !canRestoreAgentConfigFolders(data) {
 		return false
 	}
-	if data.CachedPermissions != nil {
-		return data.CachedPermissions.HasContentsReadAccess()
-	}
-	permParser := NewPermissionsParser(data.Permissions)
-	return permParser.HasContentsReadAccess()
+	return data.Permissions.HasContentsReadAccess()
 }
 
 func isPRCheckoutDisabled(data *WorkflowData) bool {
 	if data == nil {
 		return false
 	}
-	for _, checkout := range data.CheckoutConfigs {
+	for _, checkout := range data.Checkout.Entries {
 		if checkout != nil && checkout.PullRequest != nil && !*checkout.PullRequest {
 			return true
 		}
@@ -45,13 +45,18 @@ func isPRCheckoutDisabled(data *WorkflowData) bool {
 	return false
 }
 
+func (c *compilerInputs) shouldRestoreAgentConfigFolders(data *WorkflowData, engine CodingAgentEngine) bool {
+	return ShouldGeneratePRCheckoutStep(data) ||
+		(dynamicWorkflowsEnabled(engine, data.Engine) && canRestoreAgentConfigFolders(data))
+}
+
 // The activation snapshot belongs to the workflow repository. Do not copy it
 // into a different repository checked out at the workspace root.
 func canRestoreAgentConfigFolders(data *WorkflowData) bool {
-	if data.CustomSteps != "" && ContainsCheckout(data.CustomSteps) {
+	if ContainsCheckout(data.Steps) {
 		return false
 	}
-	for _, checkout := range data.CheckoutConfigs {
+	for _, checkout := range data.Checkout.Entries {
 		if checkout == nil {
 			continue
 		}
@@ -69,27 +74,28 @@ func canRestoreAgentConfigFolders(data *WorkflowData) bool {
 
 func resolveAgentManifestPaths(registry *EngineRegistry, data *WorkflowData) (folders, files []string) {
 	folders = []string{".agents", ".github"}
-	if data != nil {
-		folders = append(folders, data.AmbientFolders...)
-	}
+	folders = append(folders, ambientFolders(data)...)
 	files = []string{"AGENTS.md"}
 
-	if registry != nil {
+	var engine agentrun.Runtime
+	if data != nil && data.EngineDefinitions.ByID != nil {
+		engine = actionPinServices{engineRegistry: registry}.settings(data).ResolvedRuntime()
+	}
+	if engine == nil && registry != nil {
 		engineID := strings.ToLower(resolveActivationEngineID(data))
-		engine, err := registry.GetEngine(engineID)
+		var err error
+		engine, err = registry.GetEngine(engineID)
 		if err != nil {
-			engine, err = registry.GetEngineByPrefix(engineID)
+			engine, _ = registry.GetEngineByPrefix(engineID)
 		}
-		if err == nil {
-			if provider, ok := engine.(AgentFileProvider); ok {
-				for _, prefix := range provider.GetAgentManifestPathPrefixes() {
-					if folder := strings.TrimSuffix(prefix, "/"); folder != "" {
-						folders = append(folders, folder)
-					}
-				}
-				files = append(files, provider.GetAgentManifestFiles()...)
+	}
+	if provider, ok := engine.(AgentFileProvider); ok {
+		for _, prefix := range provider.GetAgentManifestPathPrefixes() {
+			if folder := strings.TrimSuffix(prefix, "/"); folder != "" {
+				folders = append(folders, folder)
 			}
 		}
+		files = append(files, provider.GetAgentManifestFiles()...)
 	}
 
 	return sortedUniqueStrings(folders), sortedUniqueStrings(files)
@@ -108,7 +114,7 @@ func sortedUniqueStrings(values []string) []string {
 		seen[value] = struct{}{}
 		result = append(result, value)
 	}
-	sort.Strings(result)
+	slices.Sort(result)
 	return result
 }
 
@@ -119,12 +125,15 @@ func sortedUniqueStrings(values []string) []string {
 //
 // folders: the agent config directories to snapshot (e.g. ".agents", ".claude", ".github")
 // files:   the root instruction files to snapshot (e.g. "AGENTS.md", "CLAUDE.md")
-func generateSaveBaseGitHubFoldersStep(folders, files []string) []string {
+func generateSaveBaseGitHubFoldersStep(folders, files []string, stageCopilotSDKAgents bool) []string {
 	var lines []string
 	lines = append(lines, "      - name: Save agent config folders for base branch restoration\n")
 	lines = append(lines, "        env:\n")
 	lines = append(lines, fmt.Sprintf("          GH_AW_AGENT_FOLDERS: \"%s\"\n", strings.Join(folders, " ")))
 	lines = append(lines, fmt.Sprintf("          GH_AW_AGENT_FILES: \"%s\"\n", strings.Join(files, " ")))
+	if stageCopilotSDKAgents {
+		lines = append(lines, "          GH_AW_STAGE_COPILOT_SDK_AGENTS: \"true\"\n")
+	}
 	lines = append(lines, "        run: |\n")
 	lines = append(lines, "          bash \"${RUNNER_TEMP}/gh-aw/actions/save_base_github_folders.sh\"\n")
 	return lines
@@ -158,7 +167,7 @@ func generateRestoreBaseGitHubFoldersStep(yaml *strings.Builder, folders, files 
 }
 
 // generatePRReadyForReviewCheckout generates a step to checkout the PR branch when PR context is available
-func (c *Compiler) generatePRReadyForReviewCheckout(yaml *strings.Builder, data *WorkflowData) {
+func (c *compilation) generatePRReadyForReviewCheckout(yaml *strings.Builder, data *WorkflowData) {
 	prLog.Print("Generating PR checkout step")
 	// Check that permissions allow contents read access
 	if !ShouldGeneratePRCheckoutStep(data) {
@@ -188,12 +197,16 @@ func (c *Compiler) generatePRReadyForReviewCheckout(yaml *strings.Builder, data 
 		BuildEventTypeEquals("workflow_dispatch"),
 	)
 	RenderConditionAsIf(yaml, condition, "          ")
-	writePRReadyForReviewCheckoutAction(yaml, data, useRequire)
+	writePRReadyForReviewCheckoutAction(yaml, data, useRequire, c.pinServices())
 }
 
-func writePRReadyForReviewCheckoutAction(yaml *strings.Builder, data *WorkflowData, useRequire bool) {
+func writePRReadyForReviewCheckoutAction(yaml *strings.Builder, data *WorkflowData, useRequire bool, pins ...actionPinServices) {
+	var activePins actionPinServices
+	if len(pins) > 0 {
+		activePins = pins[0]
+	}
 	// Use actions/github-script instead of shell script
-	yaml.WriteString("        uses: " + getCachedActionPin("actions/github-script", data) + "\n")
+	yaml.WriteString("        uses: " + getCachedActionPinWithPins("actions/github-script", data, activePins) + "\n")
 
 	// Add env section with GH_TOKEN for gh CLI
 	// Use safe-outputs github-token if available, otherwise default token
@@ -205,14 +218,15 @@ func writePRReadyForReviewCheckoutAction(yaml *strings.Builder, data *WorkflowDa
 	prLog.Print("PR checkout step configured with GitHub token")
 	yaml.WriteString("        env:\n")
 	yaml.WriteString("          GH_TOKEN: " + resolvedToken + "\n")
-	for _, checkout := range data.CheckoutConfigs {
+	writeDirectPRCheckoutBindings(yaml, data, activePins.trial)
+	for _, checkout := range data.Checkout.Entries {
 		if checkout != nil && checkout.PullRequestFloatingHead {
 			yaml.WriteString("          GH_AW_PULL_REQUEST_FLOATING_HEAD: \"true\"\n")
 			break
 		}
 	}
-	if len(data.Bots) > 0 {
-		yaml.WriteString("          GH_AW_ALLOWED_BOTS: " + strconv.Quote(strings.Join(data.Bots, ",")) + "\n")
+	if len(data.Triggers.TriggerAccess.Bots) > 0 {
+		yaml.WriteString("          GH_AW_ALLOWED_BOTS: " + strconv.Quote(strings.Join(data.Triggers.TriggerAccess.Bots, ",")) + "\n")
 	}
 
 	yaml.WriteString("        with:\n")
@@ -235,5 +249,43 @@ func writePRReadyForReviewCheckoutAction(yaml *strings.Builder, data *WorkflowDa
 
 		// Add the JavaScript for checking out the PR branch
 		WriteJavaScriptToYAML(yaml, "const { main } = require('${{ runner.temp }}/gh-aw/actions/checkout_pr_branch.cjs'); await main();")
+	}
+}
+
+func writeDirectPRCheckoutBindings(yaml *strings.Builder, data *WorkflowData, trials ...trialPolicy) {
+	if data.SafeOutputs == nil || data.SafeOutputs.PushToPullRequestBranch == nil {
+		return
+	}
+	var trial trialPolicy
+	if len(trials) > 0 {
+		trial = trials[0]
+	}
+	push := data.SafeOutputs.PushToPullRequestBranch
+	target := strings.TrimSpace(push.Target)
+	_, numericTargetErr := strconv.ParseUint(strings.TrimPrefix(target, "#"), 10, 64)
+	if !directPRTargetExpression.MatchString(target) && (target == "" || numericTargetErr != nil) {
+		return
+	}
+	targetRepo := push.TargetRepoSlug
+	if targetRepo == "" && trial.LogicalRepo != "" {
+		targetRepo = trial.LogicalRepo
+	}
+	if strings.Contains(targetRepo, "${{") && !directPRRepoExpression.MatchString(targetRepo) {
+		targetRepo = "unresolved"
+	}
+	yaml.WriteString("          GH_AW_DIRECT_PR_TARGET: " + strconv.Quote(push.Target) + "\n")
+	yaml.WriteString("          GH_AW_DIRECT_PR_TARGET_REPO: " + strconv.Quote(targetRepo) + "\n")
+	if len(push.AllowedRepos) > 0 {
+		yaml.WriteString("          GH_AW_DIRECT_PR_MULTIPLE_REPOS: \"true\"\n")
+	}
+	if trial.LogicalRepo != "" {
+		yaml.WriteString("          GH_AW_DIRECT_PR_CHECKOUT_REPO: " + strconv.Quote(trial.LogicalRepo) + "\n")
+	} else {
+		for _, checkout := range data.Checkout.Entries {
+			if checkout != nil && checkout.Path == "" && checkout.Repository != "" {
+				yaml.WriteString("          GH_AW_DIRECT_PR_CHECKOUT_REPO: " + strconv.Quote(checkout.Repository) + "\n")
+				break
+			}
+		}
 	}
 }

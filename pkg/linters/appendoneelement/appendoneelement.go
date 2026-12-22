@@ -47,7 +47,9 @@ func analyzeAppendOneElement(pass *analysis.Pass, n ast.Node, generatedFiles fil
 		return
 	}
 
-	ident, ok := call.Fun.(*ast.Ident)
+	// astutil.UnwrapParenExpr handles a parenthesized callee, e.g.
+	// (append)(s, []int{3}...).
+	ident, ok := astutil.UnwrapParenExpr(call.Fun).(*ast.Ident)
 	if !ok || ident.Name != "append" {
 		return
 	}
@@ -59,10 +61,7 @@ func analyzeAppendOneElement(pass *analysis.Pass, n ast.Node, generatedFiles fil
 	}
 
 	pos := pass.Fset.PositionFor(call.Pos(), false)
-	if filecheck.ShouldSkipFilename(pos.Filename, generatedFiles) {
-		return
-	}
-	if nolint.HasDirectiveForLinter(pos, noLintIndex, "appendoneelement") {
+	if analyzerutil.IsSuppressed(pos, generatedFiles, noLintIndex, "appendoneelement") {
 		return
 	}
 

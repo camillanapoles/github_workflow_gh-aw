@@ -19,6 +19,10 @@ network:
     - defaults
     - go
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   cli-proxy: false
   github:
     toolsets: [issues]
@@ -28,7 +32,7 @@ safe-outputs:
   create-issue:
     expires: 2d
     title-prefix: "[container-image-scan] "
-    labels: [cookie, security]
+    labels: [cookie, security, "backlog:dependencies"]
     assignees: [pelikhan]
     max: 25
     deduplicate-by-title: true
@@ -97,6 +101,8 @@ steps:
       echo "" >> "$output_dir/candidate-output.txt"
       "$GITHUB_WORKSPACE/gh-aw" compile --syft --grype --grant 2>&1 | tee -a "$output_dir/candidate-output.txt" || true
   - name: Index scan logs with fixed queries
+    network:
+      allowed: []
     run: |
       set -euo pipefail
       output_dir="/tmp/gh-aw/agent/image-scan"
@@ -170,6 +176,10 @@ post-steps:
       high_fix_found=false
       license_found=false
       while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+          *': error: [Critical]'*|*': error: [High]'*|*': warning: [High]'*|*': error: license policy violation:'*) ;;
+          *) continue ;;
+        esac
         [[ "$line" =~ $critical_pattern ]] && critical_found=true
         [[ "$line" =~ $high_fix_pattern ]] && high_fix_found=true
         [[ "$line" =~ $license_pattern ]] && license_found=true
@@ -200,8 +210,6 @@ evals:
     question: Does every reported CVE identify a fixed package/image version or a documented exception with its reason and review details?
   - id: upstream_vendored_triaged
     question: Did the agent classify each finding as vendored (fixable in this repo) or upstream (owned by another repository), and avoid requesting a local code-fix PR for upstream-owned findings?
-features:
-  gh-aw-detection: true
 imports:
   - shared/reporting.md
 ---
@@ -212,6 +220,14 @@ Review the Syft SBOM, Grype vulnerability, and Grant license scan results in
 `/tmp/gh-aw/agent/image-scan/compile-output.txt`. This scan runs before any pin
 refresh and is the authoritative evidence for committed pins, security gates,
 finding counts, and legacy-issue closure.
+
+If required issue data is unavailable, including an integrity-filtered search
+or read that prevents verifying a family tracker or duplicates, stop
+immediately. Call `report_incomplete` with the blocker and
+unfinished work; do not retry filtered reads, create an unverified tracker,
+close issues, or call `noop`. Never treat filtered search results as proof
+that an issue does not exist. This also applies if a required safe-output call
+fails. Do not wait until all analysis is finished to report a known blocker.
 
 The separate `/tmp/gh-aw/agent/image-scan/candidate-output.txt` contains the
 best-effort refresh and candidate scan. Compare exact image digests and label

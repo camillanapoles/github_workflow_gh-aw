@@ -37,7 +37,7 @@ imports:
 
   - shared/otlp.md
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 sandbox:
   agent:
     id: awf

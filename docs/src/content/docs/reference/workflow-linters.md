@@ -17,7 +17,9 @@ Threat IDs refer to the [Compiler Threat Detection Specification](https://github
 | `step-reference` | — | AW, Actions | Literal `steps` accesses name a step ID declared in the same job, including bare `if` conditions. Output declarations and ordering are not checked. |
 | `template-injection` | `CTR-006` | AW, Actions | Known attacker-controlled expressions are not interpolated into executable `run` or reviewed action code inputs, including values transported through modeled shell step and job outputs. Use environment bindings and runtime data access instead. |
 | `workflow-run-scope` | `CTR-021` | AW, Actions | `workflow_run` selects workflows and has a positive branch scope, not only wildcard, negated, or empty filters. |
+| `dangerous-triggers` | `CTR-008`, `CTR-039` | AW, Actions | Target-trigger warnings and comment-trigger warnings correlated with actor admission and GitHub integrity filtering, including AW commands. Trusted roles, approved/merged filtering without lockdown override, or explicit GitHub disablement suppress the comment finding; literal AW target-risk acknowledgment suppresses only the target warning. |
 | `secret-leak` | `CTR-017` | AW, Actions | Symbolic secrets do not reach modeled disclosure sinks. AW-only checks report missing generated execution coverage. |
+| `overprovisioned-secrets` | `CTR-017` | AW, Actions | Computed secret names such as `secrets[inputs.name]` are errors in all modes. Name each secret with `secrets.NAME` or `secrets['NAME']`, including when choosing between alternatives. Whole-context expressions such as `toJSON(secrets)` and `secrets.*`, and remote `secrets: inherit`, are errors under strict AW policy and warnings otherwise. Local inheritance always warns. AW checks include runtime credential settings such as `checkout.github-token`, `on.github-token`, `tools.github.github-token`, safe-output tokens and environments, and MCP server environments and headers. |
 | `otlp-secret-leak` | `CTR-017` | AW, Actions | Secret-tainted expressions are not exported through OTLP span or resource attributes. Hard-coded credentials and runtime values are not detected. |
 | `permission-scope` | `CTR-001` | AW, Actions | Permissions avoid blanket `write-all`; OIDC does not use invalid `id-token: read`. Scoped writes and `id-token: write` are not violations. |
 | `version-check` | `CTR-018` | AW | Authored source does not disable `check-for-updates`. |
@@ -27,7 +29,7 @@ Threat IDs refer to the [Compiler Threat Detection Specification](https://github
 | `allowed-labels` | `CTR-015` | AW | Label allowlists for issue, discussion, discussion-update, and PR creation contain no bare `*`. |
 | `network-scope` | `CTR-011` | AW | Network allowances contain no bare `*`, including alongside `defaults`. Domain wildcards such as `*.example.com` are allowed. |
 | `push-target` | `CTR-012` | AW | A literal wildcard PR-branch push target has an authored title or label constraint. Defers when imports may supply one. |
-| `tool-scope` | `CTR-003` | AW | Shell refusal does not conflict with CLI/`gh` proxies; `min-integrity: none` declares shell intent; cache memory avoids repository-wide scope. Defers when imports may supply prerequisites. |
+| `tool-scope` | `CTR-003` | AW | Shell refusal does not conflict with CLI/`gh` proxies; restricted shell allowlists explicitly declare `gh` access in `gh-proxy` mode; `min-integrity: none` declares shell intent; cache memory avoids repository-wide scope. |
 | `sandbox-config` | `CTR-004` | AW | The agent sandbox is not disabled, and internal agent or MCP command, environment, argument, image, or version overrides are not enabled. Empty overrides are ignored. |
 | `image-argument` | `CTR-013` | AW, Actions | Job, service, and authored MCP image operands do not start with `-`. Registries and computed images are not inspected. |
 | `unpinned-images` | — | AW, Actions | Job and service images use valid immutable digests. Literal matrix alternatives, including `include` values, are checked; other computed images produce an incomplete-analysis warning. |
@@ -38,19 +40,24 @@ Threat IDs refer to the [Compiler Threat Detection Specification](https://github
 | `untrusted-roles-detection` | `CTR-005` | AW | `on.roles: all` with a trigger untrusted users can fire must not run with threat detection disabled (`threat-detection: false`, `enabled: false`, or `engine: false` without steps). Triggers only trusted actors can fire (`schedule`, `workflow_dispatch`, `push`, `merge_group`) are exempt; unknown triggers count as untrusted. A `safe_outputs` job without a `detection` job counts as disabled. The finding recommends NVX (`sandbox.agent.runtime: nvx`), which does not exempt the workflow. |
 | `pull-request-target-checkout` | `CTR-008` | AW | Checkouts on `pull_request_target` use supported base-repository or ref forms, or exact allowed literal pairs, without extra fetches. Omitting `checkout` is not `checkout: false`. |
 | `prompt-expression` | `CTR-010` | AW | Authored prompt interpolations are valid single-line expressions without blocked JavaScript property traversal. The full context allowlist and imported prompts are not checked. |
+| `file-access` | — | AW | Warns when prompt instructions will be blocked by the simulated file-access model. Covered cases: writing files with no edit tool and no write-capable `bash` command; writing under read-only system paths (`/usr`, `/opt`, `/etc` and similar) or using Docker inside the agent sandbox; using cache-memory or repo-memory directories that are not configured; and editing protected files when every pull-request safe output sets `protected-files: blocked`. Negated and illustrative sentences are ignored. Findings that imports could change are deferred in standalone lint. |
 | `gateway-dispatch-literals` | — | AW | Every key and value in `on.gateway-dispatch` is literal. Strings containing `${{`, including incomplete expressions, are rejected at any depth. |
 | `safe-output-shell-expansion` | `CTR-009` | AW | `safe-outputs.steps[*].run` scripts avoid blocked expansions: parameter transformation, indirect expansion, command substitution, and backticks. Arithmetic and ordinary variables remain allowed. |
 | `safe-output-credentials` | `CTR-035`–`CTR-038` | AW | `safe-outputs.steps[*]` avoid the job's write credentials: no compiler-minted `steps.*-app-token` outputs, no `$GITHUB_ENV`/`$GITHUB_PATH` writes or `core.exportVariable`/`core.addPath`, no `actions/checkout` without `persist-credentials: false`, and no writes to agent output or patches under `/tmp/gh-aw`. Error in strict mode; warning when `strict: false`. |
 | `firewall-ssl-bump` | `CTR-011` | AW | A nonempty literal `--allow-urls` in `sandbox.agent.args` requires `--ssl-bump` in the same list. Legacy `network.firewall` blocks require migration, even with `ssl-bump: true`. |
 | `custom-job-detection` | `CTR-005` | AW, Actions | Custom jobs run before `agent` or after successful `detection`, including transitive dependencies. Every `||` branch is checked when a status function overrides the implicit success gate. Leaf jobs with `detection-gate: status-only` may report after detection failure. |
 | `grader-file-io` | — | AW | Custom `graders.<id>.script` JavaScript accesses no filesystem or host capabilities and loads no modules. Requires the optional native JavaScript parser; without it, a coverage warning is shown. |
-| `artipacked` | — | AW, Actions | `actions/checkout` explicitly disables credential persistence. Omitted, enabled, or dynamic persistence produces a review warning. Compiler-generated blocks can exempt trusted PR checkouts and credential-cleanup patterns when their paths are statically known and at most 13 directory components deep. |
+| `artipacked` | — | AW, Actions | `actions/checkout` explicitly disables credential persistence. Omitted, enabled, or dynamic persistence produces a review warning. Only checkouts recorded as compiler-generated can qualify for exceptions: trusted PR checkouts, and agent checkouts with a statically known path at most 13 directory components deep followed immediately by verified credential cleanup. Authored copies still warn. |
 | `cache-poisoning` | — | AW, Actions | `cache-mode` values are literal `read`, `write`, `write-only`, or `none`; omit the key for defaults. Release and tag workflows avoid cache restoration through `actions/cache`, `actions/cache/restore`, `actions/setup-go`, and `actions/setup-node`. Save-only and lookup-only actions are exempt. Effective `cache-mode: write` or `write-only` on events outside GitHub's write allowlist warns. Job names do not establish publisher trust. |
 | `excessive-permissions` | `CTR-001` | Actions | Workflow-wide write grants are moved to the jobs that need them. |
 | `obfuscation` | — | AW, Actions | Runner-interpolated fields avoid literal-only expressions such as `${{ '' }}`. |
 | `bash-case-pattern` | — | AW, Actions | Bash `case` patterns inside `$(...)` use balanced `(pattern)` syntax for Bash 3.2 compatibility. Intentional unquoted glob matching remains allowed. |
 | `privileged-checkout` | — | AW, Actions | Privileged triggers warn on enabled or dynamic `allow-unsafe-pr-checkout`, PR-head, dispatch, or upstream-head checkout selectors, literal `refs/pull/` refs, and direct `gh pr checkout` or Git calls selecting them. Trusted base checkouts are not flagged. |
 | `artifact-execution` | — | AW, Actions | `workflow_run` warns when cross-run downloads extract into the workspace or an unknown path, or when later direct execution uses their literal destination. |
+| `remote-script-execution` | — | AW, Actions | Bash/sh `run` scripts do not execute `curl` or `wget` output directly: pipes into a shell or interpreter, process substitution (`bash <(curl …)`), command substitution as code (`sh -c "$(curl …)"`, `eval`), and stdin redirects. Downloads to files, and pipes into data tools such as `jq` or `tee`, are not flagged. |
+| `known-vulnerable-actions` | — | AW, Actions | Action references whose resolved version falls inside an active GitHub Security Advisory range for the `actions` ecosystem. Online and opt-in: runs only with `gh aw compile --validate` or `gh aw lint --advisories`. |
+| `impostor-commit` | `CTR-002` | Actions (compile) | Warns when a full-SHA action or reusable-workflow pin exists only in a fork, not on a branch or tag of the referenced repository. Runs during `gh aw compile` targeting github.com; silent offline, without credentials, on enterprise hosts, and in `gh aw lint`. |
+| `unpinned-package-exec` | — | AW, Actions | `run` steps, MCP scripts, and MCP server commands pin the packages they download and execute: `npx`/`npm exec`, `npm install -g`, `uvx`/`uv tool`, `pipx`, `pip`/`uv pip install`, and `go install`/`go run` need an exact or immutable version, and a bare `npm install` should be `npm ci`. Local paths, lockfile installs, requirements files, hash- or constraint-checked pip installs, and dynamic versions are not flagged. Warning only, including strict mode. |
 
 ### Suppressing a diagnostic
 
@@ -75,6 +82,18 @@ Place the comment at the field's indentation, with no blank line before the fiel
 Directives work in Actions YAML and AW frontmatter. AW comments are not copied into compiled execution graphs: when linting a compiled workflow and its companion AW document, execution diagnostics use comments in the Actions YAML, while findings from authored AW fields use the frontmatter, including AW-owned findings from mixed-target rules. Suppressions on YAML anchors do not implicitly carry over to alias uses; an alias field needs its own directive, scoped to its actual descendants rather than similarly prefixed sibling keys.
 
 Suppression acknowledges a diagnostic; it does not establish safety. These comments do not disable independent compiler validation, strict-mode security controls, runtime protections, or external tools such as actionlint and shellcheck.
+
+### Privileged triggers
+
+`dangerous-triggers` correlates `issue_comment`, `pull_request_review`, and `pull_request_review_comment` (plus AW command shorthands) with actor admission and GitHub integrity filtering. AW comment-trigger warnings require both broadened `on.roles` (`all`, `read`, or `triage`) and weak filtering (`tools.github.min-integrity: none` or `unapproved`, or lockdown overriding guard-policy fields). Omitted roles use the protected `admin`, `maintainer`, and `write` defaults, including for slash commands. These defaults and explicit trusted-only roles suppress this trigger finding even when the workflow intentionally reads untrusted GitHub content.
+
+Explicit `approved` or `merged` filtering without a lockdown override, or `tools.github: false`, also suppresses the comment finding. `lockdown: true` warns only when it overrides configured guard-policy fields (`allowed-repos`, legacy `repos`, `min-integrity`, `blocked-users`, `trusted-users`, or `approval-labels`); disable lockdown before using approved/merged filtering as remediation. Explicit thresholds are validated even with lockdown enabled. Missing thresholds, unresolved imports, string GitHub shorthand, and bare lockdown without configured guard fields are unknown, not evidence of weak filtering: public repositories can apply approved filtering automatically. `integrity-proxy: false` does not disable MCP gateway filtering.
+
+Compilation uses effective roles and resolved tools. Dry-run retains only authored `admin`, `maintainer`, or `maintain` roles, defaulting to `admin`, `maintainer` when none remain; lint evaluates those restricted roles, not authored broadened roles. Standalone lint does not resolve imports or determine repository visibility. Actions YAML without companion AW policy does not inherit gh-aw role defaults, and unknown filtering alone does not produce a comment warning. Authored centralized commands remain analyzed alongside generated `workflow_dispatch` triggers, without duplicating inline command expansions. AW-backed findings use authored AW paths for field-scoped suppression in compilation and companion-lock lint; graph-only findings use Actions paths.
+
+Integrity filtering protects GitHub tool inputs, not event admission, arbitrary scripts, or PR-code execution. It does not suppress independent checkout or template-injection findings. `on.pull_request_target.acknowledge-risk: true` suppresses only the target-trigger warning on AW inputs; standalone Actions YAML has no AW acknowledgment. Compilation deduplicates CTR-008 only when the equivalent validator warning was actually emitted, not merely because strict mode is enabled.
+
+The [Alpha-Omega event-policy guidance](https://alpha-omega.dev/blog/de-fanging-dangerous-triggers-in-github-actions-across-an-organization/) recommends an explicit GitHub Actions event allowlist, excluding `pull_request_target` and `issue_comment` when unnecessary. Evaluate the policy before enforcement. These policies are external to gh-aw: compilation does not query or configure them. A role check, risk acknowledgment, lint suppression, or absence of findings does not prove policy enforcement or that untrusted code is safe to execute with credentials.
 
 ### Privileged custom code
 
@@ -127,6 +146,7 @@ These checks build on the audits, rule names, and remediation guidance of [zizmo
 | Overbroad permission placement ([`excessive-permissions`](https://docs.zizmor.sh/audits/#excessive-permissions)) | [#5229](https://github.com/github/gh-aw/pull/5229) | Workflow-wide writes. `permission-scope` already checks blanket grants. |
 | Literal-expression obfuscation ([`obfuscation`](https://docs.zizmor.sh/audits/#obfuscation)) | [#4398](https://github.com/github/gh-aw/pull/4398), [#14257](https://github.com/github/gh-aw/pull/14257) | Expression roots in outputs, environment bindings, and other runner fields. |
 | Executable template injection ([`template-injection`](https://docs.zizmor.sh/audits/#template-injection)) | [#2871](https://github.com/github/gh-aw/pull/2871), [#9147](https://github.com/github/gh-aw/pull/9147), [#25888](https://github.com/github/gh-aw/pull/25888) | Shell and heredoc checks, plus `actions/github-script` inputs, without a JavaScript parser. |
+| Fork-network commit pins ([`impostor-commit`](https://docs.zizmor.sh/audits/#impostor-commit)) | This rule | Compiled step and reusable-workflow `uses` pinned to full SHAs. |
 | Mutable action references ([`unpinned-uses`](https://docs.zizmor.sh/audits/#unpinned-uses)) | [#2686](https://github.com/github/gh-aw/pull/2686), [#55641](https://github.com/github/gh-aw/pull/55641) | `action-pin` remains authoritative; no duplicate rule is registered. |
 
 The four newer rules warn in strict and non-strict mode. They flag reviewable configuration, not proven credential disclosure or cache compromise. Cache checks do not infer publishing from job names. Known pre-v4 Go and pre-v5 Node tags keep their disabled automatic-cache defaults, and SHA-pinned versions with unknown defaults need an explicit cache opt-out to avoid warnings. Explicit Node `cache` still enables restoration even with `package-manager-cache: false`.
@@ -299,6 +319,69 @@ matched=$(case "$remote_ref" in ($source_ref) printf 1 ;; esac)
 ```
 
 The opening parenthesis avoids a Bash 3.2 command-substitution parsing ambiguity. Quoting `$source_ref` would turn intentional glob matching into literal matching. For execution coverage, run `go test ./pkg/workflow -run TestGenerateFetchStep -count=1` with Bash 3.2 and a modern Bash on `PATH` separately.
+
+### Remote script execution
+
+`remote-script-execution` warns when a parsed Bash or `sh` `run` script executes network content without verification, a common supply-chain risk (compare the 2021 Codecov uploader compromise). It recognizes `curl` and `wget` writing to standard output, followed through `sudo`/`env` wrappers into `bash`, `sh`, `zsh`, `dash`, `ksh`, `python`, `node`, `perl`, `ruby`, `eval`, or `source`. Interpreters given a script file or inline literal program are not flagged. Program text inside quoted strings, PowerShell steps, and multi-step download-then-execute flows are not analyzed. Prefer a pinned action, or download a versioned artifact and verify it before execution:
+
+```bash
+curl -fsSLo tool.tar.gz "https://example.com/tool-v1.2.3.tar.gz"
+echo "<sha256>  tool.tar.gz" | sha256sum -c -
+```
+
+### Known vulnerable actions
+
+`known-vulnerable-actions` checks action references against [GitHub Security Advisories](https://github.com/advisories?query=ecosystem%3Aactions) for the `actions` ecosystem, for example the `tj-actions/changed-files` compromise (GHSA-mrrh-fwg8-r2c3). The check needs network access, so it runs only with `gh aw compile --validate` (including `gh aw validate`) or `gh aw lint --advisories`, and uses the current `gh` authentication for `github.com`.
+
+A precise `vX.Y.Z` tag is checked directly. A SHA pin is mapped to its version through the `# vX.Y.Z` comment, or through the repository's `.github/aw/actions-lock.json` cache when the comment is missing or names only a major version. Floating tags such as `v4`, branches, and SHAs without a known version are skipped. Each finding names the advisory ID, severity, vulnerable range, and first patched version:
+
+```text
+tj-actions/changed-files v45.0.7 is affected by GHSA-mrrh-fwg8-r2c3 (high severity, vulnerable versions <= 45.0.7). Upgrade to v46.0.1 or later, for example: uses: tj-actions/changed-files@v46.0.1, then recompile to refresh the pin. See https://github.com/advisories/GHSA-mrrh-fwg8-r2c3
+```
+
+When several advisories affect one reference, they are combined into one finding that recommends the lowest patched version outside every known advisory range for the action, or says that no such version is known. Critical and high advisories are errors, and medium and low advisories are warnings. Findings on gh-aw-generated references are warnings that ask you to upgrade gh-aw. Advisory lookups are batched into GraphQL queries of up to 100 actions each and cached for the current command. Because GraphQL requires authentication, unauthenticated runs fall back to one REST request per action repository. If a lookup fails (offline, unauthenticated, rate-limited, or WebAssembly builds), the command prints one warning and skips the remaining lookups instead of failing.
+
+Advisory ranges that gh-aw cannot parse are reported as incomplete-check warnings for manual review; they are not treated as a clean match.
+
+#### GitHub Enterprise Cloud with data residency and GitHub Enterprise Server
+
+Advisories for marketplace actions live in the github.com Advisory Database, so lookups always query `api.github.com`, even when `GH_HOST`, `GITHUB_SERVER_URL`, or the origin remote points to a `*.ghe.com` or GitHub Enterprise Server host. gh-aw does not send enterprise credentials to github.com. On these hosts, `GH_TOKEN` and `GITHUB_TOKEN` are treated as enterprise credentials, so neither is sent. To provide github.com credentials:
+
+- Set `GH_AW_GITHUB_COM_TOKEN` to a github.com token. It takes precedence over other credentials for github.com requests. A token with no scopes is enough to read public advisories and tags.
+- Run `gh auth login --hostname github.com` so `gh` has a stored github.com login.
+
+Without github.com credentials, requests are unauthenticated and limited to 60 per hour. Anonymous REST advisory lookups still work, and GraphQL batching, which requires authentication, falls back to REST. The same credentials are used when action tags are resolved to SHAs on github.com during compilation, so set `GH_AW_GITHUB_COM_TOKEN` or log in to github.com on GHE.com and GitHub Enterprise Server to avoid rate-limit failures. Air-gapped instances that cannot reach `api.github.com` get one warning, and compilation continues. Actions hosted only on your enterprise instance are matched by `owner/repo` name, so an instance-local action that shares a name with a github.com action receives that action's advisories.
+
+### Impostor commits
+
+GitHub serves every commit in a fork network through each member repository, so `uses: owner/repo@<sha>` can run code that `owner/repo` never published. `impostor-commit` warns in both strict and non-strict mode when no branch or tag of the referenced repository contains the pinned commit. Only embedded pins are trusted without network calls; workspace `.github/aw/actions-lock.json` entries and resolution-cache entries do not prove upstream provenance. Other pins are checked once per compilation batch with `gh`: first against the default branch through the REST API, then through github.com's branch and tag containment lookup. Watch mode resets results and the availability circuit breaker before each new batch.
+
+The rule never reports uncertain results. Commits that do not exist, offline or `--verify-authorization` compiles, enterprise hosts, missing credentials, rate limits, and unexpected responses are skipped, and the first availability failure stops further checks for the batch. `gh aw lint` performs no network access, so it never reports this rule. A commit only on a deleted branch may also warn; re-pin to a released tag's commit or suppress an intentionally retained pin.
+
+An authored `# gh-aw: ignore[impostor-commit] -- reason` comment applies when the full reference matches uniquely in the authored and compiled graphs. For repeated pins, give each step a distinct `id` so the suppression can identify the intended occurrence. Ambiguous references retain compiled diagnostics rather than suppressing unrelated steps. These warnings supplement `CTR-002`; they do not weaken strict action-pinning requirements or prove provenance for unchecked pins.
+
+### Unpinned package execution
+
+`unpinned-package-exec` warns when a POSIX shell `run` step, an MCP script, or an authored `mcp-servers` command downloads and executes a package whose version can change between runs. Each run can then execute different, unreviewed code. The rule follows `sudo`/`env` wrappers and reports:
+
+- `npx`, `npm exec`, and `npm x` specs (including `-p`/`--package`) without an exact semver such as `cowsay@1.6.0`, or with a tag such as `@latest`.
+- `npm install -g` specs without an exact version, and a bare `npm install` in a project, where `npm ci` installs from the committed lockfile.
+- `uvx`, `uv tool run`, and `uv tool install` packages (including `--from` and `--with`) without `pkg@1.2.3` or `pkg==1.2.3`.
+- `pipx run` and `pipx install` packages (including `--spec`) without `==`.
+- `pip`, `pip3`, `python -m pip`, and `uv pip install` requirements without `==`.
+- `go install` and `go run` packages at `@latest`, a branch, or another mutable query instead of a `vX.Y.Z` version, pseudo-version, or full commit SHA.
+- Git package specs not pinned to a full 40-character commit SHA.
+
+It does not flag local paths, archives, `file:` specs, pip installs that use `--require-hashes` or constraints (`-c`), requirements files (`-r`), whose contents are not inspected, `npx --no-install`, Go packages without `@` (resolved through `go.mod`), pip upgrading itself, or values built from `${{ }}` expressions or shell variables. An unversioned `npx` package in a job or MCP script that also runs `npm ci` or a project install (`npm install`, `yarn`, `pnpm install`, `bun install`) is assumed to come from the lockfile.
+
+When an AW document is linted, only authored steps (including `on.steps`), `mcp-scripts`, and `mcp-servers` are checked, so compiler-generated installs that gh-aw already pins are not reported. Imported steps and MCP servers, `pnpm dlx`, `yarn dlx`, `bunx`, other package managers, PowerShell steps, and commands nested inside `bash -c` strings are not analyzed. The rule is a warning even in strict mode, because widely documented MCP server setups use unversioned `npx -y` commands:
+
+```yaml
+mcp-servers:
+  everything:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-everything@2026.8.31"]
+```
 
 ### Comparing compiler revisions
 

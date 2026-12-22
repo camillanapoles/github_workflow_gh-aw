@@ -2,8 +2,10 @@ package workflow
 
 import (
 	"errors"
-	"sort"
+	"slices"
 	"strings"
+
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/setutil"
@@ -46,12 +48,13 @@ type PullRequestEventTransition struct {
 
 // SafeUpdateOptions contains the inputs used to validate a safe update.
 type SafeUpdateOptions struct {
-	Manifest                *GHAWManifest
+	Manifest                *lockmanifest.Manifest
 	SecretNames             []string
+	DynamicSecretReferences []string
 	ActionRefs              []string
 	CurrentRedirect         string
 	PullRequestTransition   PullRequestEventTransition
-	MemoryValidationScripts []GHAWManifestMemoryValidationScript
+	MemoryValidationScripts []lockmanifest.MemoryValidationScript
 }
 
 // EnforceSafeUpdate validates that no new restricted secrets or unapproved action
@@ -63,13 +66,13 @@ type SafeUpdateOptions struct {
 //   - nil means a lock file was found but it predates the safe-updates feature
 //     (no gh-aw-manifest section). Enforcement is skipped so legacy lock files
 //     are not flagged on upgrade.
-//   - non-nil (including an empty &GHAWManifest{}) means the caller has a
-//     baseline to compare against. Pass &GHAWManifest{} when no lock file
+//   - non-nil (including an empty &lockmanifest.Manifest{}) means the caller has a
+//     baseline to compare against. Pass &lockmanifest.Manifest{} when no lock file
 //     exists yet (first compilation); all new secrets/actions will be flagged.
 //
 // SecretNames contains the raw names produced by CollectSecretReferences (i.e.
 // they may or may not carry the "secrets." prefix; both forms are normalized
-// via normalizeSecretName before comparison).
+// via lockmanifest.NormalizeSecretName before comparison).
 //
 // ActionRefs contains the raw action reference strings produced by CollectActionReferences,
 // e.g. "actions/checkout@abc1234 # v4".
@@ -84,12 +87,13 @@ func EnforceSafeUpdate(options SafeUpdateOptions) error {
 	}
 
 	secretViolations := collectSecretViolations(options.Manifest, options.SecretNames)
+	dynamicSecretViolations := collectDynamicSecretViolations(options.Manifest, options.DynamicSecretReferences)
 	addedActions, removedActions := collectActionViolations(options.Manifest, options.ActionRefs)
 	addedRedirect, removedRedirect := collectRedirectViolations(options.Manifest, options.CurrentRedirect)
 	memoryValidationScriptChanges := collectMemoryValidationScriptChanges(options.Manifest, options.MemoryValidationScripts)
 	pullRequestTargetEscalation := hasPullRequestTargetEscalation(options.PullRequestTransition.OldHasPullRequest, options.PullRequestTransition.OldHasPullRequestTarget, options.PullRequestTransition.CurrentHasPullRequest, options.PullRequestTransition.CurrentHasPullRequestTarget)
 
-	if len(secretViolations) == 0 && len(addedActions) == 0 && len(removedActions) == 0 && addedRedirect == "" && removedRedirect == "" && len(memoryValidationScriptChanges) == 0 && !pullRequestTargetEscalation {
+	if len(secretViolations) == 0 && len(dynamicSecretViolations) == 0 && len(addedActions) == 0 && len(removedActions) == 0 && addedRedirect == "" && removedRedirect == "" && len(memoryValidationScriptChanges) == 0 && !pullRequestTargetEscalation {
 		safeUpdateLog.Printf("Safe update check passed (%d secret(s), %d action(s) verified)",
 			len(options.SecretNames), len(options.ActionRefs))
 		return nil
@@ -121,7 +125,7 @@ func EnforceSafeUpdate(options SafeUpdateOptions) error {
 		safeUpdateLog.Print("Safe update violation: pull_request event converted to pull_request_target")
 	}
 
-	return buildSafeUpdateError(secretViolations, addedActions, removedActions, addedRedirect, removedRedirect, pullRequestTargetEscalation, memoryValidationScriptChanges)
+	return buildSafeUpdateError(secretViolations, addedActions, removedActions, addedRedirect, removedRedirect, pullRequestTargetEscalation, memoryValidationScriptChanges, dynamicSecretViolations)
 }
 
 func hasPullRequestTargetEscalation(oldHasPullRequest bool, oldHasPullRequestTarget bool, currentHasPullRequest bool, currentHasPullRequestTarget bool) bool {
@@ -129,27 +133,7 @@ func hasPullRequestTargetEscalation(oldHasPullRequest bool, oldHasPullRequestTar
 }
 
 func extractPullRequestEventPresenceFromOnField(onField any) (hasPR bool, hasPRTarget bool) {
-	switch v := onField.(type) {
-	case string:
-		return v == "pull_request", v == "pull_request_target"
-	case []any:
-		for _, item := range v {
-			event, ok := item.(string)
-			if !ok {
-				continue
-			}
-			if event == "pull_request" {
-				hasPR = true
-			}
-			if event == "pull_request_target" {
-				hasPRTarget = true
-			}
-		}
-	case map[string]any:
-		_, hasPR = v["pull_request"]
-		_, hasPRTarget = v["pull_request_target"]
-	}
-	return hasPR, hasPRTarget
+	return containsTrigger(onField, "pull_request"), containsTrigger(onField, "pull_request_target")
 }
 
 func extractPullRequestEventPresenceFromCompiledWorkflow(content string) (hasPR bool, hasPRTarget bool) {
@@ -167,7 +151,7 @@ func extractPullRequestEventPresenceFromCompiledWorkflow(content string) (hasPR 
 // collectSecretViolations returns the normalized secret names that are new (not in the
 // previous manifest) and are not among the always-allowed secrets (GITHUB_TOKEN and
 // gh-aw-internal secrets automatically injected by the compiler).
-func collectSecretViolations(manifest *GHAWManifest, secretNames []string) []string {
+func collectSecretViolations(manifest *lockmanifest.Manifest, secretNames []string) []string {
 	known := make(map[string]struct {
 	}, len(manifest.Secrets))
 	for _, s := range manifest.Secrets {
@@ -177,7 +161,7 @@ func collectSecretViolations(manifest *GHAWManifest, secretNames []string) []str
 
 	var violations []string
 	for _, name := range secretNames {
-		full := normalizeSecretName(name)
+		full := lockmanifest.NormalizeSecretName(name)
 		if full == githubTokenSecret {
 			continue
 		}
@@ -189,7 +173,21 @@ func collectSecretViolations(manifest *GHAWManifest, secretNames []string) []str
 		}
 		violations = append(violations, full)
 	}
-	sort.Strings(violations)
+	slices.Sort(violations)
+	return violations
+}
+
+func collectDynamicSecretViolations(manifest *lockmanifest.Manifest, references []string) []string {
+	known := make(map[string]struct{}, len(manifest.DynamicSecretReferences))
+	for _, reference := range manifest.DynamicSecretReferences {
+		known[reference] = struct{}{}
+	}
+	var violations []string
+	for _, reference := range lockmanifest.NormalizeDynamicSecretReferences(references) {
+		if !setutil.Contains(known, reference) {
+			violations = append(violations, reference)
+		}
+	}
 	return violations
 }
 
@@ -227,7 +225,7 @@ func isTrustedActionRepo(repo string) bool {
 // already-approved repo are not flagged.
 // Actions belonging to the "actions/" GitHub org, gh-aw infrastructure repos, and
 // runtime manager repos are always trusted and never flagged.
-func collectActionViolations(manifest *GHAWManifest, actionRefs []string) (added []string, removed []string) {
+func collectActionViolations(manifest *lockmanifest.Manifest, actionRefs []string) (added []string, removed []string) {
 	// Build known repo set from previous manifest.
 	knownRepos := make(map[string]struct {
 	}, len(manifest.Actions))
@@ -237,7 +235,7 @@ func collectActionViolations(manifest *GHAWManifest, actionRefs []string) (added
 	}
 
 	// Build new repo set from the freshly compiled action refs.
-	newActions := parseActionRefs(actionRefs)
+	newActions := lockmanifest.ParseActionRefs(actionRefs)
 	newRepos := make(map[string]struct {
 	}, len(newActions))
 	for _, a := range newActions {
@@ -267,8 +265,8 @@ func collectActionViolations(manifest *GHAWManifest, actionRefs []string) (added
 		}
 	}
 
-	sort.Strings(added)
-	sort.Strings(removed)
+	slices.Sort(added)
+	slices.Sort(removed)
 	return added, removed
 }
 
@@ -277,7 +275,7 @@ func collectActionViolations(manifest *GHAWManifest, actionRefs []string) (added
 // It returns:
 //   - added: a redirect newly configured in current frontmatter
 //   - removed: a previously-approved redirect that is now absent
-func collectRedirectViolations(manifest *GHAWManifest, currentRedirect string) (added string, removed string) {
+func collectRedirectViolations(manifest *lockmanifest.Manifest, currentRedirect string) (added string, removed string) {
 	knownRedirect := strings.TrimSpace(manifest.Redirect)
 	current := strings.TrimSpace(currentRedirect)
 
@@ -295,7 +293,7 @@ func collectRedirectViolations(manifest *GHAWManifest, currentRedirect string) (
 	return current, knownRedirect
 }
 
-func collectMemoryValidationScriptChanges(manifest *GHAWManifest, current []GHAWManifestMemoryValidationScript) []string {
+func collectMemoryValidationScriptChanges(manifest *lockmanifest.Manifest, current []lockmanifest.MemoryValidationScript) []string {
 	type hashes struct {
 		script      string
 		jsonSchemas string
@@ -322,19 +320,27 @@ func collectMemoryValidationScriptChanges(manifest *GHAWManifest, current []GHAW
 			changes = append(changes, memory+" (removed)")
 		}
 	}
-	sort.Strings(changes)
+	slices.Sort(changes)
 	return changes
 }
 
 // buildSafeUpdateError creates a clear, structured error message that names the
 // offending secrets, actions, and redirects and tells the user how to remediate.
-func buildSafeUpdateError(secretViolations, addedActions, removedActions []string, addedRedirect, removedRedirect string, hasPullRequestTargetEscalation bool, memoryValidationScriptChanges []string) error {
+func buildSafeUpdateError(secretViolations, addedActions, removedActions []string, addedRedirect, removedRedirect string, hasPullRequestTargetEscalation bool, memoryValidationScriptChanges []string, dynamicSecretViolations ...[]string) error {
 	var sb strings.Builder
 	sb.WriteString("safe update mode detected unapproved changes\n")
+	var computedSecretViolations []string
+	if len(dynamicSecretViolations) > 0 {
+		computedSecretViolations = dynamicSecretViolations[0]
+	}
 
 	if len(secretViolations) > 0 {
 		sb.WriteString("\nNew restricted secret(s):\n  - ")
 		sb.WriteString(strings.Join(secretViolations, "\n  - "))
+	}
+	if len(computedSecretViolations) > 0 {
+		sb.WriteString("\nNew computed secret selector(s) (SHA-256):\n  - ")
+		sb.WriteString(strings.Join(computedSecretViolations, "\n  - "))
 	}
 	if len(addedActions) > 0 {
 		sb.WriteString("\nNew unapproved action(s):\n  - ")

@@ -8,10 +8,13 @@
 package workflow
 
 import (
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
+	"github.com/github/gh-aw/pkg/workflow/triggers"
 )
 
 var githubAppRequirementsLog = logger.New("workflow:github_app_requirements")
@@ -50,12 +53,22 @@ func GitHubAppManifestPermissionKey(scope PermissionScope) (string, bool) {
 // declared, matching validateGitHubAppOnlyPermissions. Scopes with no GitHub App
 // manifest equivalent, and scopes at "none", are omitted.
 func ComputeGitHubAppManifestPermissions(frontmatterPermissions any, safeOutputs *SafeOutputsConfig) map[string]string {
-	permissions := NewPermissionsParserFromValue(frontmatterPermissions).ToPermissions()
+	permissions := tokenperms.NewParserFromValue(frontmatterPermissions).ToPermissions()
+	scanningUpload := safeOutputs != nil && safeOutputs.CreateCodeScanningAlerts != nil &&
+		!safeoutputs.IsHandlerStaged(safeoutputs.TemplatableBoolIsTrue(safeOutputs.Staged), safeOutputs.CreateCodeScanningAlerts.Staged)
+	if scanningUpload && permissions.Shorthand != "" {
+		if level, ok := permissions.Get(PermissionActions); ok {
+			permissions.Set(PermissionActions, level)
+		}
+	}
 	// Merge() treats an explicit permissions map (even an empty one) as authoritative
 	// and clears any read-all/write-all shorthand on the receiver, so only merge when
 	// the safe-outputs config actually contributes permission scopes.
-	if safeOutputsPermissions := ComputePermissionsForSafeOutputs(safeOutputs); len(safeOutputsPermissions.permissions) > 0 {
+	if safeOutputsPermissions := safeoutputs.ComputePermissionsForSafeOutputs(safeOutputs); len(safeOutputsPermissions.Permissions) > 0 {
 		permissions.Merge(safeOutputsPermissions)
+	}
+	if scanningUpload {
+		permissions.Merge(tokenperms.NewSecurityEventsWriteActionsRead())
 	}
 
 	result := make(map[string]string)
@@ -70,13 +83,13 @@ func ComputeGitHubAppManifestPermissions(frontmatterPermissions any, safeOutputs
 		result[key] = string(level)
 	}
 
-	for _, scope := range GetAllPermissionScopes() {
+	for _, scope := range tokenperms.TokenScopes() {
 		level, ok := permissions.Get(scope)
 		addManifestPermission(scope, level, ok)
 	}
 	// GitHub App-only scopes must not be derived from read-all/write-all/"all: read"
 	// shorthand: only an explicit declaration in frontmatter grants them.
-	for _, scope := range GetAllGitHubAppOnlyScopes() {
+	for _, scope := range tokenperms.GitHubAppOnlyScopes() {
 		level, ok := permissions.GetExplicit(scope)
 		addManifestPermission(scope, level, ok)
 	}
@@ -143,28 +156,6 @@ var commandTriggerDefaultWebhookEvents = []string{"issues", "issue_comment", "pu
 // "label_command:" trigger listens to by default.
 var labelCommandDefaultWebhookEvents = []string{"issues", "pull_request", "discussion"}
 
-// rawOnSectionTriggerNames extracts the top-level trigger key(s) from a workflow's
-// "on" frontmatter value, which may be a string, a list of strings, or a mapping of
-// trigger name to trigger configuration.
-func rawOnSectionTriggerNames(onValue any) []string {
-	var names []string
-	switch value := onValue.(type) {
-	case string:
-		names = append(names, value)
-	case []any:
-		for _, item := range value {
-			if name, ok := item.(string); ok {
-				names = append(names, name)
-			}
-		}
-	case map[string]any:
-		for name := range value {
-			names = append(names, name)
-		}
-	}
-	return names
-}
-
 // NormalizeGitHubAppWebhookEvents extracts the set of GitHub App webhook events that
 // a workflow's "on:" frontmatter section requires. It expands gh-aw's compiler-only
 // command trigger shorthands ("/name" slash command strings, "command:", and
@@ -185,7 +176,7 @@ func NormalizeGitHubAppWebhookEvents(onValue any) []string {
 		}
 	}
 
-	for _, name := range rawOnSectionTriggerNames(onValue) {
+	for _, name := range triggers.RawNames(onValue) {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			continue
@@ -230,7 +221,7 @@ func NormalizeGitHubAppWebhookEvents(onValue any) []string {
 	for event := range eventSet {
 		events = append(events, event)
 	}
-	sort.Strings(events)
+	slices.Sort(events)
 	return events
 }
 

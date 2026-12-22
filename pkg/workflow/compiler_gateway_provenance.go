@@ -7,12 +7,15 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/workflow/actionslanguageservice"
+	cond "github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 const gatewayProvenanceJobName = "gateway_provenance"
 
-func (c *Compiler) addGatewayProvenanceJob(data *WorkflowData) error {
-	if len(data.WebhookSubscriptions) == 0 {
+func (c *compilation) addGatewayProvenanceJob(engines engineBinding, jobs *JobManager, data *WorkflowData) error {
+	if len(data.Connectors.WebhookSubscriptions) == 0 {
 		return nil
 	}
 	if _, exists := data.Jobs[gatewayProvenanceJobName]; exists {
@@ -23,13 +26,14 @@ func (c *Compiler) addGatewayProvenanceJob(data *WorkflowData) error {
 		return errors.New("setup action reference is required for gateway provenance verification")
 	}
 	// Identity verification must not mint user-configured App or OTLP credentials.
-	setupData := &WorkflowData{Name: data.Name, WorkflowID: data.WorkflowID}
-	steps := c.generateCheckoutActionsFolder(data)
-	steps = append(steps, c.generateSetupStepForJob(gatewayProvenanceJobName, setupData, setupActionRef, SetupActionDestination, false, "", "", "")...)
+	setupData := &WorkflowData{DisplayName: data.DisplayName, WorkflowID: data.WorkflowID}
+	checkout := c.generateCheckoutActionsFolder(data)
+	setup := c.generateBoundSetupStep(engines, checkout, gatewayProvenanceJobName, setupData, setupActionRef, SetupActionDestination, false, "", "", "")
+	steps := setup.steps
 	steps = append(steps,
 		"      - name: Verify CAO App provenance\n",
 		"        id: verify-gateway-provenance\n",
-		"        uses: "+getCachedActionPin("actions/github-script", data)+"\n",
+		"        uses: "+c.getCachedActionPin("actions/github-script")+"\n",
 		"        env:\n",
 		"          GH_AW_GATEWAY_APP_ID: ${{ secrets.GH_AW_GATEWAY_APP_ID || vars.GH_AW_GATEWAY_APP_ID }}\n",
 		"          GH_AW_GATEWAY_APP_BOT_ID: ${{ secrets.GH_AW_GATEWAY_APP_BOT_ID || vars.GH_AW_GATEWAY_APP_BOT_ID }}\n",
@@ -43,29 +47,37 @@ func (c *Compiler) addGatewayProvenanceJob(data *WorkflowData) error {
 		"          script: |\n",
 		generateGitHubScriptWithRequire("check_gateway_provenance.cjs"),
 	)
-	return c.jobManager.AddJob(&Job{
+	if c.GetActionMode().IsScript() {
+		steps = append(steps, c.generateScriptModeCleanupStep(setupData))
+	}
+	return jobs.AddJob(buildGatewayProvenanceJob(c.formatFrameworkJobRunsOn(data), preparedJobSteps{steps: steps, setup: setup.requirements}))
+}
+
+func buildGatewayProvenanceJob(runsOn string, prepared preparedJobSteps) *Job {
+	return &Job{
 		Name:           gatewayProvenanceJobName,
 		DisplayName:    "Verify CAO App provenance",
-		RunsOn:         c.formatFrameworkJobRunsOn(data),
-		Permissions:    NewPermissionsContentsRead().RenderToYAML(),
+		RunsOn:         runsOn,
+		Permissions:    permissions.NewContentsRead(),
 		TimeoutMinutes: 5,
-		Steps:          steps,
+		steps:          jobsteps.New(prepared.steps),
+		setup:          prepared.setup,
 		Outputs:        map[string]string{"verified": "${{ steps.verify-gateway-provenance.outputs.verified }}"},
 		Env: map[string]string{
 			"GITHUB_API_URL":    "${{ github.api_url }}",
 			"GITHUB_SERVER_URL": "${{ github.server_url }}",
 			"GITHUB_EVENT_PATH": "${{ github.event_path }}",
 		},
-	})
+	}
 }
 
 // Apply after job augmentation and typed condition lowering so no author-defined
 // job, status function, or activation output can bypass either gateway gate.
-func (c *Compiler) guardGatewayProvenanceJobs(data *WorkflowData) error {
-	if len(data.WebhookSubscriptions) == 0 {
+func (jm *JobManager) guardGatewayProvenanceJobs(data *WorkflowData) error {
+	if len(data.Connectors.WebhookSubscriptions) == 0 {
 		return nil
 	}
-	for name, job := range c.jobManager.GetAllJobs() {
+	for name, job := range jm.ordered {
 		// Central trust settings must not resolve from an author-selected environment.
 		if name == gatewayProvenanceJobName {
 			job.Environment = ""
@@ -86,7 +98,7 @@ func (c *Compiler) guardGatewayProvenanceJobs(data *WorkflowData) error {
 		}
 		condition := strings.Join(conditions, " && ")
 		if job.If != "" {
-			existing := stripExpressionWrapper(job.If)
+			existing := cond.StripExpressionWrapper(job.If)
 			if !isGatewayProvenanceCondition(existing) {
 				return fmt.Errorf("jobs.%s.if must be one GitHub Actions expression, not interpolated text; use one complete ${{ }} wrapper or omit the wrapper", name)
 			}

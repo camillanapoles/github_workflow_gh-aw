@@ -24,6 +24,8 @@ concurrency:
 engine:
   id: copilot
   copilot-sdk: true
+model-routing:
+  adaptive: true
 timeout-minutes: 20
 
 network:
@@ -47,7 +49,7 @@ safe-outputs:
     labels: [automation, maintenance]
     reviewers: copilot
   push-to-pull-request-branch:
-  missing-tool:
+  report-missing-tool:
 steps:
   - name: Setup Node.js
     uses: actions/setup-node@v7.1.0
@@ -69,6 +71,8 @@ evals:
   - id: pr_created_or_noop
     question: Was a pull request created with formatting and tidying fixes, or was noop used when no changes were needed?
 
+features:
+  system-prompt: lazy
 ---
 
 # Code Tidying Agent

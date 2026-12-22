@@ -148,17 +148,21 @@ steps:
 safe-outputs:
   create-issue:
     labels: [cookie]
+    planning-status: Todo
+    allowed-statuses: [Todo]
     max: 1
 timeout-minutes: 20
 model: router/economy
 engine:
-  id: codex
+  id: pi
   model-provider: github
 evals:
   - id: eligible-crop-parent
     question: For a requested cookie issue, does its numeric parent identify a crop confirmed immediately beforehand to remain open without an open cookie child? Return UNKNOWN when no issue is requested.
   - id: unfinished-next-increment
     question: For a requested cookie issue, is its proposed increment distinct from work already completed according to the inspected children and repository evidence? Return UNKNOWN when no issue is requested.
+features:
+  system-prompt: eager # Pi lazy mode does not support the crop-selection step.
 ---
 
 # Feature Grower

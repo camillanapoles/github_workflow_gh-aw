@@ -6,10 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
-Require Go 1.27.4 for repository builds, tooling, and owned workflow runtimes to
+Require Go 1.27.5 for repository builds, tooling, and owned workflow runtimes to
 fix [GO-2026-6859 (CVE-2026-97054)](https://pkg.go.dev/vuln/GO-2026-6859), an
 HTTP/1 server crash caused by a `net/http` header race. Release builds reject
-older toolchains. Rebuild binaries and devcontainers with Go 1.27.4 or newer.
+older toolchains. Rebuild binaries and devcontainers with Go 1.27.5 or newer.
 
 Allow explicitly `on.bots`-listed Apps to check out same-repository PRs on
 `edited` events only when the webhook reports a non-null object-valued `body`
@@ -17,6 +17,57 @@ change and no other changed fields. Missing change metadata, title/base changes,
 and mixed edits continue to require write-or-higher repository permission.
 
 ### Breaking changes
+
+Frontmatter settings that cannot be decoded into the compiler's typed
+configuration now fail compilation with an error naming the setting instead of
+printing a warning that some settings may be ignored and writing a lock file.
+Checks that run during typed settings decoding, including runner, cache,
+checkout, and threat-detection suppression checks, now stop compilation with
+their own error messages. Fix any reported setting in workflow frontmatter and
+recompile.
+
+Conclusion now runs 70 built-in graders by default from the same unified
+session, without extra model calls or jobs. Grader artifacts contain more
+results, some `unavailable` when evidence is missing. Select results by ID and
+status instead of assuming a fixed count. Set `graders.<id>.enabled: false` to
+disable a default grader. Graders requiring reference data or workflow-specific
+configuration remain opt-in.
+
+`tools.github.repos` is no longer supported. Rename it to
+`tools.github.allowed-repos`, or run `gh aw fix` to migrate, then recompile.
+If both fields are present, remove `repos` and review `allowed-repos`.
+
+Cursor and Kiro vendor API, authentication, and CLI download hosts are no
+longer included in engine defaults. Workflows importing either engine must append
+`cursor-vendor` or `kiro-vendor` to their existing `network.allowed` list,
+preserving `defaults` and all other ecosystems and hosts, then recompile. If no
+list exists, use `network: { allowed: [defaults, cursor-vendor] }` or
+`network: { allowed: [defaults, kiro-vendor] }` as appropriate. This explicit
+opt-in is required because the vendor hosts are not available through the
+default network policy.
+
+Schedule validation now rejects minute intervals that do not divide 60 evenly
+and hour intervals that do not divide 24 evenly. Replace expressions such as
+`every 90 minutes` with `every 60 minutes` or `every 30 minutes`, and `every
+5h` with `every 4h` or `every 6h`. Use an external scheduler for cadences that
+cannot be represented by these cron-compatible intervals.
+
+`issue-intent` is now experimental and disabled by default for `close-issue`,
+`add-labels`, `assign-to-agent`, `assign-to-user`, `set-issue-type`, and
+`set-issue-field`. Workflows that relied on the implicit default no longer
+include intent metadata (`rationale`, `confidence`, `suggest`) in their tool
+schemas or send it to handlers. Set `issue-intent: true` on each affected
+safe output and recompile to retain that behavior; enabling it emits an
+experimental-feature warning. With intent enabled, `add-labels` requires label
+objects with `rationale` and `confidence` rather than plain strings.
+
+The experimental built-in TypeScript LSP accepts only the bundled server
+version (`6.1.0`, paired with TypeScript `6.0.3`). Omit `lsp.typescript.version`
+to use the bundled lockfile. To retain the former server (`4.3.3`) and TypeScript
+(`5.8.3`) or use other versions, rename the `lsp.typescript` entry to a key
+not used by a built-in server and remove `version`. Install the desired
+packages from a checked-in npm project using `npm ci` in `pre-agent-steps`,
+and point `command` to the installed executable using a workspace-relative path.
 
 Safe-output lifecycle reporting now uses `logs --delivery` and `logs --adoption`,
 with the same evaluator available in single-run `audit` and episode retrieval.
@@ -109,7 +160,7 @@ manifest digests through an independently trusted channel and update/recompile
 workflows to consume the new setup action. Explicit Copilot pins bypass
 toolcache selection; without a supplied pin, trusted toolcache behavior is
 unchanged. Repository Go tooling, module requirements and generated runtime
-defaults now use Go 1.27.4; release builds reject older toolchains. Go root
+defaults now use Go 1.27.5; release builds reject older toolchains. Go root
 capture and Serena setup clear stale GOROOT values before discovering the
 selected toolchain, preventing mixed-version compiler/standard-library failures.
 
@@ -181,6 +232,23 @@ the first accepted submission atomically creates Policy and Work. Remove
 `initializeWorkQueue`, `initializationContext`, and pre-submission `policy`
 commands from setup scripts. The `policy` command only updates existing,
 quiescent queues. Historical Policy-only genesis records remain readable.
+
+Project-mode work-queue pools no longer manage a GitHub Projects v2 board and
+moving or deleting a Project card no longer cancels Work. Project mode now
+enables task-Issue tracking with `<label>:<pool>` labels. To retain a Project
+view, configure it to auto-add task Issues with the pool label and enable
+**Sync with issue status**. Remove `issues: false` from project-mode
+configurations, and ensure the generated `<label>:<pool>` label is no longer
+than GitHub's 50-character limit. Cancel available Work with
+`gh aw work-queue cancel-work --work-id ID`; release a claimed Dispatch first.
+The `GH_AW_PROJECT_GITHUB_TOKEN` is no longer required for this integration;
+remove it only if no other workflow uses it. There is no compatibility path
+for the API-managed board.
+
+`gh aw work-queue graph` no longer includes a Mermaid dependency graph. Its
+table columns change from Pending, Running, and Completed (with Cancelled
+listed separately) to Todo, In progress, Done, and Not planned. Update scripts
+and documentation that parse or embed the previous output.
 
 ## v0.40.1 - 2026-02-03
 

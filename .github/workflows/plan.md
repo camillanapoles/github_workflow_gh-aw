@@ -34,6 +34,8 @@ safe-outputs:
     expires: 2d
     title-prefix: "[plan] "
     labels: [plan, ai-generated, cookie]
+    planning-status: Todo
+    allowed-statuses: [Todo]
     max: 5  # Maximum 5 sub-issues per group
     group: true
   close-discussion:
@@ -64,6 +66,8 @@ evals:
   - id: issue-actions-completed
     question: Were the planned sub-issues created successfully, with discussion closure handled correctly when required?
 
+features:
+  system-prompt: lazy
 ---
 
 # Planning Assistant

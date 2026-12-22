@@ -25,6 +25,8 @@ func TestSmokeCopilotAOAIWorkflowDispatchContract(t *testing.T) {
 
 	for _, workflow := range []string{"smoke-copilot-aoai-apikey.md", "smoke-copilot-aoai-entra.md"} {
 		t.Run(workflow, func(t *testing.T) {
+			t.Parallel()
+
 			content, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", workflow))
 			require.NoError(t, err, "Should read %s workflow", workflow)
 
@@ -68,7 +70,6 @@ func TestSmokeCopilotAOAIApiKeyPricing(t *testing.T) {
 
 	content, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "smoke-copilot-aoai-apikey.md"))
 	require.NoError(t, err)
-	assert.Contains(t, string(content), "model: o4-mini-aw")
 	assert.Contains(t, string(content), "  - shared/default-ai-credits-pricing.md",
 		"Custom Azure deployment names must have fallback AI credits pricing")
 

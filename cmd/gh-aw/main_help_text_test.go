@@ -27,8 +27,11 @@ func TestRunCommandHelpTextConsistency(t *testing.T) {
 	require.NotNil(t, runRawField, "run command should define --raw-field")
 	require.NotNil(t, runRef, "run command should define --ref")
 	require.NotNil(t, compileApprove, "compile command should define --approve")
-	assert.Equal(t, compileApprove.Usage, runApprove.Usage, "run --approve and compile --approve should have identical usage descriptions")
-	assert.Equal(t, "Commit and push workflow files (including transitive imports) before running. Refuses to proceed when unrelated files are already staged.", runPush.Usage, "run --push should describe the staged-files precondition precisely")
+	assert.Contains(t, runApprove.Usage, "no effect without --push")
+	assert.Contains(t, compileApprove.Usage, "Approve all safe update changes")
+	assert.Contains(t, runPush.Usage, "Refuses unrelated staged files")
+	assert.Contains(t, runPush.Usage, "when changes need committing, --ref must match the current branch")
+	assert.NotRegexp(t, `\.$`, compileCmd.Flags().Lookup("ghes").Usage)
 	assert.Equal(t, "F", runRawField.Shorthand, "run --raw-field should keep the legacy -F shorthand for compatibility")
 	assert.Equal(t, "use the long form --raw-field instead", runRawField.ShorthandDeprecated, "run -F shorthand should be marked deprecated")
 	assert.Contains(t, runRef.Usage, "requires default-branch registration")
@@ -59,6 +62,7 @@ func TestCompileScheduleSeedHelpUsesConsistentQuotes(t *testing.T) {
 	assert.Contains(t, scheduleSeedFlag.Usage, "\"github/gh-aw\"", "--schedule-seed example should use double quotes")
 	assert.Contains(t, scheduleSeedFlag.Usage, "\"origin\"", "--schedule-seed remote example should use double quotes")
 	assert.Contains(t, scheduleSeedFlag.Usage, "(e.g.,", "--schedule-seed example should use standard e.g., punctuation")
+	assert.Contains(t, scheduleSeedFlag.Usage, "no remote is named \"origin\" and multiple remotes are configured")
 }
 
 func TestCompileStagedFlagHelpText(t *testing.T) {

@@ -9,12 +9,12 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/connectors"
+	"github.com/github/gh-aw/pkg/nodejs/nodejstest"
 	"github.com/stretchr/testify/require"
 )
 
@@ -77,14 +77,15 @@ func lookupEffectEvidence(operation string) map[string]any {
 }
 
 type lookupExchange struct {
-	Query     string            `json:"query"`
-	Variables map[string]string `json:"variables"`
+	Query     string         `json:"query"`
+	Variables map[string]any `json:"variables"`
 }
 
 type lookupHostOutcome struct {
 	Error   string           `json:"error"`
 	Calls   []lookupExchange `json:"calls"`
 	Secrets []string         `json:"secrets"`
+	Data    map[string]any   `json:"data"`
 }
 
 func runGoLinearLookup(t *testing.T, plan *connectors.Plan, capability, operation string, args map[string]any, responses []any, status int) lookupHostOutcome {
@@ -119,9 +120,11 @@ func runGoLinearLookup(t *testing.T, plan *connectors.Plan, capability, operatio
 			return &http.Response{StatusCode: status, Header: http.Header{}, Request: request, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 		})},
 	}
-	_, err := plan.Execute(t.Context(), runtime, capability, operation, args)
+	result, err := plan.Execute(t.Context(), runtime, capability, operation, args)
 	if err != nil {
 		outcome.Error = err.Error()
+	} else {
+		require.NoError(t, json.Unmarshal(result.Data, &outcome.Data))
 	}
 	return outcome
 }
@@ -134,28 +137,7 @@ func runNodeLinearLookup(t *testing.T, plan *connectors.Plan, capability, operat
 	require.NoError(t, err)
 	runtimePath, err := filepath.Abs("../../actions/setup/js/connector_runtime.cjs")
 	require.NoError(t, err)
-	command := exec.CommandContext(t.Context(), "node", "-e", `
-const runtime = require(process.argv[1]);
-const input = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-const outcome = {error: "", calls: [], secrets: []};
-const env = new Proxy({}, {get(_, key) {
-  if (key === "GH_AW_CONNECTOR_BINDING_RUN") return undefined;
-  if (!key.startsWith("GH_AW_CONNECTOR_SECRET_")) throw new Error("unexpected environment access");
-  outcome.secrets.push(key.slice("GH_AW_CONNECTOR_SECRET_".length));
-  return "fixture-key";
-}});
-runtime.executeConnector(input.plan, input.capability, input.operation, input.args, {
-  env, fetchImpl: async (url, init) => {
-    if (url !== "https://api.linear.app/graphql" || init.headers.Authorization !== "fixture-key" || init.redirect !== "manual") throw new Error("endpoint or credential changed");
-    const index = outcome.calls.length;
-    outcome.calls.push(JSON.parse(init.body));
-    if (input.status === -1) throw new Error("uncertain transport failure");
-    if (index >= input.responses.length) throw new Error("undeclared request or retry");
-    const data = input.responses[index];
-    return new Response(typeof data === "string" ? data : JSON.stringify(data), {status: input.status, headers: {"content-type": "application/json"}});
-  }
-}).catch(error => {outcome.error = error.message;}).then(() => process.stdout.write(JSON.stringify(outcome)));
-`, runtimePath)
+	command := nodejstest.Command(t, nodejstest.Fixture(t, "linear_lookup_run_node_linear_lookup.cjs"), runtimePath)
 	command.Env = []string{}
 	command.Stdin = strings.NewReader(string(payload))
 	output, err := command.CombinedOutput()
@@ -163,6 +145,89 @@ runtime.executeConnector(input.plan, input.capability, input.operation, input.ar
 	var outcome lookupHostOutcome
 	require.NoError(t, json.Unmarshal(output, &outcome), "%s", output)
 	return outcome
+}
+
+func TestLinearTeamIssueReadersFrozenHosts(t *testing.T) {
+	const org = "11111111-1111-4111-8111-111111111111"
+	imports := strings.Replace(linearConnectorImport, "      issues: ["+lookupIssue+"]\n", "", 1)
+	imports = strings.Replace(imports, "      teams: ["+lookupTeam+"]", "      teams: ["+lookupTeam+", "+lookupOther+"]", 1)
+	imports = strings.Replace(imports, "      organizations: ["+org+"]", "      organizations: ["+org+", "+lookupOther+"]", 1)
+	for _, operation := range []string{"get-team-issue", "list-team-issue-comments"} {
+		t.Run(operation, func(t *testing.T) {
+			selection := "tools:\n  linear: [" + operation + "]\n"
+			compiler, data, path, err := parseLinearConnectorWorkflow(t, imports, selection)
+			require.NoError(t, err)
+			_, err = compiler.CompileToYAML(data, path)
+			require.NoError(t, err)
+			for _, grant := range []string{
+				"      organizations: [" + org + ", " + lookupOther + "]\n",
+				"      teams: [" + lookupTeam + ", " + lookupOther + "]\n",
+			} {
+				missing := strings.Replace(imports, grant, "", 1)
+				_, _, _, err := parseLinearConnectorWorkflow(t, missing, selection)
+				require.ErrorContains(t, err, "allowlist")
+			}
+			plan := data.Connectors.Resolved["linear"].Agent
+			for _, scenario := range []string{"key", "uuid", "wrong-key", "wrong-uuid", "other-granted-team", "other-granted-organization", "missing-team", "missing-identifier", "invalid-identifier-type", "graphql-errors", "invalid-key", "ungranted-team"} {
+				t.Run(scenario, func(t *testing.T) {
+					args := map[string]any{"issue-id": "ENG-123", "team-id": lookupTeam, "organization-id": org}
+					if operation == "list-team-issue-comments" {
+						args["first"] = 25
+					}
+					issue := map[string]any{"id": lookupIssue, "identifier": "ENG-123", "title": "Issue", "team": map[string]any{"id": lookupTeam, "organization": map[string]any{"id": org}},
+						"comments": map[string]any{"nodes": []any{map[string]any{"id": "comment", "body": "text", "url": "https://linear.app/comment"}}, "pageInfo": map[string]any{"hasNextPage": false}}}
+					response := map[string]any{"data": map[string]any{"issue": issue}}
+					success, calls := false, 1
+					switch scenario {
+					case "key":
+						success = true
+					case "uuid":
+						args["issue-id"], success = lookupIssue, true
+					case "wrong-key":
+						issue["identifier"] = "ENG-999"
+					case "wrong-uuid":
+						args["issue-id"] = lookupOther
+					case "other-granted-team":
+						issue["team"].(map[string]any)["id"] = lookupOther
+					case "other-granted-organization":
+						issue["team"].(map[string]any)["organization"] = map[string]any{"id": lookupOther}
+					case "missing-team":
+						delete(issue, "team")
+					case "missing-identifier":
+						delete(issue, "identifier")
+					case "invalid-identifier-type":
+						issue["identifier"] = 123
+					case "graphql-errors":
+						response["errors"] = []any{map[string]any{"message": "partial response"}}
+					case "invalid-key":
+						args["issue-id"], calls = "eng-123", 0
+					case "ungranted-team":
+						args["team-id"], calls = "66666666-6666-4666-8666-666666666666", 0
+					}
+					goOutcome := runGoLinearLookup(t, plan, "mcp", operation, args, []any{response}, 200)
+					nodeOutcome := runNodeLinearLookup(t, plan, "mcp", operation, args, []any{response}, 200)
+					require.Equal(t, success, goOutcome.Error == "", goOutcome.Error)
+					require.Equal(t, success, nodeOutcome.Error == "", nodeOutcome.Error)
+					require.Len(t, goOutcome.Calls, calls)
+					require.Equal(t, goOutcome.Calls, nodeOutcome.Calls)
+					require.Equal(t, goOutcome.Secrets, nodeOutcome.Secrets)
+					require.Equal(t, goOutcome.Data, nodeOutcome.Data)
+					if success {
+						if operation == "get-team-issue" {
+							require.Equal(t, map[string]any{"issue": issue}, goOutcome.Data)
+						} else {
+							require.Equal(t, map[string]any{"comments": issue["comments"]}, goOutcome.Data)
+						}
+					} else {
+						require.Empty(t, goOutcome.Data)
+					}
+					if calls == 0 {
+						require.Empty(t, goOutcome.Secrets)
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestLinearAutomaticLookupFrozenHosts(t *testing.T) {
@@ -289,9 +354,9 @@ func TestLinearAutomaticLookupFrozenHosts(t *testing.T) {
 			}
 			_, data, _, err := parseLinearConnectorWorkflow(t, imports, selection)
 			require.NoError(t, err)
-			plan := data.Connectors["linear"].SafeOutputs
+			plan := data.Connectors.Resolved["linear"].SafeOutputs
 			if capability == "mcp" {
-				plan = data.Connectors["linear"].Agent
+				plan = data.Connectors.Resolved["linear"].Agent
 			}
 			encoded, err := plan.Encode()
 			require.NoError(t, err)
@@ -320,7 +385,7 @@ func TestLinearAutomaticLookupFrozenHosts(t *testing.T) {
 func TestLinearShorthandStagingAndSchemas(t *testing.T) {
 	_, data, _, err := parseLinearConnectorWorkflow(t, linearLookupImport, "tools:\n  linear: [get-issue]\nsafe-outputs:\n  staged: true\n  linear-create-issue:\n  linear-add-comment:\n")
 	require.NoError(t, err)
-	plan := data.Connectors["linear"].SafeOutputs
+	plan := data.Connectors.Resolved["linear"].SafeOutputs
 	for operation, args := range map[string]map[string]any{
 		"add-comment":  {"issue-id": "ENG-123", "body": "Body"},
 		"create-issue": {"team-id": "Engineering", "project-id": "abcdef123456", "title": "A reviewed connector title", "body": "Body"},
@@ -331,7 +396,7 @@ func TestLinearShorthandStagingAndSchemas(t *testing.T) {
 		require.Equal(t, args, intent.Arguments, "staging must not claim aliases resolved")
 		runtimePath, err := filepath.Abs("../../actions/setup/js/connector_runtime.cjs")
 		require.NoError(t, err)
-		checkLinearBundledIntent(t, "node", runtimePath, plan, operation, args)
+		checkLinearBundledIntent(t, runtimePath, plan, operation, args)
 		schema, err := plan.InputSchema("safe-output", operation)
 		require.NoError(t, err)
 		properties := schema["properties"].(map[string]any)
@@ -356,22 +421,11 @@ func TestLinearShorthandStagingAndSchemas(t *testing.T) {
 func TestLinearShorthandBundledReadToolSchema(t *testing.T) {
 	_, data, _, err := parseLinearConnectorWorkflow(t, linearLookupImport, "tools:\n  linear: [get-issue]\n")
 	require.NoError(t, err)
-	encoded, err := data.Connectors["linear"].Agent.Encode()
+	encoded, err := data.Connectors.Resolved["linear"].Agent.Encode()
 	require.NoError(t, err)
 	runtimePath, err := filepath.Abs("../../actions/setup/js/connector_runtime.cjs")
 	require.NoError(t, err)
-	command := exec.CommandContext(t.Context(), "node", "-e", `
-const { Readable, Writable } = require("node:stream");
-const runtime = require(process.argv[1]);
-const plan = require("node:fs").readFileSync(0, "utf8");
-const request = JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/list"}) + "\n";
-let response = "";
-const output = new Writable({write(chunk, _, callback) { response += chunk; callback(); }});
-const blocked = () => { throw new Error("tool discovery must not resolve secrets or contact provider"); };
-runtime.serve(plan, Readable.from([request]), output, {
-  env: new Proxy({}, {get: blocked}), fetchImpl: blocked,
-}).then(() => process.stdout.write(response)).catch(error => {process.stderr.write(error.message); process.exitCode = 1;});
-`, runtimePath)
+	command := nodejstest.Command(t, nodejstest.Fixture(t, "linear_lookup_linear_shorthand_bundled_read_tool_schema.cjs"), runtimePath)
 	command.Env = []string{}
 	command.Stdin = strings.NewReader(encoded)
 	output, err := command.CombinedOutput()
@@ -387,7 +441,7 @@ runtime.serve(plan, Readable.from([request]), output, {
 	require.NoError(t, json.Unmarshal(output, &response))
 	require.Len(t, response.Result.Tools, 1)
 	require.Equal(t, "get-issue", response.Result.Tools[0].Name)
-	goSchema, err := data.Connectors["linear"].Agent.InputSchema("mcp", "get-issue")
+	goSchema, err := data.Connectors.Resolved["linear"].Agent.InputSchema("mcp", "get-issue")
 	require.NoError(t, err)
 	goField := goSchema["properties"].(map[string]any)["issue-id"].(map[string]any)
 	nodeField := response.Result.Tools[0].InputSchema["properties"].(map[string]any)["issue-id"].(map[string]any)

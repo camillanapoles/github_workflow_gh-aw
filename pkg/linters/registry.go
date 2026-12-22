@@ -23,6 +23,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/errortypeassertion"
 	"github.com/github/gh-aw/pkg/linters/errstringmatch"
 	"github.com/github/gh-aw/pkg/linters/excessivefuncparams"
+	"github.com/github/gh-aw/pkg/linters/execcommandoutputerrdiscard"
 	"github.com/github/gh-aw/pkg/linters/execcommandwithoutcontext"
 	"github.com/github/gh-aw/pkg/linters/fileclosenotdeferred"
 	"github.com/github/gh-aw/pkg/linters/filepathwalkpreferwalkdir"
@@ -35,6 +36,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/goroutinemissingrecover"
 	"github.com/github/gh-aw/pkg/linters/goroutineresourceleak"
 	"github.com/github/gh-aw/pkg/linters/hardcodedfilepath"
+	"github.com/github/gh-aw/pkg/linters/hasprefixdotdotpathescape"
 	"github.com/github/gh-aw/pkg/linters/httpclientnotimeout"
 	"github.com/github/gh-aw/pkg/linters/httpnoctx"
 	"github.com/github/gh-aw/pkg/linters/httprespbodyclose"
@@ -42,6 +44,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/ignoredlocalerror"
 	"github.com/github/gh-aw/pkg/linters/ioutildeprecated"
 	"github.com/github/gh-aw/pkg/linters/jsondecodertrailingdataunchecked"
+	"github.com/github/gh-aw/pkg/linters/jsondecoderunknownfields"
 	"github.com/github/gh-aw/pkg/linters/jsonmarshalignoredeerror"
 	"github.com/github/gh-aw/pkg/linters/jsonunmarshalbytesconversion"
 	"github.com/github/gh-aw/pkg/linters/largefunc"
@@ -53,6 +56,8 @@ import (
 	"github.com/github/gh-aw/pkg/linters/mapclearloop"
 	"github.com/github/gh-aw/pkg/linters/mapdeletecheck"
 	"github.com/github/gh-aw/pkg/linters/nilctxpassed"
+	osstatignoredeerrorderef "github.com/github/gh-aw/pkg/linters/os-stat-ignored-error-deref"
+	"github.com/github/gh-aw/pkg/linters/osexitafterdefer"
 	"github.com/github/gh-aw/pkg/linters/osexitinlibrary"
 	"github.com/github/gh-aw/pkg/linters/osgetenvlibrary"
 	"github.com/github/gh-aw/pkg/linters/osisnotexist"
@@ -67,6 +72,7 @@ import (
 	reflectdeepequalusage "github.com/github/gh-aw/pkg/linters/reflect-deepequal-usage"
 	"github.com/github/gh-aw/pkg/linters/regexpcompileinfunction"
 	"github.com/github/gh-aw/pkg/linters/regexpdynamicpattern"
+	"github.com/github/gh-aw/pkg/linters/regexpmatchstringinfunction"
 	"github.com/github/gh-aw/pkg/linters/seenmapbool"
 	"github.com/github/gh-aw/pkg/linters/slicemakezerolength"
 	"github.com/github/gh-aw/pkg/linters/sortbasicslices"
@@ -90,8 +96,10 @@ import (
 	"github.com/github/gh-aw/pkg/linters/timeafterleak"
 	"github.com/github/gh-aw/pkg/linters/timenowsub"
 	"github.com/github/gh-aw/pkg/linters/timesleepnocontext"
+	"github.com/github/gh-aw/pkg/linters/timeurlparseignorederror"
 	"github.com/github/gh-aw/pkg/linters/tolowerequalfold"
 	"github.com/github/gh-aw/pkg/linters/trimleftright"
+	"github.com/github/gh-aw/pkg/linters/trimspacestringbytes"
 	"github.com/github/gh-aw/pkg/linters/typeassertionnil"
 	"github.com/github/gh-aw/pkg/linters/typeassertionokdiscarded"
 	unchecked_deferredclose "github.com/github/gh-aw/pkg/linters/unchecked-deferred-close"
@@ -102,6 +110,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/walkfuncerrshadow"
 	"github.com/github/gh-aw/pkg/linters/wgdonenotdeferred"
 	"github.com/github/gh-aw/pkg/linters/writebytestring"
+	"github.com/github/gh-aw/pkg/linters/writefilepublicpermsensitive"
 )
 
 // All returns all registered custom analysis linters.
@@ -134,6 +143,7 @@ var allAnalyzers = []*analysis.Analyzer{
 	errstringmatch.Analyzer,
 	errorfwrapv.Analyzer,
 	errorsnewerrorstring.Analyzer,
+	execcommandoutputerrdiscard.Analyzer,
 	execcommandwithoutcontext.Analyzer,
 	excessivefuncparams.Analyzer,
 	fileclosenotdeferred.Analyzer,
@@ -146,6 +156,7 @@ var allAnalyzers = []*analysis.Analyzer{
 	goroutineresourceleak.Analyzer,
 	goroutinemissingrecover.Analyzer,
 	hardcodedfilepath.Analyzer,
+	hasprefixdotdotpathescape.Analyzer,
 	httpclientnotimeout.Analyzer,
 	httpnoctx.Analyzer,
 	httprespbodyclose.Analyzer,
@@ -159,11 +170,13 @@ var allAnalyzers = []*analysis.Analyzer{
 	mapclearloop.Analyzer,
 	mapdeletecheck.Analyzer,
 	nilctxpassed.Analyzer,
+	osexitafterdefer.Analyzer,
 	osexitinlibrary.Analyzer,
 	osgetenvlibrary.Analyzer,
 	osisnotexist.Analyzer,
 	osopenreadallpreferreadfile.Analyzer,
 	osremoveuncheckedcleanup.Analyzer,
+	osstatignoredeerrorderef.Analyzer,
 	ossetenvlibrary.Analyzer,
 	packagelevelmutableslicemap.Analyzer,
 	panicinlibrarycode.Analyzer,
@@ -173,6 +186,7 @@ var allAnalyzers = []*analysis.Analyzer{
 	reflectdeepequalusage.Analyzer,
 	regexpcompileinfunction.Analyzer,
 	regexpdynamicpattern.Analyzer,
+	regexpmatchstringinfunction.Analyzer,
 	ssljson.Analyzer,
 	seenmapbool.Analyzer,
 	slicemakezerolength.Analyzer,
@@ -194,6 +208,7 @@ var allAnalyzers = []*analysis.Analyzer{
 	stringssplitfirst.Analyzer,
 	stringscountcontains.Analyzer,
 	jsondecodertrailingdataunchecked.Analyzer,
+	jsondecoderunknownfields.Analyzer,
 	jsonmarshalignoredeerror.Analyzer,
 	jsonunmarshalbytesconversion.Analyzer,
 	lenstringzero.Analyzer,
@@ -201,8 +216,10 @@ var allAnalyzers = []*analysis.Analyzer{
 	timeafterleak.Analyzer,
 	timesleepnocontext.Analyzer,
 	timenowsub.Analyzer,
+	timeurlparseignorederror.Analyzer,
 	tolowerequalfold.Analyzer,
 	trimleftright.Analyzer,
+	trimspacestringbytes.Analyzer,
 	typeassertionnil.Analyzer,
 	typeassertionokdiscarded.Analyzer,
 	uncheckedsliceindex.Analyzer,
@@ -213,4 +230,5 @@ var allAnalyzers = []*analysis.Analyzer{
 	walkfuncerrshadow.Analyzer,
 	wgdonenotdeferred.Analyzer,
 	writebytestring.Analyzer,
+	writefilepublicpermsensitive.Analyzer,
 }

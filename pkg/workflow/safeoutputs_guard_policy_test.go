@@ -24,7 +24,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 		{
 			name: "single repo pattern",
 			githubTool: map[string]any{
-				"repos":         "github/gh-aw",
+				"allowed-repos": "github/gh-aw",
 				"min-integrity": "approved",
 			},
 			expectedPolicies: map[string]any{
@@ -39,7 +39,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 		{
 			name: "owner wildcard pattern",
 			githubTool: map[string]any{
-				"repos":         "github/*",
+				"allowed-repos": "github/*",
 				"min-integrity": "approved",
 			},
 			expectedPolicies: map[string]any{
@@ -54,7 +54,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 		{
 			name: "repo prefix wildcard pattern",
 			githubTool: map[string]any{
-				"repos":         "github/gh-aw*",
+				"allowed-repos": "github/gh-aw*",
 				"min-integrity": "approved",
 			},
 			expectedPolicies: map[string]any{
@@ -69,7 +69,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 		{
 			name: "repos set to all",
 			githubTool: map[string]any{
-				"repos":         "all",
+				"allowed-repos": "all",
 				"min-integrity": "approved",
 			},
 			expectedPolicies: map[string]any{
@@ -84,7 +84,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 		{
 			name: "repos set to public",
 			githubTool: map[string]any{
-				"repos":         "public",
+				"allowed-repos": "public",
 				"min-integrity": "none",
 			},
 			expectedPolicies: map[string]any{
@@ -112,9 +112,37 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 			description: "github.repository expression should map to runtime repository scope",
 		},
 		{
+			name: "duplicate allowed repos as []any",
+			githubTool: map[string]any{
+				"allowed-repos": []any{"github/*", "microsoft/copilot", "github/*", "microsoft/copilot"},
+				"min-integrity": "approved",
+			},
+			expectedPolicies: map[string]any{
+				"write-sink": map[string]any{
+					"accept":          []string{"private:github", "private:microsoft/copilot"},
+					"sink-visibility": sinkVisibilityExpr,
+				},
+			},
+			description: "Duplicate transformed patterns should be removed in first-seen order",
+		},
+		{
+			name: "duplicate allowed repos as []string",
+			githubTool: map[string]any{
+				"allowed-repos": []string{"github/gh-aw", "github/copilot*", "github/gh-aw"},
+				"min-integrity": "approved",
+			},
+			expectedPolicies: map[string]any{
+				"write-sink": map[string]any{
+					"accept":          []string{"private:github/gh-aw", "private:github/copilot*"},
+					"sink-visibility": sinkVisibilityExpr,
+				},
+			},
+			description: "Duplicate string patterns should be removed in first-seen order",
+		},
+		{
 			name: "multiple repo patterns as []any",
 			githubTool: map[string]any{
-				"repos": []any{
+				"allowed-repos": []any{
 					"github/gh-aw*",
 					"github/copilot*",
 				},
@@ -135,7 +163,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 		{
 			name: "multiple repo patterns as []string",
 			githubTool: map[string]any{
-				"repos": []string{
+				"allowed-repos": []string{
 					"github/gh-aw",
 					"github/copilot-cli",
 				},
@@ -156,7 +184,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 		{
 			name: "mixed patterns with owner wildcard",
 			githubTool: map[string]any{
-				"repos": []string{
+				"allowed-repos": []string{
 					"github/*",
 					"microsoft/copilot",
 				},
@@ -177,7 +205,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 		{
 			name: "array with all three pattern types",
 			githubTool: map[string]any{
-				"repos": []string{
+				"allowed-repos": []string{
 					"github/*",           // owner wildcard
 					"microsoft/copilot*", // prefix wildcard
 					"google/gemini",      // specific repo
@@ -200,7 +228,7 @@ func TestDeriveSafeOutputsGuardPolicyFromGitHub(t *testing.T) {
 		{
 			name: "array with multiple owner wildcards",
 			githubTool: map[string]any{
-				"repos": []any{
+				"allowed-repos": []any{
 					"github/*",
 					"microsoft/*",
 					"google/*",

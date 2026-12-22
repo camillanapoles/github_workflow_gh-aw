@@ -7,6 +7,8 @@ disable-agentic-editing: true
 ---
 
 import Video from '../../../components/Video.astro';
+import { Image } from 'astro:assets';
+import authenticationPaths from '../../../assets/diagrams/auth-2026-11-27.svg';
 
 This page describes authentication settings for GitHub Agentic Workflows.
 
@@ -15,6 +17,8 @@ Two kinds of authentication are needed
 1. Authentication for model inference for your chosen AI engine.
 
 2. Authentication for GitHub API operations, safe outputs and other GitHub operations.
+
+<Image src={authenticationPaths} alt="A workflow uses separate authentication paths for model inference and GitHub operations." />
 
 ## Authenticating your AI Engine
 
@@ -60,9 +64,9 @@ Workflows using the following **read** operations from GitHub require [Additiona
 - **Read from projects**
 - **GitHub tools remote mode**
 
-Workflows using the following features of [Safe Outputs](/gh-aw/reference/safe-outputs/) require additional authentication, via either a secret containing a PAT or GitHub App:
+Workflows using the following features of [Safe Outputs](/gh-aw/reference/safe-outputs/) require additional authentication. Use a PAT or GitHub App unless noted otherwise:
 - [**Safe outputs writing cross-repo**](/gh-aw/reference/safe-outputs/#cross-repository-operations)
-- [**Safe outputs assigning Copilot coding agent to issues/PRs**](/gh-aw/reference/copilot-cloud-agent/)
+- [**Safe outputs assigning Copilot coding agent to issues/PRs**](/gh-aw/reference/copilot-cloud-agent/) — **PAT required; GitHub App tokens are not supported.** Configure `github-token:` under `assign-to-agent` or at the `safe-outputs` level, or set the `GH_AW_AGENT_TOKEN` secret. Without an explicit token, resolution tries `GH_AW_AGENT_TOKEN || GH_AW_GITHUB_TOKEN || GITHUB_TOKEN`. See the [Copilot Cloud Agent authentication caution](/gh-aw/reference/copilot-cloud-agent/#using-a-github-app).
 - [**Safe outputs updating GitHub Projects**](/gh-aw/patterns/project-ops/#project-token-authentication)
 - [**Safe outputs triggering CI on PRs**](/gh-aw/reference/triggering-ci/)
 
@@ -121,7 +125,7 @@ permissions:
 When this permission is present, gh-aw automatically uses the GitHub Actions token for Copilot inference. Any value set for `COPILOT_GITHUB_TOKEN` or `GH_AW_GITHUB_TOKEN` is **ignored** for inference — those tokens are not passed to the Copilot engine.
 
 > [!NOTE]
-> `copilot-requests: write` requires that your organization has a Copilot subscription and that centralized billing is enabled. If the Actions token does not have Copilot access, the workflow will fail at the inference step — configure `COPILOT_GITHUB_TOKEN` instead.
+> `copilot-requests: write` requires an organization-owned repository, a Copilot subscription with centralized billing enabled, and an Actions token with Copilot access. On GHES or another non-GitHub.com deployment, confirm with your enterprise administrator that organization-billed `copilot-requests: write` is available for inference on the target deployment before relying on it; see [Copilot Engine Prerequisites on GHES](/gh-aw/troubleshooting/common-issues/#copilot-engine-prerequisites-on-ghes). It is not available in personal repositories. If organization billing is unavailable, omit the permission and use `COPILOT_GITHUB_TOKEN` if PAT-based Copilot inference is approved.
 
 **Why this is preferred**:
 
@@ -129,16 +133,24 @@ When this permission is present, gh-aw automatically uses the GitHub Actions tok
 - Billing flows through the organization's Copilot plan, not an individual user's quota.
 - Works seamlessly in forked repos and organization workflows without sharing a personal token.
 
+#### Check the run's model list
+
+The Actions job token can see fewer Copilot models than an organization member's token, even when the model is enabled in your organization's Copilot settings. Download the same run's `agent` artifact and open `sandbox/firewall/awf-reflect.json`. In `endpoints`, find the configured Copilot provider and check its `models` array for the exact model ID. If `models_fetch_complete` is `true` and the configured provider has a valid model array that omits the ID, that endpoint did not advertise the model in this run. If the flag is `false` or missing, discovery is incomplete; a missing file, provider, or model array also leaves availability unknown. See [Audit](/gh-aw/reference/audit/) for how ambiguous or contradictory evidence is handled.
+
+If the model was not advertised but is available to you, and your organization allows PAT-based inference, omit `copilot-requests: write`, set the [`COPILOT_GITHUB_TOKEN`](#copilot_github_token) secret to your fine-grained PAT, and recompile the workflow.
+
 ---
 
 ### `COPILOT_GITHUB_TOKEN`
 
 > [!TIP]
-> If your organization has a Copilot subscription, use [`copilot-requests: write`](#copilot-requests-write-permission) instead. It requires no PAT, no secret management, and bills centrally through your org.
+> If your workflow repository is organization-owned, your organization has a Copilot subscription with [centralized billing enabled for Copilot requests](/gh-aw/reference/billing/#github-copilot-default-engine), and the Actions token has Copilot access, use [`copilot-requests: write`](#copilot-requests-write-permission) instead. It requires no PAT or secret management and bills centrally through your org.
 
 Use `COPILOT_GITHUB_TOKEN` when you need to authenticate Copilot inference with a specific user's PAT — for example, in personal repositories or when centralized org billing is not available. When `permissions: copilot-requests: write` is set in your workflow, this secret is ignored for inference.
 
 When using this PAT-based Copilot authentication path, set a GitHub Actions secret to a fine-grained Personal Access Token (PAT) that can authenticate Copilot CLI.
+
+Set `copilot-requests: none` to opt out of organization billing and suppress the compile tip; see [Billing](/gh-aw/reference/billing/#github-copilot-default-engine).
 
 **Setup**:
 
@@ -224,6 +236,46 @@ To route Claude through a custom Anthropic-compatible endpoint (e.g., an interna
 See also [AI Engines](/gh-aw/reference/engines/#built-in-ai-engines) for additional configuration needed when using Claude with GitHub MCP.
 
 ---
+
+### Databricks OIDC (Unity Gateway)
+
+> [!WARNING]
+> Databricks OIDC authentication is experimental. Configuration and behavior may change without deprecation.
+
+Claude can authenticate to Databricks Unity Gateway using GitHub OIDC and the AWF API proxy, without an `ANTHROPIC_API_KEY`. AWF v0.29.21 or newer and an enabled firewall are required.
+
+Configure a service-principal federation policy with issuer `https://token.actions.githubusercontent.com`, the Databricks account ID as audience, and a subject such as `repo:<owner>/<repo>:ref:refs/heads/main`. Grant the service principal access to the model through Unity Gateway.
+
+```aw wrap
+permissions:
+  contents: read
+  id-token: write
+
+engine:
+  id: claude
+  env:
+    ANTHROPIC_BASE_URL: https://workspace.example.com/ai-gateway/anthropic
+  auth:
+    type: github-oidc
+    provider: databricks
+    databricks-host: https://workspace.example.com
+    databricks-client-id: ${{ vars.DATABRICKS_CLIENT_ID }}
+    audience: ${{ vars.DATABRICKS_ACCOUNT_ID }}
+```
+
+`databricks-host` must be a literal HTTPS workspace origin, without credentials, path, query, or fragment. `ANTHROPIC_BASE_URL` must be a literal URL with the same HTTPS origin and no query or fragment. Omit `databricks-client-id` for an account-wide federation policy. `audience` is required and has no default.
+
+| Field | AWF environment variable |
+|---|---|
+| `type` | `AWF_AUTH_TYPE` |
+| `provider` | `AWF_AUTH_PROVIDER` |
+| `databricks-host` | `AWF_AUTH_DATABRICKS_HOST` |
+| `databricks-client-id` | `AWF_AUTH_DATABRICKS_CLIENT_ID` |
+| `audience` | `AWF_AUTH_OIDC_AUDIENCE` |
+
+Values explicitly set in `engine.env` override auth-derived environment variables. For Databricks OIDC, `AWF_AUTH_TYPE` and `AWF_AUTH_PROVIDER` must match the declared authentication, and an overridden workspace host must also be a literal HTTPS origin.
+
+For static credentials, `sandbox.agent.targets.anthropic.auth-header` and `auth-scheme` can configure the upstream header and HTTP scheme, for example `Authorization` and `Bearer`. The same fields are available for the `openai` target. `auth-scheme` requires AWF and the API proxy image v0.29.21 or newer and does not change OIDC authentication.
 
 ### Anthropic Workload Identity Federation (WIF)
 
@@ -426,11 +478,13 @@ network:
 provider, and an enabled firewall; `sandbox.agent: false` is not supported.
 The compiler maps these values to `AWF_AUTH_OPENAI_*` and
 `AWF_AUTH_OIDC_AUDIENCE` for the AWF API proxy. OpenAI WIF requires AWF
-`v0.29.11` or newer; this is also the current default pin. An explicit
+`v0.29.21` or newer, which includes OIDC authentication metadata in `/reflect`
+and fixes refresh scheduling for short-lived tokens. Earlier releases cannot
+pass the Codex startup authentication check. An explicit
 `sandbox.agent.version` or `network.firewall.version` must use a full semantic
 version at or above that minimum, not a moving tag such as `latest`. If
 `sandbox.agent.images.api-proxy` overrides the proxy image, its semantic-version
-tag must also be `v0.29.11` or newer; digest-only references and non-version tags
+tag must also be `v0.29.21` or newer; digest-only references and non-version tags
 such as `stable` are rejected. The version gate also applies when WIF is
 configured through `engine.env.AWF_AUTH_*` instead of `engine.auth`.
 The proxy uses its dedicated egress path
@@ -543,7 +597,7 @@ Common authentication errors and how to resolve them:
 
 **`403 Forbidden` or inference failure with `copilot-requests: write`**
 
-The GitHub Actions token does not have Copilot inference access for this organization. Confirm that your organization has an active Copilot subscription with centralized billing and that the workflow's `permissions:` block includes `copilot-requests: write`. If centralized billing is not available, fall back to [`COPILOT_GITHUB_TOKEN`](#copilot_github_token).
+Confirm that the workflow repository is organization-owned, your organization has an active Copilot subscription with centralized billing, the Actions token has Copilot access, and the workflow's `permissions:` block includes `copilot-requests: write`. If centralized billing is not available, fall back to [`COPILOT_GITHUB_TOKEN`](#copilot_github_token).
 
 **`403 "Resource not accessible by personal access token"` (Copilot)**
 
@@ -555,7 +609,7 @@ The `ANTHROPIC_API_KEY` secret is missing, expired, or invalid. Verify the key i
 
 **`401 Unauthorized` or `403 Forbidden` (Codex)**
 
-The `OPENAI_API_KEY` (or `CODEX_API_KEY`) secret is missing, expired, or has insufficient quota. Verify the key at https://platform.openai.com/api-keys. If using a custom endpoint, confirm `OPENAI_BASE_URL` points to a reachable host and that the host is listed under `network.allowed`.
+The `OPENAI_API_KEY` (or `CODEX_API_KEY`) secret is missing, expired, or has insufficient quota. Verify the key at https://platform.openai.com/api-keys. If using a custom endpoint, confirm `OPENAI_BASE_URL` points to a reachable host. The firewall allows the configured host automatically (including `${{ vars.* }}`/`${{ secrets.* }}` values resolved at runtime), so broad `network.allowed` entries are unnecessary. If `sandbox.agent.version` pins an older AWF version, list the exact host in `network.allowed`.
 
 **`401 Unauthorized` (Gemini)**
 
@@ -575,9 +629,31 @@ Possible endpoint, account, model, or policy mismatch; this error alone does not
 
 For enhanced security with short-lived tokens, you may configure a GitHub App instead of using PATs.
 
-This does not apply to `COPILOT_GITHUB_TOKEN`, which must currently be a PAT. A single GitHub App can be used for all other GitHub authentication needs in GitHub Agentic Workflows, including tool authentication and safe outputs.
+This does not apply to `COPILOT_GITHUB_TOKEN`, which must currently be a PAT. A single GitHub App can be used for other GitHub authentication needs in GitHub Agentic Workflows, including tool authentication and safe outputs that support GitHub App tokens.
 
-After creating your app, configure it in your workflow:
+### Workload federation
+
+With `workload-federation: true`, GitHub Actions exchanges an OIDC token for a short-lived GitHub App installation token. The public preview supports private apps installable only in their owning organization and workflows in that organization.
+
+Create a [workload federation policy](https://docs.github.com/apps/creating-github-apps/registering-a-github-app/creating-a-workload-federation-policy-for-a-github-app) on the app for the repository, compiled `.lock.yml` workflow (not the Markdown source), branch, and trigger events. Use the app's client ID, not its numeric app ID, and omit `private-key`:
+
+```aw wrap
+safe-outputs:
+  github-app:
+    client-id: ${{ vars.APP_CLIENT_ID }}
+    workload-federation: true
+  create-issue:
+```
+
+The compiler grants `id-token: write` to jobs that mint federated tokens. This permission applies to **all steps in each such job**. The app installation and requested token permissions still limit repository access. `ignore-if-missing: true` skips minting if the client ID is unavailable, not if the policy rejects the workflow.
+
+Federated tokens used by the agent job require the AWF sandbox to be enabled at version `v0.25.3` or newer so the agent cannot access the Actions OIDC request credentials. If static checkout generates an `agentics-maintenance-<repository>.yml` workflow, include that generated workflow, its repository, branch, and trigger events in the app's trust policy as well.
+
+The same credential fields work in nested GitHub App settings, including checkout overrides, connector credentials, `tools.comment-memory.github-app` for comment-memory restores, managed writes, and comment-backed ledger jobs, and [custom safe jobs](/gh-aw/reference/custom-safe-outputs/). For `observability.otlp.github-app`, a client ID with workload federation requests an installation token. An empty object or `audience` alone still requests a direct OIDC token for the collector.
+
+### Private key authentication
+
+For key-based authentication, configure the app with a private key secret:
 
 ```yaml wrap
 permissions:
@@ -620,6 +696,12 @@ safe-outputs:
 When you configure `github-app:` for safe outputs, tokens are minted with permissions specific to the safe output operations being performed, rather than the broader job-level permissions. This provides enhanced security by ensuring that tokens have the minimum necessary permissions for their specific use case.
 
 For workflows that need different permission sets for different safe outputs, configure a handler-specific override under the output type itself. A handler-level `github-app` mints a dedicated installation token for that handler only, while outputs without an override continue to inherit the top-level `safe-outputs.github-app` fallback.
+
+The separate SARIF upload job checks `create-code-scanning-alert` first. It uses the output's `github-app` or, if no App is configured there, its `github-token`. Only when neither is set does it check `safe-outputs.github-app` and then `safe-outputs.github-token`. For example, a shared token does not override a dedicated scanning App.
+
+The upload job mints a fresh token for the selected App. Missing App credentials fail the job unless the App sets `ignore-if-missing: true`. In that case, the upload uses the first configured `github-token` (output, then shared) or, if neither is set, the standard non-App token chain. It does not fall back to the checkout credential when an App is missing.
+
+The SARIF upload App token requests `security-events: write` and `actions: read`. The separate checkout restore App token requests only `contents: read` unless no separate upload credential is configured, in which case it also requests `security-events: write` so it can remain the upload fallback.
 
 ```yaml wrap
 safe-outputs:

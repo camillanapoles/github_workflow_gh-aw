@@ -37,6 +37,8 @@ description: Generates and maintains specification-driven test suites for each G
 emoji: 📋
 max-turns: 100
 model: router/balanced
+model-routing:
+  adaptive: true
 engine:
   id: codex
   model-provider: github
@@ -59,6 +61,8 @@ evals:
     question: Did the agent process at least one Go package for specification-driven test generation?
   - id: pr_created_or_noop
     question: Was a pull request created with new or updated test suites, or was noop used when no packages required test generation?
+features:
+  system-prompt: lazy
 ---
 
 # Package Specification Enforcer

@@ -23,12 +23,13 @@ var initLog = logger.New("cli:init")
 
 // InitOptions contains all configuration options for repository initialization
 type InitOptions struct {
-	Ctx              context.Context
-	Verbose          bool
-	Quiet            bool
-	Engine           string
-	NoGitattributes  bool
-	Skill            bool
+	Ctx             context.Context
+	Verbose         bool
+	Quiet           bool
+	Engine          string
+	NoGitattributes bool
+	Skill           bool
+	// Deprecated: dispatcher agents are no longer installed.
 	Agent            bool
 	MCP              bool
 	CodespaceRepos   []string
@@ -70,6 +71,11 @@ func InitRepository(opts InitOptions) error {
 	}
 	initLog.Print("Verified git repository")
 
+	if err := deleteLegacyDispatcherAgents(opts.Verbose); err != nil {
+		initLog.Printf("Failed to delete legacy dispatcher agents: %v", err)
+		return err
+	}
+
 	// Auto-detect GHES deployment and configure aw.json ghes: true when needed.
 	// ensureGHESRepoConfig skips detection in CI, where gh-proxy can make the environment look like GHES.
 	if _, err := ensureGHESRepoConfig(opts.Verbose); err != nil {
@@ -106,18 +112,6 @@ func InitRepository(opts InitOptions) error {
 	}
 
 	if copilotArtifactsEnabled {
-		if opts.Agent {
-			initLog.Print("Writing agentic workflows custom agent")
-			if err := ensureAgenticWorkflowsAgent(opts.Verbose, true); err != nil {
-				initLog.Printf("Failed to write agentic workflows custom agent: %v", err)
-				return fmt.Errorf("failed to write agentic workflows custom agent: %w", err)
-			}
-			if opts.Verbose {
-				fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Created agentic workflows custom agent"))
-			}
-		} else {
-			initLog.Print("Skipping agentic workflows custom agent")
-		}
 		if err := deleteLegacyAgentFiles(opts.Verbose); err != nil {
 			initLog.Printf("Failed to delete legacy agent files: %v", err)
 			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to delete legacy agent files: %v", err)))
@@ -280,15 +274,37 @@ func ensureMaintenanceWorkflow(ctx context.Context, verbose bool) error {
 
 	// Parse all workflows to collect WorkflowData
 	var workflowDataList []*workflow.WorkflowData
+	var policies workflow.WorkQueuePolicies
+	// Dispatcher workflows derive from the compiled queue policy; any workflow that fails to
+	// parse or prepare it may be a queue participant, so existing dispatchers stay untouched.
+	// Markdown without frontmatter, shared components and redirect stubs are not workflows,
+	// as in directory compilation.
+	queuePolicyReady := true
+	if withFrontmatter, err := filterMarkdownFilesWithFrontmatter(files); err != nil {
+		initLog.Printf("Cannot filter workflow files: %v", err)
+		queuePolicyReady = false
+	} else {
+		files = withFrontmatter
+	}
 	for _, file := range files {
 		initLog.Printf("Parsing workflow: %s", file)
+		setWorkflowFileContext(compiler, file)
 		workflowData, err := compiler.ParseWorkflowFile(file)
 		if err != nil {
 			// Ignore parse errors - workflows might be incomplete during init
 			initLog.Printf("Skipping workflow %s due to parse error: %v", file, err)
+			if !errors.As(err, new(*workflow.SharedWorkflowError)) && !errors.As(err, new(*workflow.RedirectOnlyWorkflowError)) {
+				queuePolicyReady = false
+			}
 			continue
 		}
+		policy, err := compiler.PrepareWorkQueuePolicy(workflowData, file)
+		if err != nil {
+			initLog.Printf("Cannot prepare work queue policy of %s: %v", file, err)
+			queuePolicyReady = false
+		}
 
+		policies = append(policies, policy)
 		workflowDataList = append(workflowDataList, workflowData)
 	}
 
@@ -297,22 +313,34 @@ func ensureMaintenanceWorkflow(ctx context.Context, verbose bool) error {
 	initLog.Printf("Generating maintenance workflow for %d workflows", len(workflowDataList))
 
 	// Load repo-level configuration (optional; errors are non-fatal during init).
-	repoConfig, err := workflow.LoadRepoConfig(gitRoot)
-	if err != nil {
-		initLog.Printf("Failed to load repo config, using defaults: %v", err)
+	repoConfig, repoConfigErr := workflow.LoadRepoConfig(gitRoot)
+	if repoConfigErr != nil {
+		initLog.Printf("Failed to load repo config, using defaults: %v", repoConfigErr)
 		repoConfig = nil
 	}
 
-	if err := workflow.GenerateMaintenanceWorkflow(ctx, workflow.GenerateMaintenanceWorkflowOptions{
-		WorkflowDataList: workflowDataList,
-		WorkflowDir:      workflowsDir,
-		Version:          GetVersion(),
-		ActionMode:       compiler.GetActionMode(),
-		ActionTag:        compiler.GetActionTag(),
-		RepoConfig:       repoConfig,
-		RepoSlug:         compiler.GetRepositorySlug(),
-	}); err != nil {
+	opts := maintenanceWorkflowOptions(compiler, workflowDataList, policies)
+	opts.WorkflowDir = workflowsDir
+	opts.Version = GetVersion()
+	opts.RepoConfig = repoConfig
+	if err := workflow.GenerateMaintenanceWorkflow(ctx, opts); err != nil {
 		return fmt.Errorf("failed to generate maintenance workflow: %w", err)
+	}
+	// An unreadable aw.json or an unprepared queue policy leaves existing dispatcher workflows untouched.
+	if repoConfigErr == nil && queuePolicyReady {
+		if err := workflow.GenerateWorkQueueDispatcherWorkflows(ctx, workflow.GenerateWorkQueueDispatcherWorkflowsOptions{
+			WorkQueuePolicies: policies,
+			WorkflowDir:       workflowsDir,
+			Version:           GetVersion(),
+			ActionMode:        compiler.GetActionMode(),
+			ActionTag:         compiler.GetActionTag(),
+			RepoConfig:        repoConfig,
+			RepoSlug:          compiler.GetRepositorySlug(),
+			Resolver:          compiler.GetSharedActionResolver(),
+			PinWarnings:       compiler.GetSharedActionPinWarnings(),
+		}); err != nil {
+			return fmt.Errorf("failed to generate work queue dispatcher workflows: %w", err)
+		}
 	}
 
 	if verbose && len(workflowDataList) > 0 {

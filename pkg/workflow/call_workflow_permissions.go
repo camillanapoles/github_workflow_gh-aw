@@ -9,6 +9,7 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 var callWorkflowPermissionsLog = logger.New("workflow:call_workflow_permissions")
@@ -37,7 +38,7 @@ type callWorkflowPermissionImport struct {
 // the call-* job could still under-grant permissions at runtime. Workers called via
 // call-workflow should declare explicit per-job permissions to ensure reliable extraction.
 func extractJobPermissionsFromParsedWorkflow(workflow map[string]any) *Permissions {
-	merged := NewPermissions()
+	merged := tokenperms.New()
 
 	jobsSection, ok := workflow["jobs"]
 	if !ok {
@@ -61,7 +62,7 @@ func extractJobPermissionsFromParsedWorkflow(workflow map[string]any) *Permissio
 			continue
 		}
 
-		jobPerms := NewPermissionsParserFromValue(permsValue).ToPermissions()
+		jobPerms := tokenperms.NewParserFromValue(permsValue).ToPermissions()
 		callWorkflowPermissionsLog.Printf("Merging permissions from job '%s'", jobName)
 		merged.Merge(jobPerms)
 	}
@@ -69,8 +70,8 @@ func extractJobPermissionsFromParsedWorkflow(workflow map[string]any) *Permissio
 	return merged
 }
 
-func extractCallWorkflowPermissionImport(workflowName, markdownPath string) (*callWorkflowPermissionImport, error) {
-	fileResult, err := findWorkflowFile(workflowName, markdownPath)
+func extractCallWorkflowPermissionImport(reads *workflowReadRecorder, workflowName, markdownPath string, caches ...*parser.ImportCache) (*callWorkflowPermissionImport, error) {
+	fileResult, err := findWorkflowFile(reads, workflowName, markdownPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find workflow file for '%s': %w", workflowName, err)
 	}
@@ -106,7 +107,7 @@ func extractCallWorkflowPermissionImport(workflowName, markdownPath string) (*ca
 	}
 
 	if fileResult.mdExists {
-		perms, err := extractPermissionsFromMDFile(fileResult.mdPath)
+		perms, err := extractPermissionsFromMDFile(fileResult.mdPath, caches...)
 		if err != nil {
 			return nil, err
 		}
@@ -129,7 +130,7 @@ func buildCallWorkflowPermissionsComment(workflowName string, imported *callWork
 	if imported == nil || imported.permissions == nil {
 		return ""
 	}
-	if imported.permissions.RenderToYAML() == "" {
+	if !imported.permissions.HasJobPermissions() {
 		return ""
 	}
 
@@ -167,7 +168,7 @@ func extractPermissionsFromYAMLFile(filePath string) (*Permissions, error) {
 // extractPermissionsFromMDFile reads a .md workflow source and uses the frontmatter-level
 // permissions field plus mandatory activation permissions as a proxy for the job
 // permissions that will be generated when the worker is compiled.
-func extractPermissionsFromMDFile(mdPath string) (*Permissions, error) {
+func extractPermissionsFromMDFile(mdPath string, caches ...*parser.ImportCache) (*Permissions, error) {
 	// mdPath originates from findWorkflowFile(), which validates paths via
 	// isPathWithinDir() to prevent directory traversal before returning them.
 	content, err := os.ReadFile(mdPath) // #nosec G304 -- path pre-validated by findWorkflowFile() via isPathWithinDir()
@@ -175,15 +176,18 @@ func extractPermissionsFromMDFile(mdPath string) (*Permissions, error) {
 		return nil, fmt.Errorf("failed to read workflow source %s: %w", mdPath, err)
 	}
 
-	result, err := parser.ExtractFrontmatterFromContent(string(content))
-	if err != nil || result == nil {
+	result, err := parser.ExtractFrontmatterFromContent(string(content), parser.WithFrontmatterImports(filepath.Dir(mdPath), optionalImportCache(caches)))
+	if err != nil {
 		callWorkflowPermissionsLog.Printf("Failed to extract frontmatter from %s: %v", mdPath, err)
-		return nil, nil
+		return nil, err
+	}
+	if result == nil {
+		return nil, fmt.Errorf("no frontmatter in workflow source %s", mdPath)
 	}
 
-	perms := NewPermissionsContentsRead()
+	perms := tokenperms.NewContentsRead()
 	if permsValue, hasPerms := result.Frontmatter["permissions"]; hasPerms {
-		perms.Merge(NewPermissionsParserFromValue(permsValue).ToPermissions())
+		perms.Merge(tokenperms.NewParserFromValue(permsValue).ToPermissions())
 	}
 	// Admission can be enabled at runtime, so reusable caller permissions must allow OIDC even if frontmatter says otherwise.
 	perms.Set(PermissionIdToken, PermissionWrite)

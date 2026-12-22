@@ -4,6 +4,10 @@ description: Agentic workflow specific frontmatter fields for GitHub Agentic Wor
 
 # Agentic Workflow Frontmatter Fields
 
+See [syntax.md](syntax.md) for the schema index and [syntax-engine.md](syntax-engine.md) for `engine:`. Before setting any field below, read its complete entry for type, defaults, security limits, and interactions. Treat `pkg/parser/schemas/main_workflow_schema.json` as authoritative if an entry conflicts with it.
+
+<!-- instruction-prefix-end -->
+
 ### Agentic Workflow Specific Fields
 
 - **`description:`** - Human-readable workflow description (string)
@@ -19,7 +23,7 @@ description: Agentic workflow specific frontmatter fields for GitHub Agentic Wor
   - Example: `metadata: { team: "platform", priority: "high" }`
 - **`github-token:`** - GitHub token override (must use `${{ secrets.* }}` syntax). Not a top-level field: set it under `on:` (trigger checks), `tools.github`, or `safe-outputs`.
 - **`on.roles:`** - Repository access roles that can trigger workflow (array or `"all"`). Default `[admin, maintainer, write]`; available roles: `admin`, `maintainer`, `maintain`, `write`, `triage`, `read`, `all`.
-- **`on.bots:`** - Bot identifiers allowed to trigger workflow regardless of role permissions (array; e.g. `[dependabot[bot], renovate[bot], github-actions[bot]]`). The bot must be active (installed) on the repository to trigger.
+- **`on.bots:`** - Bot identifiers allowed to trigger workflow regardless of role permissions (array; e.g. `[dependabot[bot], renovate[bot], github-actions[bot]]`). Only GitHub accounts of type `Bot` match; human accounts, even with listed logins, must pass `on.roles:`. The bot must also be active (installed) on the repository.
 - **`strict:`** - Enable enhanced validation for production workflows (boolean, defaults to `true`; strongly recommended)
   - Prefer `strict: true`; `strict: false` is dangerous, should be extremely rare, and must be carefully security reviewed before use
 - **`model:`** - Default LLM model for the agentic engine (string). A nested `engine.model` takes precedence for that engine instance. Accepts full model IDs (e.g. `claude-3-5-sonnet-20241022`, `gpt-5.4`), aliases (e.g. `small`, `large`), and the router values `router`, `router/economy`, `router/balanced`, and `router/robust` (gh-aw per-task model routing; see [syntax-engine.md](syntax-engine.md) for requirements and details). **Unless the task needs a specific model, use `model: router` or a `router/` level.** Eligible workflows with no model already route the same way; see the [default routing eligibility rules](https://github.github.com/gh-aw/reference/model-routing/#default-routing-for-workflows-without-a-model).
@@ -40,7 +44,7 @@ description: Agentic workflow specific frontmatter fields for GitHub Agentic Wor
   - **`max-runs-per-window:`** - Maximum runs allowed per user per time window (required, integer 1-10)
   - **`window:`** - Time window in minutes (integer 1-180, default: 60)
   - **`events:`** - Event types to apply rate limiting to (array; if omitted, applies to all programmatic events)
-    - Available: `workflow_dispatch`, `issue_comment`, `pull_request_review`, `pull_request_review_comment`, `issues`, `pull_request`, `discussion_comment`, `discussion`
+    - Available: `workflow_dispatch`, `issue_comment`, `pull_request_review`, `pull_request_review_comment`, `issues`, `pull_request`, `discussion_comment`, `discussion`, `repository_dispatch`
   - **`ignored-roles:`** - Roles exempt from rate limiting (array of `admin`, `maintain`, `write`, `triage`, `read`; default: `[admin, maintain, write]`). Set to `[]` to apply to all users.
   - Example:
 
@@ -51,7 +55,7 @@ description: Agentic workflow specific frontmatter fields for GitHub Agentic Wor
       ignored-roles: [admin, maintain]
     ```
 
-- **`check-for-updates:`** - Whether the activation job checks that the compiled `gh-aw` version is still supported (boolean, default `true`). When `true`, blocked versions fail fast and below-recommended versions warn. Set `false` only for isolated environments (compiler then warns at compile time).
+- **`check-for-updates:`** - Whether the activation job checks that the compiled `gh-aw` version is still supported (boolean, default `true`). When `true`, blocked versions fail fast and below-recommended versions warn. Set `false` only for isolated environments. It is a compile error in strict mode (the default); it warns only when `strict: false`.
 
 - **`features:`** - Feature flags for experimental or optional features (object)
   - Each flag is a key-value pair; boolean flags (`true`/`false`) or string values are accepted
@@ -64,6 +68,9 @@ description: Agentic workflow specific frontmatter fields for GitHub Agentic Wor
     - `integrity-reactions: true` - Enable reaction-based integrity promotion/demotion. Maintainers can use 👍/❤️ reactions to promote content to `approved` and 👎/😕 to demote it to `none`. Compiler automatically enables `cli-proxy`. Requires `tools.github.min-integrity` to be set and MCPG >= v0.2.18. Defaults: endorsement reactions THUMBS_UP/HEART, disapproval reactions THUMBS_DOWN/CONFUSED, endorser-min-integrity: approved, disapproval-integrity: none.
     - `dangerously-disable-sandbox-agent: true` - Required when `sandbox.agent: false` is set. This opt-out is rejected in strict mode.
     - `dangerously-allow-pull-request-target-forks-all: true` - Lets strict mode accept `on.pull_request_target.forks: ["*"]`; the warning remains. Must be in the main workflow's top-level `features:` (imported features do not count). See [triggers.md](triggers.md).
+    - `system-prompt: eager|lazy` - Experimental AW system prompt mode (`eager` is the default). A GitHub Actions expression can select the mode at runtime.
+    - `intentional-failure: true` - Marks a workflow expected to fail (for example, guardrail stress tests); it is excluded from fleet-health and prod-main success-rate rollups.
+    - `dangerously-allow-roles-read-and-pull-request-target: true` - Suppresses the non-strict warning for `pull_request_target` combined with `on.roles` containing `read` or `all`. Strict mode still rejects this configuration. Set only on explicit user request.
 
 - **`experiments:`** - A/B testing experiments for balanced variant selection (object)
   - Maps experiment names to variant lists (bare array) or full config objects
@@ -159,13 +166,14 @@ description: Agentic workflow specific frontmatter fields for GitHub Agentic Wor
     ```
 
 - **`observability:`** - Workflow observability and telemetry configuration (object)
-  - **`otlp:`** - Export OpenTelemetry spans to any OTLP-compatible backend (Honeycomb, Grafana Tempo, Sentry, etc.) (object)
+  - **`otlp:`** - Export OpenTelemetry spans to any OTLP-compatible backend (Honeycomb, Grafana Tempo, Sentry, etc.) (object), or set `false` in the main workflow to omit compiler-managed OTLP endpoint and credential variables, including settings from imports. Recompile after opting out; see the [OpenTelemetry reference](https://github.github.com/gh-aw/reference/open-telemetry/).
+    - `workload-identity:` - Exchange the GitHub Actions OIDC token for a cloud token before OTLP export. `provider: azure` requires `azure-tenant-id` and `azure-client-id` (optional `azure-cloud`: `public`, `usgovernment`, or `china`); `provider: google` takes `audience` (Workload Identity Provider resource name) and optional `service-account`.
     - `endpoint:` - OTLP collector URL string, a `{url, headers}` object, or an array of them for concurrent multi-endpoint export. Static hostnames are added to the AWF firewall allowlist automatically. Supports GitHub Actions expressions.
     - `github-app:` - Optional runtime auth configuration.
       - Preferred: provide GitHub App credentials (`app-id`/`client-id` + `private-key`) to mint a token with `actions/create-github-app-token` before `actions/setup`.
       - OIDC mode is used when `github-app` is configured without credentials (`app-id`/`client-id` + `private-key`).
       - OIDC mode requires `permissions.id-token: write` on the workflow/job.
-    - `workload-identity:` - Exchange a GitHub Actions OIDC token for a cloud access token before OTLP export. Only `provider: google` is currently supported; requires `audience:` (Google Workload Identity Provider resource name) and accepts optional `service-account:` to impersonate after STS token exchange.
+    - `workload-identity:` - Exchange a GitHub Actions OIDC token for a cloud access token before OTLP export. `provider: google` requires `audience:` (Google Workload Identity Provider resource name) and accepts optional `service-account:` to impersonate after STS token exchange. `provider: azure` requires `azure-tenant-id:` and `azure-client-id:`; optional `azure-cloud:` selects `public` (default), `usgovernment`, or `china`. See the [OpenTelemetry reference](https://github.github.com/gh-aw/reference/open-telemetry/#azure-workload-identity-federation) for Azure Monitor endpoint and federation requirements.
     - `headers:` - Map of HTTP header names to values (e.g. `Authorization: ${{ secrets.OTLP_AUTH }}`) for the string `endpoint:` form; object/array endpoints carry their own `headers:`. Injected as `OTEL_EXPORTER_OTLP_HEADERS`. The comma-separated `key=value` string form is deprecated.
     - `if-missing:` - `error` (default), `warn`, or `ignore` when endpoint/header values resolve empty at runtime (affects MCP gateway OTLP setup only).
     - `attributes:` - Optional map of custom span attributes; values are static strings or `{{ <span-attribute> }}` templates. Exported to backends and masked in runner logs.
@@ -259,7 +267,7 @@ description: Agentic workflow specific frontmatter fields for GitHub Agentic Wor
 - **`engine:`** - AI processor configuration (string or object: `id`, `model`, `permission-mode`, `agent`, `max-continuations`, `driver`, `copilot-sdk`, `auth`, and more). See [syntax-engine.md](syntax-engine.md) for the full field reference, per-engine support notes, and inline driver examples.
 
 - **`network:`** - Network access control for AI engines (top-level field)
-  - String format: `"defaults"` (curated allow-list of development domains)
+  - String format: `"defaults"` (basic infrastructure only: certificate validation, JSON schema, and stock Ubuntu archive/keyserver hosts; add ecosystem identifiers from [network.md](network.md) for package registries)
   - Empty object format: `{}` (no network access)
   - Object format for custom permissions:
 
@@ -302,9 +310,23 @@ description: Agentic workflow specific frontmatter fields for GitHub Agentic Wor
     strict: false
     ```
 
-  - **`sandbox.agent.runtime`** (string) selects the sandbox security and topology profile: `docker` (default: rootless AWF with network isolation), `docker-sudo-iptables` (privileged AWF with legacy iptables networking and host/service access), or `cloud-hypervisor` (preview KVM runtime). Omitting the field is equivalent to `docker`. Cloud Hypervisor is incompatible with `runner.topology: arc-dind`.
+  - **`sandbox.agent.runtime`** (string) selects the sandbox security and topology profile: `docker` (default: rootless AWF with network isolation), `docker-sudo-iptables` (privileged AWF with legacy iptables networking and host/service access), `cloud-hypervisor` (preview KVM runtime), or `nvx` (preview NVX microVM with fail-closed secure defaults). Omitting the field is equivalent to `docker`. Cloud Hypervisor is incompatible with `runner.topology: arc-dind`.
   - **`sandbox.agent.allow-host-ports`** (array of integers) additional host TCP ports the agent may connect to. Requires `runtime: docker-sudo-iptables`. Ports published by `services:` are reached via `--allow-host-service-ports` instead; use this only for host daemons not declared there. There is no `sandbox.agent.legacy-security` field — that mode was replaced by `runtime: docker-sudo-iptables`.
   - **Strict mode**: `sandbox.agent` blocks without an explicit `id: awf` are rejected in strict mode. Any non-nil, non-disabled agent config without `id`/`type` defaults to AWF at runtime.
+
+- **Step-level `network:` / `sandbox:` (experimental)** - Put either field on a `run:` step to execute that script in AWF. Supported locations are `pre-steps:`, `steps:`, `pre-agent-steps:`, `post-steps:`, and custom-job `pre-steps:` / `steps:`. For example:
+
+  ```yaml
+  steps:
+    - run: npm ci
+      network:
+        allowed: [node]
+    - run: npm test
+      network:
+        allowed: [] # No network access
+  ```
+
+  Step-level `network:` does not inherit the top-level policy. If only `sandbox:` is set, the step gets the default ecosystem network policy. Sandboxed steps require AWF v0.29.15 or newer and a Linux runner without ARC/DinD; they must run sequentially, cannot use `background:` or a `parallel:` group, and cannot be `uses:` steps. Unsupported step sections fail compilation. See [sandboxed run steps](../../docs/src/content/docs/reference/steps-jobs.md#sandboxed-run-steps-experimental) for options and limitations.
 
 - **`enclaves:`** - AWF-owned private-repository executors exposed only through the compiler-launched MCP gateway (array). See [enclaves.md](enclaves.md) for the full schema and usage.
 

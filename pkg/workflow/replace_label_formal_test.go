@@ -5,19 +5,20 @@
 // This file encodes the formal specification predicates (P1–P15 and edge
 // cases) for the replace_label safe-output type.
 //
-// Scope: tests here cover two layers:
+// Scope: tests here cover three layers:
 //  1. Production Go code – ValidationConfig shape assertions (P3, edge cases)
 //     and the Go compiler parser for staged mode (P9).
 //  2. Formal spec model – helper functions (formalMatch*, formalCompute*, …)
 //     that re-implement the semantics described in the spec and used to
 //     exercise the invariants at the spec level.
+//  3. Production JavaScript handler – covered by replace_label.test.cjs.
 //
 // The formal helpers are NOT wrappers around the production JavaScript handler
 // (actions/setup/js/replace_label.cjs).  Regressions in the JS handler are
 // detected by the JavaScript test suite (replace_label.test.cjs) and
-// integration tests, not by this file.  When matching semantics differ from
-// the JS runtime (e.g. glob case-sensitivity), the helper is documented to
-// match the production default so the spec invariants stay accurate.
+// integration tests. When matching semantics differ from the JS runtime (e.g.
+// glob case-sensitivity), the helper is documented to match the production
+// default so the spec invariants stay accurate.
 package workflow
 
 import (
@@ -34,9 +35,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	yamlv3 "gopkg.in/yaml.v3"
+	yamlv3 "go.yaml.in/yaml/v3"
 )
 
 type formalReplaceLabelOutcome struct {
@@ -386,30 +388,30 @@ func TestFormalReplaceLabelP2_FieldMaxLength(t *testing.T) {
 }
 
 func TestFormalReplaceLabelP3_DefaultMaxFive(t *testing.T) {
-	cfg, ok := ValidationConfig["replace_label"]
+	cfg, ok := safeoutputs.ValidationConfig["replace_label"]
 	require.True(t, ok)
 	assert.Equal(t, 5, cfg.DefaultMax)
 }
 
 func TestFormalReplaceLabelP3_ValidationConfigFields(t *testing.T) {
-	cfg, ok := ValidationConfig["replace_label"]
+	cfg, ok := safeoutputs.ValidationConfig["replace_label"]
 	require.True(t, ok)
 
-	assert.Equal(t, FieldValidation{Required: true, Type: "string", Sanitize: true, MaxLength: 128}, cfg.Fields["label_to_remove"])
-	assert.Equal(t, FieldValidation{Required: true, Type: "string", Sanitize: true, MaxLength: 128}, cfg.Fields["label_to_add"])
+	assert.Equal(t, safeoutputs.FieldValidation{Required: true, Type: "string", Sanitize: true, MaxLength: 128}, cfg.Fields["label_to_remove"])
+	assert.Equal(t, safeoutputs.FieldValidation{Required: true, Type: "string", Sanitize: true, MaxLength: 128}, cfg.Fields["label_to_add"])
 	assert.True(t, cfg.Fields["item_number"].IssueNumberOrTemporaryID)
 	assert.Equal(t, "string", cfg.Fields["repo"].Type)
 	assert.Equal(t, 256, cfg.Fields["repo"].MaxLength)
 }
 
 func TestFormalReplaceLabelRL009_CommonValidationConfig(t *testing.T) {
-	configJSON, err := GetValidationConfigJSONWithDataSchema([]string{"replace_label"}, nil, false, nil)
+	configJSON, err := safeoutputs.GetValidationConfigJSONWithDataSchema([]string{"replace_label"}, nil, false, nil)
 	require.NoError(t, err)
 
-	var config map[string]TypeValidationConfig
+	var config map[string]safeoutputs.TypeValidationConfig
 	require.NoError(t, json.Unmarshal([]byte(configJSON), &config))
 	require.Contains(t, config, "replace_label")
-	assert.Equal(t, ValidationConfig["replace_label"], config["replace_label"])
+	assert.Equal(t, safeoutputs.ValidationConfig["replace_label"], config["replace_label"])
 }
 
 func TestFormalReplaceLabelRL011_MaxExpressionPreservedForRuntime(t *testing.T) {
@@ -420,7 +422,7 @@ func TestFormalReplaceLabelRL011_MaxExpressionPreservedForRuntime(t *testing.T) 
 		},
 	}
 
-	require.NoError(t, validateSafeOutputsMax(config))
+	require.NoError(t, safeoutputs.ValidateSafeOutputsMax(config))
 	assert.Equal(t, "${{ inputs.max }}", *config.ReplaceLabel.Max)
 }
 
@@ -455,18 +457,6 @@ func TestFormalReplaceLabelP7_RequiredLabelsGate(t *testing.T) {
 func TestFormalReplaceLabelP8_TitlePrefixGate(t *testing.T) {
 	assert.True(t, formalTitlePrefixSatisfied("[BUG] crash on startup", "[BUG]"))
 	assert.False(t, formalTitlePrefixSatisfied("crash on startup", "[BUG]"))
-}
-
-func TestFormalReplaceLabelP9_StagedFlagOnConfig(t *testing.T) {
-	compiler := NewCompiler()
-	cfg := compiler.parseReplaceLabelConfig(map[string]any{
-		"replace-label": map[string]any{
-			"staged": true,
-		},
-	})
-	require.NotNil(t, cfg)
-	require.NotNil(t, cfg.Staged)
-	assert.Equal(t, "true", string(*cfg.Staged))
 }
 
 func TestFormalReplaceLabelP9_StagedHandlerResult(t *testing.T) {
@@ -549,7 +539,7 @@ func TestFormalReplaceLabelEdge_HardErrorOutcome(t *testing.T) {
 }
 
 func TestFormalReplaceLabelEdge_ItemNumberAliasFields(t *testing.T) {
-	cfg, ok := ValidationConfig["replace_label"]
+	cfg, ok := safeoutputs.ValidationConfig["replace_label"]
 	require.True(t, ok)
 	itemNumberField := cfg.Fields["item_number"]
 	assert.True(t, itemNumberField.IssueNumberOrTemporaryID)
@@ -584,7 +574,7 @@ func TestFormalBlocklistOrdering(t *testing.T) {
 }
 
 func TestFormalSchemaRequiredFields(t *testing.T) {
-	cfg := ValidationConfig["replace_label"]
+	cfg := safeoutputs.ValidationConfig["replace_label"]
 	assert.True(t, cfg.Fields["label_to_remove"].Required)
 	assert.True(t, cfg.Fields["label_to_add"].Required)
 	assert.False(t, formalRequiredNonEmptyLabel(""))
@@ -598,7 +588,7 @@ func TestFormalRepoMaxLength(t *testing.T) {
 }
 
 func TestFormalCountGate(t *testing.T) {
-	cfg := ValidationConfig["replace_label"]
+	cfg := safeoutputs.ValidationConfig["replace_label"]
 	require.Equal(t, 5, cfg.DefaultMax)
 	assert.Less(t, 4, cfg.DefaultMax)
 	assert.GreaterOrEqual(t, 5, cfg.DefaultMax)
@@ -612,14 +602,6 @@ func TestFormalLabelSetComputation(t *testing.T) {
 	assert.Equal(t, []string{"bug", "done"}, formalComputeNewLabelSet([]string{"bug"}, "in-progress", "done"))
 }
 
-func TestFormalStagedMode(t *testing.T) {
-	compiler := NewCompiler()
-	cfg := compiler.parseReplaceLabelConfig(map[string]any{"replace-label": map[string]any{"staged": true}})
-	require.NotNil(t, cfg)
-	require.NotNil(t, cfg.Staged)
-	assert.Equal(t, "true", string(*cfg.Staged))
-}
-
 type formalRunReplaceLabelOpts struct {
 	Staged      bool
 	LabelToAdd  string
@@ -630,8 +612,8 @@ type formalRunReplaceLabelOpts struct {
 }
 
 // formalRunReplaceLabel models the core execute path of the replace_label handler.
-// OnWrite is invoked exactly once when the handler would call the write API
-// (issues.setLabels). In staged mode the handler must return before reaching
+// OnWrite is invoked exactly once when the handler would call the label mutation.
+// In staged mode the handler must return before reaching
 // OnWrite; this is the invariant asserted by TestFormalStagedMode_NoWriteAPI.
 func formalRunReplaceLabel(opts formalRunReplaceLabelOpts) formalReplaceLabelOutcome {
 	if opts.Staged {
@@ -653,7 +635,7 @@ func TestFormalStagedMode_NoWriteAPI(t *testing.T) {
 	outcome := formalRunReplaceLabel(formalRunReplaceLabelOpts{Staged: true, LabelToAdd: "done", OnWrite: func() { writeCalls++ }})
 	assert.True(t, outcome.Success)
 	assert.True(t, outcome.Staged)
-	assert.Zero(t, writeCalls, "staged mode must not call the write API (setLabels)")
+	assert.Zero(t, writeCalls, "staged mode must not call the label mutation helper")
 }
 
 func TestFormalNonStagedMode_InvokesWriteAPI(t *testing.T) {
@@ -677,17 +659,15 @@ func TestFormalBlockedLabelAddedViaReplaceLabelMidBlocklistChange_NoWriteAPI(t *
 	})
 
 	assert.False(t, outcome.Success)
-	assert.Zero(t, writeCalls, "label_to_add blocked before setLabels must be rejected without calling the write API")
+	assert.Zero(t, writeCalls, "label_to_add blocked before mutation must be rejected without calling the write API")
 }
 
-func TestFormalSingleRESTCall(t *testing.T) {
+func TestFormalTargetedLabelMutations(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(formalRepoRoot(t), "actions", "setup", "js", "replace_label.cjs"))
 	require.NoError(t, err)
 	src := string(data)
-	assert.Equal(t, 1, strings.Count(src, ".setLabels("))
-	assert.Zero(t, strings.Count(src, ".addLabels("))
-	assert.Zero(t, strings.Count(src, ".removeLabel("))
-	assert.Zero(t, strings.Count(src, ".removeLabels("))
+	assert.Contains(t, src, "applyIssueLabelChanges")
+	assert.Zero(t, strings.Count(src, ".setLabels("))
 }
 
 func TestFormalBlocklistSymmetry(t *testing.T) {
@@ -714,14 +694,6 @@ func TestFormalAddDeduplication(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, count)
-}
-
-func TestFormalHardErrorOnRESTFail(t *testing.T) {
-	err := errors.New("service unavailable")
-	require.Error(t, err)
-	outcome := formalReplaceLabelOutcome{Success: false, Skipped: false}
-	assert.False(t, outcome.Success)
-	assert.False(t, outcome.Skipped)
 }
 
 func TestFormalGlobExactNoWildcard(t *testing.T) {
@@ -771,7 +743,7 @@ func TestFormalReplaceLabelErrorCategoryFixture(t *testing.T) {
 		"Label validation failure":           {Codes: []string{"LABEL_BLOCKED", "LABEL_NOT_ALLOWED"}, Stage: "5.4", Result: "soft-skip-warning"},
 		"Gate check (required-labels)":       {Codes: []string{"GATE_REQUIRED_LABELS"}, Stage: "5.5", Result: "skipped-without-run-failure"},
 		"Gate check (title prefix)":          {Codes: []string{"GATE_TITLE_PREFIX"}, Stage: "5.5", Result: "skipped-without-run-failure"},
-		"REST setLabels failure":             {Codes: []string{"SETLABELS_FAILED"}, Stage: "5.8", Result: "hard-error"},
+		"GraphQL label mutation failure":     {Codes: []string{"LABEL_UPDATE_FAILED"}, Stage: "5.8", Result: "hard-error"},
 		"Rate-limit exhausted after retries": {Codes: []string{"RATE_LIMIT_EXHAUSTED"}, Stage: "5.8", Result: "hard-error"},
 	}
 	require.Len(t, fixture.Scenarios, len(expected))

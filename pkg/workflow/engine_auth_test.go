@@ -11,77 +11,40 @@
 package workflow
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/workflow/model"
+	"github.com/github/gh-aw/pkg/workflow/model/engine"
 )
 
-// TestAuthDefinition_RequiredSecretNames verifies that RequiredSecretNames returns the
-// correct secret names depending on the auth strategy.
-func TestAuthDefinition_RequiredSecretNames(t *testing.T) {
-	tests := []struct {
-		name     string
-		auth     *AuthDefinition
-		expected []string
-	}{
-		{
-			name:     "nil auth returns empty",
-			auth:     nil,
-			expected: []string{},
-		},
-		{
-			name: "api-key strategy returns Secret",
-			auth: &AuthDefinition{
-				Strategy: AuthStrategyAPIKey,
-				Secret:   "MY_API_KEY",
-			},
-			expected: []string{"MY_API_KEY"},
-		},
-		{
-			name: "bearer strategy returns Secret",
-			auth: &AuthDefinition{
-				Strategy: AuthStrategyBearer,
-				Secret:   "MY_BEARER_TOKEN",
-			},
-			expected: []string{"MY_BEARER_TOKEN"},
-		},
-		{
-			name: "oauth-client-credentials returns ClientIDRef and ClientSecretRef",
-			auth: &AuthDefinition{
-				Strategy:        AuthStrategyOAuthClientCreds,
-				TokenURL:        "https://auth.example.com/oauth/token",
-				ClientIDRef:     "MY_CLIENT_ID",
-				ClientSecretRef: "MY_CLIENT_SECRET",
-				HeaderName:      "api-key",
-			},
-			expected: []string{"MY_CLIENT_ID", "MY_CLIENT_SECRET"},
-		},
-		{
-			name: "oauth with only ClientIDRef returns just that",
-			auth: &AuthDefinition{
-				Strategy:    AuthStrategyOAuthClientCreds,
-				ClientIDRef: "MY_CLIENT_ID",
-			},
-			expected: []string{"MY_CLIENT_ID"},
-		},
-		{
-			name: "empty strategy with Secret treated like api-key/bearer",
-			auth: &AuthDefinition{
-				Secret: "SOME_SECRET",
-			},
-			expected: []string{"SOME_SECRET"},
-		},
+func TestEngineSettingsCompatibility(t *testing.T) {
+	zero := 0
+	config := &engine.EngineConfig{
+		Cooldown:           &zero,
+		DeprecatedMaxTurns: "internal",
+		InlineProviderAuth: &AuthDefinition{Strategy: model.AuthStrategyBearer, Secret: "TOKEN"},
 	}
+	require.IsType(t, (*model.EngineConfig)(nil), config)
+	require.IsType(t, (*EngineConfig)(nil), config)
+	require.Equal(t, []string{"TOKEN"}, config.InlineProviderAuth.RequiredSecretNames())
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := tt.auth.RequiredSecretNames()
-			assert.Equal(t, tt.expected, result, "RequiredSecretNames() should return expected secrets")
-		})
-	}
+	data, err := json.Marshal(config)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"Cooldown":0`)
+	assert.Contains(t, string(data), `"strategy":"bearer"`)
+	assert.NotContains(t, string(data), "internal")
+
+	data, err = yaml.Marshal(config)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "cooldown: 0")
+	assert.Contains(t, string(data), "strategy: bearer")
+	assert.NotContains(t, string(data), "internal")
 }
 
 // TestValidateEngineAuthDefinition_OAuthClientCredentials checks that a valid
@@ -407,189 +370,8 @@ func TestBuiltInEngineCatalogIncludesBuiltIns(t *testing.T) {
 	}
 }
 
-// TestParseAuthDefinition verifies that parseAuthDefinition correctly maps YAML map keys
-// to AuthDefinition fields.
-func TestParseAuthDefinition(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    map[string]any
-		expected AuthDefinition
-	}{
-		{
-			name:     "empty map produces zero-value AuthDefinition",
-			input:    map[string]any{},
-			expected: AuthDefinition{},
-		},
-		{
-			name: "simple secret only (backwards compat)",
-			input: map[string]any{
-				"secret": "MY_API_KEY",
-			},
-			expected: AuthDefinition{Secret: "MY_API_KEY"},
-		},
-		{
-			name: "full oauth-client-credentials config",
-			input: map[string]any{
-				"strategy":      "oauth-client-credentials",
-				"token-url":     "https://auth.example.com/oauth/token",
-				"client-id":     "MY_CLIENT_ID",
-				"client-secret": "MY_CLIENT_SECRET",
-				"token-field":   "access_token",
-				"header-name":   "api-key",
-			},
-			expected: AuthDefinition{
-				Strategy:        AuthStrategyOAuthClientCreds,
-				TokenURL:        "https://auth.example.com/oauth/token",
-				ClientIDRef:     "MY_CLIENT_ID",
-				ClientSecretRef: "MY_CLIENT_SECRET",
-				TokenField:      "access_token",
-				HeaderName:      "api-key",
-			},
-		},
-		{
-			name: "api-key strategy with header-name",
-			input: map[string]any{
-				"strategy":    "api-key",
-				"secret":      "CUSTOM_API_KEY",
-				"header-name": "x-api-key",
-			},
-			expected: AuthDefinition{
-				Strategy:   AuthStrategyAPIKey,
-				Secret:     "CUSTOM_API_KEY",
-				HeaderName: "x-api-key",
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := parseAuthDefinition(tt.input)
-			require.NotNil(t, result, "parseAuthDefinition should never return nil")
-			assert.Equal(t, tt.expected, *result, "parsed AuthDefinition should match expected")
-		})
-	}
-}
-
-// TestParseRequestShape verifies that parseRequestShape correctly maps YAML map keys
-// to RequestShape fields.
-func TestParseRequestShape(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    map[string]any
-		expected RequestShape
-	}{
-		{
-			name:     "empty map produces zero-value RequestShape",
-			input:    map[string]any{},
-			expected: RequestShape{},
-		},
-		{
-			name: "path-template only",
-			input: map[string]any{
-				"path-template": "/openai/deployments/{model}/chat/completions",
-			},
-			expected: RequestShape{
-				PathTemplate: "/openai/deployments/{model}/chat/completions",
-			},
-		},
-		{
-			name: "full request shape",
-			input: map[string]any{
-				"path-template": "/openai/deployments/{model}/chat/completions",
-				"query": map[string]any{
-					"api-version": "2024-10-01-preview",
-				},
-				"body-inject": map[string]any{
-					"appKey": "{APP_KEY_SECRET}",
-				},
-			},
-			expected: RequestShape{
-				PathTemplate: "/openai/deployments/{model}/chat/completions",
-				Query:        map[string]string{"api-version": "2024-10-01-preview"},
-				BodyInject:   map[string]string{"appKey": "{APP_KEY_SECRET}"},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := parseRequestShape(tt.input)
-			require.NotNil(t, result, "parseRequestShape should never return nil")
-			assert.Equal(t, tt.expected, *result, "parsed RequestShape should match expected")
-		})
-	}
-}
-
-func TestDecodeEngineConfigRejectsInvalidValues(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name   string
-		input  map[string]any
-		target any
-	}{
-		{
-			name:   "auth field wrong type",
-			input:  map[string]any{"secret": 42},
-			target: &AuthDefinition{},
-		},
-		{
-			name:   "request map value wrong type",
-			input:  map[string]any{"query": map[string]any{"api-version": 42}},
-			target: &RequestShape{},
-		},
-		{
-			name:   "engine auth field wrong type",
-			input:  map[string]any{"audience": 42},
-			target: &EngineAuthConfig{},
-		},
-		{
-			name:   "engine auth null scalar field",
-			input:  map[string]any{"audience": nil},
-			target: &EngineAuthConfig{},
-		},
-		{
-			name:   "auth null scalar field",
-			input:  map[string]any{"secret": nil},
-			target: &AuthDefinition{},
-		},
-		{
-			name:   "request null map value",
-			input:  map[string]any{"query": map[string]any{"api-version": nil}},
-			target: &RequestShape{},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			require.Error(t, decodeEngineConfig(tt.input, tt.target))
-		})
-	}
-}
-
-// TestDecodeEngineConfigDoesNotPartiallyPopulateTargetOnError verifies that a decode
-// failure partway through a configuration leaves target at its zero value instead of
-// a struct with some fields already applied from the malformed input.
-func TestDecodeEngineConfigDoesNotPartiallyPopulateTargetOnError(t *testing.T) {
-	t.Parallel()
-
-	auth := &AuthDefinition{}
-	err := decodeEngineConfig(map[string]any{
-		"secret":      "MY_SECRET",
-		"token-field": 42, // invalid type: should abort the whole decode
-	}, auth)
-	require.Error(t, err)
-	assert.Equal(t, AuthDefinition{}, *auth, "target should remain zero-valued when decode fails")
-}
-
 // newTestCompiler creates a minimal Compiler for unit testing engine-definition logic.
 func newTestCompiler(t *testing.T) *Compiler {
 	t.Helper()
-	registry := NewEngineRegistry()
-	catalog := NewEngineCatalog(registry)
-	return &Compiler{
-		engineRegistry: registry,
-		engineCatalog:  catalog,
-	}
+	return NewCompiler()
 }

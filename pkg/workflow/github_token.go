@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
 
 var tokenLog = logger.New("workflow:github_token")
@@ -15,13 +16,13 @@ var copilotCodingAgentGitHubTokenSecrets = []string{
 }
 
 func wrapGitHubExpression(expression string) string {
-	return "${{ " + strings.TrimSpace(expression) + " }}"
+	return conditions.WrapExpression(expression)
 }
 
 func combineTokenExpressions(primaryExpression, fallbackExpression string) string {
 	combined := BuildOr(
-		&ExpressionNode{Expression: stripExpressionWrapper(primaryExpression)},
-		&ExpressionNode{Expression: stripExpressionWrapper(fallbackExpression)},
+		&conditions.ExpressionNode{Expression: conditions.StripExpressionWrapper(primaryExpression)},
+		&conditions.ExpressionNode{Expression: conditions.StripExpressionWrapper(fallbackExpression)},
 	)
 	return wrapGitHubExpression(RenderCondition(combined))
 }
@@ -49,22 +50,6 @@ func resolveSafeOutputGitHubToken(customToken string) string {
 	}
 	tokenLog.Print("Using default safe output GitHub token (GH_AW_GITHUB_TOKEN || GITHUB_TOKEN)")
 	return "${{ secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}"
-}
-
-// getEffectiveMaintenanceGitHubToken returns the configured GitHub token secret
-// expression to use for maintenance compile-workflows operations.
-//
-// No fallback chain is applied here. Maintenance compile PR mode must use the
-// explicitly configured secret so the generated workflow does not silently fall
-// back to a token without permission to write workflow files.
-func getEffectiveMaintenanceGitHubToken(secretName string) string {
-	secretName = strings.TrimSpace(secretName)
-	if secretName == "" {
-		tokenLog.Print("No maintenance compile GitHub token secret configured")
-		return ""
-	}
-	tokenLog.Printf("Using configured maintenance compile GitHub token secret %q", secretName)
-	return wrapGitHubExpression("secrets." + secretName)
 }
 
 // getEffectiveCopilotRequestsToken returns the GitHub token to use for Copilot-related operations,
@@ -192,7 +177,7 @@ func resolvePRCheckoutToken(safeOutputs *SafeOutputsConfig, checkoutMgr *Checkou
 		// When the global app-token minting step may be absent (ignore-if-missing, or no
 		// enabled handler consuming the global app), keep a fallback so the expression
 		// still resolves to a usable token instead of an empty string.
-		if safeOutputs.GitHubApp.shouldIgnoreMissingKey() || !safeOutputsGlobalAppTokenMinted(safeOutputs) {
+		if safeOutputs.GitHubApp.ShouldIgnoreMissingKey() || !safeOutputsGlobalAppTokenMinted(safeOutputs) {
 			fallback := resolveSafeOutputGitHubToken("")
 			if safeOutputs.GitHubToken != "" {
 				fallback = combineTokenExpressions(safeOutputs.GitHubToken, fallback)
@@ -250,8 +235,8 @@ func resolvePRCheckoutTargetRepo(safeOutputs *SafeOutputsConfig) string {
 func resolveStaticCheckoutToken(safeOutputs *SafeOutputsConfig, checkoutMgr *CheckoutManager) string {
 	if checkoutMgr != nil {
 		override := checkoutMgr.GetDefaultCheckoutOverride()
-		if override != nil && override.token != "" {
-			return resolveSafeOutputGitHubToken(override.token)
+		if override != nil && override.Token != "" {
+			return resolveSafeOutputGitHubToken(override.Token)
 		}
 	}
 

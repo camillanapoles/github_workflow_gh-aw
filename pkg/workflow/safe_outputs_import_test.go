@@ -9,10 +9,38 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestReportIssuesImports(t *testing.T) {
+	for _, tt := range []struct {
+		name, main, imported string
+		want                 bool
+	}{
+		{"imported false", "", "false", false},
+		{"main false wins", "false", "true", false},
+		{"main true wins", "true", "false", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "shared.md"), []byte("---\nsafe-outputs:\n  report-issues: "+tt.imported+"\n---\nShared.\n"), 0o600))
+			main := ""
+			if tt.main != "" {
+				main = "  report-issues: " + tt.main + "\n"
+			}
+			path := filepath.Join(dir, "main.md")
+			require.NoError(t, os.WriteFile(path, []byte("---\non: workflow_dispatch\nimports:\n  - ./shared.md\nsafe-outputs:\n"+main+"  add-comment:\n---\nMain.\n"), 0o600))
+			data, err := NewCompiler().ParseWorkflowFile(path)
+			require.NoError(t, err)
+			require.NotNil(t, data.SafeOutputs.ReportIssues)
+			require.Equal(t, tt.want, *data.SafeOutputs.ReportIssues)
+		})
+	}
+}
 
 func TestSafeOutputsRequireAgentSuccessImports(t *testing.T) {
 	for _, main := range []string{"", "false", "true"} {
@@ -592,7 +620,7 @@ func TestMergeSafeOutputsUnit(t *testing.T) {
 
 			// Verify expected types are present
 			for _, expectedType := range tt.expectedTypes {
-				assert.True(t, hasSafeOutputType(result, expectedType), "Expected %s to be present", expectedType)
+				assert.True(t, safeoutputs.HasSafeOutputType(result, expectedType), "Expected %s to be present", expectedType)
 			}
 		})
 	}
@@ -746,22 +774,17 @@ func TestMergeSafeOutputsCreatePullRequestDefaults(t *testing.T) {
 	})
 
 	t.Run("local defaults take precedence", func(t *testing.T) {
-		topConfig := &SafeOutputsConfig{
-			CreatePullRequests: &CreatePullRequestsConfig{
-				TitlePrefix: "[local] ",
-				Expires:     72,
-				Draft:       strPtr("true"),
+		topConfig := compiler.extractSafeOutputsConfig(map[string]any{
+			"safe-outputs": map[string]any{
+				"create-pull-request": map[string]any{
+					"title-prefix": "[local] ",
+					"expires":      "3d",
+					"draft":        true,
+				},
 			},
-		}
-		topRawSafeOutputs := map[string]any{
-			"create-pull-request": map[string]any{
-				"title-prefix": "[local] ",
-				"expires":      "3d",
-				"draft":        true,
-			},
-		}
+		})
 
-		result, err := compiler.MergeSafeOutputs(topConfig, imported, topRawSafeOutputs)
+		result, err := compiler.MergeSafeOutputs(topConfig, imported, nil)
 
 		require.NoError(t, err)
 		require.NotNil(t, result.CreatePullRequests)
@@ -977,7 +1000,7 @@ This workflow uses the imported meta configuration.
 
 	// Verify imported meta fields
 	assert.Equal(t, []string{"example.com", "api.example.com"}, workflowData.SafeOutputs.AllowedDomains, "AllowedDomains should be imported")
-	assert.True(t, templatableBoolIsTrue(workflowData.SafeOutputs.Staged), "Staged should be imported and set to true")
+	assert.True(t, safeoutputs.TemplatableBoolIsTrue(workflowData.SafeOutputs.Staged), "Staged should be imported and set to true")
 	assert.Equal(t, map[string]string{"TEST_VAR": "test_value"}, workflowData.SafeOutputs.Env, "Env should be imported")
 	assert.Equal(t, "${{ secrets.CUSTOM_TOKEN }}", workflowData.SafeOutputs.GitHubToken, "GitHubToken should be imported")
 	require.NotNil(t, workflowData.SafeOutputs.ReportFailureAsIssue, "ReportFailureAsIssue should be imported")
@@ -1135,7 +1158,7 @@ This workflow uses only imported safe-outputs configuration.
 	assert.Equal(t, []string{"import.example.com"}, workflowData.SafeOutputs.AllowedDomains, "AllowedDomains should be imported")
 	assert.Equal(t, "${{ secrets.IMPORT_TOKEN }}", workflowData.SafeOutputs.GitHubToken, "GitHubToken should be imported")
 	assert.Equal(t, 4096, workflowData.SafeOutputs.MaximumPatchSize, "MaximumPatchSize should be imported")
-	assert.True(t, templatableBoolIsTrue(workflowData.SafeOutputs.Staged), "Staged should be imported and set to true")
+	assert.True(t, safeoutputs.TemplatableBoolIsTrue(workflowData.SafeOutputs.Staged), "Staged should be imported and set to true")
 	assert.Equal(t, "runs-on: ubuntu-22.04", workflowData.SafeOutputs.RunsOn, "RunsOn should be imported")
 }
 
@@ -2386,9 +2409,11 @@ func TestSafeOutputsImportPreservesDisabledDiagnostics(t *testing.T) {
 		require.NoError(t, err)
 		data := &WorkflowData{
 			SafeOutputs: safeOutputs,
-			RepoMemoryConfig: &RepoMemoryConfig{Memories: []RepoMemoryEntry{{
-				ID: "events", Ledger: &RepoMemoryLedgerConfig{},
-			}}},
+			Tools: &ToolsConfig{
+				Memory: memory.Config{Repo: &RepoMemoryConfig{Memories: []RepoMemoryEntry{{
+					ID: "events", Ledger: &RepoMemoryLedgerConfig{},
+				}}}},
+			},
 		}
 
 		applyDefaultCreateIssue(data)
@@ -2909,5 +2934,5 @@ safe-outputs:
 	require.NotNil(t, workflowData.SafeOutputs.ReportIncomplete)
 	require.NotNil(t, workflowData.SafeOutputs.ReportIncomplete.CreateIssue)
 	assert.Equal(t, "false", *workflowData.SafeOutputs.ReportIncomplete.CreateIssue, "ReportIncomplete.CreateIssue should be recomputed to false after merging the imported Linear-only handler")
-	assert.Empty(t, computePermissionsForSafeOutputs(workflowData.SafeOutputs, false).permissions, "Linear-only merged configuration should not request GitHub write permissions")
+	assert.Empty(t, safeoutputs.PermissionsForTarget(workflowData.SafeOutputs, false).Permissions, "Linear-only merged configuration should not request GitHub write permissions")
 }

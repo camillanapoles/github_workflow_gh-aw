@@ -36,11 +36,12 @@
 
 "use strict";
 
+const { mergeTerminalRetryAfterMs } = require("./copilot_retry_after.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { isGitHubProviderCybersecurityPolicyRejection } = require("./github_provider_policy_rejection.cjs");
 const fs = require("fs");
 const { openDurableSession, observeDurableSession } = require("./durable_native_session.cjs");
-const { runProcess, formatDuration, resolvePostResultWatchdogIdleTimeoutMs } = require("./process_runner.cjs");
+const { runProcess } = require("./process_runner.cjs");
 const { applyClaudeRuntimeTimeouts } = require("./tool_timeouts.cjs");
 const {
   CLAUDE_RESUME_PROMPT,
@@ -53,18 +54,10 @@ const {
   claudeSafeOutputsOffset,
   removeClaudePlugin,
 } = require("./claude_runtime.cjs");
-const {
-  captureExecutionEvidenceConfiguration,
-  resolveHarnessRetryTelemetryPath,
-  runHarnessRetryLoop,
-  selectedHarnessStrategy,
-  shouldSkipForNoopSafeOutputs,
-  shouldStopForNoopSafeOutputs,
-  stripExecutionEvidenceEnv,
-} = require("./harness_retry_runner.cjs");
+const { selectedHarnessStrategy, shouldStopForNoopSafeOutputs, stripExecutionEvidenceEnv } = require("./harness_retry_runner.cjs");
+const { formatAttemptFailure, recordFailureClasses, resolveNonRetryableGuardDecision, startEngineHarness } = require("./harness_engine.cjs");
 const { resolveRetryConfig: resolveSharedRetryConfig } = require("./harness_retry_config.cjs");
 const { stopForPermissionDenied } = require("./harness_failure_handling.cjs");
-const { hasAttemptTerminalSafeOutput } = require("./harness_safe_outputs.cjs");
 const { resolveHarnessPromptFileArgs } = require("./harness_prompt_input.cjs");
 const {
   AWF_API_PROXY_REFLECT_URL,
@@ -75,29 +68,21 @@ const {
   extractModelIds,
   fetchAWFReflect,
   fetchModelsFromUrl,
+  canonicalProviderName,
   normalizeReflectProviderName,
-  REFLECT_PROVIDER_ALIASES,
   resolveProviderEndpointFromReflect,
 } = require("./awf_reflect.cjs");
 const { emitMissingToolPermissionIssue, emitInfrastructureIncomplete, hasExpectedSafeOutputs, hasNoopInSafeOutputs } = require("./safeoutputs_cli.cjs");
 const { countPermissionDeniedIssues, hasNumerousPermissionDeniedIssues, extractDeniedCommands, buildMissingToolPermissionIssuePayload } = require("./permission_denied_helpers.cjs");
-const {
-  createOutputPatternMatcher,
-  detectNonRetryableHarnessGuard,
-  observeInvocationBudget,
-  buildSoftTimeoutGuard,
-  emitSoftTimeoutSignal,
-  isAuthenticationFailedError,
-  parseAICreditsExceededProxyRejection,
-} = require("./harness_retry_guard.cjs");
+const { createOutputPatternMatcher, emitSoftTimeoutSignal, isAuthenticationFailedError, isHTMLResponseError } = require("./harness_retry_guard.cjs");
 const { isCrashSignalExitCode, crashSignalNameForExitCode } = require("./harness_crash_signals.cjs");
 const { MODEL_NOT_SUPPORTED_PATTERN: INVALID_MODEL_ERROR_PATTERN } = require("./detect_agent_errors.cjs");
-const { applyModelFallback, normalizeClaudeModel } = require("./model_fallback.cjs");
-const { buildCatalogFromReflect, resolveEngineModel, splitModelIdentifier } = require("./resolve_model_alias.cjs");
+const { applyModelFallback, normalizeClaudeModel, resolveModelWithFallback } = require("./model_fallback.cjs");
+const { recordRoutedBaseline } = require("./routing_analytics.cjs");
+const { buildCatalogFromReflect, hasAuthoredDefaultAlias, isModelCatalogDisabled, loadModelAliasMap, resolveEngineModel, splitModelIdentifier } = require("./resolve_model_alias.cjs");
 const { applyClaudeSubagentModels, isDetectionPhase } = require("./engine_subagent_models.cjs");
-const { parseMaxAICreditsExceededFromAuditLog } = require("./ai_credits_context.cjs");
-const { resolveAWFModelRoutingSelection, mapAWFRoutingEffort, recordAWFModelRoutingOutcome, getAWFModelRoutingPolicy, getAWFModelRoutingFailureCode, resolveAWFRoutingProvider } = require("./awf_model_routing.cjs");
-const CLAUDE_ROUTING_POLICY = getAWFModelRoutingPolicy("claude");
+const { resolveFixedEndpointAWFModelRouting, mapAWFRoutingEffort, recordAWFModelRoutingOutcome, getAWFModelRoutingFailureCode, canUseAWFMainModelSelector, getAWFMainModelIntent, selectModelFromAWF } = require("./awf_model_routing.cjs");
+const CLAUDE_DISCOVERY_REFRESH_TIMEOUT_MS = 3000;
 
 // Pattern to detect Anthropic API overload errors (HTTP 529).
 // Matches "overloaded_error" from the Anthropic error type field, and the
@@ -358,15 +343,11 @@ function stripContinueArgs(args) {
  * engine's resolved GH_AW_LLM_PROVIDER.
  * @param {any} reflectData
  * @param {NodeJS.ProcessEnv} [env]
+ * @param {(message: string) => void} [logger]
  * @returns {{selection: any, effort: string|null, error: string|null}}
  */
-function resolveClaudeModelRouting(reflectData, env = process.env) {
-  const routingProvider = resolveAWFRoutingProvider("claude", env.GH_AW_LLM_PROVIDER);
-  const result = routingProvider
-    ? routingProvider === "github"
-      ? resolveAWFModelRoutingSelection(reflectData, true, CLAUDE_ROUTING_POLICY.endpoints, CLAUDE_ROUTING_POLICY.allowEndpointOverride)
-      : resolveAWFModelRoutingSelection(reflectData, true, CLAUDE_ROUTING_POLICY.endpoints, CLAUDE_ROUTING_POLICY.allowEndpointOverride, routingProvider)
-    : { selection: null, error: `AWF model routing is not supported for Claude on provider ${env.GH_AW_LLM_PROVIDER}` };
+function resolveClaudeModelRouting(reflectData, env = process.env, logger = log) {
+  const result = resolveFixedEndpointAWFModelRouting({ engine: "Claude", reflectData, env, logger });
   if (result.error || !result.selection) {
     const error = result.error || "AWF model routing selection is missing";
     recordAWFModelRoutingOutcome(
@@ -400,20 +381,36 @@ function resolveClaudeModelRouting(reflectData, env = process.env) {
 
 /**
  * Build Claude child process env with provider endpoint overrides resolved from /reflect.
- * The configured model goes through the shared "resolve configured model" step first;
- * Claude's own handling (copilot/ prefix, `auto` rule) runs on the result.
+ * Automatic non-routed selection delegates to AWF POST /select-model when sandboxed and
+ * supported; legacy auto selection stays behind compatibility branches.
  * @param {import("./awf_reflect.cjs").ReflectData | null | undefined} reflectData
  * @param {NodeJS.ProcessEnv} [env]
  * @param {(message: string) => void} [logger]
- * @param {{ refetchReflectData?: () => Promise<any> }} [options]
+ * @param {{ refetchReflectData?: () => Promise<any>, cliEffort?: string | null, fetchImpl?: typeof fetch }} [options]
  * @returns {Promise<NodeJS.ProcessEnv>}
  */
 async function buildClaudeChildEnv(reflectData, env = process.env, logger = log, options = {}) {
   const childEnv = { ...env };
   applyClaudeRuntimeTimeouts(childEnv);
+  const provider = normalizeReflectProviderName(env.GH_AW_LLM_PROVIDER, "anthropic");
+  const copilotProvider = canonicalProviderName(provider) === "copilot";
+  const isMainLaunch = !isDetectionPhase(env.GH_AW_PHASE);
+  const envEffortOverride = (env.CLAUDE_CODE_EFFORT_LEVEL || "").trim();
+  const omitEffortOnly = isMainLaunch && !options.cliEffort && envEffortOverride.toLowerCase() === "unset";
+  const selectorOptions = {
+    engine: "claude",
+    provider: copilotProvider ? "copilot" : provider,
+    supportedEfforts: omitEffortOnly ? [] : undefined,
+    effortOverride: omitEffortOnly ? null : options.cliEffort || envEffortOverride || null,
+    reflectData,
+    env,
+    logger,
+    fetchImpl: options.fetchImpl,
+  };
   if (env.GH_AW_MODEL_ROUTING === "1") {
-    const result = resolveClaudeModelRouting(reflectData, env);
+    const result = resolveClaudeModelRouting(reflectData, env, logger);
     if (result.error || !result.selection) throw new Error(`${result.error || "AWF model routing selection is missing"}; refusing to start Claude`);
+    await recordRoutedBaseline({ ...selectorOptions, runtimeModel: env.ANTHROPIC_MODEL || "" });
     childEnv.ANTHROPIC_MODEL = result.selection.wire_model;
     delete childEnv.GH_AW_MODEL_FALLBACK;
     if (result.effort) childEnv.CLAUDE_CODE_EFFORT_LEVEL = result.effort;
@@ -423,33 +420,70 @@ async function buildClaudeChildEnv(reflectData, env = process.env, logger = log,
   } else {
     applyModelFallback(childEnv, "ANTHROPIC_MODEL", logger);
   }
-  const provider = normalizeReflectProviderName(env.GH_AW_LLM_PROVIDER, "anthropic");
-  const copilotProvider = REFLECT_PROVIDER_ALIASES.github.has(provider);
   if (env.GH_AW_MODEL_ROUTING !== "1" && env.GH_AW_LLM_PROVIDER_EXPLICIT === "1" && !copilotProvider) {
     const overriddenModel = /^copilot\/(.+)$/i.exec(String(childEnv.ANTHROPIC_MODEL || "").trim());
     if (overriddenModel) childEnv.ANTHROPIC_MODEL = overriddenModel[1];
   }
-  if (childEnv.ANTHROPIC_MODEL && env.GH_AW_MODEL_ROUTING !== "1") {
-    const resolution = await resolveEngineModel({
-      engine: "claude",
-      role: "main",
-      configuredModel: childEnv.ANTHROPIC_MODEL,
-      provider,
-      reflectData,
-      refetchReflectData: options.refetchReflectData,
-      preserveAuto: true,
-      normalize: result => normalizeClaudeModel(result.resolvedModel, provider, childEnv, { reflectData, logger }),
-      logger,
-      env,
-    });
-    if (resolution.reflectData) reflectData = resolution.reflectData;
-    childEnv.ANTHROPIC_MODEL = resolution.engineModel;
+  let selectedViaTierSelector = false;
+  if (env.GH_AW_MODEL_ROUTING !== "1") {
+    const catalogDisabled = isModelCatalogDisabled(env);
+    const effectiveModel = String(childEnv.ANTHROPIC_MODEL || "").trim();
+    const selectorEnabled = canUseAWFMainModelSelector(reflectData, env);
+    // An authored default needs the catalogue, not the selector. The resolver can refresh a failed read.
+    const canResolveDefault = !effectiveModel && canResolveOmittedClaudeModel(env);
+    const deferredDefault = !effectiveModel && env.GH_AW_MODEL_AGENT_CLAUDE === "";
+    const aliasMap = selectorEnabled || canResolveDefault || deferredDefault ? loadModelAliasMap({ reflectData, env }) : undefined;
+    const hasDefault = hasAuthoredDefaultAlias(aliasMap);
+    if (deferredDefault && hasDefault && !canResolveDefault) {
+      throw new Error("Claude cannot resolve the authored default model in this launch; enable AWF reflection and the model catalogue for the main agent, or set an explicit model");
+    }
+    const intent = getAWFMainModelIntent({ configuredModel: effectiveModel, provider, aliasMap, selectorEnabled, isMainLaunch });
+    if (intent.kind === "authored_auto" && intent.providerPrefix) {
+      // Resolve the authored alias against the configured endpoint, not the selector prefix.
+      childEnv.ANTHROPIC_MODEL = effectiveModel.slice(effectiveModel.indexOf("/") + 1);
+    }
+    if (intent.kind === "selector") {
+      if (intent.providerPrefix === "copilot" && !copilotProvider && env.GH_AW_LLM_PROVIDER_EXPLICIT !== "1") {
+        throw new Error("A copilot/ Claude model requires engine.model-provider: github when the model is selected dynamically; configure the provider and its credentials before running Claude");
+      }
+      const selected = await selectModelFromAWF({
+        ...selectorOptions,
+        effortOverride: omitEffortOnly ? null : selectorOptions.effortOverride || intent.effortOverride,
+        configuredModel: effectiveModel,
+      });
+      if (selected.status === "selected") {
+        selectedViaTierSelector = true;
+        childEnv.ANTHROPIC_MODEL = selected.selection.wire_model;
+        if (!options.cliEffort) {
+          if (selected.mappedEffort) childEnv.CLAUDE_CODE_EFFORT_LEVEL = selected.mappedEffort;
+          else if (!envEffortOverride) delete childEnv.CLAUDE_CODE_EFFORT_LEVEL;
+        }
+        logger(`inference routing: mode=awf-tier-selector model=${selected.selection.wire_model} effort=${selected.selection.effort || "(unset)"} endpoint=${selected.selection.endpoint}`);
+      }
+    }
+    if (!selectedViaTierSelector && (effectiveModel || (canResolveDefault && hasDefault))) {
+      const resolution = await resolveEngineModel({
+        engine: "claude",
+        role: "main",
+        configuredModel: String(childEnv.ANTHROPIC_MODEL || "").trim(),
+        provider,
+        aliasMap,
+        reflectData,
+        refetchReflectData: options.refetchReflectData,
+        preserveAuto: intent.kind !== "authored_auto",
+        normalize: catalogDisabled ? result => result.resolvedModel : result => normalizeClaudeModel(result.resolvedModel, provider, childEnv, { reflectData: result.reflectData, logger }),
+        logger,
+        env,
+      });
+      if (resolution.reflectData) reflectData = resolution.reflectData;
+      childEnv.ANTHROPIC_MODEL = resolution.engineModel;
+    }
   }
   const resolved = reflectData ? resolveProviderEndpointFromReflect({ provider: copilotProvider ? "github" : provider, reflectData, logger }) : null;
-  if (copilotProvider && (!resolved || !REFLECT_PROVIDER_ALIASES.github.has(normalizeReflectProviderName(resolved.endpointProvider)))) {
+  if (copilotProvider && (!resolved || canonicalProviderName(resolved.endpointProvider) !== "copilot")) {
     throw new Error("Claude GitHub Copilot inference requires a configured Copilot endpoint from AWF /reflect; keep the agent sandbox enabled and configure permissions.copilot-requests: write or COPILOT_GITHUB_TOKEN");
   }
-  if (env.GH_AW_MODEL_ROUTING === "1" && !copilotProvider && (!resolved?.baseUrl || !REFLECT_PROVIDER_ALIASES.anthropic.has(normalizeReflectProviderName(resolved.endpointProvider)))) {
+  if (env.GH_AW_MODEL_ROUTING === "1" && !copilotProvider && (!resolved?.baseUrl || canonicalProviderName(resolved.endpointProvider) !== "anthropic")) {
     throw new Error("Claude native Anthropic model routing requires the configured Anthropic endpoint from AWF /reflect; refusing to start Claude");
   }
   if (resolved?.baseUrl) {
@@ -478,8 +512,22 @@ function removeClaudeRoutingOverrides(args) {
 }
 
 /**
+ * @param {string} settings
+ * @returns {Record<string, any>}
+ */
+function readClaudeSettings(settings) {
+  try {
+    const value = JSON.parse(settings.trim().startsWith("{") ? settings : fs.readFileSync(settings, "utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected settings object");
+    return value;
+  } catch {
+    throw new Error("Cannot compose Claude detection settings: expected a JSON object or a readable JSON settings file");
+  }
+}
+
+/**
  * Preserve user settings, otherwise supply Copilot Claude ID mappings from the live
- * inventory and resolved models. This also covers the external detector's CLI args.
+ * inventory and resolved models. Detector-owned settings take precedence during detection.
  * @param {string[]} args
  * @param {NodeJS.ProcessEnv} [env]
  * @param {any} [reflectData]
@@ -487,37 +535,58 @@ function removeClaudeRoutingOverrides(args) {
  * @returns {string[]}
  */
 function applyClaudeSettingsEnv(args, env = process.env, reflectData, resolvedModels = []) {
-  if (args.some(arg => arg === "--settings" || arg.startsWith("--settings="))) return args;
+  const settingsIndex = args.findIndex(arg => arg === "--settings" || arg.startsWith("--settings="));
+  if (settingsIndex >= 0 && !isDetectionPhase(env.GH_AW_PHASE)) return args;
+  const detectorSettings = settingsIndex >= 0 ? readClaudeSettings(args[settingsIndex] === "--settings" ? args[settingsIndex + 1] : args[settingsIndex].slice("--settings=".length)) : null;
+  const applySettings = settings => {
+    if (!detectorSettings) return settings ? [...args, "--settings", settings] : args;
+    // Replace the entire permissions object; configured allow rules or modes
+    // must not broaden the detector's narrowly scoped tool permissions.
+    const composed = { ...(settings ? readClaudeSettings(settings) : {}), ...detectorSettings };
+    // Configured hooks execute independently of tool permissions.
+    delete composed.hooks;
+    const merged = JSON.stringify(composed);
+    return args.map((arg, index) => {
+      if (args[settingsIndex] === "--settings") return index === settingsIndex + 1 ? merged : arg;
+      return index === settingsIndex ? `--settings=${merged}` : arg;
+    });
+  };
   const settings = (env.GH_AW_CLAUDE_SETTINGS || "").trim();
-  if (settings) return [...args, "--settings", settings];
-  if (!REFLECT_PROVIDER_ALIASES.github.has(normalizeReflectProviderName(env.GH_AW_LLM_PROVIDER, "anthropic"))) return args;
-  const endpoints = reflectData?.endpoints?.filter(endpoint => endpoint?.configured === true && REFLECT_PROVIDER_ALIASES.github.has(normalizeReflectProviderName(endpoint.provider))) || [];
+  if (settings) return applySettings(settings);
+  if (canonicalProviderName(env.GH_AW_LLM_PROVIDER, "anthropic") !== "copilot") return applySettings("");
+  const endpoints = reflectData?.endpoints?.filter(endpoint => endpoint?.configured === true && canonicalProviderName(endpoint.provider) === "copilot") || [];
   /** @type {Record<string, string>} */
   const modelOverrides = {};
   for (const value of [...buildCatalogFromReflect({ endpoints }), env.ANTHROPIC_MODEL || "", ...resolvedModels]) {
-    const id = splitModelIdentifier(value).base.replace(/^(?:copilot|github-copilot|github)\//, "");
+    const { base } = splitModelIdentifier(value);
+    const slash = base.indexOf("/");
+    const id = slash > 0 && canonicalProviderName(base.slice(0, slash)) === "copilot" ? base.slice(slash + 1) : base;
     if (id.startsWith("claude-") && id.includes(".")) modelOverrides[id.replaceAll(".", "-")] = id;
   }
-  return Object.keys(modelOverrides).length ? [...args, "--settings", JSON.stringify({ modelOverrides })] : args;
+  return applySettings(Object.keys(modelOverrides).length ? JSON.stringify({ modelOverrides }) : "");
+}
+
+/** @param {NodeJS.ProcessEnv} env */
+function canResolveOmittedClaudeModel(env) {
+  const phase = (env.GH_AW_PHASE || "").trim().toLowerCase();
+  return (!phase || phase === "agent") && env.GH_AW_MODEL_ROUTING !== "1" && env.AWF_REFLECT_ENABLED === "1" && !isModelCatalogDisabled(env);
+}
+
+/** @param {NodeJS.ProcessEnv} env */
+function shouldRefreshClaudeModelDiscovery(env) {
+  return canResolveOmittedClaudeModel(env) && canonicalProviderName(env.GH_AW_LLM_PROVIDER, "anthropic") === "anthropic" && !resolveModelWithFallback(env, "ANTHROPIC_MODEL") && !hasAuthoredDefaultAlias(loadModelAliasMap({ env }));
 }
 
 /**
  * Main entry point: run claude with retry logic for transient API failures.
  */
 async function main() {
-  const executionEvidence = captureExecutionEvidenceConfiguration(process.env);
-  stripExecutionEvidenceEnv(process.env);
-  const [, , command, ...args] = process.argv;
-  const retryConfig = resolveRetryConfig(process.env, log);
-  const { maxRetries, initialDelayMs, backoffMultiplier, maxDelayMs } = retryConfig;
+  // Claude inspects safe outputs strictly: an unreadable file fails the attempt instead of disabling attempt-scoped checks.
+  const harness = startEngineHarness({ engine: "claude", harnessName: "Claude harness", log, resolveRetryConfig, safeOutputsOffset: claudeSafeOutputsOffset, softDeadlineStart: "run" });
+  if (!harness) return;
+  const { command, args, safeOutputsPath, softTimeoutGuard } = harness;
+  const { maxRetries, initialDelayMs } = harness.retryConfig;
   const startupRetryLimit = resolveStartupRetryLimit(process.env, log);
-
-  if (!command) {
-    process.stderr.write("claude-harness: Usage: node claude_harness.cjs <command> [args...]\n");
-    process.exit(1);
-  }
-
-  log(`starting: command=${command} maxRetries=${maxRetries} initialDelayMs=${initialDelayMs}` + ` backoffMultiplier=${backoffMultiplier} maxDelayMs=${maxDelayMs}` + ` nodeVersion=${process.version} platform=${process.platform}`);
 
   // Resolve the prompt for the initial run (reads --prompt-file content).
   // A missing or unreadable prompt file is treated as a fatal startup error.
@@ -535,27 +604,50 @@ async function main() {
     log(`fatal: ${e.message}`);
     process.exit(1);
   }
+  // Pre-flight: skip the agent entirely when a noop has already been written by a prior step.
+  // Run before /reflect and model selection so a terminal noop exits cleanly without
+  // depending on live selector/catalog availability.
+  if (harness.shouldSkipForPreexistingNoop()) {
+    removeClaudePlugin(pluginDir);
+    process.exit(0);
+  }
   // Auto model selection needs the configured provider's live inventory.
   const reflection = await fetchAWFReflect({ logger: log });
+  let reflectData = reflection.reflectData;
+  const refetchReflectData = async () => {
+    const { reflectData: refreshedData } = await fetchAWFReflect({ logger: log });
+    if (refreshedData) reflectData = refreshedData;
+    return refreshedData;
+  };
   let childEnv;
+  /** @type {string | null} */
+  let cliEffort = null;
   try {
     let modelEnv = process.env;
-    if (process.env.GH_AW_MODEL_ROUTING === "1") {
-      initialArgs = removeClaudeRoutingOverrides(initialArgs);
-    } else {
-      // CLI model flags override ANTHROPIC_MODEL, so resolve that effective model once.
-      for (let i = 0; i < initialArgs.length; i++) {
-        if (initialArgs[i] === "--") break;
-        if (initialArgs[i] === "--model" && i + 1 < initialArgs.length) {
-          modelEnv = { ...process.env, ANTHROPIC_MODEL: initialArgs[++i] };
-        } else if (initialArgs[i].startsWith("--model=")) {
-          modelEnv = { ...process.env, ANTHROPIC_MODEL: initialArgs[i].slice("--model=".length) };
-        }
+    // Capture the non-routed overrides before replacing them for the actual routed launch.
+    for (let i = 0; i < initialArgs.length; i++) {
+      if (initialArgs[i] === "--") break;
+      if (initialArgs[i] === "--model" && i + 1 < initialArgs.length) {
+        modelEnv = { ...modelEnv, ANTHROPIC_MODEL: initialArgs[++i] };
+      } else if (initialArgs[i].startsWith("--model=")) {
+        modelEnv = { ...modelEnv, ANTHROPIC_MODEL: initialArgs[i].slice("--model=".length) };
+      } else if (initialArgs[i] === "--effort" && i + 1 < initialArgs.length) {
+        cliEffort = initialArgs[++i].trim();
+      } else if (initialArgs[i].startsWith("--effort=")) {
+        cliEffort = initialArgs[i].slice("--effort=".length).trim();
       }
     }
-    childEnv = await buildClaudeChildEnv(reflection.reflectData, modelEnv, log, {
-      refetchReflectData: async () => (await fetchAWFReflect({ logger: log })).reflectData || null,
-    });
+    if (!reflection.ok && reflection.reason !== "disabled" && shouldRefreshClaudeModelDiscovery(modelEnv)) {
+      log("awf-reflect: retrying once before native Claude automatic model selection");
+      const { reflectData: refreshedData } = await fetchAWFReflect({ logger: log, timeoutMs: Math.min(AWF_REFLECT_TIMEOUT_MS, CLAUDE_DISCOVERY_REFRESH_TIMEOUT_MS) });
+      reflectData = refreshedData;
+      if (!reflectData) log("awf-reflect: native Claude selector discovery failed after one refresh; using compatibility path");
+    }
+    childEnv = await buildClaudeChildEnv(reflectData, modelEnv, log, { cliEffort, refetchReflectData });
+    if (process.env.GH_AW_MODEL_ROUTING === "1") {
+      initialArgs = removeClaudeRoutingOverrides(initialArgs);
+      cliEffort = null;
+    }
     for (let i = 0; i < initialArgs.length; i++) {
       if (initialArgs[i] === "--") break;
       if (initialArgs[i] === "--model" && i + 1 < initialArgs.length) {
@@ -569,15 +661,6 @@ async function main() {
     throw error;
   }
 
-  // Pre-flight: skip the agent entirely when a noop has already been written by a prior step.
-  // A noop indicates the work is complete or there is nothing to do — starting the agent
-  // would be wasteful and potentially harmful.
-  const safeOutputsPath = process.env.GH_AW_SAFE_OUTPUTS || "";
-  if (shouldSkipForNoopSafeOutputs({ safeOutputsPath, hasNoopInSafeOutputs, log, executionEvidence })) {
-    removeClaudePlugin(pluginDir);
-    process.exit(0);
-  }
-
   // Sub-agent models are resolved on routed runs too, but a pre-existing noop must not
   // make startup depend on sub-agent model availability. Threat detection uses no
   // sub-agents, so it neither reads, resolves, records nor writes agent files.
@@ -586,11 +669,13 @@ async function main() {
     let subagents;
     try {
       subagents = await applyClaudeSubagentModels({
-        reflectData: reflection.reflectData,
-        refetchReflectData: async () => (await fetchAWFReflect({ logger: log })).reflectData || null,
+        reflectData,
+        refetchReflectData,
         provider: normalizeReflectProviderName(process.env.GH_AW_LLM_PROVIDER, "anthropic"),
         pluginDir,
-        env: process.env,
+        claudeCommand: command,
+        cliEffort,
+        env: childEnv,
         logger: log,
       });
     } catch (error) {
@@ -604,7 +689,7 @@ async function main() {
     resolvedSubagentModels.push(...subagents.resolutions.map(resolution => resolution.model));
   }
 
-  initialArgs = applyClaudeSettingsEnv(initialArgs, childEnv, reflection.reflectData, resolvedSubagentModels);
+  initialArgs = applyClaudeSettingsEnv(initialArgs, childEnv, reflectData, resolvedSubagentModels);
   const freshRetryArgs = stripContinueArgs(initialArgs);
   const continueBaseArgs = freshRetryArgs;
   const safeInitialArgs = initialArgs;
@@ -615,29 +700,19 @@ async function main() {
   let continueDisabledPermanently = false;
   let startupRetriesUsed = 0;
   // Tracks whether the *active session* (the run currently being resumed via --continue)
-  // has ever produced an assistant response. This must persist across attempts — a later
+  // has ever produced an assistant response. Progress means successful model/tool work,
+  // not session creation, user messages, or error diagnostics. This must persist across attempts — a later
   // --continue attempt can fail during its own startup (e.g. connection refused before it
   // emits anything) even though earlier attempts in the same session already made progress.
   // Reset only when a genuinely fresh run begins (see below), never on a --continue attempt.
   let sessionHasProgress = false;
   const durableSession = openDurableSession("claude");
   let sessionId = durableSession?.id || undefined;
-  const driverStartTime = Date.now();
-  // The same deadline guards both the retry loop and each active child process.
-  const softTimeoutGuard = buildSoftTimeoutGuard(driverStartTime);
 
-  const retryRun = await runHarnessRetryLoop({
-    telemetryPath: resolveHarnessRetryTelemetryPath(),
-    maxRetries,
-    initialDelayMs,
-    backoffMultiplier,
-    maxDelayMs,
-    driverStartTime,
-    harnessName: "Claude harness",
-    log,
-    softTimeoutGuard,
+  // The same soft deadline guards both the retry loop and each active child process.
+  const retryRun = await harness.run({
     getRetryMode: () => (useContinueOnRetry ? `--resume ${sessionId}` : "fresh run"),
-    runAttempt: async (attempt, observeStrategy) => {
+    runAttempt: async (attempt, observeStrategy, { safeOutputsByteOffset }) => {
       let nativeTerminalRateLimitError = false;
       /** @type {number | null} */
       let retryAfterMs = null;
@@ -661,7 +736,6 @@ async function main() {
       const strategy = selectedHarnessStrategy(currentArgs, "claude");
       observeStrategy(strategy);
       const logArgs = attempt === 0 ? safeInitialArgs : useContinueOnRetry ? currentArgs : safeFreshRetryArgs;
-      const safeOutputsByteOffset = claudeSafeOutputsOffset(safeOutputsPath);
       const result = await runProcess({
         command,
         args: currentArgs,
@@ -672,22 +746,13 @@ async function main() {
         onStdoutLine: line => {
           observeDurableSession(durableSession, "claude", line);
           if (isRateLimitError(classifiableOutput(line))) nativeTerminalRateLimitError = true;
-          const { isGitHubRetryAfterProvider, parseTerminalRetryAfterMs } = require("./copilot_retry_after.cjs");
-          if (isGitHubRetryAfterProvider(process.env.GH_AW_LLM_PROVIDER)) {
-            const delay = parseTerminalRetryAfterMs(line, "claude");
-            if (delay != null) retryAfterMs = Math.max(retryAfterMs ?? 0, delay);
-          }
+          retryAfterMs = mergeTerminalRetryAfterMs(retryAfterMs, line, "claude");
         },
         onStderrLine: line => {
           if (isRateLimitError(line)) nativeTerminalRateLimitError = true;
         },
         stdin: attempt > 0 && useContinueOnRetry ? CLAUDE_RESUME_PROMPT : (prompt ?? undefined),
-        postResultWatchdog: safeOutputsPath
-          ? {
-              shouldArm: () => hasAttemptTerminalSafeOutput(safeOutputsPath, safeOutputsByteOffset, { logger: log }),
-              inactivityTimeoutMs: resolvePostResultWatchdogIdleTimeoutMs(),
-            }
-          : undefined,
+        postResultWatchdog: harness.postResultWatchdog(safeOutputsByteOffset),
         runtimeGuard: softTimeoutGuard
           ? {
               shouldTerminate: () => (Date.now() >= softTimeoutGuard.softDeadlineMs ? { terminate: true, reason: "Claude execution reached its soft deadline" } : false),
@@ -697,31 +762,43 @@ async function main() {
       sessionId = claudeSessionId(result.output) || sessionId;
       return {
         ...result,
-        safeOutputsByteOffset,
         strategy,
         nativeTerminalRateLimitError,
         retryAfterMs,
       };
     },
     handleFailure: async ({ attempt, result }) => {
+      const classifierOutput = claudeFailureEvidence(result.output);
+      const platformClasses = {
+        content_filter: isGitHubProviderCybersecurityPolicyRejection(result.output, process.env.GH_AW_LLM_PROVIDER, "claude"),
+        overloaded_error: isOverloadedError(classifierOutput),
+        rate_limit_error: isRateLimitError(classifierOutput),
+        authentication_failed: isAuthenticationFailedError(classifierOutput),
+        transient_error: isHTMLResponseError(classifierOutput),
+        invalid_model: isInvalidModelError(classifierOutput),
+        connection_refused: isConnectionRefusedError(classifierOutput),
+      };
       if (result.runtimeGuardFired && softTimeoutGuard) {
+        recordFailureClasses(result, { runtime_guard: true, agent_time_limit_exceeded: true, ...platformClasses });
         emitSoftTimeoutSignal(softTimeoutGuard, "during execution", "Claude harness", log);
         return { action: "stop" };
       }
-      if (result.watchdogFired === true && hasAttemptTerminalSafeOutput(safeOutputsPath, result.safeOutputsByteOffset ?? 0, { logger: log })) {
+      if (result.watchdogFired === true && harness.attemptWroteTerminalSafeOutput(result)) {
         log("post-result watchdog stopped an idle process after terminal safe-output — treating as success");
         return { action: "stop", exitCode: 0 };
       }
-      const classifierOutput = claudeFailureEvidence(result.output);
-      const isCybersecurityPolicyRejection = isGitHubProviderCybersecurityPolicyRejection(result.output, process.env.GH_AW_LLM_PROVIDER, "claude");
-      const isOverloaded = isOverloadedError(classifierOutput);
-      const isRateLimit = isRateLimitError(classifierOutput);
-      const isAuthenticationFailed = isAuthenticationFailedError(classifierOutput);
+      const {
+        content_filter: isCybersecurityPolicyRejection,
+        overloaded_error: isOverloaded,
+        rate_limit_error: isRateLimit,
+        authentication_failed: isAuthenticationFailed,
+        transient_error: isTransientHTMLResponse,
+        invalid_model: isInvalidModel,
+        connection_refused: isConnectionRefused,
+      } = platformClasses;
       const isMaxTurns = isMaxTurnsExit(classifierOutput);
       const isNoDeferredMarker = isNoDeferredMarkerError(classifierOutput);
-      const isInvalidModel = isInvalidModelError(classifierOutput);
       const isInvalidJsonBody = isInvalidJsonBodyError(classifierOutput);
-      const isConnectionRefused = isConnectionRefusedError(classifierOutput);
       // Accumulate across attempts of the same session: once an assistant response has been
       // observed, it stays true for the remainder of this session's --continue attempts, even
       // if a later attempt's own output contains nothing but startup/transport errors.
@@ -730,40 +807,34 @@ async function main() {
       const permissionDeniedCount = denials.count;
       const hasNumerousPermissionDenied = permissionDeniedCount >= 3;
       const crashSignalName = crashSignalNameForExitCode(result.exitCode);
-      result.failureClasses = Object.entries({
-        content_filter: isCybersecurityPolicyRejection,
-        overloaded_error: isOverloaded,
-        rate_limit_error: isRateLimit,
-        authentication_failed: isAuthenticationFailed,
+      recordFailureClasses(result, {
+        ...platformClasses,
         max_turns: isMaxTurns,
         no_deferred_marker: isNoDeferredMarker,
-        invalid_model: isInvalidModel,
         invalid_json_body: isInvalidJsonBody,
-        connection_refused: isConnectionRefused,
         permission_denied: hasNumerousPermissionDenied,
         sandbox_runtime_crash: !!crashSignalName,
         cancelled_or_timed_out: isSignalTerminationExitCode(result.exitCode),
-      })
-        .filter(([, detected]) => detected)
-        .map(([reason]) => reason);
+      });
       log(
-        `attempt ${attempt + 1} failed:` +
-          ` exitCode=${result.exitCode}` +
-          (crashSignalName ? ` crashSignal=${crashSignalName}` : "") +
-          ` isOverloadedError=${isOverloaded}` +
-          ` isRateLimitError=${isRateLimit}` +
-          ` isAuthenticationFailedError=${isAuthenticationFailed}` +
-          ` isMaxTurnsExit=${isMaxTurns}` +
-          ` isNoDeferredMarkerError=${isNoDeferredMarker}` +
-          ` isInvalidModelError=${isInvalidModel}` +
-          ` isInvalidJsonBodyError=${isInvalidJsonBody}` +
-          ` isConnectionRefusedError=${isConnectionRefused}` +
-          ` isCybersecurityPolicyRejection=${isCybersecurityPolicyRejection}` +
-          ` sessionHasProgress=${sessionHasProgress}` +
-          ` permissionDeniedCount=${permissionDeniedCount}` +
-          ` hasNumerousPermissionDenied=${hasNumerousPermissionDenied}` +
-          ` hasOutput=${result.hasOutput}` +
-          ` retriesRemaining=${maxRetries - attempt}`
+        formatAttemptFailure(attempt, {
+          exitCode: result.exitCode,
+          crashSignal: crashSignalName || undefined,
+          isOverloadedError: isOverloaded,
+          isRateLimitError: isRateLimit,
+          isAuthenticationFailedError: isAuthenticationFailed,
+          isMaxTurnsExit: isMaxTurns,
+          isNoDeferredMarkerError: isNoDeferredMarker,
+          isInvalidModelError: isInvalidModel,
+          isInvalidJsonBodyError: isInvalidJsonBody,
+          isConnectionRefusedError: isConnectionRefused,
+          isCybersecurityPolicyRejection,
+          sessionHasProgress,
+          permissionDeniedCount,
+          hasNumerousPermissionDenied,
+          hasOutput: result.hasOutput,
+          retriesRemaining: maxRetries - attempt,
+        })
       );
 
       if (isCybersecurityPolicyRejection) {
@@ -775,42 +846,8 @@ async function main() {
         return { action: "stop", exitCode: 0 };
       }
 
-      const nonRetryableGuard = detectNonRetryableHarnessGuard(classifierOutput);
-      await observeInvocationBudget({ guard: nonRetryableGuard, nativeTerminalRateLimitError: result.nativeTerminalRateLimitError === true, attempt, log, result });
-      if (nonRetryableGuard.apiProxyGuardRejection) {
-        const reason = `AWF API proxy guardrail rejected the request: ${nonRetryableGuard.apiProxyGuardRejection.guard}`;
-        log(`${reason} — not retrying`);
-        emitInfrastructureIncomplete(reason, { logger: log });
-        return { action: "stop" };
-      }
-      const proxyAICreditsRejection = parseAICreditsExceededProxyRejection(result.output);
-      if (proxyAICreditsRejection) {
-        log(`attempt ${attempt + 1}: AWF API proxy rejected the request with HTTP 403 max-AI-credits (${proxyAICreditsRejection.aiCredits}/${proxyAICreditsRejection.maxAICredits}) — trusted budget-abort evidence`);
-      }
-      const trustedAICreditsExceeded = nonRetryableGuard.aiCreditsExceeded && (!!proxyAICreditsRejection || parseMaxAICreditsExceededFromAuditLog());
-      if (nonRetryableGuard.aiCreditsExceeded && !trustedAICreditsExceeded) {
-        log(`attempt ${attempt + 1}: AI credits marker found in CLI output without trusted firewall audit confirmation — preserving normal failure handling`);
-      }
-      // Some CLIs surface the proxy's budget rejection as an authentication failure (e.g. Claude Code
-      // reports `error: authentication_failed` for "403 Maximum AI credits exceeded"). When the trusted
-      // proxy signature is present that veto must not mask intentional budget enforcement.
-      const shouldTreatAICreditsExceededAsSuccess = trustedAICreditsExceeded && (!isAuthenticationFailed || !!proxyAICreditsRejection);
-      if (shouldTreatAICreditsExceededAsSuccess || nonRetryableGuard.awfAPIProxyBlockingRequests || nonRetryableGuard.maxRunsExceeded) {
-        const reasons = [];
-        if (shouldTreatAICreditsExceededAsSuccess) reasons.push("AI credits budget exceeded");
-        if (nonRetryableGuard.awfAPIProxyBlockingRequests) reasons.push("AWF API proxy is blocking requests");
-        if (nonRetryableGuard.maxRunsExceeded) reasons.push("maximum LLM invocations exceeded");
-        log(`attempt ${attempt + 1}: ${reasons.join(" and ")} — not retrying (non-retryable guard condition)`);
-        if (shouldTreatAICreditsExceededAsSuccess) {
-          log(`attempt ${attempt + 1}: AI credits budget enforced — exiting 0 (budget control, not an error)`);
-          return { action: "stop", exitCode: 0 };
-        }
-        if (nonRetryableGuard.maxRunsExceeded && safeOutputsPath && hasExpectedSafeOutputs(safeOutputsPath, { logger: log })) {
-          log(`attempt ${attempt + 1}: invocation cap saturated but safe-outputs already contain expected output — suppressing terminal verdict (false-red: core work succeeded)`);
-          return { action: "stop", exitCode: 0 };
-        }
-        return { action: "stop" };
-      }
+      const guardDecision = await resolveNonRetryableGuardDecision({ attempt, result, log, safeOutputsPath, guardOutput: classifierOutput, isAuthenticationFailed });
+      if (guardDecision) return guardDecision;
 
       const isSignalTermination = isSignalTerminationExitCode(result.exitCode);
       const isCrashSignal = isCrashSignalExitCode(result.exitCode);
@@ -830,7 +867,7 @@ async function main() {
         return { action: "retry" };
       }
 
-      if (attempt === 0 && isAuthenticationFailed) {
+      if (attempt === 0 && isAuthenticationFailed && !sessionHasProgress) {
         log(`attempt ${attempt + 1}: authentication failed — not retrying (first-attempt auth failure is non-retryable)`);
         return { action: "stop" };
       }
@@ -908,7 +945,7 @@ async function main() {
           isNoDeferredMarker,
           continueDisabledPermanently,
         });
-        const reason = isOverloaded ? "overloaded_error (transient)" : isRateLimit ? "rate_limit_error (transient)" : "partial execution";
+        const reason = isTransientHTMLResponse ? "HTML API response (transient)" : isOverloaded ? "overloaded_error (transient)" : isRateLimit ? "rate_limit_error (transient)" : "partial execution";
         useContinueOnRetry = retryWithContinue;
         const retryMode = retryWithContinue ? `--resume ${sessionId}` : "fresh run (session resume disabled permanently)";
         log(`attempt ${attempt + 1}: ${reason} — will retry with ${retryMode} (attempt ${attempt + 2}/${maxRetries + 1})`);
@@ -939,7 +976,7 @@ async function main() {
   // Fetch AWF API proxy reflection data and persist to disk for post-run step summary.
   await fetchAWFReflect({ logger: log });
 
-  log(`done: exitCode=${lastExitCode} totalDuration=${formatDuration(Date.now() - driverStartTime)}`);
+  harness.finish(lastExitCode);
   removeClaudePlugin(pluginDir);
   process.exit(lastExitCode);
 }

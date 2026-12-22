@@ -8,7 +8,7 @@ sidebar:
 
 # Copilot SDK Driver Specification
 
-**Version**: 1.0.3<br />
+**Version**: 2.3.0<br />
 **Status**: Draft Specification  
 **Latest Version**: [copilot-sdk-driver-specification](/gh-aw/specs/copilot-sdk-driver-specification/)  
 **Editor**: GitHub Agentic Workflows Team
@@ -221,11 +221,11 @@ This counting requirement tightens the specification to match the existing gh-aw
 
 ### 4.6 TypeScript Example (Non-Normative)
 
-Prerequisite: install [`@github/copilot-sdk`](https://www.npmjs.com/package/@github/copilot-sdk) in the runtime where this example executes.
+Prerequisite: install [`@microsoft/copilot-sdk`](https://www.npmjs.com/package/@microsoft/copilot-sdk) in the runtime where this example executes.
 
 ```ts
 import { readFile } from "node:fs/promises";
-import { CopilotClient, RuntimeConnection } from "@github/copilot-sdk";
+import { CopilotClient, RuntimeConnection } from "@microsoft/copilot-sdk";
 
 const promptPath = process.env.GH_AW_PROMPT;
 const sdkUri = process.env.COPILOT_SDK_URI;
@@ -243,18 +243,21 @@ const logLevel = allowedLogLevels.has(rawLogLevel) ? rawLogLevel : "warning";
 const workingDirectory = process.env.GITHUB_WORKSPACE || process.cwd();
 const prompt = await readFile(promptPath, "utf8");
 
+const endpoint = new URL(sdkUri);
+const port = endpoint.port || (endpoint.protocol === "http:" ? "80" : "");
+if (!port || !["http:", "tcp:"].includes(endpoint.protocol)) {
+  throw new Error("COPILOT_SDK_URI must identify a plaintext HTTP endpoint or a TCP endpoint with an explicit port");
+}
 const client = new CopilotClient({
-  connection: RuntimeConnection.forUri(sdkUri, {
-    connectionToken,
-  }),
-  workingDirectory,
-  logLevel,
+  mode: "coding-agent",
+  runtime: RuntimeConnection.forTcp(endpoint.hostname.replace(/^\[|\]$/g, ""), Number(port), { connectionToken }),
+  observability: { logLevel },
 });
 
 await client.start();
 try {
-  const session = await client.createSession({ model });
-  const response = await session.sendAndWait({ prompt }, { timeoutMs: sendTimeoutMs });
+  const session = await client.createSession({ model, workingDirectory });
+  const response = await session.sendAndWait({ prompt }, sendTimeoutMs);
   console.log(response);
   await session.disconnect();
 } finally {
@@ -272,6 +275,25 @@ The effective permission configuration supports:
 
 - `allowAllTools` (boolean)
 - `allowedTools` (string array)
+- `allowAllUrls` (optional boolean, defaults to `false`)
+
+For the built-in SDK driver, the compiler MUST set `permissions.allowAllUrls`
+only when `engine.args` explicitly passes the literal `--allow-all-urls` before
+any `--` delimiter. The equals form (`--allow-all-urls=<value>`) MUST be rejected.
+The config reader
+MUST reject non-boolean values. The compiler MUST reject combining this opt-in
+with `--deny-url` because the SDK handler does not evaluate per-URL rules.
+The compiler MUST reject Actions expressions in the generated built-in SDK
+sidecar arguments and tool configuration, including expressions from
+`engine.agent`, `engine.args`, shell rules, and `max-tool-calls`, so runtime
+values cannot alter the serialized JSON structure or introduce URL denials.
+Bash permissions and the network allowlist do not grant this opt-in.
+
+URL permission approval is not network enforcement. When AWF is enabled, its
+network policy still blocks disallowed destinations even if the SDK approves
+the request. Setting `sandbox.agent: false` disables the AWF agent firewall.
+Without that firewall or another network control, this opt-in approves URL
+requests without restricting their destination.
 
 In scoped allowlist mode, `read` is treated as a configured permission and MUST be denied unless explicitly allowed.
 
@@ -294,24 +316,33 @@ When scoped rules are active, the implementation MUST evaluate requests as follo
 
 - `read`: MUST be denied unless `allowedTools` contains `read`.
 - `write`: MUST be approved only when `allowedTools` contains `write`.
-- `url`: MUST be approved only when `allowedTools` contains `web_fetch`.
+- `url`: MUST be approved only when `allowAllUrls` is `true` or `allowedTools` contains `web_fetch`. MCP-only sessions MUST still reject `url` requests. Approval does not grant shell access, expose `web_fetch`, or override the AWF firewall.
 - `custom-tool`: MUST be approved only when `allowedTools` contains the request tool name.
 - `mcp`: MUST be approved when either:
   - `allowedTools` contains `<serverName>`, or
   - `allowedTools` contains `<serverName>(<toolName>)`.
-- `shell`: MUST be approved when at least one condition is true:
-  - `allowedTools` contains `shell`.
-  - A `shell(<rule>)` entry matches the request command identifier.
-  - A `shell(<full command text>)` entry exactly matches full command text.
+- `shell`: In unrestricted mode, MUST be approved according to the unrestricted shell grant. In scoped mode, MUST be approved only after the request's complete `fullCommandText` has been validated as a string, parsed in restricted mode, and matched against the applicable shell rules. SDK command identifiers MUST NOT substitute for missing or invalid `fullCommandText`.
 - Unknown kinds MUST be rejected.
 
 ### 5.4 Shell Rule Semantics
 
-For `shell(<rule>)` entries:
+For scoped `shell(<rule>)` entries:
 
-- Rules ending with `:*` MUST perform prefix matching against command identifiers.
-- Rules without spaces SHOULD be treated as identifier matches.
+- The implementation MUST require `request.fullCommandText` to be a string.
+- Missing, empty, or unparseable command text MUST be denied.
+- The implementation MUST parse `fullCommandText` with the restricted parser before applying any exact, wildcard/prefix, or command-name match.
+- Rules ending with `:*` MUST perform prefix matching against the parsed command or applicable segment.
+- Rules without spaces SHOULD be treated as command-name matches.
 - Rules containing spaces MUST be treated as exact full-command matches.
+- All parsed executable segments in a pipeline MUST satisfy the applicable rule set.
+- Active command substitutions, arithmetic expansions, process substitutions, malformed quoting, and here-documents MUST be denied.
+- Ordinary pipelines, quoted or escaped literals, comments, parameter expansions, and here-strings MUST remain matchable when restricted parsing accepts them.
+- Execution-sensitive leading assignments MUST be denied under ordinary command-name and prefix matching. This includes PATH-family variables, `BASH_*`, `ENV`, `IFS`, `LD_*`, `DYLD_*`, `GIT_*`, `NODE_OPTIONS`, Python/Perl/Ruby/Java loader variables, pager/editor variables, and related execution-sensitive variables.
+- An execution-sensitive leading assignment MAY be authorized only when the exact assignment is explicitly included in the shell rule, including when an explicitly matching `:*` prefix rule includes that assignment.
+- Exact multiword rules MUST match the complete request; wildcard assignment rules MUST include an executable and preserve quoted or escaped assignment bytes.
+- Scoped shell matching MUST reject `printf -v` and `printf` invocations whose first option cannot be determined safely.
+- Loop variables whose names are execution-sensitive variables MUST be treated as execution-sensitive assignments.
+- Explicit unrestricted shell grants MUST retain unrestricted behavior and MUST NOT apply these scoped-parser restrictions.
 
 ### 5.5 Rejection Contract
 
@@ -440,6 +471,16 @@ success recovery. The harness stops retries, and an absent terminal safe output
 is classified as `request_rejection`, not an intentional noop or task success.
 Nested-agent refusals do not independently establish main-session rejection.
 
+A main-session model call that stops at the output-token cap also resolves
+`sendAndWait` normally. The driver MUST treat the latest top-level call as
+truncated when its `assistant.usage` reports a `length`, `max_tokens`, or
+`max_output_tokens` finish reason, or when it reports no finish reason, no tool
+call, empty response text, and at least 4,000 output tokens. The driver MUST log
+`output_token_exhaustion` with the output-token count and finish reason, keep
+exit code 0, and MUST NOT copy response text into the log. When no terminal safe
+output follows, the conclusion MUST classify the run as
+`output_token_exhaustion` rather than `missing_terminal_safe_output`.
+
 ### 7.3 Cleanup
 
 The implementation MUST perform best-effort cleanup of event streams, session handles, and client handles regardless of success or failure.
@@ -474,12 +515,17 @@ Implementations MUST provide automated tests for all Level 1 and Level 2 require
 - **T-CSD-103**: Scoped allowlist denies `read` by default when `allowedTools` does not include `read`.
 - **T-CSD-104**: Scoped allowlist approves `read` when `allowedTools` includes `read`.
 - **T-CSD-105**: Scoped allowlist approves `write` only when `allowedTools` includes `write`.
-- **T-CSD-106**: Scoped allowlist approves `url` only when `allowedTools` includes `web_fetch`.
+- **T-CSD-106**: Exercise generated sidecar arguments and tool configuration through the built-in driver's SDK session permission callback: with shell access and no native `web_fetch`, literal `--allow-all-urls` approves `url` requests; omitting it denies them. Quoted values remain data; expressions reaching either JSON contract, the equals form, and conflicts with `--deny-url` are rejected. Existing native `web_fetch` grants still approve URLs. The opt-in does not approve forbidden shell commands or URL requests in MCP-only mode and does not override network controls.
 - **T-CSD-107**: Scoped allowlist approves `custom-tool` only when `allowedTools` includes the requested tool name.
 - **T-CSD-108**: Scoped allowlist approves `mcp` by server entry (`<serverName>`) and by server-tool entry (`<serverName>(<toolName>)`).
 - **T-CSD-109**: Scoped allowlist enforces shell matching for `shell`, `shell(<rule>)`, and exact full-command entries.
 - **T-CSD-110**: Unknown request kinds are rejected.
 - **T-CSD-111**: Rejected requests include policy feedback and denial logs.
+- **T-CSD-112**: Scoped shell requests require string-valued, non-empty `fullCommandText`; missing, empty, and unparseable text are rejected.
+- **T-CSD-113**: Scoped shell matching parses complete command text in restricted mode before exact, wildcard/prefix, or command-name matching.
+- **T-CSD-114**: Restricted shell parsing rejects command substitutions, arithmetic expansions, process substitutions, malformed quoting, and here-documents.
+- **T-CSD-115**: Restricted shell parsing preserves ordinary pipelines, quoted/escaped literals, comments, parameter expansions, and here-strings.
+- **T-CSD-116**: Scoped shell matching does not fall back to SDK command identifiers, while unrestricted shell grants remain unchanged.
 
 #### 8.1.3 Logging Tests
 
@@ -497,6 +543,11 @@ Implementations MUST provide automated tests for all Level 1 and Level 2 require
 - **T-CSD-304**: A recognized main-session content-filter rejection stops retries after the first attempt, even when output or noop output exists.
 - **T-CSD-305**: The recognized rejection preserves failure classification and maps an absent terminal safe output to `request_rejection`, rather than success.
 
+#### 8.1.6 Output-Token Exhaustion Tests
+
+- **T-CSD-306**: An empty, tool-less final main-session response at the output-token cap logs `output_token_exhaustion`; a final answer or tool call does not.
+- **T-CSD-307**: An absent terminal safe output after that response is classified as `output_token_exhaustion`.
+
 ### 8.2 Compliance Checklist
 
 | Requirement                                   | Test ID              | Level | Status      |
@@ -510,10 +561,14 @@ Implementations MUST provide automated tests for all Level 1 and Level 2 require
 | Scoped `read` default-deny and explicit allow | T-CSD-103..104       | 2     | Required    |
 | Scoped write/url/custom-tool enforcement      | T-CSD-105..107       | 2     | Required    |
 | Scoped MCP/shell enforcement                  | T-CSD-108..109       | 2     | Required    |
+| Scoped shell complete-text validation          | T-CSD-112..113       | 2     | Required    |
+| Restricted shell construct handling            | T-CSD-114..115       | 2     | Required    |
+| No identifier fallback and unrestricted mode  | T-CSD-116            | 2     | Required    |
 | Unknown-kind rejection                        | T-CSD-110            | 2     | Required    |
 | Permission denial diagnostics                 | T-CSD-111, T-CSD-202 | 2     | Required    |
 | Main-session content-filter evidence          | T-CSD-301..303       | 1     | Required    |
 | Content-filter retry and outcome behavior     | T-CSD-304..305       | 1     | Required    |
+| Output-token exhaustion detection and outcome | T-CSD-306..307       | 1     | Required    |
 | Lifecycle logging coverage                    | T-CSD-201            | 3     | Recommended |
 
 ---
@@ -527,6 +582,7 @@ Implementations MUST provide automated tests for all Level 1 and Level 2 require
 - `github(get_file_contents)` authorizes only one MCP tool on one MCP server.
 - `github` authorizes all tools on the `github` MCP server.
 - `web_fetch` authorizes URL requests.
+- `engine.args: ["--allow-all-urls"]` approves SDK URL requests without exposing `web_fetch`. Shell permissions and the AWF firewall continue to apply independently.
 - `write` authorizes file write requests.
 
 ### Appendix B: Error Conditions
@@ -566,7 +622,7 @@ A conforming implementation SHOULD:
 
 ### Informative References
 
-- **[Copilot SDK (npm)]** https://www.npmjs.com/package/@github/copilot-sdk
+- **[Copilot SDK (npm)]** https://www.npmjs.com/package/@microsoft/copilot-sdk
 - **[Copilot SDK Repository]** https://github.com/github/copilot-sdk
 - **[Copilot SDK Driver Source]** `actions/setup/js/copilot_sdk_driver.cjs`
 - **[Copilot Harness Source]** `actions/setup/js/copilot_harness.cjs`
@@ -589,11 +645,44 @@ This specification MUST be revalidated whenever any of the following occurs:
 1. The standalone environment-variable contract changes.
 2. The permission-request handling or tool-denial guardrail semantics change.
 3. Harness token propagation or secret-isolation behavior changes.
+4. Restricted shell permission parsing or the requirement to authorize from complete `fullCommandText` changes.
 
 ---
 
 <a id="change-log"></a>
 ## Change Log
+
+### Version 2.3.0 (Draft Specification) — 2026-12-16
+
+- Clarified the disabled-sandbox network boundary and the built-in session callback coverage for T-CSD-106.
+
+### Version 2.2.0 (Draft Specification) — 2026-12-16
+
+- Defined the built-in SDK URL opt-in, its JSON serialization and denial checks, and its separation from network enforcement.
+- Revised T-CSD-106 to cover both generated contracts, independent permissions, and rejected configurations.
+
+### Version 1.1.0 (Draft Specification) — 2026-12-01
+
+- Updated scoped shell permission semantics to require string-valued complete `fullCommandText`.
+- Required restricted parsing before exact, wildcard/prefix, and command-name matching.
+- Denied missing, empty, malformed, or restricted-construct command text.
+- Removed reliance on SDK command identifiers for scoped authorization.
+- Preserved unrestricted shell behavior.
+- Added conformance tests for restricted shell parsing and complete-text authorization.
+
+### Version 2.0.0 (Draft Specification) — 2026-12-03
+
+- Added mandatory denial of execution-sensitive leading assignments under ordinary scoped shell command-name and prefix matching.
+- Allowed such assignments only when explicitly authorized by the exact shell rule, including an explicitly matching `:*` prefix.
+- Applied the same protection to loop variables with execution-sensitive names.
+- Extended `T-CSD-113`, `T-CSD-115`, and `T-CSD-116` coverage without changing unrestricted shell grants.
+
+### Version 2.1.0 (Draft Specification) — 2026-12-07
+
+- Added Section 7.2 requirements for detecting a truncated final top-level model call at the output-token cap from `assistant.usage` finish reason or empty, tool-less output of at least 4,000 tokens.
+- Required an `output_token_exhaustion` log with output-token count and finish reason, without response text, while keeping exit code 0.
+- Required the conclusion to classify an absent terminal safe output after that call as `output_token_exhaustion` instead of `missing_terminal_safe_output`.
+- Added conformance tests T-CSD-306..307 and a matching compliance checklist row.
 
 ### Version 1.0.3 (Draft Specification) — 2026-11-13
 

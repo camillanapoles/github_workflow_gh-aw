@@ -35,6 +35,49 @@ Top-level fields in `--json` output are stable; nested sub-fields may be extende
 
 By default a single-run audit renders a Comparison section against an earlier run of the same workflow. Use `--no-baseline` when that baseline is unrepresentative or to avoid the extra downloads. A `--no-baseline` result is never written to the audit cache, so it cannot suppress the Comparison section of a later default audit.
 
+### Operational inventories
+
+Full single-run audits write `run.obom.agbom.json`, an operational bill of
+materials (OBOM) in native [ACS Inspect AgBOM v0.1.0](https://github.com/GenAI-Security-Project/agent-control-standard/blob/900f6d7b2aa1d39a07e8e0de3e7fb53ef423cab4/docs/spec/inspect/README.md)
+JSON, including when reusing a cached report. Job- and step-only audits do not
+export a full-run inventory. A CycloneDX SBOM still describes compile-time
+dependencies; the [Unified Agent Session (UAS)](/gh-aw/specs/unified-agent-session-specification/)
+describes execution history; the AgBOM describes runtime components and usage.
+The [ACS AgBOM implementation specification](/gh-aw/specs/acs-agbom-implementation-specification/)
+defines the producer and consumer requirements for this export.
+
+Audit verifies the checkpoint on the original UAS bytes before projecting the
+inventory. A missing checkpoint is `unverified`; an invalid checkpoint prevents
+export. `verified` means the recorded digest, version, and event count matched
+those bytes, not that the execution was authenticated. An attacker who can
+rewrite both the session and its embedded checkpoint can produce another
+internally consistent artifact.
+
+| Previous CycloneDX OBOM fields | ACS AgBOM representation |
+| --- | --- |
+| Root component and run metadata | Stable `agent.agent_id`; `generated_at`; `x-gh-aw.execution` for workflow, run, job, session, compiler, and checkpoint fields when present |
+| Runtime component IDs and dependencies | Stable logical component IDs, registration provenance, and typed MCP server-to-tool and capability references; partial records use `x-gh-aw.partial_components` when mandatory ACS fields are unknown |
+| Declared/observed inventory | Component `x-gh-aw.declared` and `available`; `x-gh-aw.usage` identifies observed or used components independently |
+| Engine versions, inference and network endpoints, image digests, runner environment | `x-gh-aw.runtime_observations`, with endpoint origins or known API routes only; image configuration and registry digests remain distinct |
+| Incomplete compositions and missing evidence | `x-gh-aw.completeness` and `missing`; absent engine data does not imply that a component is unavailable |
+| Historical SBOM BOM-Link and lock binding | `x-gh-aw.execution.sbom_ref`, `sbom_sha256`, and `lock_sha256`; the companion is still `workflow.sbom.cdx.json` |
+
+`agbom_hash` follows ACS: SHA-256 of the complete RFC 8785 canonical document
+with only `agbom_hash` removed. It changes with execution provenance or generation
+time. For inventory comparison, `x-gh-aw.inventory_sha256` hashes a versioned
+projection of the agent and its declared or available components, including
+partial components. It excludes run identity, checkpoint, timestamps, and usage. Neither
+hash is inserted back into the UAS or SBOM.
+
+For CAO and other consumers, read `run.obom.agbom.json` and validate its
+`agbom_version`. ACS AgBOM is the only supported operational inventory format;
+CycloneDX is reserved for SBOMs.
+Read `x-gh-aw.execution.uas_integrity` before using checkpoint provenance and
+use the inventory hash, not `agbom_hash`, to compare graph identity across runs.
+Ignore unknown extension fields. Audit uses the historical lock revision, never
+the current checkout, and validates native documents offline against the pinned
+schemas. This does not claim conformance to an ACS protocol profile.
+
 ### Durable session continuation
 
 For durable workflows, `durable_session` separates checkpoint restoration from observed native startup. It reports `status`, `started`, engine, storage, available parent-run, artifact and native session IDs, and the unified-session evidence path. `resumed` requires matching restoration and native-start records from the audited run and attempt. `restored` without `started` confirms only restoration; `restore_failed` records a restoration error. Missing events, unsupported or invalid session files, and mismatched lineage report `unavailable` with a reason, never a successful continuation.
@@ -204,15 +247,15 @@ The Gateway Steering Events section reports `token_steering`, `timeout_steering`
 
 `steering_deliveries` lists every delivery of a notice, one per conversation, read from `usage/aw_session.jsonl`: `type`, `trigger`, `threshold` (`null` for "little left"), `conversation` (an opaque key comparable only within the run, or `null`), `first`, `request_id` and `phase`. `steering_notices` keeps one entry per threshold per run. Runs on AWF v0.29.11 or older have no deliveries. See [Artifacts](/gh-aw/reference/artifacts/) for the underlying records.
 
-The Work Queue section reports the activation-time queue snapshot, the assigned worker's Work and Claim IDs, the agent's finish intent, and timestamped queue operations from workflow job logs. The section is omitted when no queue evidence is available. A finish intent is a request, not evidence of durable Completion or verified delivery.
+The Work Queue section reports the activation-time queue snapshot, the assigned worker's dispatch, Work, and Claim IDs, the agent's finish intent, and timestamped queue operations from workflow job logs. The section is omitted when no queue evidence is available. A finish intent is a request, not evidence of a committed Completion.
 
-For version-3 snapshots, `work_queue.snapshot.current.diagnostics` contains the same metadata-only counters as [`work-queue stats`](/gh-aw/reference/work-queue/#structured-diagnostics): Claim outcomes and cancellation reasons, pending/verified/failed delivery and failure reasons, retained reservations versus historical dispatches, per-pool eligibility and compact predictions, trusted admission ages, and 24-hour ledger activity. Its `status` is `captured_snapshot` and `evaluated_at` equals `captured_at`; ages, activity and predictions use that captured time, never the time of the audit. `branch` is empty because activation artifacts do not record its name. No live queue or Actions state is fetched to produce these diagnostics.
+For snapshots from the current queue protocol, `work_queue.snapshot.current.diagnostics` contains the same metadata-only counters as [`work-queue stats`](/gh-aw/reference/work-queue/#diagnostics): Work, Claims, and dispatches by state, Claim and Work cancellation reasons, and per-pool eligible, blocked, and next eligible Work. Its `status` is `captured_snapshot`. `branch` is empty because activation artifacts do not record its name. No live queue or Actions state is fetched to produce these diagnostics.
 
-`diagnostics.assigned_claims` adds structured `work` and `claim` metadata for the worker's original assignment, including admission/grant/terminal timestamps, attempts, retry boundaries, and delivery-failure reason and disposition. `work` describes its state at capture; `claim` describes the original Claim, which can be historical. Payloads, Result descriptors, request parameters, receipts, and actor principals are excluded. Dispatcher and observer snapshots have aggregate diagnostics but no assigned Claims; an uninitialized observer has zero counts and no installed pools. Console output bounds pool and Claim detail rows; JSON retains the full metadata.
+`diagnostics.assigned_claims` adds structured `work` and `claim` metadata for the worker's assignment, including state, attempts, dependencies, and cancellation reason. `work` and `claim` describe their state at capture. Payloads, request parameters, and receipts are excluded. Dispatcher and observer snapshots have aggregate diagnostics but no assigned Claims. Console output bounds pool and Claim detail rows; JSON retains the full metadata.
 
-An activation snapshot cannot prove the audited run's eventual outcome. Later finish intents and `work_queue.operations` do not advance its counters or delivery barriers. Completion is not verified delivery, released dispatch state is historical rather than live worker status, and unknown effects must not be replayed. Historical version-2 snapshots remain readable in `work_queue.snapshot.transactions`; their summaries are not inferred using version-3 rules.
+An activation snapshot cannot prove the audited run's eventual outcome. Later finish intents and `work_queue.operations` do not advance its counters, and a released dispatch is historical rather than live worker status. Snapshots from earlier protocol versions report only their `version`.
 
-Operations are accepted only from the compiler-owned snapshot, finish-intent-copy, and claim-reconciliation step logs, not from agent stdout or whole-job log copies. Incomplete workflow-log downloads are retried before their operations are reported. Text reports escape control characters in stored identifiers.
+Operations are accepted only from compiler-owned work-queue step logs (snapshot, intent collection, finish-intent copy, trusted controls, safe-output processing, and claim finish), not from agent stdout or whole-job log copies. Incomplete workflow-log downloads are retried before their operations are reported. Text reports escape control characters in stored identifiers.
 
 Runs using the previous queue artifact filenames and step/message names remain readable. New filenames take precedence; invalid new artifacts are reported as errors rather than falling back to an older copy.
 
@@ -226,8 +269,8 @@ gh aw audit 1234567890 --artifacts work-queue --json
 The Observability Insights section includes `skill_activations` when skill-invocation evidence is found. Each entry reports the skill name, `status` (`invoked`), the detection `source` (`agent_output` or `log_parse`), and provenance fields in JSON output. This distinguishes skills that were merely installed from those actually invoked.
 
 The Graders section is present when the run recorded deterministic grader results.
-Ten fast built-ins run by default in conclusion, using the redacted in-memory
-unified session. The `graders` object in JSON output lists each grader (`id`,
+The [default built-ins](/gh-aw/experimental/trace-graders/#default-graders) run in
+conclusion using the redacted in-memory unified session. The `graders` object in JSON output lists each grader (`id`,
 `name`, `status`, `value`, `unit`, `passed`, and, when declared in the manifest,
 `direction` and `threshold`) plus aggregate counts: `total`, `passed`, `failed`,
 `error_count`, and `unavailable_count`. Results are read from the compact `usage`
@@ -364,12 +407,16 @@ gh aw json-schema logs-jsonl > logs-jsonl.schema.json
 
 `make recompile` regenerates the checked-in schemas (including `schemas/logs-jsonl.schema.json`) from the Go output types.
 
-When routing records are available, single-run `audit --json` includes `model_routing` with status, objective, labels, classifier and selected model details, ranked choices, router metadata, effective and selected endpoints, request outcome/deviation counts, failure details, and classifier/selected/deviated cost buckets. Logs JSON includes `model_routing.routes` entries keyed by labels, mode, model, effort, router version, and endpoint attribution, with `run_count`, `total_aic`, and `average_aic`, plus classifier AIC and deviation totals.
+When routing records are available, single-run `audit --json` includes `model_routing` with status, objective, labels, classifier and selected model details, ranked choices, router metadata, selection provenance (`selection_source`, `fallback_reason`, and `fallback_tier`, read solely from `usage/aw_session.jsonl`), effective and selected endpoints, request outcome/deviation counts, failure details, and classifier/selected/deviated cost buckets. Console output keeps router-picked summaries concise and prints `selection_source=fallback` with `fallback_reason` and `fallback_tier` when AWF fell back. Logs JSON includes `model_routing.routes` entries keyed by labels, mode, model, effort, router version, selection provenance (`selection_source`, `fallback_reason`, `fallback_tier`), and endpoint attribution, with `run_count`, `total_aic`, and `average_aic`, plus classifier AIC and deviation totals.
+
+For a routed run whose agent made requests, `model_routing` in `audit --json` and in each run of `logs --json` also includes `observation`: whether the run's result counts as evidence about the model and effort AWF selected (`outcome` is `success` or `failure`), or why it does not (`skip` with a `reason`: `cancelled`, `infrastructure`, `rate_limited`, `pair_mismatch`, or `unknown_evidence`). The console report prints it as an `observation` line in the model routing details. Older sessions and unrouted runs have no observation. The [Unified Agent Session Specification](/gh-aw/specs/unified-agent-session-specification/#routing-analytics) defines the rules.
+
+Even with successful agent output, a failed `safe_outputs` job can yield `failure` for confirmed contract rejections (such as a disallowed file edit) or `skip: infrastructure` for platform, mixed, or unclassified failures. Look at safe-output execution records and the failure report in the unified session to diagnose the difference.
 
 ## `gh aw logs --format <fmt>`
 
 Generates a cross-run security and performance audit report across recent runs, built into `gh aw logs`.
-When routed runs are present, the report's Model Routing section groups labels and mode by selected model, effort, router version, and endpoint attribution, with run counts and total/average AIC. It also reports classifier AIC and the share of requests marked deviated. The same aggregate is available as `model_routing` in `--json` output.
+When routed runs are present, the report's Model Routing section groups labels and mode by selected model, effort, router version, selection provenance (keeping fallback selections separate from router-picked routes), and endpoint attribution, with run counts and total/average AIC. It also reports classifier AIC and the share of requests marked deviated. The same aggregate is available as `model_routing` in `--json` output.
 
 **Flags:**
 

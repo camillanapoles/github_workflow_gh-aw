@@ -16,7 +16,7 @@
 // # Entry Point
 //
 //   - validateModelAliasMap() is called from ParseWorkflowFile (compiler_orchestrator_workflow.go)
-//     after ModelMappings is populated.
+//     after Slices.ModelPolicy.Aliases is populated.
 
 package workflow
 
@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,6 +33,7 @@ import (
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
 
 var modelAliasValidationLog = logger.New("workflow:model_alias_validation")
@@ -121,7 +121,7 @@ func (c *Compiler) validateModelAliasMap(
 	// (e.g. "${{ inputs.model }}*" or "copilot/*${{ inputs.model }}") is
 	// still a glob and must be rejected.
 	if engineModel != "" {
-		literalText := ExpressionPattern.ReplaceAllString(engineModel, "")
+		literalText := conditions.ExpressionPattern.ReplaceAllString(engineModel, "")
 		if strings.Contains(literalText, "*") {
 			return formatCompilerError(markdownPath, "error",
 				fmt.Sprintf("engine.model: glob patterns are not allowed in engine.model; "+
@@ -131,7 +131,7 @@ func (c *Compiler) validateModelAliasMap(
 		// Syntax and parameter checks ($-character parsing, known params) are
 		// skipped for runtime-resolved expressions — they cannot be parsed at
 		// compile time.
-		if !containsExpression(engineModel) {
+		if !conditions.ContainsExpression(engineModel) {
 			// V-MAF-001 + V-MAF-006: validate syntax of engine.model.
 			if errs := validateModelIdentifierStrings([]string{engineModel}, "engine.model"); len(errs) > 0 {
 				return formatCompilerError(markdownPath, "error", errs[0], nil)
@@ -210,7 +210,7 @@ func validateModelIdentifierStrings(identifiers []string, context string) []stri
 		// Skip GitHub Actions expressions — they are resolved at runtime.
 		// This includes whole-string expressions ("${{ inputs.model }}") and
 		// partial expressions ("${{ inputs.model }}?effort=high", "copilot/${{ inputs.model }}").
-		if containsExpression(id) {
+		if conditions.ContainsExpression(id) {
 			continue
 		}
 		p, err := ParseModelIdentifier(id)
@@ -233,7 +233,7 @@ func validateModelIdentifierStrings(identifiers []string, context string) []stri
 // parameter key found in the given model identifier strings (V-MAF-011).
 func (c *Compiler) warnUnrecognizedModelParams(identifiers []string, markdownPath string) {
 	for _, id := range identifiers {
-		if id == "" || containsExpression(id) {
+		if id == "" || conditions.ContainsExpression(id) {
 			continue
 		}
 		p, err := ParseModelIdentifier(id)
@@ -243,9 +243,8 @@ func (c *Compiler) warnUnrecognizedModelParams(identifiers []string, markdownPat
 		for _, k := range UnrecognizedParams(p.Params) {
 			msg := fmt.Sprintf("models: unrecognised parameter key %q in %q — "+
 				"known parameters are: effort, temperature (V-MAF-011)", k, id)
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+			c.emitCountedWarning(console.FormatWarningMessage(
 				formatCompilerMessage(markdownPath, "warning", msg)))
-			c.IncrementWarningCount()
 		}
 	}
 }

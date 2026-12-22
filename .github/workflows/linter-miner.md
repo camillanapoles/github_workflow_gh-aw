@@ -24,6 +24,10 @@ network:
     - defaults
     - go
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   cli-proxy: true
   github:
     mode: local
@@ -40,6 +44,8 @@ imports:
   - shared/reporting.md
 pre-agent-steps:
   - name: Pre-load linter source and cache context
+    network:
+      allowed: []
     run: |
       set -euo pipefail
       mkdir -p /tmp/gh-aw/agent
@@ -67,6 +73,7 @@ safe-outputs:
   create-pull-request:
     title-prefix: "[linter-miner] "
     labels: [automation, go-linters, cookie]
+    fallback-labels: ["backlog:engineering-quality", automation, go-linters, cookie]
     reviewers: [copilot]
     draft: true
     expires: 7d

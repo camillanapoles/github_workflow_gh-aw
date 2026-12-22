@@ -11,9 +11,10 @@ const { parseReportMarkdown } = require("./report_markdown.cjs");
 const { renderSizedReport } = require("./report_size.cjs");
 const { getPromptPath } = require("./messages_core.cjs");
 const { getDetectionReasonText } = require("./threat_detection_warning.cjs");
+const { getDetectionModelAttributionBlocks } = require("./messages_run_status.cjs");
 
 /**
- * Classify the warning/failure reasons emitted by parse_threat_detection_results.
+ * Classify the warning/failure reasons emitted by bundled or custom-only detection conclusion.
  * Other detection metadata (such as detection_skipped) is not a problem reason.
  * @param {string} reason
  * @returns {{category: string, reason: string, description: string}}
@@ -173,6 +174,7 @@ async function main() {
       minimumHeadingLevel: 2,
       agentTainted: false,
     });
+    children.push(...getDetectionModelAttributionBlocks());
     const fullCommentBody = renderSizedReport({ type: "report", title: "Detection run", children, agentTainted: false }, 65000).body;
 
     try {

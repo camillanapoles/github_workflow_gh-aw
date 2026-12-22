@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,7 +41,7 @@ func TestAllowFullHistoryFetch(t *testing.T) {
 			cfg := compiler.extractSafeOutputsConfig(map[string]any{"safe-outputs": raw})
 			require.NotNil(t, cfg)
 			for _, handler := range []string{"create_pull_request", "push_to_pull_request_branch"} {
-				got := handlerRegistry[handler](cfg)
+				got := runtimeSafeOutputBuilder(handler)(cfg)
 				require.NotNil(t, got)
 				if value != true {
 					assert.NotContains(t, got, "allow_full_history_fetch")
@@ -48,7 +49,7 @@ func TestAllowFullHistoryFetch(t *testing.T) {
 					assert.Equal(t, value, got["allow_full_history_fetch"])
 				}
 			}
-			encoded, err := generateSafeOutputsConfig(&WorkflowData{SafeOutputs: cfg})
+			encoded, err := generateSafeOutputsConfig(&WorkflowData{SafeOutputs: cfg}, nil)
 			require.NoError(t, err)
 			var runtime map[string]map[string]any
 			require.NoError(t, json.Unmarshal([]byte(encoded), &runtime))
@@ -70,8 +71,8 @@ func TestAllowFullHistoryFetchIsHandlerScoped(t *testing.T) {
 		"push-to-pull-request-branch": map[string]any{},
 	}})
 	require.NotNil(t, cfg)
-	assert.Equal(t, true, handlerRegistry["create_pull_request"](cfg)["allow_full_history_fetch"])
-	assert.NotContains(t, handlerRegistry["push_to_pull_request_branch"](cfg), "allow_full_history_fetch")
+	assert.Equal(t, true, runtimeSafeOutputBuilder("create_pull_request")(cfg)["allow_full_history_fetch"])
+	assert.NotContains(t, runtimeSafeOutputBuilder("push_to_pull_request_branch")(cfg), "allow_full_history_fetch")
 }
 
 func TestAllowMergedBaseBaselineIsHandlerScoped(t *testing.T) {
@@ -81,10 +82,10 @@ func TestAllowMergedBaseBaselineIsHandlerScoped(t *testing.T) {
 		"push-to-pull-request-branch": map[string]any{"allow-merged-base-baseline": true},
 	}})
 	require.NotNil(t, cfg)
-	assert.NotContains(t, handlerRegistry["create_pull_request"](cfg), "allow_merged_base_baseline")
-	assert.Equal(t, true, handlerRegistry["push_to_pull_request_branch"](cfg)["allow_merged_base_baseline"])
+	assert.NotContains(t, runtimeSafeOutputBuilder("create_pull_request")(cfg), "allow_merged_base_baseline")
+	assert.Equal(t, true, runtimeSafeOutputBuilder("push_to_pull_request_branch")(cfg)["allow_merged_base_baseline"])
 
-	encoded, err := generateSafeOutputsConfig(&WorkflowData{SafeOutputs: cfg})
+	encoded, err := generateSafeOutputsConfig(&WorkflowData{SafeOutputs: cfg}, nil)
 	require.NoError(t, err)
 	var runtime map[string]map[string]any
 	require.NoError(t, json.Unmarshal([]byte(encoded), &runtime))
@@ -97,7 +98,7 @@ func TestEmptySafeOutputsConfig(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: nil,
 	}
 
@@ -113,7 +114,7 @@ func TestHandlerConfigTargetRepo(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			CreateIssues: &CreateIssuesConfig{
 				TargetRepoSlug: "org/target-repo",
@@ -152,7 +153,7 @@ func TestHandlerConfigClosePullRequestTargetRepo(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			ClosePullRequests: &ClosePullRequestsConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -197,7 +198,7 @@ func TestHandlerConfigClosePullRequestTargetRepo(t *testing.T) {
 }
 
 func TestMarshalSafeOutputsConfigPreservesExpressionOperators(t *testing.T) {
-	configJSON, err := marshalSafeOutputsConfig(map[string]any{
+	configJSON, err := safeoutputs.MarshalSafeOutputsConfig(map[string]any{
 		"create_issue": map[string]any{
 			"target-repo": "${{ condition && value || fallback }}",
 		},
@@ -208,22 +209,11 @@ func TestMarshalSafeOutputsConfigPreservesExpressionOperators(t *testing.T) {
 	assert.NotContains(t, string(configJSON), `\u0026`)
 }
 
-func TestMarshalSafeOutputsConfigPreservesTemplatableExpressionOperators(t *testing.T) {
-	builder := newHandlerConfigBuilder()
-	builder.AddTemplatableJSONSlice("items", []string{"${{ condition && value || fallback }}"})
-
-	configJSON, err := marshalSafeOutputsConfig(builder.config)
-
-	require.NoError(t, err)
-	assert.Contains(t, string(configJSON), "${{ toJSON(condition && value || fallback) }}")
-	assert.NotContains(t, string(configJSON), `\u0026`)
-}
-
 func TestHandlerConfigCreateCheckRunTarget(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			CreateCheckRun: &CreateCheckRunConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -287,7 +277,7 @@ func TestHandlerConfigPatchSize(t *testing.T) {
 			compiler := NewCompiler()
 
 			workflowData := &WorkflowData{
-				Name: "Test Workflow",
+				DisplayName: "Test Workflow",
 				SafeOutputs: &SafeOutputsConfig{
 					MaximumPatchSize: tt.maxPatchSize,
 					CreatePullRequests: &CreatePullRequestsConfig{
@@ -351,7 +341,7 @@ func TestHandlerConfigPatchFiles(t *testing.T) {
 			compiler := NewCompiler()
 
 			workflowData := &WorkflowData{
-				Name: "Test Workflow",
+				DisplayName: "Test Workflow",
 				SafeOutputs: &SafeOutputsConfig{
 					MaximumPatchFiles: tt.maxPatchFiles,
 					CreatePullRequests: &CreatePullRequestsConfig{
@@ -433,7 +423,7 @@ func TestHandlerConfigCreatePullRequestPatchLimitsOverrideGlobals(t *testing.T) 
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			MaximumPatchSize:  4096,
 			MaximumPatchFiles: 800,
@@ -484,7 +474,7 @@ func TestHandlerConfigPushToPullRequestBranchPatchSizeOverridesGlobal(t *testing
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			MaximumPatchSize: 4096,
 			PushToPullRequestBranch: &PushToPullRequestBranchConfig{

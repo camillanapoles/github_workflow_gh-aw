@@ -6,6 +6,10 @@
 
 `taint` tracks symbolic references from configured sources to disclosure or execution sinks. It analyzes parsed workflow structures without evaluating expressions, executing scripts, or reading secret values. Results include structured findings and coverage gaps when an input could not be fully analyzed.
 
+## Dependencies
+
+Internal dependencies are `pkg/constants`, `pkg/logger`, `pkg/nodejs`, `pkg/stringutil`, `pkg/workflow/actions`, and `pkg/workflow/aw`.
+
 ## Public API
 
 | Symbol | Description |
@@ -29,6 +33,8 @@ Findings identify source paths and sink sites, not values. A `CoverageGap` must 
 
 The source and sink constants are `ActionInput`, `Artifact`, `Display`, `Log`,
 `Network`, `OTLPAttribute`, `Output`, `Prompt`, `Summary`, and `WorkflowInput`.
+`EnvironmentFile` and `ExecutableInterpolation` identify writes to runner
+environment files and interpolations in executable scripts.
 `ExpressionError` exposes a value-safe `Error` method, and `TextExpression`
 represents one parsed expression with source information. `AnalyzeText` analyzes
 expressions in authored text using the supplied rule and source bindings;

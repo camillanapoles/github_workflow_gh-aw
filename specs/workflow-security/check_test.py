@@ -284,12 +284,23 @@ class ResultContractTest(unittest.TestCase):
             check.check_result(12, "Error parsing module", "DetectionGate")
 
     def test_trace_shape(self):
-        raw = {"counterexample": {"state": [[1, {"s": {"lastEvent": "Init"}}],
-                                            [2, {"s": {"lastEvent": "Execute"}}]]}}
+        raw = ('Error: The behavior up to this point is:\n'
+               'State 1: <Initial predicate>\n'
+               's = [lastEvent |-> "Init", nested |-> [ok |-> TRUE, values |-> {}]]\n\n'
+               'State 2: <Execute line 1>\n'
+               's = [lastEvent |-> "Execute", nested |-> [ok |-> FALSE, '
+               'values |-> {[x |-> 1], [x |-> 2]}, '
+               'mapping |-> ("a" :> "public" @@ "b" :> "private")]]\n\n'
+               '10 states generated, 8 distinct states found\n')
         trace = check.normalize_trace(raw)
         self.assertEqual(trace["states"][1]["s"]["lastEvent"], "Execute")
-        for invalid in [{}, {"counterexample": {"state": []}},
-                        {"counterexample": {"state": [[1, {}], [2, {}]]}}]:
+        self.assertEqual(trace["states"][1]["s"]["nested"]["values"], [{"x": 1}, {"x": 2}])
+        self.assertEqual(trace["states"][1]["s"]["nested"]["mapping"],
+                         [["a", "public"], ["b", "private"]])
+        self.assertEqual(trace["actions"], ["Initial predicate", "Execute line 1"])
+        for invalid in ["", raw.replace("State 2:", "State 3:"),
+                        raw.replace("lastEvent |->", "lastEvent ->"),
+                        raw.replace("10 states generated", "missing counts")]:
             with self.assertRaises(RuntimeError):
                 check.normalize_trace(invalid)
 
@@ -375,7 +386,7 @@ class CrossRepoSourceCompilationTest(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 1, json.dumps(compile_reports), "")
                 Path(command[2]).with_suffix(".lock.yml").write_text(
                     "\n".join([
-                        'GH_AW_CHECKOUT_MANIFEST_COUNT: "2"',
+                        '  GH_AW_CHECKOUT_MANIFEST_COUNT: "2"',
                         'GH_AW_CHECKOUT_REPO_0: "github/gh-aw"',
                         'GH_AW_CHECKOUT_REPO_1: "example/private-dependency"',
                         'GH_AW_CHECKOUT_TOKEN_1: ${{ secrets.MODEL_DEPENDENCY_READ_TOKEN }}',
@@ -422,14 +433,12 @@ class RuntimeCheckoutModelTest(unittest.TestCase):
     def test_runtime_counterexamples_are_separate_from_source_mutations(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            raw = {"counterexample": {"state": [
-                [1, {"s": {"lastEvent": "Init"}}],
-                [2, {"s": {"lastEvent": "Compile"}}],
-            ]}}
-
             def tlc(command, **kwargs):
-                Path(command[command.index("-dumpTrace") + 2]).write_text(json.dumps(raw))
+                self.assertNotIn("-dumpTrace", command)
                 text = ("Invariant PolicyProvenance is violated.\n"
+                        "Error: The behavior up to this point is:\n"
+                        'State 1: <Initial predicate>\ns = [lastEvent |-> "Init"]\n\n'
+                        'State 2: <Compile line 1>\ns = [lastEvent |-> "Compile"]\n\n'
                         "10 states generated, 8 distinct states found")
                 return subprocess.CompletedProcess(command, 12, text, "")
 
@@ -468,8 +477,8 @@ class RuntimeCheckoutModelTest(unittest.TestCase):
             report = json.loads((results / "results.json").read_text())
             self.assertEqual(report["additional_models"],
                              ["RuntimeRepositoryCheckout", "StatusOnlyJob", "MCPCompile",
-                              "ActivationAdmission", "AdmissionConclusion",
-                              "IssueRelationshipAuthorization"])
+                              "HostArtifactCopy", "ActivationAdmission", "AdmissionConclusion",
+                              "IssueRelationshipAuthorization", "SafeOutputTargetAuthorization"])
             cases = {case["case"] for case in report["cases"]
                      if case["model"] == "RuntimeRepositoryCheckout"}
             self.assertEqual(cases, {"secure-runtime-checkout"} |
@@ -486,6 +495,30 @@ class RuntimeCheckoutModelTest(unittest.TestCase):
             self.assertEqual(sum(case["model"] == "AdmissionConclusion"
                                  for case in report["cases"]),
                              2 + len(check.CONCLUSION_MUTATIONS) + len(check.CONCLUSION_WITNESSES))
+            self.assertEqual(sum(case["model"] == "SafeOutputTargetAuthorization"
+                                 for case in report["cases"]), 28)
+
+
+class SafeOutputTargetModelTest(unittest.TestCase):
+    def test_runner_checks_declared_controls_and_witnesses(self):
+        model = (check.ROOT / "SafeOutputTargetAuthorization.tla").read_text()
+        config = (check.ROOT / "SafeOutputTargetAuthorization.cfg").read_text()
+        with patch.object(check, "run_case", return_value={}) as run_case:
+            cases = check.check_safe_output_targets("java", Path("fixture.jar"), Path("results"))
+        self.assertEqual(len(cases), 28)
+        self.assertEqual(run_case.call_args_list[0].args[3], "secure-safe-output-targets")
+        for call in run_case.call_args_list:
+            self.assertEqual(call.kwargs["model"], "SafeOutputTargetAuthorization")
+            invariant = call.kwargs.get("invariant")
+            if invariant is None:
+                continue
+            with self.subTest(case=call.args[3]):
+                self.assertRegex(model, rf"(?m)^{invariant}\s*==")
+                if call.kwargs.get("witness"):
+                    self.assertNotRegex(config, rf"(?m)^\s+{invariant}$")
+                else:
+                    self.assertIn(f'"{call.args[4]}"', model)
+                    self.assertRegex(config, rf"(?m)^\s+{invariant}$")
 
 
 class MCPCompileModelTest(unittest.TestCase):
@@ -512,6 +545,37 @@ class MCPCompileModelTest(unittest.TestCase):
         observed = {}
         for call in run_case.call_args_list:
             self.assertEqual(call.kwargs["model"], "MCPCompile")
+            observed[call.args[3]] = (
+                call.args[4] if len(call.args) > 4 else "none",
+                call.kwargs.get("invariant"), call.kwargs.get("witness", False))
+        self.assertEqual(observed, expected)
+        self.assertEqual(len(cases), len(expected))
+
+
+class HostArtifactCopyModelTest(unittest.TestCase):
+    def test_controls_are_declared_and_check_configured_invariants(self):
+        model = (check.ROOT / "HostArtifactCopy.tla").read_text()
+        config = (check.ROOT / "HostArtifactCopy.cfg").read_text()
+        for fault, invariant in check.HOST_COPY_MUTATIONS.items():
+            with self.subTest(fault=fault):
+                self.assertIn(f'"{fault}"', model)
+                self.assertRegex(model, rf"(?m)^{invariant}\s*==")
+                self.assertRegex(config, rf"(?m)^\s+{invariant}$")
+        for invariant in check.HOST_COPY_WITNESSES.values():
+            self.assertRegex(model, rf"(?m)^{invariant}\s*==")
+            self.assertNotRegex(config, rf"(?m)^\s+{invariant}$")
+
+    def test_runner_checks_baseline_controls_and_witnesses(self):
+        with patch.object(check, "run_case", return_value={}) as run_case:
+            cases = check.check_host_artifact_copy("java", Path("fixture.jar"), Path("results"))
+        expected = {"secure-host-artifact-copy": ("none", None, False)}
+        expected.update({f"host-copy-{fault}": (fault, invariant, False)
+                         for fault, invariant in check.HOST_COPY_MUTATIONS.items()})
+        expected.update({f"host-copy-{name}": ("none", invariant, True)
+                         for name, invariant in check.HOST_COPY_WITNESSES.items()})
+        observed = {}
+        for call in run_case.call_args_list:
+            self.assertEqual(call.kwargs["model"], "HostArtifactCopy")
             observed[call.args[3]] = (
                 call.args[4] if len(call.args) > 4 else "none",
                 call.kwargs.get("invariant"), call.kwargs.get("witness", False))

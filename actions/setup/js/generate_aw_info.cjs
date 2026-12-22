@@ -9,10 +9,48 @@ const { validateContextVariables } = require("./validate_context_variables.cjs")
 const validateLockdownRequirements = require("./validate_lockdown_requirements.cjs");
 const { writeMergedModelsJSON } = require("./merge_frontmatter_models.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { genAiServerAddress } = require("./genai_endpoint.cjs");
 const { ERR_CONFIG, ERR_SYSTEM } = require("./error_codes.cjs");
 const { buildWorkflowCallId, normalizeLegacyWorkQueueContext, normalizeWorkQueueContext, resolveWorkQueueRuntime, readInboundAwContext } = require("./aw_context.cjs");
 const { normalizeWebhookContext } = require("./webhook_context.cjs");
+const { projectGithubEvent } = require("./github_event_info.cjs");
 const { isRouterModelValue, normalizeEngineHarness, parseCompiledModelConfig, ROUTER_MODEL_VALUES } = require("./routing_analytics.cjs");
+
+function isIssueStatusRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const entries = Object.entries(value);
+  if (entries.length === 0) return false;
+  const allowedKeys = new Set(["id", "name", "category"]);
+  const categories = new Set(["backlog", "planned", "started", "completed", "not_planned", "duplicate"]);
+  return entries.every(([key, field]) => {
+    if (!allowedKeys.has(key)) return false;
+    if (key === "id") return (typeof field === "number" && Number.isSafeInteger(field) && field > 0) || (typeof field === "string" && /^[1-9]\d*$/.test(field) && Number.isSafeInteger(Number(field)));
+    if (key === "name") return typeof field === "string";
+    return typeof field === "string" && categories.has(field);
+  });
+}
+
+function isIssueStatusContext(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, "snapshot")) return false;
+  const allowedKeys = new Set(["snapshot", "event", "previous"]);
+  return Object.entries(value).every(([key, status]) => {
+    if (!allowedKeys.has(key)) return false;
+    return status === null || typeof status === "string" || isIssueStatusRecord(status);
+  });
+}
+
+function readWorkflowInputs(core) {
+  const raw = process.env.GH_AW_INFO_WORKFLOW_INPUTS;
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {
+    // The input map is only used as untrusted invocation metadata.
+  }
+  core.warning("GH_AW_INFO_WORKFLOW_INPUTS must be a JSON object; ignoring workflow inputs");
+  return {};
+}
 
 /**
  * Generate aw_info.json with workflow run metadata.
@@ -58,7 +96,7 @@ async function main(core, ctx, githubClient) {
 
   // Build awInfo from env vars (compile-time) + context (runtime)
   const model = process.env.GH_AW_INFO_MODEL || "";
-  const workflowId = process.env.GH_AW_INFO_WORKFLOW_ID || "";
+  const workflowId = process.env.GH_AW_INFO_WORKFLOW_ID || process.env.GH_AW_SPLIT_CALLEE || "";
   if (!/^[^/]+\/[^/]+\/.+\.lock\.yml@.+$/.test(workflowId)) throw new Error("Run info requires the executing workflow identity");
   const { loadMarkdownMetadata, metadataManifestFields } = require("./markdown_metadata.cjs");
   const markdownMetadata = loadMarkdownMetadata(process.env.GITHUB_WORKSPACE || "", {
@@ -109,7 +147,7 @@ async function main(core, ctx, githubClient) {
     ...metadataManifestFields(markdownMetadata),
     workflow_call_id: buildWorkflowCallId(ctx.runId, process.env.GITHUB_RUN_ATTEMPT, workflowId),
     // GITHUB_WORKFLOW_REF identifies the top-level caller for reusable workflows.
-    caller_workflow_ref: process.env.GITHUB_WORKFLOW_REF || "",
+    caller_workflow_ref: process.env.GITHUB_WORKFLOW_REF || process.env.GH_AW_SPLIT_CALLER || "",
     experimental: process.env.GH_AW_INFO_EXPERIMENTAL === "true",
     supports_tools_allowlist: process.env.GH_AW_INFO_SUPPORTS_TOOLS_ALLOWLIST === "true",
     cache_memory: process.env.GH_AW_INFO_CACHE_MEMORY === "true",
@@ -134,6 +172,7 @@ async function main(core, ctx, githubClient) {
     },
     created_at: new Date().toISOString(),
   };
+  if (process.env.GH_AW_INFO_MODEL_AUTHORED === "true") awInfo.model_authored = true;
   if (awInfo.dry_run) {
     core.warning("Dry-run disables compiler-managed GitHub mutations only. Custom scripts/jobs, agent shell commands, external MCP servers, and custom credentials are not verified read-only.");
   }
@@ -155,6 +194,14 @@ async function main(core, ctx, githubClient) {
     }
   }
 
+  // Compiler-resolved BYOK GenAI provider (e.g. azure.ai.openai); absent for GitHub-hosted inference.
+  const genAiProvider = (process.env.GH_AW_INFO_GENAI_PROVIDER || "").trim();
+  if (genAiProvider) {
+    awInfo.genai_provider = genAiProvider;
+    const serverAddress = genAiServerAddress(process.env.GH_AW_INFO_GENAI_ENDPOINT);
+    if (serverAddress) awInfo.genai_server_address = serverAddress;
+  }
+
   const frontmatterSource = process.env.GH_AW_INFO_FRONTMATTER_SOURCE || "";
   if (frontmatterSource) {
     awInfo.frontmatter_source = frontmatterSource;
@@ -174,6 +221,14 @@ async function main(core, ctx, githubClient) {
   const cliVersion = process.env.GH_AW_INFO_CLI_VERSION;
   if (cliVersion) {
     awInfo.cli_version = cliVersion;
+  }
+  // The executing lock supplies the versions, not the caller or a later lookup of its ref.
+  const signature = process.env.GH_AW_SPLIT_SIGNATURE;
+  if (signature && /^sha256:[0-9a-f]{64}$/.test(signature)) {
+    awInfo.split_signature = signature;
+    const format = process.env.GH_AW_SPLIT_FORMAT_VERSION;
+    if (format && /^[1-9]\d{0,8}$/.test(format)) awInfo.split_format_version = Number(format);
+    if (cliVersion && /^[a-zA-Z0-9][a-zA-Z0-9_.:+-]{0,199}$/.test(cliVersion)) awInfo.split_callee_version = cliVersion;
   }
 
   // Include deployment_state when triggered by a deployment_status event.
@@ -219,6 +274,19 @@ async function main(core, ctx, githubClient) {
   if (workflowId) {
     awInfo.workflow_ref = workflowId;
   }
+  // job.workflow_sha identifies the executing workflow, unlike the caller's GITHUB_WORKFLOW_SHA.
+  const workflowSha = process.env.GH_AW_INFO_WORKFLOW_SHA || process.env.GH_AW_SPLIT_CALLEE_SHA;
+  if (workflowSha && [40, 64].includes(workflowSha.length) && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(workflowSha)) {
+    awInfo.workflow_sha = workflowSha;
+  }
+  const executionEnvironment = {};
+  for (const [field, variable] of Object.entries({ os: "RUNNER_OS", architecture: "RUNNER_ARCH", imageOS: "ImageOS", imageVersion: "ImageVersion" })) {
+    const value = process.env[variable];
+    if (value) executionEnvironment[field] = value;
+  }
+  if (Object.keys(executionEnvironment).length) {
+    awInfo.execution_environment = executionEnvironment;
+  }
   const serverUrl = parseServerUrl(ctx.serverUrl || process.env.GITHUB_SERVER_URL);
   if (serverUrl) {
     awInfo.server_url = serverUrl;
@@ -231,9 +299,11 @@ async function main(core, ctx, githubClient) {
   // Include aw_context when the workflow was triggered by a caller that relayed
   // orchestration context via workflow inputs or repository_dispatch client payload.
   // Validates JSON format and structure before populating the context key in aw_info.json.
-  const queueRuntime = process.env.GH_AW_WORK_QUEUE_ENABLED === "true" ? resolveWorkQueueRuntime(ctx.payload) : null;
-  const webhookContext = normalizeWebhookContext(readInboundAwContext(ctx.payload));
-  const awContextRaw = ctx.payload?.inputs?.aw_context ?? ctx.payload?.client_payload?.aw_context;
+  const workflowInputs = ctx.eventName === "workflow_call" ? readWorkflowInputs(core) : {};
+  const inputPayload = ctx.eventName === "workflow_call" ? { inputs: workflowInputs } : ctx.payload;
+  const queueRuntime = process.env.GH_AW_WORK_QUEUE_ENABLED === "true" ? resolveWorkQueueRuntime(inputPayload) : null;
+  const webhookContext = normalizeWebhookContext(readInboundAwContext(inputPayload));
+  const awContextRaw = inputPayload?.inputs?.aw_context ?? inputPayload?.client_payload?.aw_context;
   let expressionAwContext = "{}";
   if (awContextRaw != null) {
     try {
@@ -244,12 +314,16 @@ async function main(core, ctx, githubClient) {
       if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
         core.warning(`aw_context must be a JSON object, got: ${typeof parsed}`);
       } else {
+        if (Object.hasOwn(parsed, "issue_status") && !isIssueStatusContext(parsed.issue_status)) {
+          core.warning("aw_context contains an invalid issue_status value. Ignoring aw_context.");
+          parsed = null;
+        }
         try {
-          if (queueRuntime) {
+          if (parsed !== null && queueRuntime) {
             parsed = normalizeWorkQueueContext(parsed);
             if (queueRuntime.assignment && !Object.hasOwn(parsed, "work_queue_assignment")) parsed = { ...parsed, work_queue_assignment: queueRuntime.assignment };
-          } else {
-            parsed = normalizeLegacyWorkQueueContext(parsed, ctx.payload?.inputs?.work_queue_claim ?? ctx.payload?.client_payload?.work_queue_claim);
+          } else if (parsed !== null) {
+            parsed = normalizeLegacyWorkQueueContext(parsed, inputPayload?.inputs?.work_queue_claim ?? inputPayload?.client_payload?.work_queue_claim);
           }
         } catch (error) {
           core.warning(`${getErrorMessage(error)}. Ignoring aw_context.`);
@@ -258,7 +332,7 @@ async function main(core, ctx, githubClient) {
         if (parsed !== null) {
           // Only validated batch context and queue assignments may contain nested data.
           const nestedKeys = Object.entries(parsed)
-            .filter(([k, v]) => k !== (queueRuntime ? "work_queue_assignment" : "work_queue") && !(webhookContext && ["webhook", "items"].includes(k)) && v !== null && typeof v === "object")
+            .filter(([k, v]) => k !== (queueRuntime ? "work_queue_assignment" : "work_queue") && !["issue_status"].includes(k) && !(webhookContext && ["webhook", "items"].includes(k)) && v !== null && typeof v === "object")
             .map(([k]) => k);
           if (nestedKeys.length > 0) {
             core.warning(`aw_context contains nested objects for keys: ${nestedKeys.join(", ")}. Ignoring aw_context.`);
@@ -280,6 +354,12 @@ async function main(core, ctx, githubClient) {
     }
   }
   core.setOutput("aw_context", expressionAwContext);
+
+  // Shape-validated aw_context contributes caller-supplied metadata and webhook context.
+  const githubEvent = projectGithubEvent(ctx.eventName, ctx.payload, awInfo.context, workflowInputs);
+  if (githubEvent) {
+    awInfo.github_event = githubEvent;
+  }
 
   // Write to /tmp/gh-aw directory to avoid inclusion in PR
   try {

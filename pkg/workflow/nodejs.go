@@ -7,6 +7,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
 
 var nodejsLog = logger.New("workflow:nodejs")
@@ -30,9 +31,14 @@ func GenerateNodeJsSetupStep() GitHubActionStep {
 }
 
 func generateNodeJsSetupStep(data *WorkflowData) GitHubActionStep {
+	return generateNodeJsSetupStepWithPins(data, actionPinServices{})
+}
+
+func generateNodeJsSetupStepWithPins(input engineInput, pins actionPinServices) GitHubActionStep {
+	data := pins.settings(input)
 	step := GitHubActionStep{
 		"      - name: Setup Node.js",
-		"        uses: " + getActionPinForData("actions/setup-node", data),
+		"        uses: " + getCachedActionPinWithPins("actions/setup-node", data, pins),
 		"        with:",
 		fmt.Sprintf("          node-version: '%s'", constants.DefaultNodeVersion),
 		"          package-manager-cache: false",
@@ -42,60 +48,36 @@ func generateNodeJsSetupStep(data *WorkflowData) GitHubActionStep {
 
 // resolveNodeSetupActionOverride returns the runtimes.node.action-repo and
 // runtimes.node.action-version overrides configured for the workflow, if any.
-// When the merged runtimes map (which includes imported runtimes) has a node
-// entry, it is authoritative; the typed frontmatter view is only a fallback.
-func resolveNodeSetupActionOverride(data *WorkflowData) (string, string) {
+func resolveNodeSetupActionOverride(data *EngineRun) (string, string) {
 	if data == nil {
 		return "", ""
 	}
-	if nodeConfig, ok := data.Runtimes["node"].(map[string]any); ok {
-		var actionRepo, actionVersion string
-		if v, ok := nodeConfig["action-repo"].(string); ok {
-			actionRepo = v
-		}
-		if v, ok := nodeConfig["action-version"].(string); ok {
-			actionVersion = v
-		}
-		// The merged entry is authoritative even when it omits action overrides:
-		// an imported node entry replaces the top-level entry wholesale.
-		return actionRepo, actionVersion
-	}
-	if data.ParsedFrontmatter != nil && data.ParsedFrontmatter.RuntimesTyped != nil && data.ParsedFrontmatter.RuntimesTyped.Node != nil {
-		node := data.ParsedFrontmatter.RuntimesTyped.Node
-		return node.ActionRepo, node.ActionVersion
-	}
-	return "", ""
+	node := data.Runtimes().Merged["node"]
+	return node.ActionRepo, node.ActionVersion
 }
 
-func resolveNodeSetupVersion(data *WorkflowData) string {
+func resolveNodeSetupVersion(input engineInput) string {
+	data := engineSettings(input)
 	if data == nil {
 		return ""
 	}
-	if nodeConfig, ok := data.Runtimes["node"].(map[string]any); ok {
-		if version, ok := runtimeVersionToString(nodeConfig["version"]); ok {
-			return version
-		}
-		return ""
-	}
-	if data.ParsedFrontmatter != nil && data.ParsedFrontmatter.RuntimesTyped != nil && data.ParsedFrontmatter.RuntimesTyped.Node != nil {
-		return data.ParsedFrontmatter.RuntimesTyped.Node.Version
-	}
-	return ""
+	return data.Runtimes().Merged["node"].Version
 }
 
 // resolveNodeSetupActionRef returns the `uses:` reference for the Setup Node.js
 // step when a runtimes.node.action-repo / action-version override is configured,
 // mirroring generateSetupStep, including workflow-aware default action pins.
-func resolveNodeSetupActionRef(data *WorkflowData) string {
+func resolveNodeSetupActionRefWithPins(input engineInput, pins actionPinServices) string {
+	data := pins.settings(input)
 	actionRepo, actionVersion := resolveNodeSetupActionOverride(data)
 	if actionRepo == "" && actionVersion == "" {
-		return getActionPinForData("actions/setup-node", data)
+		return getCachedActionPinWithPins("actions/setup-node", data, pins)
 	}
 	runtime := cloneRuntimeWithActionOverrides(findRuntimeByID("node"), actionRepo, actionVersion)
 	if runtime == nil {
 		return ""
 	}
-	return resolveRuntimeSetupActionRef(runtime, data)
+	return resolveRuntimeSetupActionRefWithPins(runtime, data, pins)
 }
 
 // generateNodeJsSetupStepForWorkflow creates the Setup Node.js step for jobs that
@@ -103,7 +85,12 @@ func resolveNodeSetupActionRef(data *WorkflowData) string {
 // the runtimes.node version and action overrides the same way
 // the main agent job does (see applyRuntimeOverrides and generateSetupStep).
 func generateNodeJsSetupStepForWorkflow(data *WorkflowData) GitHubActionStep {
-	return rewriteNodeSetupStep(generateNodeJsSetupStep(data), resolveNodeSetupActionRef(data), resolveNodeSetupVersion(data))
+	return generateNodeJsSetupStepForWorkflowWithPins(data, actionPinServices{})
+}
+
+func generateNodeJsSetupStepForWorkflowWithPins(input engineInput, pins actionPinServices) GitHubActionStep {
+	data := pins.settings(input)
+	return rewriteNodeSetupStep(generateNodeJsSetupStepWithPins(data, pins), resolveNodeSetupActionRefWithPins(data, pins), resolveNodeSetupVersion(data))
 }
 
 // rewriteNodeSetupStep returns a copy of step with its action and version overrides.
@@ -140,38 +127,6 @@ func quoteYAMLSingleQuotedString(value string) (string, bool) {
 	return "'" + strings.ReplaceAll(value, "'", "''") + "'", true
 }
 
-// applyNodeSetupOverrides rewrites the action and version of any "Setup Node.js"
-// step to honor runtimes.node overrides.
-func applyNodeSetupOverrides(steps []GitHubActionStep, data *WorkflowData) []GitHubActionStep {
-	actionRef := resolveNodeSetupActionRef(data)
-	version := resolveNodeSetupVersion(data)
-	if actionRef == "" && version == "" {
-		return steps
-	}
-	nodejsLog.Printf("Applying runtimes.node overrides to Setup Node.js step: action=%s version=%q", actionRef, version)
-	result := make([]GitHubActionStep, 0, len(steps))
-	for _, step := range steps {
-		if extractStepName(strings.Join(step, "\n")) == "Setup Node.js" {
-			step = rewriteNodeSetupStep(step, actionRef, version)
-		}
-		result = append(result, step)
-	}
-	return result
-}
-
-// installStepsContainNodeSetup reports whether any of the provided steps is already
-// a "Setup Node.js" step. Uses the same extractStepName matcher as
-// JobManager.ValidateDuplicateSteps so the guard cannot drift from what the
-// validator would flag as a duplicate.
-func installStepsContainNodeSetup(steps []GitHubActionStep) bool {
-	for _, step := range steps {
-		if extractStepName(strings.Join(step, "\n")) == "Setup Node.js" {
-			return true
-		}
-	}
-	return false
-}
-
 // By default, npm install scripts are disabled to prevent pre/post install
 // scripts from executing (supply chain security). Pass runInstallScripts=true to allow scripts.
 // By default, a 3-day npm dependency cooldown is enabled via NPM_CONFIG_MIN_RELEASE_AGE.
@@ -202,9 +157,15 @@ func buildStandardNpmEngineInstallSteps(
 	defaultVersion string,
 	stepName string,
 	cacheKeyPrefix string,
-	workflowData *WorkflowData,
+	input engineInput,
 	cooldownEnabled bool,
+	pins ...actionPinServices,
 ) []GitHubActionStep {
+	workflowData := engineSettings(input)
+	var activePins actionPinServices
+	if len(pins) > 0 {
+		activePins = pins[0]
+	}
 	nodejsLog.Printf("Building npm engine install steps: package=%s, version=%s", packageName, defaultVersion)
 	days := 0
 	var configuredDays *int
@@ -215,8 +176,8 @@ func buildStandardNpmEngineInstallSteps(
 
 	// Use version from engine config if provided, otherwise default to pinned version
 	version := defaultVersion
-	if workflowData.EngineConfig != nil && workflowData.EngineConfig.Version != "" {
-		version = workflowData.EngineConfig.Version
+	if workflowData.EngineConfig() != nil && workflowData.EngineConfig().Version != "" {
+		version = workflowData.EngineConfig().Version
 		nodejsLog.Printf("Using engine config version: %s", version)
 	}
 
@@ -236,7 +197,7 @@ func buildStandardNpmEngineInstallSteps(
 			CooldownDays:      configuredDays,
 		},
 	)
-	steps = append([]GitHubActionStep{generateNodeJsSetupStepForWorkflow(workflowData)}, steps...)
+	steps = append([]GitHubActionStep{generateNodeJsSetupStepForWorkflowWithPins(input, activePins)}, steps...)
 	if isNVXRuntime(workflowData) {
 		steps = append(steps, GenerateMicroVMNpmCLIInstallStep(
 			packageName, version, stepName+" in microVM path", cacheKeyPrefix, false, cooldownEnabled, days,
@@ -260,47 +221,58 @@ func buildStandardNpmEngineInstallSteps(
 // Returns:
 //   - []GitHubActionStep: First npm step, AWF (if enabled), remaining npm steps
 func BuildNpmEngineInstallStepsWithAWF(npmSteps []GitHubActionStep, workflowData *WorkflowData) []GitHubActionStep {
-	return buildNpmEngineInstallStepsWithAWF(npmSteps, workflowData, false)
+	return buildNpmEngineInstallStepsWithAWF(acceptInstallation(npmSteps), workflowData, false, actionPinServices{}).actions()
 }
 
-func buildNpmEngineInstallStepsWithAWF(npmSteps []GitHubActionStep, workflowData *WorkflowData, stageCopilotCLI bool) []GitHubActionStep {
-	var steps []GitHubActionStep
+func npmInstallation(actions []GitHubActionStep, includesNode bool) installation {
+	steps := installation{}.appendActions(actions...)
+	if includesNode {
+		steps[0].kind = installNode
+	}
+	return steps
+}
+
+func buildNpmEngineInstallStepsWithAWF(npmSteps installation, input engineInput, stageCopilotCLI bool, pins actionPinServices) installation {
+	workflowData := engineSettings(input)
+	var steps installation
 
 	if len(npmSteps) > 0 {
 		firstStep := npmSteps[0]
-		if extractStepName(strings.Join(firstStep, "\n")) == "Setup Node.js" {
-			firstStep = rewriteNodeSetupStep(firstStep, resolveNodeSetupActionRef(workflowData), resolveNodeSetupVersion(workflowData))
+		if firstStep.kind == installNode {
+			firstStep.lines = rewriteNodeSetupStep(firstStep.lines, resolveNodeSetupActionRefWithPins(input, pins), resolveNodeSetupVersion(workflowData))
 		}
 		steps = append(steps, firstStep)
 	}
 
-	steps = appendAWFInstallationSteps(steps, workflowData)
+	steps = appendAWFInstallationSteps(steps, workflowData, true)
 
 	if len(npmSteps) > 1 {
 		steps = append(steps, npmSteps[1:]...) // CLI installation and subsequent steps
 	}
 
 	// Copy Copilot CLI to daemon-visible path for ARC/DinD.
-	// With --rootless, the binary is at ~/.local/bin/copilot; otherwise /usr/local/bin/copilot.
+	// With --rootless, the binary is already at ${RUNNER_TEMP}/gh-aw/bin/copilot;
+	// otherwise it is at /usr/local/bin/copilot.
 	// On ARC/DinD, the AWF command references ${RUNNER_TEMP}/gh-aw/bin/copilot which is
-	// daemon-visible, so we copy from wherever the install script placed it.
-	if stageCopilotCLI && isFirewallEnabled(workflowData) && isArcDindTopology(workflowData) {
+	// daemon-visible, so copy only when the installed CLI is a different file.
+	if stageCopilotCLI && runFirewallEnabled(workflowData) && isArcDindTopology(workflowData) {
 		copyStep := GitHubActionStep([]string{
 			"      - name: Copy Copilot CLI to daemon-visible path",
 			"        run: |",
 			"          mkdir -p \"${RUNNER_TEMP}/gh-aw/bin\"",
 			`          COPILOT_SRC="$(command -v copilot)"`,
-			"          cp \"$COPILOT_SRC\" \"${RUNNER_TEMP}/gh-aw/bin/copilot\"",
-			"          chmod +x \"${RUNNER_TEMP}/gh-aw/bin/copilot\"",
+			`          COPILOT_DST="${RUNNER_TEMP}/gh-aw/bin/copilot"`,
+			`          [[ "$COPILOT_SRC" -ef "$COPILOT_DST" ]] || cp "$COPILOT_SRC" "$COPILOT_DST"`,
+			`          chmod +x "$COPILOT_DST"`,
 		})
-		steps = append(steps, copyStep)
+		steps = steps.appendActions(copyStep)
 	}
 
 	return steps
 }
 
-func appendAWFInstallationSteps(steps []GitHubActionStep, workflowData *WorkflowData) []GitHubActionStep {
-	if !isFirewallEnabled(workflowData) {
+func appendAWFInstallationSteps(steps installation, workflowData *EngineRun, includeCompose bool) installation {
+	if !runFirewallEnabled(workflowData) {
 		return steps
 	}
 
@@ -310,15 +282,15 @@ func appendAWFInstallationSteps(steps []GitHubActionStep, workflowData *Workflow
 		awfVersion = firewallConfig.Version
 	}
 
-	steps = appendCloudHypervisorSetupSteps(steps, workflowData)
+	steps = steps.appendActions(appendCloudHypervisorSetupSteps(nil, workflowData)...)
 
 	if awfInstall := generateAWFInstallationStepForWorkflow(awfVersion, workflowData); len(awfInstall) > 0 {
-		steps = append(steps, awfInstall)
+		steps = append(steps, installStep{kind: installAWF, lines: awfInstall})
 	}
 
 	// Install Docker Compose plugin for ARC/DinD runners where it may not be pre-installed.
-	if isArcDindTopology(workflowData) {
-		steps = append(steps, generateDockerComposeInstallStep())
+	if includeCompose && isArcDindTopology(workflowData) {
+		steps = steps.appendActions(generateDockerComposeInstallStep())
 	}
 	return steps
 }
@@ -369,7 +341,7 @@ func GenerateMicroVMNpmCLIInstallStep(packageName, version, stepName, commandNam
 
 	var installCommand string
 	var installStep GitHubActionStep
-	if ExpressionPattern.MatchString(version) {
+	if conditions.ExpressionPattern.MatchString(version) {
 		installCommand = fmt.Sprintf(`npm install %s--prefix "${RUNNER_TEMP}/gh-aw/engine-cli" %s@"${ENGINE_VERSION}"`, ignoreScriptsFlag, packageName)
 		installStep = GitHubActionStep{
 			"      - name: " + stepName,
@@ -389,9 +361,9 @@ func GenerateMicroVMNpmCLIInstallStep(packageName, version, stepName, commandNam
 		"          "+installCommand,
 		fmt.Sprintf(`          ln -sf "../node_modules/.bin/%s" "${RUNNER_TEMP}/gh-aw/engine-cli/bin/%s"`, commandName, commandName),
 	)
-	if ExpressionPattern.MatchString(version) || cooldownEnabled {
+	if conditions.ExpressionPattern.MatchString(version) || cooldownEnabled {
 		installStep = append(installStep, "        env:")
-		if ExpressionPattern.MatchString(version) {
+		if conditions.ExpressionPattern.MatchString(version) {
 			installStep = append(installStep, "          ENGINE_VERSION: "+version)
 		}
 		if cooldownEnabled {
@@ -403,7 +375,7 @@ func GenerateMicroVMNpmCLIInstallStep(packageName, version, stepName, commandNam
 
 // GetMicroVMNpmCLIPathSetup returns the PATH export needed for npm CLIs that were
 // staged into ${RUNNER_TEMP}/gh-aw/engine-cli/bin for microVM runs.
-func GetMicroVMNpmCLIPathSetup(workflowData *WorkflowData) string {
+func GetMicroVMNpmCLIPathSetup(workflowData *EngineRun) string {
 	if !isCloudHypervisorRuntime(workflowData) && !isNVXRuntime(workflowData) {
 		return ""
 	}
@@ -440,7 +412,7 @@ func GenerateNpmInstallStepsWithScope(packageName, version, stepName, cacheKeyPr
 	}
 
 	var installCmd string
-	if ExpressionPattern.MatchString(version) {
+	if conditions.ExpressionPattern.MatchString(version) {
 		// Version is a GitHub Actions expression (e.g. ${{ inputs.engine-version }}).
 		// Pass it via an env var instead of direct shell interpolation to prevent injection:
 		// if the expression evaluates to a malicious string, it would otherwise be
@@ -454,12 +426,12 @@ func GenerateNpmInstallStepsWithScope(packageName, version, stepName, cacheKeyPr
 		"      - name: " + stepName,
 		"        run: " + installCmd,
 	}
-	if ExpressionPattern.MatchString(version) || cooldownEnabled || ignoreScriptsEnv {
+	if conditions.ExpressionPattern.MatchString(version) || cooldownEnabled || ignoreScriptsEnv {
 		installStep = append(installStep, "        env:")
 		if ignoreScriptsEnv {
 			installStep = append(installStep, "          NPM_CONFIG_IGNORE_SCRIPTS: 'true'")
 		}
-		if ExpressionPattern.MatchString(version) {
+		if conditions.ExpressionPattern.MatchString(version) {
 			installStep = append(installStep, "          ENGINE_VERSION: "+version)
 		}
 		if cooldownEnabled {
@@ -485,50 +457,10 @@ func resolveRuntimeCooldown(workflowData *WorkflowData, runtimeID string) bool {
 		return true
 	}
 
-	if workflowData.ParsedFrontmatter != nil && workflowData.ParsedFrontmatter.RuntimesTyped != nil {
-		var runtimeConfig *RuntimeConfig
-		switch runtimeID {
-		case "node":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.Node
-		case "python":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.Python
-		case "go":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.Go
-		case "uv":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.UV
-		case "bun":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.Bun
-		case "deno":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.Deno
-		case "dotnet":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.Dotnet
-		case "elixir":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.Elixir
-		case "gh-aw":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.GhAw
-		case "haskell":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.Haskell
-		case "java":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.Java
-		case "ruby":
-			runtimeConfig = workflowData.ParsedFrontmatter.RuntimesTyped.Ruby
-		}
-		if runtimeConfig != nil && runtimeConfig.Cooldown != nil {
-			return *runtimeConfig.Cooldown
-		}
+	settings := workflowData.Runtimes
+	if cooldown := settings.Main[runtimeID].Cooldown; cooldown != nil {
+		return *cooldown
 	}
-
-	runtimeAny, ok := workflowData.Runtimes[runtimeID]
-	if !ok {
-		return true
-	}
-	runtimeMap, ok := runtimeAny.(map[string]any)
-	if !ok {
-		return true
-	}
-	cooldown, ok := runtimeMap["cooldown"].(bool)
-	if !ok {
-		return true
-	}
-	return cooldown
+	cooldown := settings.Merged[runtimeID].Cooldown
+	return cooldown == nil || *cooldown
 }

@@ -27,7 +27,8 @@ import (
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/repoutil"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 var logsGitHubAPILog = logger.New("cli:logs_github_api")
@@ -76,25 +77,48 @@ func buildCreatedFilter(startDate, endDate, beforeDate string) string {
 	}
 }
 
-// fetchJobDetailsWithCounts fetches all job information for a workflow run in a single API
-// call and returns the full detail slice together with the count of failed jobs.
-// It is the single source of truth for the jobs endpoint.
-func fetchJobDetailsWithCounts(ctx context.Context, runID int64, outputDir string, verbose bool, attempts ...int) ([]JobInfoWithDuration, int, error) {
+func fetchRunEvidence(ctx context.Context, repo, message, endpoint string) ([]byte, error) {
+	// The result is JSON that callers parse and cache, so capture stdout only;
+	// gh warnings on stderr must not be spliced into the payload.
+	if repo == "" {
+		return ghcli.RunGHContext(ctx, message, "api", "repos/{owner}/{repo}/"+endpoint, "--paginate", "--slurp")
+	}
+	ownerRepo, _ := repoutil.NormalizeRepoForAPI(repo)
+	for part := range strings.SplitSeq(ownerRepo, "/") {
+		if part == "." || part == ".." {
+			return nil, fmt.Errorf("invalid evidence repository %q: dot segments are not allowed", repo)
+		}
+	}
+	args, err := repositoryAPIArgs(repo, "", endpoint, "--paginate", "--slurp")
+	if err != nil {
+		return nil, err
+	}
+	return ghcli.RunGHContext(ctx, message, args...)
+}
+
+type jobDetailsTarget struct {
+	runID   int64
+	attempt int
+	repo    string
+}
+
+func (r *DownloadResult) jobTarget() jobDetailsTarget {
+	return jobDetailsTarget{runID: r.Run.DatabaseID, attempt: r.Run.Attempt, repo: r.repoTarget}
+}
+
+// fetchJobDetailsWithCounts returns all jobs for the selected run or attempt and counts failures.
+func fetchJobDetailsWithCounts(ctx context.Context, target jobDetailsTarget, outputDir string, verbose bool) ([]JobInfoWithDuration, int, error) {
+	runID := target.runID
 	logsGitHubAPILog.Printf("Fetching job details: runID=%d", runID)
 	if verbose {
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Fetching job details for run %d", runID)))
 	}
 
-	endpoint := fmt.Sprintf("repos/{owner}/{repo}/actions/runs/%d", runID)
-	if len(attempts) > 0 {
-		attempt := attempts[0]
-		if attempt > 0 {
-			endpoint = path.Join(endpoint, "attempts", strconv.Itoa(attempt))
-		}
+	endpoint := fmt.Sprintf("actions/runs/%d", runID)
+	if target.attempt > 0 {
+		endpoint = path.Join(endpoint, "attempts", strconv.Itoa(target.attempt))
 	}
-	output, err := workflow.RunGHCombinedContext(ctx, "Fetching job details...", "api",
-		path.Join(endpoint, "jobs?per_page=100"),
-		"--paginate", "--slurp")
+	output, err := fetchRunEvidence(ctx, target.repo, "Fetching job details...", path.Join(endpoint, "jobs?per_page=100"))
 	if err != nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Failed to fetch job details for run %d: %v", runID, err)))
@@ -315,8 +339,9 @@ func fetchAndCacheWorkflowRunMetadata(ctx context.Context, currentRun WorkflowRu
 	if verbose {
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Executing: gh "+strings.Join(args, " ")))
 	}
-	output, err := workflow.RunGHCombinedContext(ctx, "Fetching run metadata...", args...)
+	output, err := ghcli.RunGHContext(ctx, "Fetching run metadata...", args...)
 	if err != nil {
+		output = workflowRunMetadataDiagnostics(output, err)
 		return WorkflowRun{}, classifyWorkflowRunMetadataError(currentRun.DatabaseID, err, output)
 	}
 	run, err := parseWorkflowRunAPIResponse(output)
@@ -374,8 +399,8 @@ func workflowRunURLHostname(runURL string) string {
 // fetchJobDetails gets detailed job information including durations for a workflow run.
 // Errors from the underlying API call are suppressed so that callers can continue
 // processing even when job data is unavailable (e.g. missing permissions).
-func fetchJobDetails(ctx context.Context, runID int64, outputDir string, verbose bool, attempts ...int) ([]JobInfoWithDuration, error) {
-	jobs, _, err := fetchJobDetailsWithCounts(ctx, runID, outputDir, verbose, attempts...)
+func fetchJobDetails(ctx context.Context, target jobDetailsTarget, outputDir string, verbose bool) ([]JobInfoWithDuration, error) {
+	jobs, _, err := fetchJobDetailsWithCounts(ctx, target, outputDir, verbose)
 	if err != nil {
 		var cacheErr *jobDetailsCacheError
 		if errors.As(err, &cacheErr) {
@@ -400,7 +425,10 @@ type ListWorkflowRunsOptions struct {
 	BeforeRunID        int64   // filter by run database ID (< this ID)
 	AfterRunID         int64   // filter by run database ID (> this ID)
 	IgnoreWorkflowRuns []int64 // exclude these workflow run database IDs
-	RepoOverride       string  // fetch from a specific repository instead of current
+	// IncludeNonDispatchedRuns preserves skipped and cancelled completed runs
+	// for callers that account for them explicitly.
+	IncludeNonDispatchedRuns bool
+	RepoOverride             string // fetch from a specific repository instead of current
 	// OldestFetchedCreatedAt, when set, is populated with the oldest run creation
 	// timestamp returned by GitHub in this batch before any workflow/conclusion filtering.
 	OldestFetchedCreatedAt *time.Time
@@ -487,14 +515,17 @@ func listWorkflowRunsWithPagination(opts ListWorkflowRunsOptions) ([]WorkflowRun
 		if cmdCtx == nil {
 			cmdCtx = context.Background()
 		}
-		cmd := workflow.ExecGHContext(cmdCtx, args...)
-		commandOutput, err := cmd.CombinedOutput()
-		output = commandOutput
+		cmd := ghcli.ExecGHContext(cmdCtx, args...)
+		// Keep stderr out of the JSON payload: gh warnings would otherwise break
+		// json.Unmarshal and be persisted into the workflow-run cache.
+		commandStdout, commandStderr, err := runCommandSeparateStreams(cmd)
+		output = commandStdout
 		if !opts.Verbose {
 			spinner.Stop()
 		}
 
 		if err != nil {
+			output = combineDiagnostics(commandStdout, commandStderr)
 			var exitCode int
 			var exitErr *exec.ExitError
 			if errors.As(err, &exitErr) {
@@ -607,10 +638,9 @@ func listWorkflowRunsWithPagination(opts ListWorkflowRunsOptions) ([]WorkflowRun
 
 	agenticRuns = filterIgnoredWorkflowRuns(agenticRuns, opts.IgnoreWorkflowRuns)
 
-	// Filter out runs that never dispatched an agentic job — skipped and
-	// action_required runs carry no useful agentic data — along with cancelled
-	// runs. None of them should count toward the requested run count.
-	{
+	// Ordinary log collection excludes runs that never dispatched an agentic job.
+	// Historical detector replay opts in so it can count these as exclusions.
+	if !opts.IncludeNonDispatchedRuns {
 		filtered := agenticRuns[:0]
 		for _, run := range agenticRuns {
 			if isNonDispatchedConclusion(run.Conclusion) || run.Conclusion == "cancelled" {

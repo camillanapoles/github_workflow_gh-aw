@@ -123,7 +123,7 @@ func analyzeExprStmt(pass *analysis.Pass, stmt *ast.ExprStmt, targets map[types.
 	if !ok {
 		return
 	}
-	if !isBuiltinCall(pass, call, "delete") || len(call.Args) != 2 {
+	if !astutil.IsBuiltinCall(pass, call, "delete") || len(call.Args) != 2 {
 		return
 	}
 	name, ok := targetBaseName(pass, call.Args[0], targets)
@@ -157,7 +157,7 @@ func matchAppendReassign(pass *analysis.Pass, stmt *ast.AssignStmt, targets map[
 		if !ok || len(call.Args) == 0 {
 			continue
 		}
-		if isBuiltinCall(pass, call, "append") {
+		if astutil.IsBuiltinCall(pass, call, "append") {
 			return name, true
 		}
 	}
@@ -201,16 +201,6 @@ func matchWholesaleReassign(pass *analysis.Pass, stmt *ast.AssignStmt, targets m
 	return "", false
 }
 
-// isBuiltinCall reports whether call invokes the named Go builtin.
-func isBuiltinCall(pass *analysis.Pass, call *ast.CallExpr, name string) bool {
-	ident, ok := call.Fun.(*ast.Ident)
-	if !ok || ident.Name != name {
-		return false
-	}
-	builtin, ok := pass.TypesInfo.Uses[ident].(*types.Builtin)
-	return ok && builtin.Name() == name
-}
-
 // targetBaseName reports whether expr is rooted at an identifier referring to
 // a tracked package-level target, returning its declared name. Nested index
 // expressions such as nested[a][b] resolve to their base identifier so
@@ -237,10 +227,7 @@ func targetBaseName(pass *analysis.Pass, expr ast.Expr, targets map[types.Object
 
 func report(pass *analysis.Pass, pos token.Pos, varName, kind string, generatedFiles filecheck.GeneratedIndex, noLintIndex nolint.DirectiveIndex) {
 	position := pass.Fset.PositionFor(pos, false)
-	if filecheck.ShouldSkipFilename(position.Filename, generatedFiles) {
-		return
-	}
-	if nolint.HasDirectiveForLinter(position, noLintIndex, "packagelevelmutableslicemap") {
+	if analyzerutil.IsSuppressed(position, generatedFiles, noLintIndex, "packagelevelmutableslicemap") {
 		return
 	}
 	pass.Report(analysis.Diagnostic{

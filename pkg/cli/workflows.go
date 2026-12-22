@@ -24,6 +24,8 @@ import (
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/engineconfig"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 var workflowsLog = logger.New("cli:workflows")
@@ -70,7 +72,11 @@ type GitHubWorkflow struct {
 }
 
 // fetchGitHubWorkflows fetches workflow information from GitHub
-func fetchGitHubWorkflows(ctx context.Context, repoOverride string, verbose bool) (map[string]*GitHubWorkflow, error) { //nolint:largefunc // Existing workflow discovery and diagnostics remain centralized.
+func fetchGitHubWorkflows(ctx context.Context, repoOverride string, verbose bool) (map[string]*GitHubWorkflow, error) {
+	return fetchGitHubWorkflowsFiltered(ctx, repoOverride, verbose, false)
+}
+
+func fetchGitHubWorkflowsFiltered(ctx context.Context, repoOverride string, verbose, agenticOnly bool) (map[string]*GitHubWorkflow, error) { //nolint:largefunc // Shared discovery preserves pagination and diagnostics for both selection modes.
 	workflowsLog.Printf("Fetching GitHub workflows: repoOverride=%s", repoOverride)
 
 	// Start spinner for network operation (only if not in verbose mode)
@@ -90,7 +96,7 @@ func fetchGitHubWorkflows(ctx context.Context, repoOverride string, verbose bool
 	if hostname != "" {
 		args = append(args, "--hostname", hostname)
 	}
-	cmd := workflow.ExecGHContext(ctx, args...)
+	cmd := ghcli.ExecGHContext(ctx, args...)
 	output, err := cmd.Output()
 
 	if err != nil {
@@ -147,6 +153,9 @@ func fetchGitHubWorkflows(ctx context.Context, repoOverride string, verbose bool
 	for _, page := range pages {
 		for i := range page.Workflows {
 			workflow := &page.Workflows[i]
+			if agenticOnly && !strings.HasSuffix(workflow.Path, ".lock.yml") {
+				continue
+			}
 			name := extractWorkflowNameFromPath(workflow.Path)
 			workflowMap[name] = workflow
 		}
@@ -228,7 +237,7 @@ func restoreWorkflowState(workflowIdOrName string, workflowID int64, repoOverrid
 	if repoOverride != "" {
 		args = append(args, "--repo", repoOverride)
 	}
-	cmd := workflow.ExecGH(args...)
+	cmd := ghcli.ExecGH(args...)
 	if err := cmd.Run(); err != nil {
 		// Extract detailed error information including exit code and stderr
 		var exitCode int
@@ -518,17 +527,16 @@ func extractWorkflowNameFromFile(filePath string) (title string, err error) {
 // extractEngineIDFromFrontmatter extracts the engine ID from a parsed frontmatter map.
 // Returns "copilot" as the default if no engine is specified.
 func extractEngineIDFromFrontmatter(frontmatter map[string]any) string {
-	// Use the workflow package's ExtractEngineConfig to handle both string and object formats
-	compiler := &workflow.Compiler{}
-	engineSetting, engineConfig, _ := compiler.ExtractEngineConfig(frontmatter)
+	id, _ := discoveryEngine(frontmatter)
+	return id
+}
 
-	if engineConfig != nil && engineConfig.ID != "" {
-		return engineConfig.ID
+func discoveryEngine(frontmatter map[string]any) (string, *workflow.EngineConfig) {
+	d := engineconfig.Read(frontmatter)
+	if d.Setting == "" {
+		return "copilot", d.Config
 	}
-	if engineSetting != "" {
-		return engineSetting
-	}
-	return "copilot" // Default engine
+	return d.Setting, d.Config
 }
 
 // extractEngineIDFromFile extracts the engine ID from a workflow file's frontmatter

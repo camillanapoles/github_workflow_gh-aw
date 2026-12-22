@@ -21,14 +21,48 @@ const {
   TOKEN_USAGE_AWF_AUDIT_PATH,
   TOKEN_USAGE_PATHS,
   persistAgentAwInfoCopy,
+  persistUpstreamErrorFallback,
+  getObservedDetectionModels,
+  UPSTREAM_ERROR_FALLBACK_RELATIVE_PATH,
   AGENT_USAGE_PATH,
   AGENT_USAGE_JSONL_PATH,
   COPILOT_SESSION_STATE_DIR,
   DEFAULT_SUMMARY_TITLE,
 } = require("./parse_token_usage.cjs");
+const { parseTokenUsageJsonl } = require("./parse_mcp_gateway_log.cjs");
 const { getEffectiveModelLabel } = require("./model_attribution.cjs");
 
 describe("parse_token_usage", () => {
+  test("excludes failed requests from model attribution without dropping their usage", () => {
+    const summary = parseTokenUsageJsonl(
+      JSON.stringify({
+        event: "token_usage",
+        model: "failed-only-model",
+        provider: "anthropic",
+        status: 503,
+        input_tokens: 999,
+        output_tokens: 17,
+      })
+    );
+
+    expect(summary.entries[0].status).toBe(503);
+    expect(summary.totalInputTokens).toBe(999);
+    expect(getObservedDetectionModels(summary)).toEqual([]);
+  });
+
+  test("does not attribute successful usage with an invalid model name", () => {
+    const summary = parseTokenUsageJsonl(
+      JSON.stringify({
+        event: "token_usage",
+        model: "Claude Sonnet 4.5 (preview)",
+        provider: "anthropic",
+        status: 200,
+      })
+    );
+
+    expect(getObservedDetectionModels(summary)).toEqual([]);
+  });
+
   const singleEntry = JSON.stringify({
     model: "claude-sonnet-4-6",
     provider: "anthropic",
@@ -456,6 +490,69 @@ describe("parse_token_usage", () => {
       expect(originalReadFileSync(tokenUsagePath, "utf8")).toBe(content);
     });
 
+    test("exports auto-selected and fallback Detection models without requiring credit data", async () => {
+      process.env.GH_AW_TMP_DIR = tmpDir;
+      process.env.GH_AW_PHASE = "detection";
+      process.env.GH_AW_ENGINE_MODEL = "main-agent-only-model";
+      process.env.GH_AW_INFO_MODEL = "copilot/auto";
+      const tokenUsagePath = path.join(tmpDir, "sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl");
+      fs.mkdirSync(path.dirname(tokenUsagePath), { recursive: true });
+      fs.writeFileSync(
+        tokenUsagePath,
+        [
+          { event: "token_usage", model: "claude-haiku-5.5", provider: "anthropic" },
+          {
+            _schema: "token-usage/v1",
+            event: "token_usage",
+            request_id: "fallback-request",
+            model: "github-copilot/gpt-5.6-luna",
+            model_fallback: { model: "github-copilot/gpt-5.6-luna" },
+            provider: "copilot",
+            status: 200,
+          },
+          {
+            event: "token_usage",
+            model: "failed-only-model",
+            provider: "anthropic",
+            status: 503,
+            input_tokens: 999,
+            output_tokens: 17,
+          },
+          { event: "token_usage", model: "claude-haiku-5.5", provider: "anthropic" },
+        ]
+          .map(record => JSON.stringify(record))
+          .join("\n") + "\n"
+      );
+
+      await main(path.join(tmpDir, "missing-session-state"));
+
+      expect(mockCore.setOutput).toHaveBeenCalledWith("models", JSON.stringify(["claude-haiku-5.5", "github-copilot/gpt-5.6-luna"]));
+      expect(mockCore.setOutput).toHaveBeenCalledWith("model_names_unavailable", "false");
+      expect(mockCore.setOutput).not.toHaveBeenCalledWith("aic", expect.anything());
+      expect(mockCore.setOutput).not.toHaveBeenCalledWith("models", expect.stringContaining("main-agent-only-model"));
+    });
+
+    test("marks successful Detection usage with invalid model names as unavailable", async () => {
+      process.env.GH_AW_TMP_DIR = tmpDir;
+      process.env.GH_AW_PHASE = "detection";
+      const tokenUsagePath = path.join(tmpDir, "sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl");
+      fs.mkdirSync(path.dirname(tokenUsagePath), { recursive: true });
+      fs.writeFileSync(
+        tokenUsagePath,
+        JSON.stringify({
+          event: "token_usage",
+          model: "Claude Sonnet 4.5 (preview)",
+          provider: "anthropic",
+          status: 200,
+        }) + "\n"
+      );
+
+      await main(path.join(tmpDir, "missing-session-state"));
+
+      expect(mockCore.setOutput).toHaveBeenCalledWith("models", "[]");
+      expect(mockCore.setOutput).toHaveBeenCalledWith("model_names_unavailable", "true");
+    });
+
     test.each([
       ["a malformed provider", "claude", "not a provider"],
       ["another native provider", "claude", "openai"],
@@ -692,12 +789,12 @@ describe("parse_token_usage", () => {
         fs.writeFileSync(selectionPath, selectionContent);
       }
 
-      function expectRoutingAndUsage() {
+      function expectRoutingAndUsage(requestedModel = "auto") {
         for (const relative of ["aw_info.json", "agent/aw_info.json", "runtime/aw_info.json"]) {
           expect(JSON.parse(originalReadFileSync(path.join(tmpDir, relative), "utf8"))).toMatchObject({
             engine_id: "copilot",
             model: "gpt-5.6-luna",
-            requested_model: "auto",
+            requested_model: requestedModel,
             model_routing: { status: "selected", wire_model: "gpt-5.6-luna", effort: "max", endpoint: "/responses" },
           });
         }
@@ -715,7 +812,7 @@ describe("parse_token_usage", () => {
       }
 
       test.each([
-        ["the real empty configured_model record", realSelection, "Invalid Copilot model selection"],
+        ["a malformed configured_model", JSON.stringify({ ...JSON.parse(realSelection), configured_model: "model -->" }), "Invalid Copilot model selection"],
         ["an empty file", "", "Unexpected end of JSON input"],
         ["malformed JSON", "{", "JSON"],
       ])("records routing and usage when Copilot model selection persistence fails (%s)", async (_name, selectionContent, diagnostic) => {
@@ -732,8 +829,8 @@ describe("parse_token_usage", () => {
         }
       });
 
-      test("persists the corrected routed selection with routing and usage", async () => {
-        setupRoutedRun(JSON.stringify({ ...JSON.parse(realSelection), configured_model: "auto" }));
+      test.each(["", "auto"])("persists routed selection with configured_model %j and routing and usage", async configuredModel => {
+        setupRoutedRun(JSON.stringify({ ...JSON.parse(realSelection), configured_model: configuredModel }));
 
         await main();
 
@@ -742,7 +839,7 @@ describe("parse_token_usage", () => {
         for (const relative of ["aw_info.json", "agent/aw_info.json", "runtime/aw_info.json"]) {
           expect(JSON.parse(originalReadFileSync(path.join(tmpDir, relative), "utf8")).model_selection).toEqual({
             status: "observed",
-            configured_model: "auto",
+            configured_model: configuredModel,
             resolved_model: "gpt-5.6-luna",
             effective_model: "gpt-5.6-luna",
           });
@@ -953,6 +1050,45 @@ describe("parse_token_usage", () => {
         });
         expect(mockCore.setOutput).toHaveBeenCalledWith("model_routing_status", "failed");
       });
+
+      test("propagates fallback selection provenance and handles null router and ranked_choices", async () => {
+        const fallbackSelection = {
+          _schema: "model-routing/v0.29.21",
+          stage: "selection",
+          provider: "copilot",
+          selected_provider: "copilot",
+          selected_model: "github-copilot/gpt-5.3-codex",
+          wire_model: "gpt-5.3-codex",
+          selected_effort: "medium",
+          endpoint: "/responses",
+          selection_source: "fallback",
+          fallback_reason: "no_route",
+          fallback_tier: "standard",
+          router: null,
+          ranked_choices: null,
+          selected_id: "choice-fallback-0001",
+        };
+        setupRoutingRun({ records: [fallbackSelection] });
+
+        await main();
+
+        const recorded = readRecordedRouting();
+        expect(recorded).toMatchObject({
+          status: "selected",
+          source: "awf-routing",
+          provider: "copilot",
+          wire_model: "gpt-5.3-codex",
+          model: "github-copilot/gpt-5.3-codex",
+          effort: "medium",
+          endpoint: "/responses",
+          selected_id: "choice-fallback-0001",
+          selection_source: "fallback",
+          fallback_reason: "no_route",
+          fallback_tier: "standard",
+        });
+        expect(recorded).not.toHaveProperty("router_version");
+        expect(mockCore.setOutput).toHaveBeenCalledWith("model_routing_status", "selected");
+      });
     });
 
     test("skips summary when token usage file does not exist", async () => {
@@ -1157,6 +1293,27 @@ describe("parse_token_usage", () => {
       expect(mockCore.setOutput).toHaveBeenCalledWith("aic", "1");
     });
 
+    test("marks checkpoint-only Detection usage as observed with unavailable model names", async () => {
+      const sessionStateDir = path.join(tmpDir, "copilot-session-state");
+      const sessionDir = path.join(sessionStateDir, "session-1");
+      fs.mkdirSync(sessionDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(sessionDir, "events.jsonl"),
+        JSON.stringify({
+          type: "session.usage_checkpoint",
+          data: { totalNanoAiu: 1000000000, totalPremiumRequests: 2 },
+          timestamp: "2026-09-11T01:00:00Z",
+        })
+      );
+      process.env.GH_AW_TMP_DIR = tmpDir;
+      process.env.GH_AW_PHASE = "detection";
+
+      await main(sessionStateDir);
+
+      expect(mockCore.setOutput).toHaveBeenCalledWith("models", "[]");
+      expect(mockCore.setOutput).toHaveBeenCalledWith("model_names_unavailable", "true");
+    });
+
     test("returns the latest valid checkpoint across Copilot sessions", () => {
       const sessionStateDir = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-usage-checkpoint-test-"));
       try {
@@ -1354,9 +1511,10 @@ describe("parse_token_usage", () => {
         expected: { input_tokens: 100, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 5 },
         inclusiveInput: 105,
         total: 100,
+        genAiAttributes: { "gen_ai.usage.input_tokens": 105, "gen_ai.usage.output_tokens": 0, "gen_ai.usage.cache_read.input_tokens": 0, "gen_ai.usage.cache_write.input_tokens": 5 },
       },
-      { records: [{ input_tokens: 100, output_tokens: 0 }, { input_tokens: 0 }], expected: { input_tokens: 100 }, inclusiveInput: undefined, total: undefined },
-    ])("preserves proxy token availability through artifacts and OTLP export: $records", async ({ records, expected, inclusiveInput, total }) => {
+      { records: [{ input_tokens: 100, output_tokens: 0 }, { input_tokens: 0 }], expected: { input_tokens: 100 }, inclusiveInput: undefined, total: undefined, genAiAttributes: {} },
+    ])("preserves proxy token availability through artifacts and OTLP export: $records", async ({ records, expected, inclusiveInput, total, genAiAttributes }) => {
       process.env.GH_AW_TMP_DIR = tmpDir;
       const tokenUsagePath = path.join(tmpDir, "sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl");
       fs.mkdirSync(path.dirname(tokenUsagePath), { recursive: true });
@@ -1380,10 +1538,18 @@ describe("parse_token_usage", () => {
         if (p === "/tmp/gh-aw/agent_usage.json") return usageJSON;
         throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
       });
-      try {
+      const exportedUsage = async () => {
+        appendSpy.mockClear();
         await sendJobConclusionSpan("gh-aw.agent.conclusion");
         const spans = appendSpy.mock.calls.flatMap(([, content]) => JSON.parse(content).resourceSpans[0].scopeSpans[0].spans);
         const attributes = spans.flatMap(span => span.attributes).filter(attr => attr.key.startsWith("gen_ai.usage."));
+        return Object.fromEntries(attributes.map(attr => [attr.key, attr.value.intValue]));
+      };
+      try {
+        // GenAI default omits input tokens when the cache-inclusive count is unavailable.
+        expect(await exportedUsage()).toEqual(genAiAttributes);
+
+        vi.stubEnv("OTEL_SEMCONV_STABILITY_OPT_IN", "gen_ai_compat");
         const expectedAttributes = Object.fromEntries(
           Object.entries(expected).flatMap(([key, value]) => [
             [`gen_ai.usage.${key === "cache_read_tokens" ? "cache_read.input_tokens" : key === "cache_write_tokens" ? "cache_creation.input_tokens" : key}`, value],
@@ -1391,7 +1557,7 @@ describe("parse_token_usage", () => {
           ])
         );
         if (total !== undefined) expectedAttributes["gen_ai.usage.total_tokens"] = total;
-        expect(Object.fromEntries(attributes.map(attr => [attr.key, attr.value.intValue]))).toEqual(expectedAttributes);
+        expect(await exportedUsage()).toEqual(expectedAttributes);
       } finally {
         fs.readFileSync = previousReadFileSync;
         mkdirSpy.mockRestore();
@@ -1955,6 +2121,121 @@ describe("parse_token_usage", () => {
     test("renderTokenTableAsPlainText prefixes output with title", () => {
       const result = renderTokenTableAsPlainText("My Token Usage", "| A |\n|---|\n| 1 |");
       expect(result.startsWith("My Token Usage")).toBe(true);
+    });
+  });
+
+  describe("persistUpstreamErrorFallback", () => {
+    let dir;
+    const savedEnv = {};
+
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "upstream-error-fallback-"));
+      savedEnv.GH_AW_TMP_DIR = process.env.GH_AW_TMP_DIR;
+      savedEnv.GH_AW_PHASE = process.env.GH_AW_PHASE;
+      global.core = {
+        info: vi.fn(),
+        warning: vi.fn(),
+        error: vi.fn(),
+        setFailed: vi.fn(),
+        setOutput: vi.fn(),
+        exportVariable: vi.fn(),
+        summary: { addDetails: vi.fn().mockReturnThis(), addRaw: vi.fn().mockReturnThis(), write: vi.fn().mockResolvedValue() },
+      };
+    });
+
+    afterEach(() => {
+      if (savedEnv.GH_AW_TMP_DIR === undefined) delete process.env.GH_AW_TMP_DIR;
+      else process.env.GH_AW_TMP_DIR = savedEnv.GH_AW_TMP_DIR;
+      if (savedEnv.GH_AW_PHASE === undefined) delete process.env.GH_AW_PHASE;
+      else process.env.GH_AW_PHASE = savedEnv.GH_AW_PHASE;
+      delete global.core;
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    test.each(["sandbox/firewall/logs/api-proxy-logs/upstream-errors.jsonl", "sandbox/firewall/audit/api-proxy-logs/upstream-errors.jsonl", "sandbox/firewall-audit-logs/api-proxy-logs/upstream-errors.jsonl"])(
+      "extracts only event, request_id, and status from %s",
+      relativeLayout => {
+        const sourcePath = path.join(dir, relativeLayout);
+        fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+        fs.writeFileSync(
+          sourcePath,
+          [
+            JSON.stringify({
+              ts: 1700000000000,
+              event: "UPSTREAM_ERROR_RESPONSE",
+              request_id: "req-429",
+              status: 429,
+              provider: "copilot",
+              model: "gpt-5.6-luna",
+              response_headers: { "x-secret": "should-never-appear" },
+              response_body: "sanitized error body text",
+            }),
+            JSON.stringify({ event: "OTHER_EVENT", request_id: "req-other", status: 500 }),
+            JSON.stringify({ event: "UPSTREAM_ERROR_RESPONSE", request_id: "a".repeat(65), status: 429 }),
+            JSON.stringify({ event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-bad-status", status: 99 }),
+            JSON.stringify({ event: "UPSTREAM_ERROR_RESPONSE", status: 503 }),
+            "{not json",
+          ].join("\n") + "\n"
+        );
+
+        expect(persistUpstreamErrorFallback(dir)).toBe(1);
+        const outPath = path.join(dir, UPSTREAM_ERROR_FALLBACK_RELATIVE_PATH);
+        const raw = fs.readFileSync(outPath, "utf8");
+        expect(raw).not.toContain("should-never-appear");
+        expect(raw).not.toContain("sanitized error body text");
+        expect(raw).not.toContain("response_headers");
+        expect(raw).not.toContain("response_body");
+        expect(raw.trim().split("\n").map(JSON.parse)).toEqual([{ event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-429", status: 429 }]);
+      }
+    );
+
+    test("follows logs > audit > legacy precedence including an empty higher-precedence file", () => {
+      const logsPath = path.join(dir, "sandbox/firewall/logs/api-proxy-logs/upstream-errors.jsonl");
+      const auditPath = path.join(dir, "sandbox/firewall/audit/api-proxy-logs/upstream-errors.jsonl");
+      fs.mkdirSync(path.dirname(logsPath), { recursive: true });
+      fs.mkdirSync(path.dirname(auditPath), { recursive: true });
+      fs.writeFileSync(auditPath, JSON.stringify({ event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-audit", status: 503 }) + "\n");
+      fs.writeFileSync(logsPath, "");
+
+      const outPath = path.join(dir, UPSTREAM_ERROR_FALLBACK_RELATIVE_PATH);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, JSON.stringify({ event: "UPSTREAM_ERROR_RESPONSE", request_id: "stale", status: 502 }) + "\n");
+
+      expect(persistUpstreamErrorFallback(dir)).toBe(0);
+      expect(fs.existsSync(outPath)).toBe(false);
+    });
+
+    test("runs from main() even when token-usage.jsonl is absent, and skips during detection phase", async () => {
+      const sourcePath = path.join(dir, "sandbox/firewall/logs/api-proxy-logs/upstream-errors.jsonl");
+      fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+      fs.writeFileSync(sourcePath, JSON.stringify({ event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-503", status: 503 }) + "\n");
+      process.env.GH_AW_TMP_DIR = dir;
+      process.env.GH_AW_PHASE = "detection";
+
+      await main(path.join(dir, "no-copilot-state"));
+      expect(fs.existsSync(path.join(dir, UPSTREAM_ERROR_FALLBACK_RELATIVE_PATH))).toBe(false);
+
+      delete process.env.GH_AW_PHASE;
+      await main(path.join(dir, "no-copilot-state"));
+      const written = fs.readFileSync(path.join(dir, UPSTREAM_ERROR_FALLBACK_RELATIVE_PATH), "utf8").trim().split("\n").map(JSON.parse);
+      expect(written).toEqual([{ event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-503", status: 503 }]);
+    });
+
+    test("removes or replaces a directory planted at agent/upstream-errors-fallback.jsonl", () => {
+      const plantedDir = path.join(dir, UPSTREAM_ERROR_FALLBACK_RELATIVE_PATH);
+      fs.mkdirSync(plantedDir, { recursive: true });
+      fs.writeFileSync(path.join(plantedDir, "extra.txt"), "untrusted");
+      expect(persistUpstreamErrorFallback(dir)).toBe(0);
+      expect(fs.existsSync(plantedDir)).toBe(false);
+
+      const sourcePath = path.join(dir, "sandbox/firewall/logs/api-proxy-logs/upstream-errors.jsonl");
+      fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+      fs.writeFileSync(sourcePath, JSON.stringify({ event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-429", status: 429 }) + "\n");
+      fs.mkdirSync(plantedDir, { recursive: true });
+      fs.writeFileSync(path.join(plantedDir, "extra.txt"), "untrusted");
+      expect(persistUpstreamErrorFallback(dir)).toBe(1);
+      expect(fs.lstatSync(plantedDir).isFile()).toBe(true);
+      expect(JSON.parse(fs.readFileSync(plantedDir, "utf8").trim())).toEqual({ event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-429", status: 429 });
     });
   });
 });

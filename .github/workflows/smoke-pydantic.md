@@ -19,7 +19,7 @@ permissions:
   issues: read
   pull-requests: read
 name: Smoke Pydantic AI
-model: copilot/auto
+model: copilot/claude-haiku-5.5
 engine:
   id: pydantic-ai
 strict: true
@@ -45,7 +45,7 @@ safe-outputs:
     expires: 2h
     close-older-issues: true
     close-older-key: "smoke-pydantic"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
   add-labels:
     allowed: [smoke-pydantic]
   messages:
@@ -54,19 +54,21 @@ safe-outputs:
     run-success: "🐍 [{workflow_name}]({run_url}) Pydantic AI delivered."
     run-failure: "⚠️ [{workflow_name}]({run_url}) {status}. Pydantic AI encountered unexpected challenges..."
 timeout-minutes: 10
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf
 steps:
   - name: Prepare smoke report directory
+    network:
+      allowed: []
     run: mkdir -p generated_reports
 ---
 
 # Smoke Test: Pydantic AI Engine Validation
 
 ## Test Requirements
+
+Run each check once. After a successful tool call, use its result and move to the next check; do not repeat it or create extra report files. If a required tool is unavailable or fails, record the error and continue to the summary.
 
 1. **Model Connectivity Testing**: Answer the question "What is 2 + 2?" in a single short line.
 2. **MCP Tool Testing**: Confirm that the `safeoutputs` MCP tools are available to you.

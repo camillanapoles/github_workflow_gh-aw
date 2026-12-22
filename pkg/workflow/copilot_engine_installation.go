@@ -30,15 +30,13 @@ type copilotSDKInstallSpec struct {
 	runtimeID string
 	stepName  string
 	command   string
+	npm       *copilotSDKNPMProject
 	// runLines, if non-empty, generates a "run: |" multiline step instead of "run: <command>".
 	runLines []string
 }
 
 const workspaceCommandPrefix = `cd "${GITHUB_WORKSPACE}" && `
-const copilotSDKNodeTargetDir = constants.GhAwRootDirShell + "/engine-cli/copilot-sdk"
-const copilotSDKNodeInstallCommand = `npm install --prefix "` + copilotSDKNodeTargetDir + `" --ignore-scripts --no-save `
 const copilotSDKPythonTargetDir = `${GITHUB_WORKSPACE}/.gh-aw/copilot-sdk/python`
-const copilotSDKWebFetchDependency = "undici@6.28.0"
 
 // inlineMavenVersion is the pinned Maven version used to bootstrap Maven for inline Java drivers
 // on runners that don't have it pre-installed (e.g. self-hosted). GitHub-hosted runners already
@@ -64,7 +62,7 @@ func getWorkspaceCommandPrefixFor(config *EngineConfig) string {
 //     (BYOK mode — the external provider handles authentication, so COPILOT_GITHUB_TOKEN
 //     is not required for model routing).
 func (e *CopilotEngine) GetSecretValidationStep(workflowData *WorkflowData) GitHubActionStep {
-	provider := e.ResolveLLMProvider(workflowData)
+	provider := e.ResolveLLMProvider(workflowEngineSettings(workflowData))
 	return BuildEngineSecretValidationStep(workflowData, EngineSecretValidationConfig{
 		SecretNames: llmProviderSecretNames(provider),
 		EngineName:  "GitHub Copilot CLI",
@@ -93,7 +91,7 @@ func (e *CopilotEngine) GetSecretValidationStep(workflowData *WorkflowData) GitH
 // When the workflow uses a non-GitHub provider (engine.model-provider: openai or anthropic),
 // the copilot-requests: write permission does not apply and an empty string is returned instead.
 func (e *CopilotEngine) GetSecretFailureMessage(workflowData *WorkflowData) string {
-	if e.ResolveLLMProvider(workflowData) != LLMProviderGitHub {
+	if e.ResolveLLMProvider(workflowEngineSettings(workflowData)) != LLMProviderGitHub {
 		return ""
 	}
 	return "**Alternative**: If your organization has a Copilot subscription, you can avoid the need for a personal access token by adding a top-level `permissions` block to your workflow file. " +
@@ -111,41 +109,45 @@ func (e *CopilotEngine) GetSecretFailureMessage(workflowData *WorkflowData) stri
 // If a custom command is specified in the engine configuration, this function skips
 // standard Copilot CLI installation. When firewall is enabled, it still returns AWF
 // runtime installation steps required for harness execution.
-func (e *CopilotEngine) GetInstallationSteps(workflowData *WorkflowData) []GitHubActionStep {
-	copilotInstallLog.Printf("Generating installation steps for Copilot engine: workflow=%s", workflowData.Name)
+func (e *CopilotEngine) GetInstallationSteps(workflowData *EngineRun) []GitHubActionStep {
+	return e.getInstallationSteps(workflowData, actionPinServices{}).actions()
+}
+
+func (e *CopilotEngine) getInstallationSteps(workflowData *EngineRun, pins actionPinServices) installation {
+	copilotInstallLog.Printf("Generating installation steps for Copilot engine: workflow=%s", workflowData.Name())
 	inlineDriverWriteStep := buildInlineCopilotSDKDriverWriteStep(workflowData)
 	sdkInstallStep := buildCopilotSDKInstallStep(workflowData)
 
 	// Skip standard Copilot CLI installation if custom command is specified.
-	if workflowData.EngineConfig != nil && workflowData.EngineConfig.Command != "" {
-		return getCustomCopilotCommandInstallationSteps(workflowData, inlineDriverWriteStep, sdkInstallStep)
+	if workflowData.EngineConfig() != nil && workflowData.EngineConfig().Command != "" {
+		return getCustomCopilotCommandInstallationSteps(workflowData, inlineDriverWriteStep, sdkInstallStep, pins)
 	}
 
 	// Keep EngineConfig unchanged so detection/eval clones resolve the same default.
 	// The shared installer generator binds an omitted version to the compiler's
 	// reviewed default version and checksum instead of resolving it at runtime.
 	copilotVersion := ""
-	if workflowData.EngineConfig != nil {
-		if workflowData.EngineConfig.Version != "" {
-			copilotVersion = workflowData.EngineConfig.Version
+	checksumsSHA256 := ""
+	if workflowData.EngineConfig() != nil {
+		copilotVersion = workflowData.EngineConfig().Version
+		checksumsSHA256 = workflowData.EngineConfig().ChecksumsSHA256
+		if copilotVersion != "" {
 			copilotInstallLog.Printf("Using engine.version for Copilot CLI installation: %s", copilotVersion)
-		} else {
-			copilotInstallLog.Printf("No engine.version specified; using compiler default version and checksum")
 		}
+	}
+	if copilotVersion == "" && checksumsSHA256 == "" && usesDefaultCopilotSDKNPM(workflowData.EngineConfig()) {
+		copilotVersion = string(constants.DefaultCopilotSDKNPMCLIVersion)
+		checksumsSHA256 = constants.DefaultCopilotSDKNPMCLIChecksumsSHA256
 	}
 
 	// Use the installer script for global installation
 	copilotInstallLog.Print("Using new installer script for Copilot installation")
 	// Unprivileged native runners and ARC/DinD runners may not have sudo.
-	// Pass --rootless so the script installs to ~/.local/bin without sudo.
-	// The "Copy Copilot CLI to daemon-visible path" step in nodejs.go then copies from
-	// the rootless location to ${RUNNER_TEMP}/gh-aw/bin/copilot where AWF expects it.
-	rootless := useRootlessCLIInstallation(workflowData)
-	compiledVersion := workflowData.CompiledVersion
-	checksumsSHA256 := ""
-	if workflowData.EngineConfig != nil {
-		checksumsSHA256 = workflowData.EngineConfig.ChecksumsSHA256
-	}
+	// Pass --rootless so the script installs to ${RUNNER_TEMP}/gh-aw/bin without sudo.
+	// The "Copy Copilot CLI to daemon-visible path" step in nodejs.go only copies
+	// when the CLI is not already at the daemon-visible destination where AWF expects it.
+	rootless := workflowData != nil && workflowData.Runner().UseRootlessCLIInstallation()
+	compiledVersion := pins.compiledVersion
 	npmSteps := generateCopilotInstallerSteps(copilotVersion, "Install GitHub Copilot CLI", rootless, compiledVersion, string(constants.CopilotSessionIDMinVersion), getNVXGuestLibc(workflowData), checksumsSHA256, resolveEngineCooldownDays(workflowData))
 	if len(inlineDriverWriteStep) > 0 {
 		npmSteps = append(npmSteps, inlineDriverWriteStep)
@@ -153,75 +155,89 @@ func (e *CopilotEngine) GetInstallationSteps(workflowData *WorkflowData) []GitHu
 	if len(sdkInstallStep) > 0 {
 		npmSteps = append(npmSteps, sdkInstallStep)
 	}
-	steps := buildNpmEngineInstallStepsWithAWF(npmSteps, workflowData, true)
-
-	return appendCopilotLSPInstallSteps(steps, workflowData)
+	return buildNpmEngineInstallStepsWithAWF(installation{}.appendActions(npmSteps...), workflowData, true, pins)
 }
 
-func getCustomCopilotCommandInstallationSteps(workflowData *WorkflowData, inlineDriverWriteStep, sdkInstallStep GitHubActionStep) []GitHubActionStep {
-	var steps []GitHubActionStep
+func getCustomCopilotCommandInstallationSteps(workflowData *EngineRun, inlineDriverWriteStep, sdkInstallStep GitHubActionStep, pins actionPinServices) installation {
+	var steps installation
 	if len(inlineDriverWriteStep) > 0 {
-		steps = append(steps, inlineDriverWriteStep)
+		steps = steps.appendActions(inlineDriverWriteStep)
 	}
 	if len(sdkInstallStep) > 0 {
-		steps = append(steps, sdkInstallStep)
+		steps = steps.appendActions(sdkInstallStep)
 	}
 
-	if isFirewallEnabled(workflowData) {
-		copilotInstallLog.Printf("Skipping Copilot CLI installation: custom command specified (%s); keeping AWF runtime installation because firewall is enabled", workflowData.EngineConfig.Command)
-		return appendCopilotLSPInstallSteps(buildNpmEngineInstallStepsWithAWF(steps, workflowData, false), workflowData)
+	if runFirewallEnabled(workflowData) {
+		copilotInstallLog.Printf("Skipping Copilot CLI installation: custom command specified (%s); keeping AWF runtime installation because firewall is enabled", workflowData.EngineConfig().Command)
+		return buildNpmEngineInstallStepsWithAWF(steps, workflowData, false, pins)
 	}
 	if len(sdkInstallStep) > 0 {
-		copilotInstallLog.Printf("Skipping Copilot CLI installation: custom command specified (%s); keeping Copilot SDK install step", workflowData.EngineConfig.Command)
+		copilotInstallLog.Printf("Skipping Copilot CLI installation: custom command specified (%s); keeping Copilot SDK install step", workflowData.EngineConfig().Command)
 	} else {
-		copilotInstallLog.Printf("Skipping installation steps: custom command specified (%s)", workflowData.EngineConfig.Command)
+		copilotInstallLog.Printf("Skipping installation steps: custom command specified (%s)", workflowData.EngineConfig().Command)
 	}
-	return appendCopilotLSPInstallSteps(steps, workflowData)
+	return steps
 }
 
-func appendCopilotLSPInstallSteps(steps []GitHubActionStep, workflowData *WorkflowData) []GitHubActionStep {
-	if workflowData == nil {
-		return steps
+func buildCopilotSDKInstallStep(workflowData *EngineRun) GitHubActionStep {
+	spec := selectCopilotSDKInstallSpec(workflowData.EngineConfig())
+	if spec.stepName == "" {
+		return nil
 	}
-	manager := NewLSPManager(workflowData.LSP)
-	lspSteps := manager.GenerateInstallSteps(workflowData)
-	if len(lspSteps) == 0 {
-		return steps
-	}
-	copilotInstallLog.Printf("Adding %d LSP dependency installation step(s)", len(lspSteps))
-	return append(steps, lspSteps...)
+	copilotInstallLog.Printf("copilot-sdk enabled; runtime=%s", spec.runtimeID)
+	return specToInstallStep(spec)
 }
 
-func buildCopilotSDKInstallStep(workflowData *WorkflowData) GitHubActionStep {
-	if workflowData == nil || workflowData.EngineConfig == nil || !workflowData.EngineConfig.CopilotSDK {
-		return GitHubActionStep{}
+func usesDefaultCopilotSDKNPM(config *EngineConfig) bool {
+	if config == nil || config.Command != "" {
+		return false
 	}
-	if inlineRuntimeID := copilotSDKInlineDriverRuntimeID(workflowData); inlineRuntimeID != "" {
-		spec := getInlineCopilotSDKInstallSpec(inlineRuntimeID)
-		copilotInstallLog.Printf("copilot-sdk enabled with inline driver; runtime=%s; install command=%s", spec.runtimeID, spec.command)
-		return specToInstallStep(spec, resolveEngineCooldownDays(workflowData))
+	project := selectCopilotSDKInstallSpec(config).npm
+	return project != nil && (project.version == "" || project.version == string(constants.DefaultCopilotSDKNPMVersion))
+}
+
+func selectCopilotSDKInstallSpec(config *EngineConfig) copilotSDKInstallSpec {
+	if config == nil || !config.CopilotSDK {
+		return copilotSDKInstallSpec{}
+	}
+	spec := selectDefaultCopilotSDKInstallSpec(config)
+	if pin := config.CopilotSDKPin; pin != nil && spec.npm != nil {
+		if !pin.Valid() {
+			return copilotSDKInstallSpec{
+				stepName: spec.stepName,
+				command:  `echo "::error::Invalid engine.copilot-sdk version or sha256" >&2; exit 1`,
+			}
+		}
+		spec.npm = &copilotSDKNPMProject{variant: spec.npm.variant, digest: pin.SHA256, version: pin.Version}
+	}
+	return spec
+}
+
+func selectDefaultCopilotSDKInstallSpec(config *EngineConfig) copilotSDKInstallSpec {
+	if inlineRuntimeID := copilotSDKInlineDriverRuntimeID(config); inlineRuntimeID != "" {
+		return getInlineCopilotSDKInstallSpec(inlineRuntimeID)
 	}
 	// When a custom SDK driver is configured without a custom engine command, use the driver's
 	// file extension to determine which language SDK to install. This ensures the correct SDK
 	// package manager command is generated (e.g., pip for .py drivers, ruby/gem for .rb drivers).
-	command := workflowData.EngineConfig.Command
-	if command == "" && workflowData.EngineConfig.Driver != "" {
-		command = sdkDriverInstallCommand(workflowData.EngineConfig.Driver)
+	command := config.Command
+	if command == "" && config.Driver != "" {
+		command = sdkDriverInstallCommand(config.Driver)
 	}
-	spec := getCopilotSDKInstallSpec(command)
-	copilotInstallLog.Printf("copilot-sdk enabled; runtime=%s; install command=%s", spec.runtimeID, spec.command)
-	return specToInstallStep(spec, resolveEngineCooldownDays(workflowData))
+	return getCopilotSDKInstallSpec(command)
 }
 
 // specToInstallStep converts a copilotSDKInstallSpec into a GitHubActionStep.
 // When the spec has runLines set it emits a "run: |" multi-line block; otherwise
 // it emits a single "run: <command>" line.
-func specToInstallStep(spec copilotSDKInstallSpec, cooldownDays int) GitHubActionStep {
-	installCommand := spec.command
-	if len(spec.runLines) > 0 {
-		installCommand = strings.Join(spec.runLines, "\n")
+func specToInstallStep(spec copilotSDKInstallSpec) GitHubActionStep {
+	if spec.npm != nil {
+		return GitHubActionStep{
+			"      - name: " + spec.stepName,
+			"        shell: bash",
+			"        run: " + spec.npm.installCommand(),
+		}
 	}
-	usesNpm := strings.Contains(installCommand, "npm install ")
 	if len(spec.runLines) > 0 {
 		step := GitHubActionStep{
 			"      - name: " + spec.stepName,
@@ -230,22 +246,12 @@ func specToInstallStep(spec copilotSDKInstallSpec, cooldownDays int) GitHubActio
 		for _, line := range spec.runLines {
 			step = append(step, "          "+line)
 		}
-		if usesNpm {
-			step = append(step,
-				"        env:",
-				fmt.Sprintf("          NPM_CONFIG_MIN_RELEASE_AGE: '%d'", cooldownDays),
-			)
-		}
 		return step
 	}
-	step := GitHubActionStep{
+	return GitHubActionStep{
 		"      - name: " + spec.stepName,
 		"        run: " + spec.command,
 	}
-	if usesNpm {
-		step = append(step, "        env:", fmt.Sprintf("          NPM_CONFIG_MIN_RELEASE_AGE: '%d'", cooldownDays))
-	}
-	return step
 }
 
 // sdkDriverInstallCommand returns a synthetic command string for the given driver filename
@@ -273,7 +279,6 @@ func getCopilotSDKInstallSpec(command string) copilotSDKInstallSpec {
 	spec := copilotSDKInstallSpec{
 		runtimeID: runtimeID,
 		stepName:  "Install GitHub Copilot SDK (Node.js)",
-		command:   copilotSDKNodeInstallCommand + "@github/copilot-sdk@" + version + " " + copilotSDKWebFetchDependency,
 	}
 
 	switch runtimeID {
@@ -286,7 +291,7 @@ func getCopilotSDKInstallSpec(command string) copilotSDKInstallSpec {
 		)
 	case "typescript":
 		spec.stepName = "Install GitHub Copilot SDK (TypeScript)"
-		spec.command = copilotSDKNodeInstallCommand + "@github/copilot-sdk@" + version + " " + copilotSDKWebFetchDependency + " ts-node@10.9.2 typescript@5.8.3"
+		spec.npm = copilotSDKTypeScriptProject
 	case "go":
 		spec.stepName = "Install GitHub Copilot SDK (Go)"
 		spec.command = workspaceCommandPrefix + "go get github.com/github/copilot-sdk/go@v" + version
@@ -299,6 +304,8 @@ func getCopilotSDKInstallSpec(command string) copilotSDKInstallSpec {
 	case "java":
 		spec.stepName = "Install GitHub Copilot SDK (Java)"
 		spec.command = workspaceCommandPrefix + "mvn -q org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get -Dartifact=com.github:copilot-sdk-java:" + version
+	default:
+		spec.npm = copilotSDKNodeProject
 	}
 
 	return spec
@@ -310,7 +317,6 @@ func getInlineCopilotSDKInstallSpec(runtimeID string) copilotSDKInstallSpec {
 	spec := copilotSDKInstallSpec{
 		runtimeID: runtimeID,
 		stepName:  "Install GitHub Copilot SDK (Node.js)",
-		command:   copilotSDKNodeInstallCommand + "@github/copilot-sdk@" + version + " " + copilotSDKWebFetchDependency,
 	}
 
 	switch runtimeID {
@@ -354,6 +360,8 @@ func getInlineCopilotSDKInstallSpec(runtimeID string) copilotSDKInstallSpec {
 				classpathFile,
 			),
 		}
+	default:
+		spec.npm = copilotSDKNodeProject
 	}
 
 	return spec
@@ -462,6 +470,40 @@ func generateAWFInstallationStep(version string, agentConfig *AgentSandboxConfig
 	}
 
 	return GitHubActionStep(stepLines)
+}
+
+// generateSandboxedRunAWFInstallationStep installs a native AWF executable in
+// runner-temp storage that is not mounted into sandboxed steps. It deliberately
+// does not add the private directory to PATH; callers use its absolute path.
+func generateSandboxedRunAWFInstallationStep(version string, agentConfig *AgentSandboxConfig) *WorkflowStep {
+	if version == "" {
+		version = string(constants.DefaultFirewallVersion)
+	}
+
+	installCmd := "/bin/bash -p \"${RUNNER_TEMP}/gh-aw/actions/install_awf_binary.sh\" " + version
+	if agentConfig != nil && agentConfig.ChecksumsSHA256 != "" {
+		installCmd += " --checksums-sha256 " + agentConfig.ChecksumsSHA256
+	}
+	installCmd += " --rootless --sandboxed-run"
+
+	env := make(map[string]string)
+	for _, name := range sandboxedRunStepHostStartupEnvVarNames {
+		env[name] = ""
+	}
+	return &WorkflowStep{
+		Name:  "Install AWF binary for sandboxed run steps",
+		If:    "always()",
+		Shell: "/bin/bash --noprofile --norc -pe -o pipefail {0}",
+		Env:   env,
+		Run: strings.Join([]string{
+			"export PATH=" + sandboxedRunStepHostPath,
+			`test ! -e "$RUNNER_TEMP/gh-aw-sandboxed-run-events"`,
+			`test ! -L "$RUNNER_TEMP/gh-aw-sandboxed-run-events"`,
+			"umask 077",
+			`mkdir "$RUNNER_TEMP/gh-aw-sandboxed-run-events"`,
+			installCmd, "",
+		}, "\n"),
+	}
 }
 
 // Docker enclaves keep the orchestrator rootless and delegate storage operations

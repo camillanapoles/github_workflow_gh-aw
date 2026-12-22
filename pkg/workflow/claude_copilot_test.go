@@ -11,6 +11,8 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/workflowpolicy"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -27,18 +29,18 @@ func TestClaudeCopilotProviderResolution(t *testing.T) {
 		{"copilot", &WorkflowData{Model: "copilot/claude-haiku-4.5"}, LLMProviderGitHub},
 		{"copilot auto", &WorkflowData{Model: "copilot/auto"}, LLMProviderGitHub},
 		{"native auto", &WorkflowData{Model: "auto"}, LLMProviderAnthropic},
-		{"bare Copilot auto", &WorkflowData{Model: "auto", EngineConfig: &EngineConfig{LLMProvider: LLMProviderGitHub}}, LLMProviderGitHub},
+		{"bare Copilot auto", &WorkflowData{Model: "auto", Engine: &EngineConfig{LLMProvider: LLMProviderGitHub}}, LLMProviderGitHub},
 		{"expression", &WorkflowData{Model: "copilot/${{ inputs.model }}"}, LLMProviderGitHub},
 		{"case and whitespace", &WorkflowData{Model: " COPILOT/claude-sonnet-4.6 "}, LLMProviderGitHub},
 		{"explicit provider wins", &WorkflowData{
-			Model: "copilot/claude-sonnet-4.6", EngineConfig: &EngineConfig{LLMProvider: LLMProviderAnthropic},
+			Model: "copilot/claude-sonnet-4.6", Engine: &EngineConfig{LLMProvider: LLMProviderAnthropic},
 		}, LLMProviderAnthropic},
 		{"explicit GitHub alias", &WorkflowData{
-			Model: "claude-haiku-4.5", EngineConfig: &EngineConfig{LLMProvider: "copilot"},
+			Model: "claude-haiku-4.5", Engine: &EngineConfig{LLMProvider: "copilot"},
 		}, LLMProviderGitHub},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.provider, engine.ResolveLLMProvider(test.data))
+			assert.Equal(t, test.provider, engine.ResolveLLMProvider(NewMainEngineRun(test.data)))
 		})
 	}
 }
@@ -48,24 +50,25 @@ func TestClaudeCopilotCredentialsAndModel(t *testing.T) {
 	for _, permission := range []string{"", "copilot-requests: write"} {
 		t.Run(permission, func(t *testing.T) {
 			data := &WorkflowData{
-				Model: "copilot/claude-haiku-4.5", Permissions: permission,
-				EngineConfig:       &EngineConfig{ID: "claude"},
-				NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+				Model:       "copilot/claude-haiku-4.5",
+				Permissions: tokenperms.NewParser(permission).ToPermissions(),
+				Engine:      &EngineConfig{ID: "claude"},
+				Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
 			}
-			env := engine.buildClaudeCommandEnv(data)
+			env := engine.buildClaudeCommandEnv(NewMainEngineRun(data))
 			assert.Equal(t, "github", env["GH_AW_LLM_PROVIDER"])
 			assert.Equal(t, "claude-haiku-4.5", env["ANTHROPIC_MODEL"])
 			assert.NotContains(t, env, "ANTHROPIC_API_KEY")
 			if permission == "" {
 				assert.Equal(t, "${{ secrets.COPILOT_GITHUB_TOKEN }}", env["COPILOT_GITHUB_TOKEN"])
-				assert.Contains(t, engine.GetRequiredSecretNames(data), "COPILOT_GITHUB_TOKEN")
+				assert.Contains(t, engine.GetRequiredSecretNames(NewMainEngineRun(data)), "COPILOT_GITHUB_TOKEN")
 				assert.NotEmpty(t, engine.GetSecretValidationStep(data))
 			} else {
 				assert.Equal(t, "${{ github.token }}", env["COPILOT_GITHUB_TOKEN"])
-				assert.NotContains(t, engine.GetRequiredSecretNames(data), "COPILOT_GITHUB_TOKEN")
+				assert.NotContains(t, engine.GetRequiredSecretNames(NewMainEngineRun(data)), "COPILOT_GITHUB_TOKEN")
 				assert.Empty(t, engine.GetSecretValidationStep(data))
 			}
-			step := strings.Join(engine.GetExecutionSteps(data, "test.log")[0], "\n")
+			step := strings.Join(engine.GetExecutionSteps(NewMainEngineRun(data), "test.log")[0], "\n")
 			assert.Contains(t, step, `export ANTHROPIC_API_KEY="$COPILOT_DUMMY_BYOK"`)
 			assert.Contains(t, step, "--exclude-env COPILOT_GITHUB_TOKEN")
 			assert.Contains(t, step, "--exclude-env ANTHROPIC_API_KEY")
@@ -87,7 +90,7 @@ func TestClaudeCopilotNativeModelIDs(t *testing.T) {
 	} {
 		t.Run(test.input, func(t *testing.T) {
 			env := map[string]string{}
-			applyClaudeModelEnvVars(env, &WorkflowData{Model: test.input})
+			applyClaudeModelEnvVars(env, NewMainEngineRun(&WorkflowData{Model: test.input}))
 			assert.Equal(t, test.expected, env["ANTHROPIC_MODEL"])
 		})
 	}
@@ -98,9 +101,24 @@ func TestCopilotAutoModelCompilation(t *testing.T) {
 		for _, model := range []string{"auto", "copilot/auto"} {
 			t.Run(engine+"/"+model, func(t *testing.T) {
 				compiler := NewCompiler()
-				compiler.SetSkipValidation(true)
 				workflowPath := filepath.Join(t.TempDir(), "copilot-auto.md")
 				source := "---\non: workflow_dispatch\nengine:\n  id: " + engine + "\n  model-provider: github\nmodel: " + model + "\npermissions:\n  contents: read\n  copilot-requests: write\ncheckout: false\ntools:\n  github: false\nsafe-outputs:\n  noop:\n  threat-detection: false\n---\nCall noop once."
+				require.NoError(t, os.WriteFile(workflowPath, []byte(source), 0600))
+				require.NoError(t, compiler.CompileWorkflow(workflowPath))
+				lock, err := os.ReadFile(stringutil.MarkdownToLockFile(workflowPath))
+				require.NoError(t, err)
+				agent := extractJobSection(string(lock), "agent")
+				assert.Contains(t, agent, "GH_AW_LLM_PROVIDER: github")
+				assert.Contains(t, agent, "COPILOT_GITHUB_TOKEN: ${{ github.token }}")
+				assert.NotContains(t, agent, "secrets.ANTHROPIC_API_KEY")
+				assert.NotContains(t, agent, "secrets.OPENAI_API_KEY")
+				assert.Contains(t, agent, "GH_AW_MODEL_ROUTING: 1")
+				assert.Equal(t, 1, compiler.BatchReport().WarningCount)
+			})
+			t.Run(engine+"/"+model+"/model-routing-false", func(t *testing.T) {
+				compiler := NewCompiler()
+				workflowPath := filepath.Join(t.TempDir(), "copilot-auto-non-routed.md")
+				source := "---\non: workflow_dispatch\nengine:\n  id: " + engine + "\n  model-provider: github\nmodel: " + model + "\nmodel-routing: false\npermissions:\n  contents: read\n  copilot-requests: write\ncheckout: false\ntools:\n  github: false\nsafe-outputs:\n  noop:\n  threat-detection: false\n---\nCall noop once."
 				require.NoError(t, os.WriteFile(workflowPath, []byte(source), 0600))
 				require.NoError(t, compiler.CompileWorkflow(workflowPath))
 				lock, err := os.ReadFile(stringutil.MarkdownToLockFile(workflowPath))
@@ -114,24 +132,48 @@ func TestCopilotAutoModelCompilation(t *testing.T) {
 					assert.Contains(t, agent, "ANTHROPIC_MODEL: auto")
 				} else {
 					assert.Contains(t, agent, "GH_AW_MODEL_AGENT_CODEX: auto")
-					assert.Zero(t, compiler.GetWarningCount())
 				}
+				assert.Equal(t, 1, compiler.BatchReport().WarningCount)
 			})
 		}
 	}
 }
 
+func TestClaudeCopilotAuthoredDefaultModelCompilation(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		engineExtra string
+		sandbox     string
+		fallback    string
+	}{
+		{name: "selector-capable AWF"},
+		{name: "older AWF", sandbox: "sandbox:\n  agent:\n    version: v0.29.21\n", fallback: constants.SonnetDefaultModel},
+		{name: "catalogue disabled", engineExtra: "  model-catalog: false\n", fallback: constants.SonnetDefaultModel},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lock, _ := compileModelAliasWorkflow(t, "engine:\n  id: claude\n  model-provider: github\n"+tt.engineExtra+tt.sandbox+
+				"models:\n  \"\": [copilot/claude-haiku-4.5]\nsafe-outputs:\n  noop:\n  threat-detection: false\n")
+			agent := extractJobSection(lock, "agent")
+			require.Contains(t, agent, "GH_AW_LLM_PROVIDER: github")
+			require.Contains(t, agent, "GH_AW_MODEL_AGENT_CLAUDE: ${{ vars.GH_AW_MODEL_AGENT_CLAUDE || vars.GH_AW_DEFAULT_MODEL_CLAUDE || '"+tt.fallback+"' }}")
+			require.Contains(t, agent, `${GH_AW_MODEL_AGENT_CLAUDE:+ --model`)
+			require.NotContains(t, agent, "GH_AW_MODEL_ROUTING:")
+			if tt.fallback == "" {
+				require.Contains(t, agent, `GH_AW_MODEL_ALIASES: '{"":["copilot/claude-haiku-4.5"]}'`)
+			}
+		})
+	}
+}
+
 func TestClaudeCopilotRequiresSandbox(t *testing.T) {
 	data := &WorkflowData{
-		Model:        "copilot/claude-haiku-4.5",
-		EngineConfig: &EngineConfig{ID: "claude"},
-		Features:     map[string]any{"dangerously-disable-sandbox-agent": true},
-		SandboxConfig: &SandboxConfig{
-			Agent: &AgentSandboxConfig{Disabled: true},
-		},
+		Model:          "copilot/claude-haiku-4.5",
+		Engine:         &EngineConfig{ID: "claude"},
+		WorkflowPolicy: workflowpolicy.Resolved{Features: map[string]any{"dangerously-disable-sandbox-agent": true}},
+		Sandbox:        SandboxConfig{Agent: &AgentSandboxConfig{Disabled: true}},
 	}
 	require.ErrorContains(t, validateSandboxConfig(data), "requires the agent sandbox")
-	data.EngineConfig.LLMProvider = LLMProviderAnthropic
+	data.Engine.LLMProvider = LLMProviderAnthropic
 	require.NoError(t, validateSandboxConfig(data))
 }
 
@@ -139,15 +181,13 @@ func TestCopilotRequiresSandboxForLegacyEngine(t *testing.T) {
 	for _, engine := range []string{"claude", "codex"} {
 		t.Run(engine, func(t *testing.T) {
 			data := &WorkflowData{
-				AI:       engine,
-				Model:    "copilot/claude-haiku-4.5",
-				Features: map[string]any{"dangerously-disable-sandbox-agent": true},
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{Disabled: true},
-				},
+				Engine:         &EngineConfig{ID: engine},
+				Model:          "copilot/claude-haiku-4.5",
+				WorkflowPolicy: workflowpolicy.Resolved{Features: map[string]any{"dangerously-disable-sandbox-agent": true}},
+				Sandbox:        SandboxConfig{Agent: &AgentSandboxConfig{Disabled: true}},
 			}
 			require.ErrorContains(t, validateSandboxConfig(data), "requires the agent sandbox")
-			data.EngineConfig = &EngineConfig{ID: engine, LLMProvider: LLMProviderAnthropic}
+			data.Engine = &EngineConfig{ID: engine, LLMProvider: LLMProviderAnthropic}
 			require.NoError(t, validateSandboxConfig(data))
 		})
 	}
@@ -159,7 +199,6 @@ func TestClaudeCopilotSmokeCompilation(t *testing.T) {
 	workflowPath := filepath.Join(t.TempDir(), "smoke-claude-copilot.md")
 	require.NoError(t, os.WriteFile(workflowPath, source, 0600))
 	compiler := NewCompiler()
-	compiler.SetSkipValidation(true)
 	require.NoError(t, compiler.CompileWorkflow(workflowPath))
 	lock, err := os.ReadFile(stringutil.MarkdownToLockFile(workflowPath))
 	require.NoError(t, err)
@@ -173,13 +212,14 @@ func TestClaudeCopilotSmokeCompilation(t *testing.T) {
 
 func TestClaudeCopilotCompilationIncludesDetectionRouting(t *testing.T) {
 	for _, external := range []bool{false, true} {
-		t.Run(map[bool]string{false: "inline", true: "external"}[external], func(t *testing.T) {
+		t.Run(map[bool]string{false: "flag=false", true: "flag=true"}[external], func(t *testing.T) {
 			compiler := NewCompiler()
-			compiler.SetSkipValidation(true)
 			workflowPath := filepath.Join(t.TempDir(), "claude-copilot.md")
 			source := "---\non: push\nengine: claude\nmodel: copilot/claude-haiku-4.5\npermissions:\n  copilot-requests: write\nsafe-outputs:\n  create-issue:\n"
 			if external {
 				source += "features:\n  gh-aw-detection: true\n"
+			} else {
+				source += "features:\n  gh-aw-detection: false\n"
 			}
 			source += "---\nSynthetic Claude Copilot fixture."
 			require.NoError(t, os.WriteFile(workflowPath, []byte(source), 0600))
@@ -199,10 +239,11 @@ func TestClaudeCopilotCompilationIncludesDetectionRouting(t *testing.T) {
 			require.NotEmpty(t, detection)
 			assert.Contains(t, detection, "GH_AW_LLM_PROVIDER: github")
 			assert.Contains(t, detection, "COPILOT_GITHUB_TOKEN: ${{ github.token }}")
-			assert.Contains(t, detection, "COPILOT_MODEL: copilot/claude-haiku-4.5")
+			assert.Contains(t, detection, "ANTHROPIC_MODEL: claude-haiku-4.5")
+			assert.Contains(t, detection, `export ANTHROPIC_API_KEY="$`+constants.CopilotBYOKDummyAPIKeyEnvVar+`"`)
+			assert.Contains(t, detection, "stage_threat_detection_runtime.cjs\" claude")
+			assert.NotContains(t, detection, "COPILOT_MODEL:")
 			assert.Contains(t, detection, "--exclude-env COPILOT_GITHUB_TOKEN")
-			assert.NotContains(t, detection, "ANTHROPIC_MODEL")
-			assert.NotContains(t, detection, "ANTHROPIC_API_KEY")
 			assert.NotContains(t, detection, "secrets.ANTHROPIC_API_KEY")
 			assert.NotContains(t, string(lock), "Validate COPILOT_GITHUB_TOKEN")
 			assert.NotContains(t, string(lock), "secrets.COPILOT_GITHUB_TOKEN")
@@ -228,7 +269,6 @@ func TestClaudeCopilotRequestsPermissionWarning(t *testing.T) {
 				"checkout: false\ntools:\n  github: false\nsafe-outputs:\n  noop:\n  threat-detection: false\n---\nCall noop once."
 			require.NoError(t, os.WriteFile(workflowPath, []byte(source), 0600))
 			compiler := NewCompiler()
-			compiler.SetSkipValidation(true)
 			var compileErr error
 			stderr := testutil.CaptureStderr(t, func() {
 				compileErr = compiler.CompileWorkflow(workflowPath)
@@ -236,7 +276,7 @@ func TestClaudeCopilotRequestsPermissionWarning(t *testing.T) {
 			require.NoError(t, compileErr)
 			if test.expectWarning {
 				assert.Contains(t, stderr, warning)
-				assert.Positive(t, compiler.GetWarningCount())
+				assert.Positive(t, compiler.BatchReport().WarningCount)
 			} else {
 				assert.NotContains(t, stderr, warning)
 			}

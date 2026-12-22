@@ -20,7 +20,9 @@ DOCKER_PLATFORMS=linux/amd64,linux/arm64
 BASE_REF ?= origin/main
 # Use the runtime's locked Prettier version from every working directory.
 PRETTIER := $(abspath actions/setup/js/node_modules/.bin/prettier)
-JS_IMPACTED_TEST_EXCLUDES=--exclude '**/*.integration.test.cjs' --exclude '**/frontmatter_hash_github_api.test.cjs'
+JS_IMPACTED_TEST_MAX_SECONDS ?= 120
+JS_IMPACTED_TEST_MIN_PROBABILITY ?= 0.02
+JS_IMPACTED_TEST_CACHE_DIR ?=
 CI_WORKFLOW_FILE ?= ci.yml
 CI_COVERAGE_ARTIFACT_PATTERN ?= ci-integration-coverage-*
 CI_COVERAGE_DIR ?= /tmp/gh-aw-ci-coverage
@@ -48,7 +50,7 @@ all: build
 
 # Build the binary, run make deps before this
 .PHONY: build
-build: check-agent-local-settings sync-action-pins sync-action-scripts sync-compat sync-model-aliases
+build: check-agent-local-settings sync-action-pins sync-action-scripts sync-compat sync-model-aliases sync-model-routing-engines sync-wire-shapes
 	go build $(LDFLAGS) -o $(BINARY_NAME) ./cmd/gh-aw
 
 # Reject persisted local command approvals even if force-added or already tracked.
@@ -59,7 +61,7 @@ check-agent-local-settings:
 test-agent-local-settings: check-agent-local-settings
 	bash scripts/check-agent-local-settings_test.sh
 
-build-all build-linux build-darwin build-windows build-android build-wasm: check-agent-local-settings
+build-all build-linux build-darwin build-windows build-android build-wasm: check-agent-local-settings sync-model-routing-engines
 
 # Build for all platforms
 .PHONY: build-all
@@ -120,16 +122,19 @@ test-unit-slow:
 	go test -v -parallel=4 -timeout=10m -run="$$pattern" ./... -short
 
 # Run concurrency-heavy package tests with the Go race detector
+RACE_TEST_PACKAGES ?= ./pkg/agentdrain ./pkg/cli ./pkg/console ./pkg/parser ./pkg/workflow ./pkg/workflow/actioncache
+
 .PHONY: test-race
 test-race:
-	go test -race -count=1 -short -parallel=4 -timeout=30m ./pkg/agentdrain ./pkg/cli ./pkg/console ./pkg/parser ./pkg/workflow
+	go test -race -count=1 -short -parallel=4 -timeout=30m \
+		-run="$${RACE_TEST_RUN:-}" -skip="$${RACE_TEST_SKIP:-}" $(RACE_TEST_PACKAGES)
 
 # Test impacted Go unit tests first for faster feedback (target budget: ~30s)
 .PHONY: test-unit
 test-unit:
-	@echo "Running impacted Go unit tests first (time budget: $(TEST_UNIT_MAX_SECONDS)s)..."; \
-	$(MAKE) --no-print-directory test-impacted-go CI_COVERAGE_ENABLED=0 GO_IMPACTED_TEST_MAX_SECONDS=$(TEST_UNIT_MAX_SECONDS) GO_IMPACTED_TEST_FALLBACK_MODE=$(TEST_UNIT_IMPACTED_FALLBACK_MODE) GO_IMPACTED_TEST_SAMPLE_PER_PACKAGE=$(GO_IMPACTED_TEST_SAMPLE_PER_PACKAGE); \
-	if [ "$(TEST_UNIT_RUN_FULL)" = "1" ]; then \
+	@echo "Running impacted Go unit tests first (time budget: $(TEST_UNIT_MAX_SECONDS)s)..."
+	@$(MAKE) --no-print-directory test-impacted-go CI_COVERAGE_ENABLED=0 GO_IMPACTED_TEST_MAX_SECONDS=$(TEST_UNIT_MAX_SECONDS) GO_IMPACTED_TEST_FALLBACK_MODE=$(TEST_UNIT_IMPACTED_FALLBACK_MODE) GO_IMPACTED_TEST_SAMPLE_PER_PACKAGE=$(GO_IMPACTED_TEST_SAMPLE_PER_PACKAGE)
+	@if [ "$(TEST_UNIT_RUN_FULL)" = "1" ]; then \
 		echo "TEST_UNIT_RUN_FULL=1 set; running full Go unit test suite after impacted tests."; \
 		$(MAKE) --no-print-directory test-unit-all; \
 	fi
@@ -226,12 +231,13 @@ test-perf:
 # Run benchmarks for performance testing
 BENCH_PACKAGES ?= ./pkg/...
 BENCH_TIME ?= 3x
+BENCH_COUNT ?= 1
 BENCH_SKIP ?= ^$$
 .PHONY: bench
 bench: SHELL := /bin/bash -eu -o pipefail
 bench:
 	@echo "Running benchmarks..."
-	go test -bench=. -benchmem -benchtime=$(BENCH_TIME) -count=1 -skip='$(BENCH_SKIP)' -run=^$$ $(BENCH_PACKAGES) | tee bench_results.txt
+	go test -bench=. -benchmem -benchtime=$(BENCH_TIME) -count=$(BENCH_COUNT) -skip='$(BENCH_SKIP)' -run=^$$ $(BENCH_PACKAGES) | tee bench_results.txt
 
 # Run only critical performance benchmarks for daily monitoring
 # Uses time-based -benchtime (not a fixed low iteration count) so that results are
@@ -272,8 +278,9 @@ bench-memory:
 fuzz:
 	@echo "Running fuzz tests for 30 seconds..."
 	go test -fuzz=FuzzParseFrontmatter -fuzztime=30s ./pkg/parser/
-	go test -fuzz=FuzzExpressionParser -fuzztime=30s ./pkg/workflow/
+	go test -fuzz=FuzzExpressionParser -fuzztime=30s ./pkg/workflow/conditions/
 	go test -run='^$$' -fuzz=FuzzBashCommandParserModel -fuzztime=30s ./pkg/workflow/
+	go test -run='^$$' -fuzz=FuzzSkipIfQueryParser -fuzztime=30s ./pkg/workflow/
 
 # Run security regression tests
 .PHONY: test-security
@@ -324,19 +331,22 @@ check-cjs-syntax:
 
 .PHONY: test-js
 test-js: build-js test-workflow-tool-contracts
-	node --test scripts/pr-sous-chef.test.mjs
+	node --test scripts/pr-sous-chef.test.mjs scripts/probe-commit-signing.test.cjs
 	cd actions/setup/js && npm run test:js -- --no-file-parallelism
 	cd eslint-factory && npm test
 
 # Test impacted JavaScript unit tests only (excluding integration tests)
 .PHONY: test-impacted-js
 test-impacted-js: build-js test-workflow-tool-contracts
-	@BASE_COMMIT=$$(bash scripts/resolve-base-commit.sh --base-ref $(BASE_REF)); \
+	@set -e; \
+	BASE_COMMIT=$$(bash scripts/resolve-base-commit.sh --base-ref $(BASE_REF)) || true; \
 	if [ -z "$$BASE_COMMIT" ]; then \
 		echo "Set BASE_REF explicitly, for example: make test-impacted-js BASE_REF=origin/main"; \
 		exit 1; \
 	fi; \
-	CHANGED_JS_FILES=$$({ git diff --name-only --diff-filter=ACMR "$$BASE_COMMIT" -- actions/setup/js eslint-factory; git ls-files --others --exclude-standard -- actions/setup/js eslint-factory; } | sort -u | grep -E '\.(cjs|js|mjs|ts)$$' || true); \
+	TRACKED_JS_FILES=$$(git diff --name-only --no-renames --diff-filter=ACDMRT "$$BASE_COMMIT" -- actions/setup/js eslint-factory); \
+	UNTRACKED_JS_FILES=$$(git ls-files --others --exclude-standard -- actions/setup/js eslint-factory); \
+	CHANGED_JS_FILES=$$(printf '%s\n%s\n' "$$TRACKED_JS_FILES" "$$UNTRACKED_JS_FILES" | sort -u | grep -E '\.(cjs|js|mjs|ts)$$' || true); \
 	if [ -z "$$CHANGED_JS_FILES" ]; then \
 		echo "No changed JavaScript/TypeScript files under actions/setup/js or eslint-factory; skipping impacted JS tests."; \
 		exit 0; \
@@ -345,12 +355,26 @@ test-impacted-js: build-js test-workflow-tool-contracts
 	CHANGED_ESLINT_FACTORY_FILES=$$(printf '%s\n' "$$CHANGED_JS_FILES" | grep '^eslint-factory/' || true); \
 	ROOT=$$(pwd); \
 	if [ -n "$$CHANGED_SETUP_JS_FILES" ]; then \
-		echo "Running impacted JavaScript unit tests in actions/setup/js for changed files: $$CHANGED_SETUP_JS_FILES"; \
-		cd "$$ROOT/actions/setup/js" && printf '%s\n' "$$CHANGED_SETUP_JS_FILES" | sed 's|^actions/setup/js/||' | tr '\n' '\0' | xargs -0 -r npm run test:js -- --no-file-parallelism --passWithNoTests $(JS_IMPACTED_TEST_EXCLUDES); \
+		set --; \
+		OLD_IFS=$$IFS; IFS=$$(printf '\n_'); IFS=$${IFS%_}; set -f; \
+		for file in $$CHANGED_SETUP_JS_FILES; do \
+			case "$$file" in \
+				*.integration.test.cjs|*/frontmatter_hash_github_api.test.cjs|*/git_simulator_memory_helpers.test.cjs) \
+					if [ ! -f "$$file" ]; then set -- "$$@" "$$file"; fi ;; \
+				*) set -- "$$@" "$$file" ;; \
+			esac; \
+		done; \
+		IFS=$$OLD_IFS; set +f; \
+		if [ "$$#" -gt 0 ]; then \
+			echo "Running impacted setup JavaScript unit tests in statistical priority order within $(JS_IMPACTED_TEST_MAX_SECONDS)s."; \
+			(cd "$$ROOT/actions/setup/js" && npm run test:js-impacted -- --max-seconds $(JS_IMPACTED_TEST_MAX_SECONDS) --min-probability $(JS_IMPACTED_TEST_MIN_PROBABILITY) $(if $(JS_IMPACTED_TEST_CACHE_DIR),--cache-dir '$(JS_IMPACTED_TEST_CACHE_DIR)') -- "$$@"); \
+		else \
+			echo "Only excluded setup tests changed; skipping setup unit tests."; \
+		fi; \
 	fi; \
 	if [ -n "$$CHANGED_ESLINT_FACTORY_FILES" ]; then \
 		echo "Running eslint-factory tests for changed files: $$CHANGED_ESLINT_FACTORY_FILES"; \
-		cd "$$ROOT/eslint-factory" && npm test; \
+		(cd "$$ROOT/eslint-factory" && npm test); \
 	fi
 
 # Test impacted Go unit tests only (excluding integration tests)
@@ -514,7 +538,14 @@ test-impacted-go:
 		echo "No impacted timing data available; running up to $$SAMPLE_PER_PACKAGE sampled top-level tests per impacted package."; \
 		printf '%s\n' "$$CHANGED_GO_PACKAGES" | while IFS= read -r pkg; do \
 			[ -z "$$pkg" ] && continue; \
-			TEST_PATTERN=$$(go test -list '^Test' "$$pkg" 2>/dev/null | head -n "$$SAMPLE_PER_PACKAGE" | paste -sd'|' -); \
+			TEST_LIST=$$(go test -list '^Test' "$$pkg"); \
+			TEST_LIST_STATUS=$$?; \
+			if [ "$$TEST_LIST_STATUS" -ne 0 ]; then \
+				printf '%s\n' "$$TEST_LIST" >&2; \
+				echo "Failed to list top-level tests in $$pkg (go test -list exit $$TEST_LIST_STATUS); not treating it as a package without tests." >&2; \
+				exit 1; \
+			fi; \
+			TEST_PATTERN=$$(printf '%s\n' "$$TEST_LIST" | awk '/^Test[^[:space:]]*$$/' | head -n "$$SAMPLE_PER_PACKAGE" | paste -sd'|' -); \
 			if [ -z "$$TEST_PATTERN" ]; then \
 				echo "No top-level tests discovered in $$pkg; skipping sampled run for this package."; \
 				continue; \
@@ -558,20 +589,22 @@ bundle-js:
 # Run workflow contracts in CJS CI even when impacted runtime tests are skipped.
 .PHONY: test-workflow-tool-contracts
 test-workflow-tool-contracts:
-	node --test scripts/workflow-tool-contracts.test.cjs scripts/cache-strategy-workflows.test.cjs scripts/dependabot-burner-selection.test.cjs
+	node --test scripts/test_code_health_explore.cjs
+	node --test scripts/workflow-tool-contracts.test.cjs scripts/cache-strategy-workflows.test.cjs scripts/dependabot-burner-selection.test.cjs scripts/update-astro-workflow.test.cjs
 
 # Run script tests (authentication probes, stale locks, workflow drift, and workflow purity).
 .PHONY: test-pageindex-workflow
 test-pageindex-workflow:
 	@set -eu; \
 	if ! command -v uv >/dev/null 2>&1; then \
-		echo "uv is required to run PageIndex workflow tests (requires pageindex==0.5.3)." >&2; \
+		echo "uv is required to run PageIndex workflow tests." >&2; \
 		exit 1; \
 	fi; \
 	tmp_dir=$$(mktemp -d); \
 	trap 'rm -rf "$$tmp_dir"' EXIT; \
 	uv venv --python 3.12 "$$tmp_dir/venv"; \
-	uv pip install --exclude-newer "$$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ)" --only-binary=:all: --python "$$tmp_dir/venv/bin/python" "pageindex==0.5.3"; \
+	uv pip sync --require-hashes --only-binary=:all: --python "$$tmp_dir/venv/bin/python" .github/workflows/requirements-pageindex.txt; \
+	uv pip check --python "$$tmp_dir/venv/bin/python"; \
 	"$$tmp_dir/venv/bin/python" scripts/test_pageindex_workflow.py
 
 .PHONY: test-scripts
@@ -581,6 +614,7 @@ test-scripts: build test-workflow-tool-contracts test-agent-local-settings test-
 	node --test scripts/check-npm-1es.test.mjs
 	node --test scripts/release-workflows.test.cjs
 	node --test scripts/maintenance-workflows.test.cjs
+	node --test scripts/branch-gc-observations.test.cjs
 	node --test scripts/auditor-workflow.test.cjs
 	bash scripts/extract-workflow-frontmatter-keys_test.sh
 	bash scripts/check-stale-lock-files_test.sh
@@ -589,12 +623,14 @@ test-scripts: build test-workflow-tool-contracts test-agent-local-settings test-
 	python3 -m unittest discover -s scripts -p 'test_check_instruction_prefixes.py'
 	bash scripts/check-safe-outputs-conformance_test.sh
 	bash scripts/resolve-base-commit_test.sh
+	bash scripts/test-impacted-js_test.sh
 	bash scripts/pr-data-prefetch_test.sh
 	bash scripts/design-decision-gate-prefetch_test.sh
 	bash scripts/check-workflow-drift_test.sh ./$(BINARY_NAME)
+	bash scripts/check-compiler-parity_test.sh
 	bash scripts/check-cgo-cjs-workflow-purity_test.sh
-	bash scripts/update-threat-detect-pins_test.sh
 	bash scripts/update-release-pins_test.sh
+	bash scripts/resolve-copilot-manifest-sha_test.sh
 	bash scripts/update-copilot-version_test.sh
 	bash scripts/check-go-toolchain_test.sh
 	python3 scripts/test_super_linter_scope.py
@@ -605,14 +641,15 @@ test-scripts: build test-workflow-tool-contracts test-agent-local-settings test-
 	bash actions/setup/sh/collect_usage_artifact_files_test.sh
 	bash actions/setup/sh/copy_gh_aw_binary_for_mcp_test.sh
 	bash actions/setup/sh/generate_git_patch_test.sh
+	bash actions/setup/sh/restore_inline_sub_agents_test.sh
 	bash actions/setup/sh/audit_pre_agent_workspace_test.sh
 	bash actions/setup/sh/commit_cache_memory_git_test.sh
 	bash actions/setup/sh/setup_cache_memory_git_test.sh
+	bash actions/setup/sh/check_cache_memory_git_integrity_test.sh
 	bash actions/setup/sh/create_gh_aw_tmp_dir_test.sh
 	bash actions/setup/sh/download_docker_images_local_test.sh
 	bash actions/setup/sh/install_awf_binary_test.sh
 	bash actions/setup/sh/install_gh_cli_test.sh
-	bash actions/setup/sh/install_threat_detect_binary_test.sh
 	bash actions/setup/sh/release_integrity_test.sh
 	bash .github/scripts/install_tla_runtime_test.sh
 	bash actions/setup/sh/runtime_trust_inventory_test.sh
@@ -627,9 +664,21 @@ test-agent-dev-loop:
 .PHONY: test-all
 test-all: test test-js test-wasm-golden test-scripts test-guidance
 
+.PHONY: prepare-cracktro test-cracktro-voice
+prepare-cracktro:
+	node .github/scripts/prepare_cracktro.mjs
+
+test-cracktro-voice: prepare-cracktro
+	node --test .github/scripts/prepare_cracktro.test.mjs .github/skills/brand-guidelines-research/registry.test.mjs
+	# Check dossier structure here; the editorial rank gate is separate.
+	node .github/scripts/prepare_cracktro.mjs --tool story --no-rank
+	node .github/scripts/prepare_cracktro.mjs --tool split --check
+
 .PHONY: test-guidance
-test-guidance:
+test-guidance: test-cracktro-voice
+	node --test .github/skills/release-notes/inventory.test.mjs
 	python3 -m unittest discover -s .github/skills/agentic-workflows/tests -p 'test_*.py'
+	python3 -m unittest discover -s .github/skills/native-session-validation/scripts -p 'test_*.py'
 
 # Run tests with coverage
 .PHONY: test-coverage
@@ -988,17 +1037,35 @@ golint:
 # Limit the analyzer set with: make golint-custom LINTER_FLAGS="-errstringmatch -test=false"
 # Limit analyzed packages with: make golint-custom LINTER_PACKAGES="./pkg/console ./pkg/workflow"
 # Prefix with GOOS/GOARCH to analyze alternate build targets without cross-compiling the linter runner itself.
+# Restrict execution to one performance tier with: make golint-custom LINTER_TIER=fast (or slow).
+# Tiers are defined in pkg/linters/tiers.go; fast + slow together cover every analyzer.
 MAX_LINES ?= 60
-LINTER_FLAGS ?=
+# Keep the heuristic analyzer out of default full-repository lint until audited.
+LINTER_FLAGS ?= -writefilepublicpermsensitive=false
 LINTER_PACKAGES ?= ./cmd/... ./pkg/...
+LINTER_TIER ?= all
 .PHONY: golint-custom
 golint-custom:
 	@echo "Building custom linters..."
 	@set -e; linter_dir=$$(mktemp -d); \
 	trap 'rm -rf "$$linter_dir"' EXIT; \
 	env -u GOOS -u GOARCH go build -o "$$linter_dir/gh-aw-linters" ./cmd/linters; \
-	echo "Running custom linters (largefunc max-lines=$(MAX_LINES))..."; \
-	"$$linter_dir/gh-aw-linters" $(LINTER_FLAGS) -largefunc.max-lines=$(MAX_LINES) $(LINTER_PACKAGES)
+	echo "Running custom linters (tier=$(LINTER_TIER), largefunc max-lines=$(MAX_LINES))..."; \
+	GH_AW_LINT_TIER="$(LINTER_TIER)" "$$linter_dir/gh-aw-linters" $(LINTER_FLAGS) -largefunc.max-lines=$(MAX_LINES) $(LINTER_PACKAGES)
+
+# Run only the fast or slow custom analyzer tier (see pkg/linters/tiers.go).
+.PHONY: golint-custom-fast golint-custom-slow
+golint-custom-fast:
+	@$(MAKE) --no-print-directory golint-custom LINTER_TIER=fast
+
+golint-custom-slow:
+	@$(MAKE) --no-print-directory golint-custom LINTER_TIER=slow
+
+# Blocking validation uses only analyzers already enforced by cgo.yml.
+# Keep golint-custom unchanged for cleanup runs that need every analyzer.
+.PHONY: golint-custom-ci
+golint-custom-ci:
+	@$(MAKE) --no-print-directory golint-custom LINTER_TIER=all LINTER_FLAGS="-errstringmatch -panicinlibrarycode -manualmutexunlock -osexitinlibrary -regexpcompileinfunction -fprintlnsprintf -strconvparseignorederror -jsonmarshalignoredeerror -fmterrorfnoverbs -httpnoctx -httprespbodyclose -httpstatuscode -timeafterleak -errortypeassertion -execcommandwithoutcontext -sprintfint -stringsindexcontains -stringscountcontains -bytesbufferstring -mapclearloop -mapdeletecheck -sprintfbool -appendoneelement -timenowsub -stringsjoinone -writebytestring -lenstringsplit -stringreplaceminusone -osgetenvlibrary -ossetenvlibrary -stringsindexhasprefix -contextcancelnotdeferred -ctxbackground -wgdonenotdeferred -trimleftright -walkfuncerrshadow -uncheckedflushreturn -bytescomparestring -nilctxpassed -stringbytesroundtrip -fileclosenotdeferred -timesleepnocontext -sprintferrorsnew -globwalkignorederror -appendbytestring -slicemakezerolength -sortslice -deferinloop -regexpdynamicpattern -generatedyamlheredoc -rawloginlib -logfatallibrary -uncheckedtypeassertion -tolowerequalfold -ioutildeprecated -goroutinemissingrecover -consolestderr -test=false"
 
 # Run incremental linter (only changed files since BASE_REF)
 # This provides 50-75% faster linting on PRs by only checking changed files
@@ -1235,6 +1302,14 @@ check-otel-attributes:
 generate-otel-attributes:
 	npm run generate --prefix specs/otel
 
+.PHONY: check-work-queue-schema
+check-work-queue-schema:
+	@npm run check:work-queue --prefix specs/otel
+
+.PHONY: generate-work-queue-schema
+generate-work-queue-schema:
+	npm run generate:work-queue --prefix specs/otel
+
 .PHONY: spec-build
 spec-build:
 	node specs/otel/build_specs.mjs
@@ -1381,6 +1456,17 @@ sync-model-aliases:
 	@cp pkg/workflow/data/model_aliases.json actions/setup/js/model_aliases.json
 	@echo "✓ Built-in model aliases synced to actions/setup/js/model_aliases.json"
 
+# Generate the shared model-selection data for the compiler and setup action.
+.PHONY: sync-model-routing-engines
+sync-model-routing-engines:
+	@GOOS="$$(go env GOHOSTOS)" GOARCH="$$(go env GOHOSTARCH)" go run ./scripts/generate_model_routing_engines
+	@cp pkg/workflow/data/model_routing_engines.json actions/setup/js/model_routing_engines.json
+
+# Generate the wire-record field sets read by actions/setup/js from Go struct tags.
+.PHONY: sync-wire-shapes
+sync-wire-shapes:
+	@GOOS="$$(go env GOHOSTOS)" GOARCH="$$(go env GOHOSTARCH)" go run ./scripts/generate_wire_shapes
+
 # Sync action scripts
 .PHONY: sync-action-scripts
 sync-action-scripts:
@@ -1395,6 +1481,12 @@ sync-action-scripts:
 .PHONY: sync-compat
 sync-compat:
 	@bash scripts/sync-compat.sh
+
+# Update the default Copilot CLI version and reviewed checksum together
+.PHONY: update-copilot-version
+update-copilot-version:
+	@test -n "$$COPILOT_VERSION" || { echo "Usage: make update-copilot-version COPILOT_VERSION=VERSION" >&2; exit 1; }
+	@bash scripts/update-copilot-version.sh "$$COPILOT_VERSION"
 
 # Check that compat.json is in sync with DefaultCopilotVersion (CI gate)
 .PHONY: check-stale-compat
@@ -1427,6 +1519,13 @@ recompile: schemas
 	./$(BINARY_NAME) init --codespaces ""
 	./$(BINARY_NAME) compile --validate --verbose --purge --schedule-seed github/gh-aw
 #	./$(BINARY_NAME) compile --dir pkg/cli/workflows --validate --verbose --purge
+
+# The ref must already contain the compiled central reusable workflow.
+.PHONY: deploy-split-workflow-health
+deploy-split-workflow-health: build
+	@test -n "$(SPLIT_HEALTH_REF)" || { echo 'Set SPLIT_HEALTH_REF to a published central workflow ref.' >&2; exit 1; }
+	./$(BINARY_NAME) deploy --split "github/gh-aw/.github/workflows/split-agentic-workflow-health.md@$(SPLIT_HEALTH_REF)" \
+		--repo githubnext/gh-aw-test --split-events schedule
 
 # Compile workflows under pkg/cli/workflows
 .PHONY: compile-cli-workflows
@@ -1467,22 +1566,12 @@ update: build
 	$(MAKE) sync-install-script-hashes
 	$(MAKE) build
 
-# Update the reviewed threat-detect release pins and generated workflows
-.PHONY: update-threat-detect-pins
-update-threat-detect-pins:
-	@if [ -z "$(THREAT_DETECT_VERSION)" ]; then \
-		echo "Usage: make update-threat-detect-pins THREAT_DETECT_VERSION=v0.5.2"; \
-		exit 1; \
-	fi
-	@if ! printf '%s\n' "$(THREAT_DETECT_VERSION)" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$$'; then \
-		echo "Error: THREAT_DETECT_VERSION must be a semantic release tag such as v0.5.2"; \
-		echo "Usage: make update-threat-detect-pins THREAT_DETECT_VERSION=v0.5.2"; \
-		exit 1; \
-	fi
-	bash scripts/update-threat-detect-pins.sh "$(THREAT_DETECT_VERSION)"
-	$(MAKE) fmt
+# Upgrade workflows and regenerate workflow lock files
+.PHONY: upgrade-recompile
+upgrade-recompile: build
+	./$(BINARY_NAME) upgrade --skip-extension-upgrade --no-compile
 	$(MAKE) recompile
-	@echo "✓ Threat-detect pins updated; review pkg/constants/version_constants.go, pkg/constants/version_constants_test.go, and generated workflow locks together."
+	$(MAKE) sync-action-pins
 
 # Run development server
 .PHONY: dev
@@ -1574,7 +1663,7 @@ help:
 	@echo "  check-agent-local-settings - Reject tracked Claude Code local permission settings"
 	@echo "  test-agent-local-settings - Test local settings secret-leak prevention"
 	@echo "  test-js          - Run JavaScript tests"
-	@echo "  test-impacted-js - Run impacted JavaScript unit tests for current branch changes"
+	@echo "  test-impacted-js - Run impacted JavaScript unit tests, statistically prioritized within JS_IMPACTED_TEST_MAX_SECONDS (120)"
 	@echo "  test-impacted-go - Run impacted Go unit tests for current branch changes"
 	@echo "  test-impacted    - Run impacted JavaScript and Go unit tests for current branch changes"
 	@echo "  test-scripts     - Run Bash script tests (check-stale-lock-files, check-workflow-drift)"
@@ -1644,12 +1733,15 @@ help:
 	@echo "  install          - Install binary locally"
 	@echo "  sync-action-pins - Sync actions-lock.json from .github/aw to pkg/actionpins/data and pkg/workflow/data (runs automatically during build)"
 	@echo "  sync-model-aliases - Sync pkg/workflow/data/model_aliases.json to actions/setup/js/model_aliases.json (runs automatically during build)"
+	@echo "  sync-model-routing-engines - Generate compiler and setup model-selection data from engine frontmatter (runs during build)"
+	@echo "  sync-wire-shapes - Generate actions/setup/js/wire_shapes.schema.json from Go struct tags (runs during build)"
 	@echo "  sync-action-scripts - Sync install-gh-aw.sh and install-gh-aw.ps1 to actions/setup-cli/ (runs automatically during build)"
 	@echo "  sync-compat      - Sync max-agent in .github/aw/compat.json latest interval with DefaultCopilotVersion (runs automatically during build)"
+	@echo "  update-copilot-version - Update default Copilot CLI version and checksum (COPILOT_VERSION=VERSION)"
 	@echo "  check-stale-compat - Guard: detect when compat.json max-agent is out of sync with DefaultCopilotVersion"
 	@echo "  sync-install-script-hashes - Update install-gh-aw.sh SHA and SHA256 constants in pkg/cli/copilot_setup.go (runs automatically during update)"
 	@echo "  update           - Update GitHub Actions and workflows, sync action pins, and rebuild binary"
-	@echo "  update-threat-detect-pins - Update reviewed threat-detect pins; set THREAT_DETECT_VERSION=vX.Y.Z"
+	@echo "  upgrade-recompile - Upgrade workflows and regenerate workflow lock files"
 	@echo "  fix              - Apply automatic codemod-style fixes to workflow files (depends on build)"
 	@echo "  recompile        - Recompile all workflow files (runs init, depends on build)"
 	@echo "  merge-main       - Format, merge main, recompile workflows, and format again"
@@ -1659,6 +1751,8 @@ help:
 	@echo "  session-schemas - Generate canonical and unified session JSON schemas from TypeScript declarations"
 	@echo "  check-session-schemas - Check generated session schemas for declaration drift"
 	@echo "  spec-build       - Compile TypeSpec contracts and emit schemas under dist/specs"
+	@echo "  generate-work-queue-schema - Generate work queue Go and JS declarations from specs/work-queue/protocol.tsp"
+	@echo "  check-work-queue-schema - Check generated work queue declarations are current"
 	@echo "  generate-agent-factory     - Generate agent factory documentation page"
 	@echo "  generate-llms-txt  - Generate llms.txt at repository root from .github/aw/*.md"
 	@echo "  build-slides     - Build slides with Marp to docs/public/slides/gh-aw.html"

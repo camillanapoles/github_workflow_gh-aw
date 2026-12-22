@@ -47,14 +47,14 @@ func (e *DockerUnavailableError) Error() string {
 
 // DockerImages defines the Docker images used by the compile tool's static analysis scanners
 const (
-	ZizmorImage      = "ghcr.io/zizmorcore/zizmor:1.32.0@sha256:3014cc8f68f663935f69b3c3e0e41f5ce102b268d97db13db0f62208747f860d"
-	PoutineImage     = "ghcr.io/boostsecurityio/poutine:1.1.6@sha256:722a8e0999b583c1540fe2974e691032b2d9d21b9256a17965132b6bfd0081b0"
+	ZizmorImage      = "ghcr.io/zizmorcore/zizmor:1.33.1@sha256:9c2563b5fb56e9f5e9cb5b6cf10b9ab0dc6a6d1c1b1e24165bcdf9c8c85a9584"
+	PoutineImage     = "ghcr.io/boostsecurityio/poutine:1.1.7@sha256:14eeef60f4af81a0216c06814904d22ab559ab43634b9fd1c31d922987e05fba"
 	ActionlintImage  = "rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"
-	RunnerGuardImage = "ghcr.io/vigilant-llc/runner-guard:3.1.5@sha256:2df426ef96d21f1622e05b21329f26bd263fc46110609cefb6afe43457613ac0"
-	SyftImage        = "anchore/syft:v1.57.1@sha256:03215d0e98b661d0ecbc8575dbc14d65be1743b5de5df6410aecb7e80f95b060"
-	GrypeImage       = "anchore/grype:v0.121.3@sha256:13113eeceab017260370cf540e1d25442c59665fd07d1b09b66d63bb0c282887"
-	GrantImage       = "anchore/grant:v0.7.1@sha256:9ccd7c26dc48ce87cd9350e29fa8da5eaaedfabb3bc2e56f6b1ce3e9e7adc4b6"
-	YamllintImage    = "pipelinecomponents/yamllint:latest@sha256:f7f7b4f8824839e33690a880dbe20944128b0dc9c55522a0b92a29b3a905cecf"
+	RunnerGuardImage = "ghcr.io/vigilant-llc/runner-guard:3.1.5@sha256:35ae194da08cac6113a21387846092a7cd9ad4183abb5d901087fb95cb459e9c"
+	SyftImage        = "anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a"
+	GrypeImage       = "anchore/grype:v0.122.1@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c"
+	GrantImage       = "anchore/grant:v0.8.0@sha256:b1496c1b94608176e6c515108dbc54851b8e6cda5cf7f97b4a4f2a4792e93714"
+	YamllintImage    = "pipelinecomponents/yamllint:latest@sha256:644191058411517e83dc0618c734a668dda774e1e4f9bc08e46a8893743910b1"
 	// ShellcheckImage is the Docker fallback for shellcheck when the binary is not installed.
 	// Used automatically when the shellcheck binary is not found in PATH (e.g. on Windows).
 	ShellcheckImage = "koalaman/shellcheck:v0.11.0@sha256:61862eba1fcf09a484ebcc6feea46f1782532571a34ed51fedf90dd25f925a8d"
@@ -343,6 +343,15 @@ func disableAvailableNativeScanners(ctx context.Context, opts DockerImagesOption
 	}
 	if opts.Actionlint && localScannerPath(ctxutil.OrBackground(ctx), "actionlint") != "" {
 		opts.Actionlint = false
+	}
+	if opts.Syft && localScannerPath(ctxutil.OrBackground(ctx), "syft") != "" {
+		opts.Syft = false
+	}
+	if opts.Grype && localScannerPath(ctxutil.OrBackground(ctx), "grype") != "" {
+		opts.Grype = false
+	}
+	if opts.Grant && localScannerPath(ctxutil.OrBackground(ctx), "grant") != "" {
+		opts.Grant = false
 	}
 	return opts
 }

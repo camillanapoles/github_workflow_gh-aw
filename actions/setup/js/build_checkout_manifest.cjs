@@ -9,6 +9,7 @@ const { execFileSync } = require("child_process");
 
 const { getSetupTimeoutMs } = require("./child_process_timeouts.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { execGitFileSync } = require("./git_helpers.cjs");
 
 const GIT_COMMAND_TIMEOUT_MS = getSetupTimeoutMs("gitBranch");
 const GH_COMMAND_TIMEOUT_MS = getSetupTimeoutMs("adoptionGh");
@@ -38,6 +39,9 @@ function readManifestEntriesFromEnv() {
       repository: process.env[`GH_AW_CHECKOUT_REPO_${i}`] || "",
       path: process.env[`GH_AW_CHECKOUT_PATH_${i}`] || "",
       token: process.env[`GH_AW_CHECKOUT_TOKEN_${i}`] || "",
+      ...(process.env[`GH_AW_CHECKOUT_RUNTIME_${i}`] === "true" && { runtime_selected: true }),
+      ...(process.env[`GH_AW_CHECKOUT_EXPLICIT_${i}`] === "true" && { explicit_push_credential: true }),
+      ...(process.env[`GH_AW_CHECKOUT_LFS_${i}`] === "true" && { lfs: true }),
     });
   }
   const dynamicIndexes = process.env.GH_AW_DYNAMIC_CHECKOUT_INDEXES;
@@ -49,7 +53,19 @@ function readManifestEntriesFromEnv() {
       const planPath = path.join(runnerTemp, "gh-aw", "dynamic-checkouts", `${index}.json`);
       try {
         const plan = parseManifestEntries(fs.readFileSync(planPath, "utf8"));
-        entries.push(...plan);
+        const pushRepo = process.env[`GH_AW_DYNAMIC_PUSH_REPO_${index}`] || "";
+        const minted = process.env[`GH_AW_DYNAMIC_PUSH_MINTED_${index}`] === "true";
+        const explicit = process.env[`GH_AW_DYNAMIC_EXPLICIT_${index}`] === "true";
+        const lfs = process.env[`GH_AW_DYNAMIC_LFS_${index}`] === "true";
+        entries.push(
+          ...plan.map(entry => ({
+            ...entry,
+            runtime_selected: true,
+            scoped_push_credential: minted && !!pushRepo && typeof entry.repository === "string" && entry.repository.toLowerCase() === pushRepo.toLowerCase(),
+            explicit_push_credential: explicit,
+            lfs,
+          }))
+        );
       } catch (error) {
         throw new Error("Unable to read runtime checkouts for the checkout manifest", { cause: error });
       }
@@ -64,7 +80,7 @@ function resolveDefaultBranch(repository, checkoutPath, options = {}) {
     options.runGit ||
     ((args, execOptions = {}) => {
       try {
-        return execFileSync("git", args, { encoding: "utf8", ...execOptions });
+        return execGitFileSync(args, { encoding: "utf8", ...execOptions });
       } catch (err) {
         throw new Error(`Failed to run git ${args.join(" ")}: ${getErrorMessage(err)}`, { cause: err });
       }
@@ -163,6 +179,10 @@ function buildCheckoutManifest(entries, options = {}) {
       repository,
       path: checkoutPath,
       default_branch: defaultBranch,
+      ...(entry.runtime_selected === true && { runtime_selected: true }),
+      ...(entry.scoped_push_credential === true && { scoped_push_credential: true }),
+      ...(entry.explicit_push_credential === true && { explicit_push_credential: true }),
+      ...(entry.lfs === true && { lfs: true }),
     };
     core.info(`checkout-manifest: ${repository} -> path=${checkoutPath} default_branch=${defaultBranch || "<unresolved>"}`);
   }

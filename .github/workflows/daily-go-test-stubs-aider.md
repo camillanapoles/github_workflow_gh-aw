@@ -23,8 +23,12 @@ network:
   allowed: []
 runtimes:
   go:
-    version: "1.27.4"
+    version: "1.27.5"
 tools:
+  lsp:
+    agent: false
+    mcp: true
+    languages: [go]
   edit:
   bash:
     - "*"
@@ -37,15 +41,13 @@ safe-outputs:
       - "pkg/**/aider_coverage_test.go"
     title-prefix: "[aider] "
     labels: [automation, testing]
-  missing-tool:
+  report-missing-tool:
 timeout-minutes: 30
 imports:
   - shared/pr-safe-output-defaults.md
   - shared/aider.md
   - shared/otlp.md
   - shared/reporting.md
-features:
-  gh-aw-detection: true
 evals:
   - id: measured-coverage-gain
     question: For a proposed test PR, does the publication evidence demonstrate a strict increase in covered production statements in the selected package? Return UNKNOWN when no PR is proposed.

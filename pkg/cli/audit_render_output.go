@@ -24,39 +24,21 @@ func renderAuditReport(ctx context.Context, processedRun ProcessedRun, metrics L
 	runOutputDir := opts.OutputDir
 	auditLog.Printf("Rendering audit report for run %d (noBaseline=%t, group=%t)", runID, opts.NoBaseline, opts.Group)
 	processedRun.Run.SafeItemsCount = len(resolveCreatedItems(runOutputDir, processedRun.SafeOutputs))
-	auditData, ok := loadCachedAuditData(runOutputDir, processedRun.Run, auditCacheSourceFull)
-	if ok {
-		// A cached entry always carries the default (baseline) comparison, so drop it
-		// when the caller opted out of baseline comparison.
-		if opts.NoBaseline {
-			auditData.Comparison = noBaselineComparison()
-		}
-	} else {
-		var err error
-		auditData, err = buildRenderedAuditDataFromCache(ctx, processedRun, metrics, mcpToolUsage, runOutputDir, opts)
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		auditData.CacheSource = auditCacheSourceFull
-		auditData.SchemaVersion = auditSchemaVersion
-		// Never persist an opt-out result: it would be reused as the full cache entry
-		// by a later default audit and suppress its baseline comparison.
-		if !opts.NoBaseline {
-			if err := writeAuditData(runOutputDir, auditData); err != nil {
-				return err
-			}
-		}
+	auditData, err := loadOrBuildAuditData(ctx, processedRun, metrics, mcpToolUsage, runOutputDir, opts)
+	if err != nil {
+		return err
 	}
+	// Companion inventories may have been added after this report was cached.
+	auditData.DownloadedFiles = extractDownloadedFiles(runOutputDir)
 	if auditData.Ledger == nil {
 		auditData.Ledger = processedRun.Ledger
 	}
 	// Reparse raw session evidence even when an older audit cache omitted it.
 	auditData.DurableSession = readDurableSessionReport(runOutputDir, processedRun.Run, hasDurableRestoreStep(processedRun.JobDetails))
 	// NoBaseline runs avoid writing audit-cache changes, including queue backfills.
-	if mergeWorkQueueReport(&auditData.WorkQueue, processedRun.WorkQueue) && !opts.NoBaseline {
+	continuationRequestsUpdated := mergeContinuationRequestsIntoAudit(&auditData, processedRun.ContinuationRequests)
+	workQueueUpdated := mergeWorkQueueReport(&auditData.WorkQueue, processedRun.WorkQueue)
+	if (continuationRequestsUpdated || workQueueUpdated) && !opts.NoBaseline {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -76,6 +58,36 @@ func renderAuditReport(ctx context.Context, processedRun ProcessedRun, metrics L
 		}
 	}
 	return renderPreparedAuditReport(ctx, auditData, opts)
+}
+
+// loadOrBuildAuditData returns the cached full audit data for the run, or builds
+// and persists it (unless baseline comparison was opted out).
+func loadOrBuildAuditData(ctx context.Context, processedRun ProcessedRun, metrics LogMetrics, mcpToolUsage *MCPToolUsageData, runOutputDir string, opts AuditOptions) (AuditData, error) {
+	if auditData, ok := loadCachedAuditData(runOutputDir, processedRun.Run, auditCacheSourceFull); ok {
+		// A cached entry always carries the default (baseline) comparison, so drop it
+		// when the caller opted out of baseline comparison.
+		if opts.NoBaseline {
+			auditData.Comparison = noBaselineComparison()
+		}
+		return auditData, nil
+	}
+	auditData, err := buildRenderedAuditDataFromCache(ctx, processedRun, metrics, mcpToolUsage, runOutputDir, opts)
+	if err != nil {
+		return auditData, err
+	}
+	if err := ctx.Err(); err != nil {
+		return auditData, err
+	}
+	auditData.CacheSource = auditCacheSourceFull
+	auditData.SchemaVersion = auditSchemaVersion
+	// Never persist an opt-out result: it would be reused as the full cache entry
+	// by a later default audit and suppress its baseline comparison.
+	if !opts.NoBaseline {
+		if err := writeAuditData(runOutputDir, auditData); err != nil {
+			return auditData, err
+		}
+	}
+	return auditData, nil
 }
 
 func renderPreparedAuditReport(ctx context.Context, auditData AuditData, opts AuditOptions) error {
@@ -209,7 +221,7 @@ func parseAuditLogsIfRequested(ctx context.Context, runID int64, runOutputDir st
 	}
 	auditLog.Printf("Parsing agent and firewall logs for run %d", runID)
 	parseAgentLogIfRequested(ctx, runID, runOutputDir, opts.Verbose)
-	parseFirewallLogsIfRequested(runID, runOutputDir, opts.Verbose)
+	parseFirewallLogsIfRequested(ctx, runID, runOutputDir, opts.Verbose)
 }
 
 func parseAgentLogIfRequested(ctx context.Context, runID int64, runOutputDir string, verbose bool) {
@@ -228,8 +240,8 @@ func parseAgentLogIfRequested(ctx context.Context, runID int64, runOutputDir str
 	reportParseOutcome(runID, runOutputDir, "agent log", "log", "log.md", verbose, err)
 }
 
-func parseFirewallLogsIfRequested(runID int64, runOutputDir string, verbose bool) {
-	err := parseFirewallLogs(runOutputDir, verbose)
+func parseFirewallLogsIfRequested(ctx context.Context, runID int64, runOutputDir string, verbose bool) {
+	err := parseFirewallLogs(ctx, runOutputDir, verbose)
 	reportParseOutcome(runID, runOutputDir, "firewall logs", "firewall logs", "firewall.md", verbose, err)
 }
 
@@ -253,5 +265,5 @@ func renderAuditCompletion(runOutputDir string, jsonOutput bool) {
 	auditLog.Printf("Audit complete for %s", runOutputDir)
 	absOutputDir, _ := filepath.Abs(runOutputDir)
 	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Audit complete. Logs saved to "+absOutputDir))
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Tip: use --artifacts to select specific artifact sets (agent, firewall, mcp, activation, detection, etc.)"))
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Use --artifacts to select specific artifact sets (agent, firewall, mcp, activation, detection, etc.)"))
 }

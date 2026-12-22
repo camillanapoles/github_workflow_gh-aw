@@ -2,6 +2,13 @@
   "$comment": "Single source of truth for experimental gh-aw features. compiler_warning is the text after 'Using experimental feature: ' in compiler notices; engine marks a built-in engine whose definition sets experimental: true; docs lists docs pages (site paths) that must state the feature is experimental; docs_group marks pages listed in the docs sidebar Experimental group; cracktro lists talk-deck slides (slides.md headings) that carry the Experimental badge and its exact label. Tests in pkg/workflow and docs/tests/talk.spec.ts enforce every field.",
   "features": [
     {
+      "id": "sandboxed-run-steps",
+      "name": "Sandboxed run steps",
+      "compiler_warning": "sandboxed run steps",
+      "docs": ["/reference/steps-jobs/", "/reference/network/"],
+      "cracktro": [{ "slide": "Sandboxed Steps", "badge": "sandboxed run steps" }]
+    },
+    {
       "id": "agy-engine",
       "name": "Agy engine",
       "engine": "agy",
@@ -37,6 +44,12 @@
       "cracktro": [{ "slide": "OIDC token broker", "badge": "deployment-owned broker" }]
     },
     {
+      "id": "databricks-oidc",
+      "name": "Databricks OIDC authentication",
+      "compiler_warning": "Databricks OIDC",
+      "docs": ["/reference/auth/"]
+    },
+    {
       "id": "token-broker-enterprise-configuration",
       "name": "Token broker enterprise configuration",
       "docs": ["/reference/enterprise-configuration/"]
@@ -46,14 +59,14 @@
       "name": "Durable execution",
       "compiler_warning": "engine.durable",
       "docs": ["/reference/engines/"],
-      "cracktro": [{ "slide": "Durable execution", "badge": "engine.durable" }]
+      "cracktro": [{ "slide": "Durable execution", "badge": "request-continuation" }]
     },
     {
       "id": "gateway-dispatch",
       "name": "Webhook gateway dispatch",
       "compiler_warning": "on.gateway-dispatch (approved webhook bridge required)",
       "docs": ["/reference/webhook-triggers/"],
-      "cracktro": [{ "slide": "Webhook gateway", "badge": "hosted receiver required" }]
+      "cracktro": [{ "slide": "Outside events arrive verified, batched and untrusted", "badge": "hosted receiver required" }]
     },
     {
       "id": "gateway-dispatch-projects-items",
@@ -77,23 +90,46 @@
       "docs": ["/experimental/trace-graders/"],
       "docs_group": true,
       "cracktro": [
-        { "slide": "Experiments, graders & evals", "badge": "experiments · graders" },
+        { "slide": "A/B test the agent. Guardrails can veto the winner.", "badge": "experiments · graders" },
         { "slide": "Turn Intent into Value", "badge": "operational value" },
         { "slide": "Deliver · Accept · Attribute", "badge": "operational value" },
-        { "slide": "From Delivery to Value", "badge": "operational value" }
+        { "slide": "From Delivery to Value", "badge": "operational value" },
+        { "slide": "Workflows evolve. Runs select.", "badge": "experiments · graders" },
+        { "slide": "Every engine writes one record that audit, graders and agents all read", "badge": "graders" }
       ]
     },
     {
       "id": "experiments",
       "name": "Experiments",
       "docs": ["/reference/experiments/"],
-      "cracktro": [{ "slide": "Experiments, graders & evals", "badge": "experiments · graders" }]
+      "cracktro": [
+        { "slide": "A/B test the agent. Guardrails can veto the winner.", "badge": "experiments · graders" },
+        { "slide": "Workflows evolve. Runs select.", "badge": "experiments · graders" }
+      ]
     },
     {
       "id": "continual-experiments",
       "name": "Continual experiments",
       "compiler_warning": "continual experiments",
       "docs": ["/reference/experiments/"]
+    },
+    {
+      "id": "create-issue-artifact",
+      "name": "Create issue artifact safe output",
+      "compiler_warning": "create-issue-artifact",
+      "docs": ["/reference/safe-outputs/"]
+    },
+    {
+      "id": "create-pull-request-artifact",
+      "name": "Create pull request artifact safe output",
+      "compiler_warning": "create-pull-request-artifact",
+      "docs": ["/reference/safe-outputs-pull-requests/"]
+    },
+    {
+      "id": "draft-issues",
+      "name": "Draft issue status",
+      "compiler_warning": "draft-issues",
+      "docs": ["/reference/feature-flags/", "/reference/safe-outputs/"]
     },
     {
       "id": "merge-pull-request",
@@ -105,12 +141,6 @@
       "id": "security-advisory-safe-outputs",
       "name": "Security advisory safe outputs",
       "compiler_warning": "security advisory safe outputs",
-      "docs": ["/reference/safe-outputs/"]
-    },
-    {
-      "id": "safe-outputs-steer",
-      "name": "safe-outputs steer",
-      "compiler_warning": "safe-outputs steer",
       "docs": ["/reference/safe-outputs/"]
     },
     {
@@ -144,7 +174,7 @@
       "id": "microvm-runtime",
       "name": "Micro-VM agent runtime",
       "docs": ["/reference/agent-runtimes/"],
-      "cracktro": [{ "slide": "Zero-secret agents", "badge": "microVM runtime" }]
+      "cracktro": [{ "slide": "Nothing to steal", "badge": "microVM runtime" }]
     },
     {
       "id": "connectors",
@@ -154,20 +184,11 @@
       "cracktro": [{ "slide": "Connectors", "badge": "connectors" }]
     },
     {
-      "id": "model-router",
-      "name": "Model routing (model: router)",
-      "docs": ["/reference/model-routing/"],
-      "cracktro": [
-        { "slide": "Cost management", "badge": "model: router" },
-        { "slide": "Model routing", "badge": "model: router" }
-      ]
-    },
-    {
       "id": "qmd",
       "name": "QMD documentation search",
       "docs": ["/experimental/qmd/"],
       "docs_group": true,
-      "cracktro": [{ "slide": "Index & search", "badge": "QMD search" }]
+      "cracktro": [{ "slide": "Read the hits, not the files", "badge": "QMD search" }]
     },
     {
       "id": "correction-ops",
@@ -180,6 +201,12 @@
       "name": "Monitoring with Projects",
       "docs": ["/experimental/monitoring-with-projects/"],
       "docs_group": true
+    },
+    {
+      "id": "issue-intent",
+      "name": "Issue intent metadata",
+      "compiler_warning": "issue-intent",
+      "docs": ["/specs/safe-outputs-specification/", "/reference/frontmatter-full/"]
     },
     {
       "id": "safe-outputs-samples",

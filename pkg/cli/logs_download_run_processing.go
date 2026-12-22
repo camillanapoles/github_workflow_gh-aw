@@ -39,6 +39,7 @@ func processWorkflowRunBatch(
 	processedRuns []ProcessedRun,
 	opts processWorkflowRunBatchOptions,
 ) ([]ProcessedRun, int, bool, bool, bool) {
+	logsOrchestratorLog.Printf("Processing workflow run batch: runs=%d processed=%d target=%d", len(batch.runs), len(processedRuns), opts.count)
 	runsRemaining := batch.runs
 	batchProcessed := 0
 	storageLimitReached := false
@@ -56,6 +57,9 @@ func processWorkflowRunBatch(
 		storageLimitReached = storageLimitReached || chunkStorageLimitReached
 		if opts.atifError != nil && *opts.atifError != nil {
 			return processedRuns, batchProcessed, false, false, storageLimitReached
+		}
+		if isDeadlineExceeded(activeCtx) {
+			return processedRuns, batchProcessed, false, true, storageLimitReached
 		}
 		if len(processedRuns) >= opts.count {
 			break
@@ -279,7 +283,7 @@ func parseWorkflowRunArtifacts(ctx context.Context, result DownloadResult, proce
 	} else if logMdPath := filepath.Join(result.LogsPath, "log.md"); fileutil.FileExists(logMdPath) {
 		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Parsed log for run %d → %s", processedRun.Run.DatabaseID, logMdPath)))
 	}
-	if err := parseFirewallLogs(result.LogsPath, verbose); err != nil {
+	if err := parseFirewallLogs(ctx, result.LogsPath, verbose); err != nil {
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Failed to parse firewall logs for run %d: %v", processedRun.Run.DatabaseID, err)))
 	} else if firewallMdPath := filepath.Join(result.LogsPath, "firewall.md"); fileutil.FileExists(firewallMdPath) {
 		fmt.Fprintln(os.Stderr, console.FormatSuccessMessage(fmt.Sprintf("Parsed firewall logs for run %d → %s", processedRun.Run.DatabaseID, firewallMdPath)))

@@ -44,15 +44,15 @@ func TestGenerateGitHubMCPLockdownDetectionStepGeneratedWithExplicitGuardPolicy(
 
 	var yaml strings.Builder
 	data := &WorkflowData{
-		Tools: map[string]any{
+		Tools: NewTools(map[string]any{
 			"github": map[string]any{
 				"min-integrity": "approved",
 				"allowed-repos": []string{"github/gh-aw", "github/*"},
 			},
-		},
+		}),
 	}
 
-	if err := NewCompiler().generateGitHubMCPLockdownDetectionStep(&yaml, data); err != nil {
+	if err := newJobBuilderCompiler().generateGitHubMCPLockdownDetectionStep(&yaml, data); err != nil {
 		t.Fatal(err)
 	}
 	output := yaml.String()
@@ -72,14 +72,14 @@ func TestGenerateGitHubMCPLockdownDetectionStepGeneratedWhenNoGuardPolicy(t *tes
 
 	var yaml strings.Builder
 	data := &WorkflowData{
-		Tools: map[string]any{
+		Tools: NewTools(map[string]any{
 			"github": map[string]any{
 				"mode": "local",
 			},
-		},
+		}),
 	}
 
-	if err := NewCompiler().generateGitHubMCPLockdownDetectionStep(&yaml, data); err != nil {
+	if err := newJobBuilderCompiler().generateGitHubMCPLockdownDetectionStep(&yaml, data); err != nil {
 		t.Fatal(err)
 	}
 	output := yaml.String()
@@ -95,14 +95,14 @@ func TestGenerateGitHubMCPLockdownDetectionStepEmitsPrivateToPublicFlowsEnv(t *t
 
 	var yaml strings.Builder
 	data := &WorkflowData{
-		Tools: map[string]any{
+		Tools: NewTools(map[string]any{
 			"github": map[string]any{
 				"private-to-public-flows": "allow",
 			},
-		},
+		}),
 	}
 
-	if err := NewCompiler().generateGitHubMCPLockdownDetectionStep(&yaml, data); err != nil {
+	if err := newJobBuilderCompiler().generateGitHubMCPLockdownDetectionStep(&yaml, data); err != nil {
 		t.Fatal(err)
 	}
 	output := yaml.String()

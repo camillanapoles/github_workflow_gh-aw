@@ -4,15 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/stringutil"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/triggers"
 	"github.com/goccy/go-yaml"
 	"github.com/spf13/cobra"
 )
@@ -26,12 +28,15 @@ func NewEditCommand() *cobra.Command {
 
 The workflow-id may be a workflow name, a Markdown filename, or a path. Changes are
 validated before writing. Workflows managed by a source: declaration can be edited
-locally; by default, future updates will merge in those local changes (use --no-merge to override).
+locally; by default, future updates will merge in those local changes (use gh aw update --no-merge to replace them with the upstream version).
+
+Use a positional "path: value" assignment, or use --set, --add, and --remove with
+"path=value". --unset takes a path without a value.
 
 Edits that change nothing leave the workflow untouched. When frontmatter does change it is
 re-serialized, so YAML comments, key ordering, and quoting styles are not preserved.
 
-Connector imports use the same local/pinned imports and typed with bindings as other
+Connector imports use the same local/pinned imports and typed bindings as other
 shared workflows. Pass a YAML import object to --add-import for exact resource IDs
 and secret names, never secret values. Importing does not select capabilities:
 select narrow tools.<id> reads/native methods and staged safe-outputs separately.
@@ -54,7 +59,7 @@ Inspect the declaration with gh aw connector <id> setup before editing.`,
 	cmd.Flags().StringArray("add-skill", nil, "Append a workflow skill")
 	cmd.Flags().StringArray("remove-skill", nil, "Remove a workflow skill")
 	cmd.Flags().String("schedule", "", "Set a schedule using a fuzzy schedule or cron expression; use off to remove it")
-	cmd.Flags().Bool("dry-run", false, "Validate changes without writing or compiling")
+	cmd.Flags().Bool("dry-run", false, "Validate and print changed workflow content without writing or compiling")
 	cmd.Flags().StringP("dir", "d", "", "Workflow directory (default: $GH_AW_WORKFLOWS_DIR or .github/workflows)")
 	cmd.ValidArgsFunction = CompleteWorkflowNames
 	RegisterDirFlagCompletion(cmd, "dir")
@@ -120,7 +125,7 @@ func writeAndCompileEditedWorkflow(ctx context.Context, workflowPath string, con
 	lockPath := stringutil.MarkdownToLockFile(workflowPath)
 	previousLock, lockErr := os.ReadFile(lockPath)
 	lockExisted := lockErr == nil
-	if lockErr != nil && !os.IsNotExist(lockErr) {
+	if lockErr != nil && !errors.Is(lockErr, fs.ErrNotExist) {
 		return fmt.Errorf("read generated lock file: %w", lockErr)
 	}
 	if err := writeFileAtomically(workflowPath, []byte(updated)); err != nil {
@@ -151,25 +156,19 @@ func restoreEditedWorkflow(workflowPath string, content []byte, lockPath string,
 // writeFileAtomically writes content through a sibling temporary file so a failed
 // write never truncates the destination.
 func writeFileAtomically(path string, content []byte) error {
-	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	dir, err := os.MkdirTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
-	tempPath := file.Name()
-	defer func() { _ = os.Remove(tempPath) }()
-	if _, err := file.Write(content); err != nil {
-		_ = file.Close()
+	defer func() { _ = os.RemoveAll(dir) }()
+	tempPath := filepath.Join(dir, "content")
+	if err := os.WriteFile(tempPath, content, constants.FilePermPublic); err != nil {
 		return err
 	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	mode := os.FileMode(0o644)
 	if info, err := os.Stat(path); err == nil {
-		mode = info.Mode().Perm()
-	}
-	if err := os.Chmod(tempPath, mode); err != nil {
-		return err
+		if err := os.Chmod(tempPath, info.Mode().Perm()); err != nil {
+			return err
+		}
 	}
 	return os.Rename(tempPath, path)
 }
@@ -358,25 +357,25 @@ func expandTriggers(triggers any) (map[string]any, error) {
 	return nil, fmt.Errorf("on is not a trigger object, got %T", triggers)
 }
 
-func expandTriggerString(triggers string) (map[string]any, error) {
-	triggers = strings.TrimSpace(triggers)
-	if _, _, err := parser.ParseSchedule(triggers); err == nil {
-		return map[string]any{"schedule": triggers, "workflow_dispatch": nil}, nil
+func expandTriggerString(input string) (map[string]any, error) {
+	input = strings.TrimSpace(input)
+	if _, _, err := parser.ParseSchedule(input); err == nil {
+		return map[string]any{"schedule": input, "workflow_dispatch": nil}, nil
 	}
-	trigger, err := workflow.ParseTriggerShorthand(triggers)
+	trigger, err := triggers.ParseShorthand(input)
 	if err != nil {
-		return nil, fmt.Errorf("on shorthand %q is not a recognized trigger: %w", triggers, err)
+		return nil, fmt.Errorf("on shorthand %q is not a recognized trigger: %w", input, err)
 	}
 	if trigger != nil {
 		if len(trigger.Conditions) > 0 {
-			return nil, fmt.Errorf("expand the on shorthand %q into its object form before editing it", triggers)
+			return nil, fmt.Errorf("expand the on shorthand %q into its object form before editing it", input)
 		}
 		return trigger.ToYAMLMap(), nil
 	}
-	if strings.ContainsAny(triggers, " \t/") {
-		return nil, fmt.Errorf("expand the on shorthand %q into its object form before editing it", triggers)
+	if strings.ContainsAny(input, " \t/") {
+		return nil, fmt.Errorf("expand the on shorthand %q into its object form before editing it", input)
 	}
-	return map[string]any{triggers: nil}, nil
+	return map[string]any{input: nil}, nil
 }
 
 // applyEditChangeToParent applies a change to parent and reports whether it modified it.

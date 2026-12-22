@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
+	"github.com/github/gh-aw/pkg/workflow/feature/tokenbroker"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -749,6 +751,21 @@ func TestAddHandlerManagerConfigEnvVar(t *testing.T) {
 			expectedKeys: []string{"set_issue_type"},
 		},
 		{
+			name: "set_issue_status config",
+			safeOutputs: &SafeOutputsConfig{
+				SetIssueStatus: &SetIssueStatusConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{
+						Max: strPtr("5"),
+					},
+				},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
+			},
+			checkJSON:    true,
+			expectedKeys: []string{"set_issue_status"},
+		},
+		{
 			name: "set_issue_field config",
 			safeOutputs: &SafeOutputsConfig{
 				SetIssueField: &SetIssueFieldConfig{
@@ -857,6 +874,21 @@ func TestAddHandlerManagerConfigEnvVar(t *testing.T) {
 			expectedKeys: []string{"report_incomplete"},
 		},
 		{
+			name: "request_continuation config",
+			safeOutputs: &SafeOutputsConfig{
+				RequestContinuation: &RequestContinuationConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{
+						Max: strPtr("1"),
+					},
+				},
+			},
+			checkContains: []string{
+				"GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG",
+			},
+			checkJSON:    true,
+			expectedKeys: []string{"request_continuation"},
+		},
+		{
 			name: "create report incomplete issue config",
 			safeOutputs: &SafeOutputsConfig{
 				ReportIncomplete: &ReportIncompleteConfig{
@@ -909,9 +941,7 @@ func TestAddHandlerManagerConfigEnvVar(t *testing.T) {
 			name:        "comment_memory config",
 			safeOutputs: &SafeOutputsConfig{},
 			commentMemory: &CommentMemoryConfig{
-				BaseSafeOutputConfig: BaseSafeOutputConfig{
-					Max: strPtr("1"),
-				},
+				Max:      strPtr("1"),
 				MemoryID: "test-memory",
 			},
 			checkContains: []string{
@@ -1194,11 +1224,16 @@ func TestAddHandlerManagerConfigEnvVar(t *testing.T) {
 			compiler := NewCompiler()
 
 			workflowData := &WorkflowData{
-				Name:                   "Test Workflow",
-				SafeOutputs:            tt.safeOutputs,
-				CommentMemoryConfig:    tt.commentMemory,
-				Tools:                  tt.tools,
-				TokenBrokerCopilotTask: tt.tokenBrokerCopilotTask,
+				DisplayName: "Test Workflow",
+				SafeOutputs: tt.safeOutputs,
+				Tools:       NewTools(tt.tools),
+				TokenBroker: tokenbroker.Resolved{CopilotTask: tt.tokenBrokerCopilotTask},
+			}
+			workflowData.Tools.Memory = memory.Config{Comment: tt.commentMemory}
+			if tt.tools != nil {
+				wq, err := decodeWorkQueue(nil, tt.tools)
+				require.NoError(t, err)
+				workflowData.Tools.WorkQueue = wq
 			}
 
 			var steps []string

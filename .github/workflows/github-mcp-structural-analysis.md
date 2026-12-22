@@ -17,10 +17,14 @@ permissions:
   copilot-requests: write
 model: router/economy
 engine:
-  id: claude
+  id: pi
   model-provider: github
 strict: true
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   cli-proxy: true
   github:
     mode: local
@@ -39,8 +43,6 @@ imports:
 
 
   - shared/otlp.md
-features:
-  gh-aw-detection: true
 ---
 
 # GitHub MCP Structural Analysis

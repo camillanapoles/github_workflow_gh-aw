@@ -10,7 +10,12 @@
     "properties": { "type": { "type": "string", "pattern": "\\." }, "data": { "type": "object" }, "provenance": { "$ref": "#/definitions/SessionProvenance" } },
     "allOf": [
       { "$ref": "#/definitions/EventMetadata" },
+      {
+        "if": { "properties": { "type": { "const": "agbom.skills" } }, "required": ["type"] },
+        "then": { "properties": { "data": { "type": "object", "properties": { "skills": { "type": "array", "items": { "$ref": "#/definitions/RuntimeSkillData" } } }, "required": ["skills"], "additionalProperties": false } } }
+      },
       { "if": { "properties": { "type": { "const": "agent.execution" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/AgentExecutionData" } } } },
+      { "if": { "properties": { "type": { "const": "agy.checkpoint" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/AgyCheckpointData" } } } },
       { "if": { "properties": { "type": { "const": "assistant.message" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/UnifiedMessageData" } } } },
       {
         "if": { "properties": { "type": { "const": "assistant.message_update" } }, "required": ["type"] },
@@ -76,6 +81,8 @@
           }
         }
       },
+      { "if": { "properties": { "type": { "const": "context.coverage" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/ContextCoverageData" } } } },
+      { "if": { "properties": { "type": { "const": "context.inference" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/ContextInferenceData" } } } },
       { "if": { "properties": { "type": { "const": "detection.result" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/DetectionResultData" } } } },
       { "if": { "properties": { "type": { "const": "durable.restore" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/DurableRestoreData" } } } },
       { "if": { "properties": { "type": { "const": "durable.session" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/DurableStartupData" } } } },
@@ -89,11 +96,17 @@
       { "if": { "properties": { "type": { "const": "execution.result" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/ExecutionResultData" } } } },
       { "if": { "properties": { "type": { "const": "experiment.assignment" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/ExperimentAssignmentData" } } } },
       { "if": { "properties": { "type": { "const": "experiment.state" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/ExperimentStateData" } } } },
+      { "if": { "properties": { "type": { "const": "firewall.adaptive_routing" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/FirewallAdaptiveRoutingData" } } } },
+      { "if": { "properties": { "type": { "const": "firewall.agent_runtime_outcome" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/FirewallAgentRuntimeOutcomeData" } } } },
       { "if": { "properties": { "type": { "const": "firewall.event" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/RuntimeObservationData" } } } },
       { "if": { "properties": { "type": { "const": "firewall.http_access" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/FirewallAccessData" } } } },
       { "if": { "properties": { "type": { "const": "firewall.model_routing" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/ModelRoutingData" } } } },
+      { "if": { "properties": { "type": { "const": "firewall.routing_learning" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/FirewallAdaptiveRoutingData" } } } },
       { "if": { "properties": { "type": { "const": "firewall.steering" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/FirewallSteeringData" } } } },
-      { "if": { "properties": { "type": { "const": "firewall.token_usage" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/UsageReportData" } } } },
+      {
+        "if": { "properties": { "type": { "const": "firewall.token_usage" } }, "required": ["type"] },
+        "then": { "properties": { "data": { "anyOf": [{ "$ref": "#/definitions/UsageReportData" }, { "$ref": "#/definitions/PricedBaselineUsageData" }] } } }
+      },
       { "if": { "properties": { "type": { "const": "firewall.upstream_error" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/FirewallUpstreamErrorData" } } } },
       { "if": { "properties": { "type": { "const": "github_api.rate_limit" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/GitHubApiRateLimitData" } } } },
       { "if": { "properties": { "type": { "const": "grader.manifest" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/GraderManifestData" } } } },
@@ -103,6 +116,7 @@
       { "if": { "properties": { "type": { "const": "harness.attempt" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/HarnessAttemptData" } } } },
       { "if": { "properties": { "type": { "const": "harness.decision" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/HarnessDecisionData" } } } },
       { "if": { "properties": { "type": { "const": "harness.retry" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/HarnessRetryData" } } } },
+      { "if": { "properties": { "type": { "const": "history.retrieval" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/HistoryRetrievalData" } } } },
       { "if": { "properties": { "type": { "const": "lifecycle.adoption" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/LifecycleAdoptionData" } } } },
       { "if": { "properties": { "type": { "const": "mcp.configuration" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/McpConfigurationData" } } } },
       { "if": { "properties": { "type": { "const": "mcp.difc.filtered" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/McpObservationData" } } } },
@@ -127,6 +141,7 @@
         }
       },
       { "if": { "properties": { "type": { "const": "mcp.guard.blocked" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/McpObservationData" } } } },
+      { "if": { "properties": { "type": { "const": "mcp.inventory" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/McpInventoryData" } } } },
       { "if": { "properties": { "type": { "const": "mcp.rpc.request" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/McpObservationData" } } } },
       { "if": { "properties": { "type": { "const": "mcp.rpc.response" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/McpObservationData" } } } },
       { "if": { "properties": { "type": { "const": "mcp.tool_call" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/McpObservationData" } } } },
@@ -140,12 +155,36 @@
       { "if": { "properties": { "type": { "const": "plugin.installation" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/PluginInstallationData" } } } },
       { "if": { "properties": { "type": { "const": "prompt.system" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/Pick%3CMessageData%2C%22content%22%3E" } } } },
       { "if": { "properties": { "type": { "const": "prompt.user" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/Pick%3CMessageData%2C%22content%22%3E" } } } },
+      { "if": { "properties": { "type": { "const": "routing.observation" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/RoutingObservationData" } } } },
+      { "if": { "properties": { "type": { "const": "runtime.container" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/RuntimeContainerData" } } } },
       { "if": { "properties": { "type": { "const": "safe_output.error" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/SafeOutputErrorData" } } } },
-      { "if": { "properties": { "type": { "const": "safe_output.execution" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/SafeOutputData" } } } },
+      { "if": { "properties": { "type": { "const": "safe_output.execution" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/SafeOutputExecutionData" } } } },
       { "if": { "properties": { "type": { "const": "safe_output.request" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/SafeOutputData" } } } },
-      { "if": { "properties": { "type": { "const": "safe_output.result" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/SafeOutputData" } } } },
+      { "if": { "properties": { "type": { "const": "safe_output.result" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/SafeOutputResultData" } } } },
+      { "if": { "properties": { "type": { "const": "sdiff.coverage" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/StructuralDiffCoverageData" } } } },
+      { "if": { "properties": { "type": { "const": "sdiff.group" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/StructuralDiffGroupData" } } } },
+      { "if": { "properties": { "type": { "const": "sdiff.observation" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/StructuralDiffObservationData" } } } },
+      {
+        "if": { "properties": { "type": { "const": "session.checkpoint" } }, "required": ["type"] },
+        "then": {
+          "additionalProperties": false,
+          "required": ["provenance"],
+          "properties": {
+            "type": { "const": "session.checkpoint" },
+            "data": { "$ref": "#/definitions/SessionCheckpointData" },
+            "provenance": {
+              "type": "object",
+              "required": ["component", "phase", "path", "index"],
+              "additionalProperties": false,
+              "properties": { "component": { "const": "collector" }, "phase": { "const": "conclusion" }, "path": { "const": "usage/aw_session.jsonl" }, "index": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 } }
+            }
+          }
+        }
+      },
       { "if": { "properties": { "type": { "const": "session.collection" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/CollectionData" } } } },
       { "if": { "properties": { "type": { "const": "session.collection_warning" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/CollectionWarningData" } } } },
+      { "if": { "properties": { "type": { "const": "session.compaction_end" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/SessionCompactionEndData" } } } },
+      { "if": { "properties": { "type": { "const": "session.compaction_start" } }, "required": ["type"] }, "then": { "properties": { "data": { "$ref": "#/definitions/SessionCompactionStartData" } } } },
       {
         "if": { "properties": { "type": { "const": "session.error" } }, "required": ["type"] },
         "then": {
@@ -218,6 +257,7 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "availableTools": { "type": "array", "items": { "type": "string" } },
                 "sessionId": { "type": ["string", "null"] },
                 "parentToolUseId": { "$ref": "#/definitions/JsonValue" },
                 "parentToolCallId": { "$ref": "#/definitions/JsonValue" },
@@ -267,6 +307,7 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "availableTools": { "type": "array", "items": { "type": "string" } },
                 "sessionId": { "type": ["string", "null"] },
                 "parentToolUseId": { "$ref": "#/definitions/JsonValue" },
                 "parentToolCallId": { "$ref": "#/definitions/JsonValue" },
@@ -348,7 +389,9 @@
                 "taskId": { "type": "string" },
                 "taskType": { "type": "string" },
                 "workflowName": { "type": "string" },
-                "workflowRunId": { "type": "string" }
+                "workflowRunId": { "type": "string" },
+                "contextActionKind": { "$ref": "#/definitions/ContextActionKind" },
+                "conversationId": { "type": "string" }
               }
             }
           }
@@ -374,7 +417,9 @@
                 "input": { "$ref": "#/definitions/JsonValue" },
                 "inputTruncated": { "type": "boolean" },
                 "command": { "type": "string" },
-                "mcpServerName": { "type": "string" }
+                "mcpServerName": { "type": "string" },
+                "contextActionKind": { "$ref": "#/definitions/ContextActionKind" },
+                "conversationId": { "type": "string" }
               }
             }
           }
@@ -461,6 +506,8 @@
       "required": ["categories", "errorCodes", "errorTypes"],
       "additionalProperties": {}
     },
+    "AgyCheckpointData": { "$ref": "#/definitions/Record%3Cstring%2CJsonValue%3E", "description": "Opaque native checkpoint observation retained from the Agy transcript." },
+    "ArtifactResourceNumber": { "type": "number", "minimum": 1, "maximum": 9007199254740991, "multipleOf": 1 },
     "CollectionData": {
       "type": "object",
       "properties": {
@@ -487,6 +534,43 @@
       "additionalProperties": false
     },
     "CollectionWarningData": { "type": "object", "properties": { "code": { "type": "string" }, "path": { "type": "string" }, "line": { "type": "number", "minimum": 1, "multipleOf": 1 } }, "required": ["code"], "additionalProperties": {} },
+    "ContextActionKind": { "type": "string", "enum": ["task", "polling", "retry", "history"] },
+    "ContextCoverageData": {
+      "type": "object",
+      "properties": { "inference": { "type": "boolean" }, "taskInference": { "type": "boolean" }, "compaction": { "type": "boolean" }, "history": { "type": "boolean" }, "actions": { "type": "boolean" } },
+      "additionalProperties": false,
+      "description": "Each true field attests complete observation across every scope in the run."
+    },
+    "ContextInferenceData": {
+      "type": "object",
+      "properties": {
+        "callId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "agentId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "conversationId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "segmentId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "usage": { "$ref": "#/definitions/ContextInferenceUsage" },
+        "model": { "type": "string" },
+        "provider": { "type": "string" },
+        "contextWindowTokens": { "$ref": "#/definitions/SessionCount" },
+        "purpose": { "type": "string", "enum": ["task", "compaction", "auxiliary"] },
+        "status": { "type": "string", "enum": ["completed", "failed"] },
+        "durationMs": { "$ref": "#/definitions/SessionMetric" }
+      },
+      "required": ["callId", "agentId", "conversationId", "usage", "purpose", "status"],
+      "additionalProperties": false
+    },
+    "ContextInferenceUsage": {
+      "type": "object",
+      "properties": {
+        "inputTokens": { "$ref": "#/definitions/SessionCount" },
+        "outputTokens": { "$ref": "#/definitions/SessionCount" },
+        "cacheReadInputTokens": { "$ref": "#/definitions/SessionCount" },
+        "cacheCreationInputTokens": { "$ref": "#/definitions/SessionCount" },
+        "inputTokensIncludeCache": { "type": "boolean" }
+      },
+      "required": ["inputTokens", "outputTokens"],
+      "additionalProperties": false
+    },
     "DailyAICDecisionData": {
       "type": "object",
       "properties": {
@@ -631,6 +715,7 @@
       "properties": {
         "id": { "$ref": "#/definitions/JsonValue" },
         "answer": { "$ref": "#/definitions/JsonValue" },
+        "observations": { "$ref": "#/definitions/Record%3CRoutingObservationName%2CRoutingObservationAnswer%3E" },
         "model": { "$ref": "#/definitions/JsonValue" },
         "error": { "$ref": "#/definitions/JsonValue" },
         "runId": { "$ref": "#/definitions/JsonValue" },
@@ -668,6 +753,63 @@
         "durationMs": { "$ref": "#/definitions/JsonValue" }
       },
       "additionalProperties": false
+    },
+    "FirewallAdaptiveRoutingConcurrency": {
+      "type": "object",
+      "properties": { "turn": { "type": "boolean" }, "in_flight": { "type": "integer" }, "capacity": { "type": ["number", "null"] } },
+      "required": ["turn", "in_flight", "capacity"],
+      "additionalProperties": false,
+      "description": "Concurrency turn, in-flight count, and challenger capacity recorded in an adaptive routing receipt."
+    },
+    "FirewallAdaptiveRoutingCost": {
+      "type": "object",
+      "properties": { "credits": { "type": "number" }, "basis": { "type": "string", "enum": ["measured", "estimated"] } },
+      "required": ["credits", "basis"],
+      "additionalProperties": false,
+      "description": "Measured or estimated per-pair credits recorded in an adaptive routing selection receipt."
+    },
+    "FirewallAdaptiveRoutingData": {
+      "type": "object",
+      "properties": {
+        "v": { "type": "integer" },
+        "workflow": { "type": "string" },
+        "run": { "type": "object", "properties": { "id": { "type": "string" }, "attempt": { "type": "integer" } }, "required": ["id", "attempt"], "additionalProperties": false },
+        "generation": { "type": ["string", "null"] },
+        "mode": { "type": ["string", "null"], "enum": ["observe", "live", null] },
+        "scope": { "type": ["string", "null"] },
+        "role": { "type": "string", "enum": ["observe", "serve", "test", "probe", "ordinary"] },
+        "exploreAllowed": { "type": "boolean" },
+        "selected": { "type": "string" },
+        "ordinary": { "type": "string" },
+        "would": { "type": ["string", "null"] },
+        "incumbent": { "anyOf": [{ "$ref": "#/definitions/FirewallAdaptiveRoutingIncumbent" }, { "type": "null" }] },
+        "costs": { "$ref": "#/definitions/Record%3Cstring%2CFirewallAdaptiveRoutingCost%3E" },
+        "concurrency": { "anyOf": [{ "$ref": "#/definitions/FirewallAdaptiveRoutingConcurrency" }, { "type": "null" }] },
+        "reason": { "type": "string" }
+      },
+      "additionalProperties": false,
+      "description": "Adaptive routing selection receipt written by the AWF host before the primary starts."
+    },
+    "FirewallAdaptiveRoutingIncumbent": {
+      "type": "object",
+      "properties": { "before": { "type": ["string", "null"] }, "after": { "type": ["string", "null"] } },
+      "required": ["before", "after"],
+      "additionalProperties": false,
+      "description": "Incumbent transition recorded in an adaptive routing selection receipt."
+    },
+    "FirewallAgentRuntimeOutcomeData": {
+      "type": "object",
+      "properties": {
+        "schemaVersion": { "type": "number", "const": 1 },
+        "invocationId": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$" },
+        "outcome": { "type": "string", "enum": ["exited", "timed_out", "cancelled"] },
+        "exitCode": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "agentTimeoutMinutes": { "type": "number", "exclusiveMinimum": 0 },
+        "recordedAt": { "type": "string" }
+      },
+      "required": ["schemaVersion", "invocationId", "outcome", "exitCode", "recordedAt"],
+      "additionalProperties": false,
+      "description": "Host-owned AWF agent runtime termination outcome from protected `api-proxy-logs/agent-runtime/host-outcome.json`."
     },
     "FirewallSteeringData": {
       "type": "object",
@@ -716,32 +858,117 @@
       },
       "additionalProperties": false
     },
-    "GraderData": {
+    "GithubEventInfo": {
       "type": "object",
       "properties": {
-        "id": { "$ref": "#/definitions/JsonValue" },
-        "name": { "$ref": "#/definitions/JsonValue" },
-        "status": { "$ref": "#/definitions/JsonValue" },
-        "value": { "$ref": "#/definitions/JsonValue" },
-        "score": { "$ref": "#/definitions/JsonValue" },
-        "unit": { "$ref": "#/definitions/JsonValue" },
-        "passed": { "$ref": "#/definitions/JsonValue" },
-        "direction": { "$ref": "#/definitions/JsonValue" },
-        "threshold": { "$ref": "#/definitions/JsonValue" },
-        "error": { "$ref": "#/definitions/JsonValue" },
-        "source": { "$ref": "#/definitions/JsonValue" },
-        "enabled": { "$ref": "#/definitions/JsonValue" },
-        "min": { "$ref": "#/definitions/JsonValue" },
-        "max": { "$ref": "#/definitions/JsonValue" },
-        "digest": { "$ref": "#/definitions/JsonValue" },
-        "severity": { "$ref": "#/definitions/JsonValue" },
-        "message": { "$ref": "#/definitions/JsonValue" }
+        "name": { "type": "string", "description": "GitHub Actions event name, such as issues or pull_request." },
+        "action": { "type": "string" },
+        "sender": { "type": "string", "description": "Login of the webhook sender." },
+        "schedule": { "type": "string", "description": "Cron expression for schedule events." },
+        "issue": { "$ref": "#/definitions/GithubEventItem" },
+        "pullRequest": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "headSha": { "type": "string" }, "headRef": { "type": "string" }, "baseRef": { "type": "string" }, "number": { "type": "number" }, "url": { "type": "string" } }
+        },
+        "discussion": { "$ref": "#/definitions/GithubEventItem" },
+        "comment": { "type": "object", "properties": { "id": { "type": "number" }, "url": { "type": "string" } }, "additionalProperties": false },
+        "review": { "type": "object", "properties": { "id": { "type": "number" }, "url": { "type": "string" } }, "additionalProperties": false },
+        "workflowRun": { "type": "object", "properties": { "id": { "type": "number" }, "conclusion": { "type": "string" }, "event": { "type": "string" }, "headSha": { "type": "string" } }, "additionalProperties": false },
+        "release": { "type": "object", "properties": { "tagName": { "type": "string" } }, "additionalProperties": false },
+        "before": { "type": "string", "description": "Push range start commit." },
+        "after": { "type": "string", "description": "Push range end commit." },
+        "dispatch": {
+          "type": "object",
+          "properties": {
+            "eventType": { "type": "string", "description": "repository_dispatch event_type." },
+            "inputs": { "type": "array", "items": { "type": "string" }, "description": "Sorted input or client_payload key names, excluding aw_context." },
+            "awContext": { "type": "boolean", "description": "True when the invocation relayed an aw_context value." }
+          },
+          "additionalProperties": false,
+          "description": "workflow_dispatch, workflow_call, or repository_dispatch invocation shape; values are never retained."
+        },
+        "callerMetadata": {
+          "type": "object",
+          "properties": {
+            "eventType": { "type": "string" },
+            "originEvent": { "type": "string" },
+            "repo": { "type": "string" },
+            "runId": { "type": "string" },
+            "workflowId": { "type": "string" },
+            "itemType": { "type": "string" },
+            "itemNumber": { "type": "string" },
+            "commentId": { "type": "string" },
+            "actor": { "type": "string" }
+          },
+          "additionalProperties": false,
+          "description": "Untrusted caller-supplied claims from shape-validated aw_context; not verified identity."
+        },
+        "webhook": {
+          "type": "object",
+          "properties": {
+            "event": { "type": "string" },
+            "deliveryIds": { "type": "array", "items": { "type": "string" } },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": { "itemType": { "type": "string" }, "itemNumber": { "type": "string" }, "repo": { "type": "string" }, "source": { "type": "string" }, "url": { "type": "string" } },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false,
+          "description": "Validated webhook-gateway batch; delivery payloads are never retained."
+        }
       },
+      "additionalProperties": false
+    },
+    "GithubEventItem": { "type": "object", "properties": { "number": { "type": "number" }, "url": { "type": "string" } }, "additionalProperties": false },
+    "GraderEvidence": {
+      "type": "object",
+      "properties": { "mode": { "type": "string", "const": "observed" }, "interpretation": { "type": "string", "enum": ["lower-bound", "sample-statistic"] }, "sampleSize": { "$ref": "#/definitions/SessionCount" } },
+      "required": ["mode", "interpretation", "sampleSize"],
       "additionalProperties": false
     },
     "GraderManifestData": {
       "type": "object",
-      "properties": { "version": { "$ref": "#/definitions/JsonValue" }, "graders": { "type": "array", "items": { "$ref": "#/definitions/GraderData" } }, "customGraders": { "type": "array", "items": { "type": "string" } } },
+      "properties": {
+        "version": { "$ref": "#/definitions/JsonValue" },
+        "graders": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "research": {
+                "type": "object",
+                "properties": { "reference": { "type": "string" }, "section": { "type": "string" }, "relationship": { "type": "string" } },
+                "required": ["reference", "section", "relationship"],
+                "additionalProperties": false
+              },
+              "id": { "$ref": "#/definitions/JsonValue" },
+              "name": { "$ref": "#/definitions/JsonValue" },
+              "status": { "$ref": "#/definitions/JsonValue" },
+              "value": { "$ref": "#/definitions/JsonValue" },
+              "score": { "$ref": "#/definitions/JsonValue" },
+              "unit": { "$ref": "#/definitions/JsonValue" },
+              "passed": { "$ref": "#/definitions/JsonValue" },
+              "direction": { "$ref": "#/definitions/JsonValue" },
+              "threshold": { "$ref": "#/definitions/JsonValue" },
+              "error": { "$ref": "#/definitions/JsonValue" },
+              "source": { "$ref": "#/definitions/JsonValue" },
+              "enabled": { "$ref": "#/definitions/JsonValue" },
+              "min": { "$ref": "#/definitions/JsonValue" },
+              "max": { "$ref": "#/definitions/JsonValue" },
+              "digest": { "$ref": "#/definitions/JsonValue" },
+              "severity": { "$ref": "#/definitions/JsonValue" },
+              "message": { "$ref": "#/definitions/JsonValue" }
+            }
+          }
+        },
+        "customGraders": { "type": "array", "items": { "type": "string" } }
+      },
       "additionalProperties": false
     },
     "GraderMeasurementData": {
@@ -764,6 +991,7 @@
         "digest": { "$ref": "#/definitions/JsonValue" },
         "severity": { "$ref": "#/definitions/JsonValue" },
         "message": { "$ref": "#/definitions/JsonValue" },
+        "evidence": { "$ref": "#/definitions/GraderEvidence" },
         "implementation": {
           "anyOf": [
             { "type": "object", "properties": { "id": { "$ref": "#/definitions/JsonValue" }, "version": { "$ref": "#/definitions/JsonValue" }, "digest": { "$ref": "#/definitions/JsonValue" } }, "additionalProperties": false },
@@ -794,6 +1022,7 @@
         "digest": { "$ref": "#/definitions/JsonValue" },
         "severity": { "$ref": "#/definitions/JsonValue" },
         "message": { "$ref": "#/definitions/JsonValue" },
+        "evidence": { "$ref": "#/definitions/GraderEvidence" },
         "implementation": {
           "anyOf": [
             { "type": "object", "properties": { "id": { "$ref": "#/definitions/JsonValue" }, "version": { "$ref": "#/definitions/JsonValue" }, "digest": { "$ref": "#/definitions/JsonValue" } }, "additionalProperties": false },
@@ -900,6 +1129,7 @@
         "null_type_tool_call",
         "no_auth_info",
         "authentication_failed",
+        "transient_error",
         "sdk_session_idle_timeout",
         "mcp_gateway_shutdown",
         "permission_denied",
@@ -922,7 +1152,8 @@
         "server_error",
         "unsupported_model_tools",
         "invalid_request",
-        "startup_error"
+        "startup_error",
+        "agent_time_limit_exceeded"
       ]
     },
     "HarnessRetryAttemptData": {
@@ -956,6 +1187,38 @@
       "additionalProperties": false
     },
     "HarnessRetryExitCode": { "type": "integer" },
+    "HistoryRetrievalData": {
+      "type": "object",
+      "properties": {
+        "retrievalId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "agentId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "conversationId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "toolCallId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "mechanism": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "status": { "type": "string", "enum": ["success", "failed"] },
+        "matchCount": { "$ref": "#/definitions/SessionCount" },
+        "returnedTokens": { "$ref": "#/definitions/SessionCount" },
+        "attributions": {
+          "type": "array",
+          "items": { "type": "object", "properties": { "callId": { "$ref": "#/definitions/SessionDiagnosticName" }, "tokens": { "$ref": "#/definitions/SessionCount" } }, "required": ["callId", "tokens"], "additionalProperties": false }
+        },
+        "truncated": { "type": "boolean" },
+        "durationMs": { "$ref": "#/definitions/SessionMetric" },
+        "sourceId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "sourceSequence": { "$ref": "#/definitions/SessionCount" },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": { "id": { "$ref": "#/definitions/SessionDiagnosticName" }, "sourceId": { "$ref": "#/definitions/SessionDiagnosticName" }, "sequence": { "$ref": "#/definitions/SessionCount" } },
+            "required": ["id", "sourceId", "sequence"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["retrievalId", "agentId", "conversationId", "mechanism", "status"],
+      "additionalProperties": false
+    },
     "JsonValue": {
       "anyOf": [
         { "type": "string" },
@@ -1034,6 +1297,31 @@
       "required": ["servers"],
       "additionalProperties": false
     },
+    "McpInventoryData": {
+      "type": "object",
+      "properties": {
+        "runId": { "type": "string" },
+        "runAttempt": { "type": "string" },
+        "servers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "availability": { "type": "string", "enum": ["available", "unavailable"] },
+              "version": { "type": "string" },
+              "endpoint": { "type": "string" },
+              "toolListComplete": { "type": "boolean" },
+              "tools": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["name", "availability"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["runId", "runAttempt", "servers"],
+      "additionalProperties": false
+    },
     "McpObservationData": {
       "type": "object",
       "properties": {
@@ -1050,6 +1338,7 @@
         "status": { "$ref": "#/definitions/JsonValue" },
         "httpStatus": { "type": "number" },
         "retryHint": { "type": "string" },
+        "integrityBelowMinimum": { "type": "boolean", "const": true },
         "reason": { "$ref": "#/definitions/JsonValue" },
         "error": { "$ref": "#/definitions/JsonValue" }
       },
@@ -1083,7 +1372,7 @@
       },
       "required": ["estimated", "mainRequests", "pricedRequests", "unpricedRequests", "unattributedRequests", "complete"],
       "additionalProperties": false,
-      "description": "Collector-written repricing of main-agent requests at the baseline model; routed runs only."
+      "description": "Sum of AWF's baseline estimates for main-agent requests; routed runs only."
     },
     "ModelConfigData": {
       "type": "object",
@@ -1180,16 +1469,41 @@
       "required": ["endpoints"],
       "additionalProperties": false
     },
-    "ModelResolutionData": {
+    "ModelResolutionData": { "anyOf": [{ "$ref": "#/definitions/ModelResolutionSuccessData" }, { "$ref": "#/definitions/ModelResolutionFailureData" }] },
+    "ModelResolutionFailureData": {
       "type": "object",
       "properties": {
         "engine": { "type": "string" },
         "role": { "type": "string" },
         "configured_model": { "type": "string" },
-        "resolved_model": { "type": ["string", "null"] },
+        "resolved_model": { "type": "null" },
         "provider": { "type": ["string", "null"] },
-        "status": { "type": "string", "enum": ["resolved", "exact", "failed"] },
-        "cause": { "type": ["string", "null"], "enum": ["model_unavailable", "catalog_unavailable", "unsupported_endpoint", null] }
+        "status": { "type": "string", "const": "failed" },
+        "cause": { "type": "string", "enum": ["model_unavailable", "catalog_unavailable", "unsupported_endpoint", "no_eligible_candidate"] },
+        "effort": { "type": "null", "description": "Omitted or null on failed resolution records." },
+        "tier": { "type": "null", "description": "Omitted or null on failed resolution records." },
+        "selection_source": { "type": ["string", "null"], "enum": ["tier_fallback", "router", null], "description": "Automatic model selection source (`tier_fallback` or `router`); absent on legacy records." }
+      },
+      "required": ["engine", "role", "configured_model", "resolved_model", "provider", "status", "cause"],
+      "additionalProperties": false
+    },
+    "ModelResolutionSuccessData": {
+      "type": "object",
+      "properties": {
+        "engine": { "type": "string" },
+        "role": { "type": "string" },
+        "configured_model": { "type": "string" },
+        "resolved_model": { "type": "string", "minLength": 1 },
+        "provider": { "type": ["string", "null"] },
+        "status": { "type": "string", "enum": ["resolved", "exact"] },
+        "cause": { "type": "null" },
+        "effort": {
+          "type": ["string", "null"],
+          "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null],
+          "description": "Selected reasoning effort for automatic model selection (null when omitted-effort is selected); absent on legacy records."
+        },
+        "tier": { "type": ["string", "null"], "enum": ["standard", "premium", "unclassified", "lightweight", "none", null], "description": "Coding tier chosen by automatic model selection; absent on legacy records." },
+        "selection_source": { "type": ["string", "null"], "enum": ["tier_fallback", "router", null], "description": "Automatic model selection source (`tier_fallback` or `router`); absent on legacy records." }
       },
       "required": ["engine", "role", "configured_model", "resolved_model", "provider", "status", "cause"],
       "additionalProperties": false
@@ -1200,6 +1514,7 @@
         "schema": { "$ref": "#/definitions/JsonValue" },
         "stage": { "$ref": "#/definitions/JsonValue" },
         "purpose": { "$ref": "#/definitions/JsonValue" },
+        "role": { "type": "string", "description": "Host-staged sub-agent role name on protected `subagent_selection` records." },
         "attempt": { "$ref": "#/definitions/JsonValue" },
         "classifier_model": { "$ref": "#/definitions/JsonValue" },
         "classifier_attempts": { "$ref": "#/definitions/JsonValue" },
@@ -1219,6 +1534,7 @@
         "selected_effort": { "$ref": "#/definitions/JsonValue" },
         "selectedModel": { "$ref": "#/definitions/JsonValue" },
         "selectedEffort": { "$ref": "#/definitions/JsonValue" },
+        "effort": { "type": ["string", "null"], "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", null], "description": "Selected reasoning effort on protected `subagent_selection` records, or null when omitted." },
         "wireModel": { "$ref": "#/definitions/JsonValue" },
         "endpoint": { "$ref": "#/definitions/JsonValue" },
         "router": { "$ref": "#/definitions/JsonValue" },
@@ -1241,7 +1557,19 @@
         "phase": { "$ref": "#/definitions/JsonValue", "description": "AWF failure phase, such as `primary` or `bootstrap`; not the collection provenance phase." },
         "errorCode": { "type": "string", "description": "Identifier-only provider or AWF error code on failed request records; absent means unknown." },
         "errorType": { "type": "string", "description": "Identifier-only provider or AWF error type on failed request records; absent means unknown." },
-        "errorSource": { "type": "string", "enum": ["upstream", "awf"], "description": "Whether a failed request was rejected by the upstream provider or by AWF; absent means unknown." }
+        "errorSource": { "type": "string", "enum": ["upstream", "awf"], "description": "Whether a failed request was rejected by the upstream provider or by AWF; absent means unknown." },
+        "selectionSource": {
+          "type": "string",
+          "enum": ["router", "fallback", "tier_fallback"],
+          "description": "Whether AWF selected the model via the router or fallback (`router`/`fallback` for main-agent selection; `router`/`tier_fallback` for `subagent_selection`); absent on older AWF releases."
+        },
+        "fallbackReason": { "type": ["string", "null"], "description": "Routing failure code that triggered fallback, or null on a router pick; absent on older AWF releases." },
+        "fallbackTier": {
+          "type": ["string", "null"],
+          "enum": ["standard", "premium", "unclassified", "lightweight", "none", null],
+          "description": "Coding tier chosen by the fallback walk, or null on a router pick; absent on older AWF releases."
+        },
+        "modelFallback": { "$ref": "#/definitions/RequestModelFallback", "description": "Per-request model recovery metadata recorded by AWF when fallback switched the request away from the requested model." }
       },
       "additionalProperties": false
     },
@@ -1281,7 +1609,131 @@
       "required": ["plugin", "repository", "ref", "path", "status"],
       "additionalProperties": false
     },
+    "PricedBaselineUsageData": {
+      "type": "object",
+      "properties": {
+        "sessionId": { "$ref": "#/definitions/JsonValue" },
+        "parentToolUseId": { "$ref": "#/definitions/JsonValue" },
+        "parentToolCallId": { "$ref": "#/definitions/JsonValue" },
+        "agentId": { "$ref": "#/definitions/JsonValue" },
+        "stepIndex": { "$ref": "#/definitions/SessionCount" },
+        "provider": { "$ref": "#/definitions/JsonValue" },
+        "model": { "$ref": "#/definitions/JsonValue" },
+        "purpose": { "$ref": "#/definitions/JsonValue" },
+        "agentName": { "$ref": "#/definitions/JsonValue", "description": "AWF caller declaration: declared sub-agent name for `purpose: subagent`; absent for the main agent and AWF-owned traffic." },
+        "callerSource": { "$ref": "#/definitions/JsonValue", "description": "Origin of `purpose`: `awf` for AWF-owned traffic, `caller_header` for an `x-awf-caller` declaration." },
+        "path": { "$ref": "#/definitions/JsonValue" },
+        "xInitiator": { "$ref": "#/definitions/JsonValue" },
+        "requestId": { "$ref": "#/definitions/JsonValue" },
+        "status": { "$ref": "#/definitions/JsonValue" },
+        "aic": { "$ref": "#/definitions/JsonValue" },
+        "totalAic": { "$ref": "#/definitions/JsonValue" },
+        "premiumRequests": { "$ref": "#/definitions/JsonValue" },
+        "durationMs": { "$ref": "#/definitions/JsonValue" },
+        "steering": { "$ref": "#/definitions/SteeringNotice" },
+        "steeringDelivery": { "$ref": "#/definitions/SteeringDelivery" },
+        "modelFallback": { "$ref": "#/definitions/RequestModelFallback", "description": "Per-request model recovery metadata recorded by AWF when fallback switched the request away from the requested model." },
+        "usage": { "anyOf": [{ "$ref": "#/definitions/UnifiedSessionUsage" }, { "type": "null" }] },
+        "baselineModel": { "type": "string", "description": "Concrete comparison model registered with AWF." },
+        "baselineAic": { "type": "number", "description": "Estimated credits for this response only, never charged.", "minimum": 0 }
+      },
+      "required": ["baselineModel", "baselineAic"],
+      "additionalProperties": false
+    },
+    "PullRequestArtifactEvidence": {
+      "type": "object",
+      "properties": {
+        "identifier": { "$ref": "#/definitions/ArtifactResourceNumber" },
+        "name": { "type": "string" },
+        "artifact_type": { "type": "string", "enum": ["generic", "embedded_html"] },
+        "repository": { "type": "string" },
+        "pull_request_number": { "$ref": "#/definitions/ArtifactResourceNumber" },
+        "commit_oid": { "type": "string" },
+        "size_bytes": { "$ref": "#/definitions/SessionCount" },
+        "sha256": { "type": "string" },
+        "outcome": { "type": "string", "enum": ["created", "versioned", "staged", "failed", "indeterminate"] },
+        "error_class": { "type": "string" }
+      },
+      "additionalProperties": false,
+      "description": "Execution evidence only; never the artifact body, input file or attachments."
+    },
+    "PullRequestArtifactResultEvidence": {
+      "type": "object",
+      "properties": { "name": { "type": "string" }, "success": { "type": "boolean" }, "url": { "type": "string" }, "number": { "$ref": "#/definitions/ArtifactResourceNumber" }, "error": { "type": "string" } },
+      "required": ["success"],
+      "additionalProperties": false
+    },
+    "Record<RoutingObservationName,RoutingObservationAnswer>": {
+      "type": "object",
+      "properties": {
+        "access": { "$ref": "#/definitions/RoutingObservationAnswer" },
+        "prereq": { "$ref": "#/definitions/RoutingObservationAnswer" },
+        "policy": { "$ref": "#/definitions/RoutingObservationAnswer" },
+        "delivery": { "$ref": "#/definitions/RoutingObservationAnswer" },
+        "recovered": { "$ref": "#/definitions/RoutingObservationAnswer" },
+        "gap": { "$ref": "#/definitions/RoutingObservationAnswer" },
+        "progress": { "$ref": "#/definitions/RoutingObservationAnswer" },
+        "limit": { "$ref": "#/definitions/RoutingObservationAnswer" },
+        "noop": { "$ref": "#/definitions/RoutingObservationAnswer" }
+      },
+      "required": ["access", "prereq", "policy", "delivery", "recovered", "gap", "progress", "limit", "noop"],
+      "additionalProperties": false
+    },
+    "Record<StructuralDiffFeature,StructuralDiffFeatureCounts>": {
+      "type": "object",
+      "properties": {
+        "symbols": { "$ref": "#/definitions/StructuralDiffFeatureCounts" },
+        "semanticTokens": { "$ref": "#/definitions/StructuralDiffFeatureCounts" },
+        "selectionRanges": { "$ref": "#/definitions/StructuralDiffFeatureCounts" },
+        "references": { "$ref": "#/definitions/StructuralDiffFeatureCounts" }
+      },
+      "required": ["symbols", "semanticTokens", "selectionRanges", "references"],
+      "additionalProperties": false
+    },
+    "Record<string,FirewallAdaptiveRoutingCost>": { "type": "object", "additionalProperties": { "$ref": "#/definitions/FirewallAdaptiveRoutingCost" } },
     "Record<string,JsonValue>": { "type": "object", "additionalProperties": { "$ref": "#/definitions/JsonValue" } },
+    "RequestModelFallback": {
+      "type": "object",
+      "properties": {
+        "model": { "type": "string", "pattern": "^[A-Za-z0-9*][A-Za-z0-9._:/*@+-]{0,127}$" },
+        "fromModel": { "type": "string", "pattern": "^[A-Za-z0-9*][A-Za-z0-9._:/*@+-]{0,127}$" },
+        "requestedModel": { "type": "string", "pattern": "^[A-Za-z0-9*][A-Za-z0-9._:/*@+-]{0,127}$" },
+        "provider": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$" },
+        "reason": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$" }
+      },
+      "additionalProperties": false,
+      "description": "Per-request model recovery metadata recorded by AWF on firewall.model_routing and firewall.token_usage events."
+    },
+    "RoutingCountedObservationData": {
+      "type": "object",
+      "properties": { "outcome": { "type": "string", "enum": ["success", "failure"] } },
+      "required": ["outcome"],
+      "additionalProperties": false,
+      "description": "A routed run whose result counts: the selected pair succeeded or failed on its own."
+    },
+    "RoutingObservationAnswer": { "type": "string", "enum": ["YES", "NO", "UNKNOWN", "UNAVAILABLE"] },
+    "RoutingObservationData": { "anyOf": [{ "$ref": "#/definitions/RoutingCountedObservationData" }, { "$ref": "#/definitions/RoutingSkippedObservationData" }], "description": "Collector-written verdict on a routed run (T-UAS-094)." },
+    "RoutingSkipReason": { "type": "string", "enum": ["cancelled", "infrastructure", "rate_limited", "pair_mismatch", "unknown_evidence"], "description": "Why a routed run's result does not count as evidence about the selected pair." },
+    "RoutingSkippedObservationData": {
+      "type": "object",
+      "properties": { "outcome": { "type": "string", "const": "skip" }, "reason": { "$ref": "#/definitions/RoutingSkipReason" } },
+      "required": ["outcome", "reason"],
+      "additionalProperties": false,
+      "description": "A routed run whose result does not count, and why."
+    },
+    "RuntimeContainerData": {
+      "type": "object",
+      "properties": {
+        "component": { "type": "string", "const": "mcp-gateway" },
+        "imageId": { "type": "string", "description": "Observed Docker image configuration digest, not a registry manifest digest.", "pattern": "^sha256:[0-9a-f]{64}(?![\\s\\S])" },
+        "repoDigests": { "type": "array", "items": { "$ref": "#/definitions/RuntimeRepoDigest" }, "description": "Observed registry repository manifest digest references; empty when unavailable." },
+        "runId": { "type": "string", "pattern": "^[1-9][0-9]*(?![\\s\\S])" },
+        "runAttempt": { "type": "string", "pattern": "^[1-9][0-9]*(?![\\s\\S])" },
+        "evidenceIntegrity": { "type": "string", "const": "unverified" }
+      },
+      "additionalProperties": false,
+      "description": "Runner-reported container telemetry, never an authenticated or cryptographic attestation."
+    },
     "RuntimeObservationData": {
       "type": "object",
       "properties": {
@@ -1294,6 +1746,19 @@
       },
       "additionalProperties": false,
       "description": "Runtime observations retain supplied JSON values, including null and false."
+    },
+    "RuntimeRepoDigest": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}(?![\\s\\S])" },
+    "RuntimeSkillData": {
+      "type": "object",
+      "properties": {
+        "skill": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "names": { "type": "array", "items": { "type": "string" } },
+        "loaded": { "type": "array", "items": { "type": "string" } },
+        "loadStatus": { "type": "string", "enum": ["disabled", "loaded", "not_loaded", "unknown"] }
+      },
+      "required": ["skill", "enabled", "names", "loaded", "loadStatus"],
+      "additionalProperties": false
     },
     "SafeOutputData": {
       "type": "object",
@@ -1309,6 +1774,10 @@
         "output_id": { "type": "string" },
         "messageIndex": { "type": "number" },
         "staged": { "type": "boolean" },
+        "headRepo": { "type": "string", "description": "Repository containing the published commits and branch head, as owner/repo.", "pattern": "^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$", "maxLength": 200 },
+        "commitSha": { "type": "string", "description": "Confirmed code commit produced by this safe output, when available.", "pattern": "^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$" },
+        "headSha": { "type": "string", "description": "Final remote branch head after all safe-output pushes, when confirmed.", "pattern": "^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$" },
+        "revisionStatus": { "type": "string", "enum": ["confirmed", "unavailable"], "description": "Whether the final remote branch head was confirmed for this result." },
         "operation_outcome": { "type": "string", "const": "indeterminate", "description": "The operation may have applied even though processing failed to confirm it." },
         "execution_trace": { "type": "string", "description": "Ordered four-letter branch mnemonics joined by underscores, not a correlation ID.", "pattern": "^[A-Za-z]{4}(?:_[A-Za-z]{4})*$", "minLength": 4, "maxLength": 1024 }
       },
@@ -1328,11 +1797,116 @@
         "output_id": { "type": "string" },
         "messageIndex": { "type": "number" },
         "staged": { "type": "boolean" },
+        "headRepo": { "type": "string", "description": "Repository containing the published commits and branch head, as owner/repo.", "pattern": "^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$", "maxLength": 200 },
+        "commitSha": { "type": "string", "description": "Confirmed code commit produced by this safe output, when available.", "pattern": "^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$" },
+        "headSha": { "type": "string", "description": "Final remote branch head after all safe-output pushes, when confirmed.", "pattern": "^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$" },
+        "revisionStatus": { "type": "string", "enum": ["confirmed", "unavailable"], "description": "Whether the final remote branch head was confirmed for this result." },
         "operation_outcome": { "type": "string", "const": "indeterminate", "description": "The operation may have applied even though processing failed to confirm it." },
         "execution_trace": { "type": "string", "description": "Ordered four-letter branch mnemonics joined by underscores, not a correlation ID.", "pattern": "^[A-Za-z]{4}(?:_[A-Za-z]{4})*$", "minLength": 4, "maxLength": 1024 },
         "errors": { "type": "array", "items": { "$ref": "#/definitions/SafeOutputData" } }
       },
       "additionalProperties": false
+    },
+    "SafeOutputExecutionData": {
+      "type": "object",
+      "properties": {
+        "type": { "$ref": "#/definitions/JsonValue" },
+        "repo": { "$ref": "#/definitions/JsonValue" },
+        "number": { "$ref": "#/definitions/JsonValue" },
+        "provider": { "$ref": "#/definitions/JsonValue" },
+        "identifier": { "$ref": "#/definitions/JsonValue" },
+        "url": { "$ref": "#/definitions/JsonValue" },
+        "status": { "$ref": "#/definitions/JsonValue" },
+        "errorCode": { "$ref": "#/definitions/JsonValue" },
+        "output_id": { "type": "string" },
+        "messageIndex": { "type": "number" },
+        "staged": { "type": "boolean" },
+        "headRepo": { "type": "string", "description": "Repository containing the published commits and branch head, as owner/repo.", "pattern": "^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$", "maxLength": 200 },
+        "commitSha": { "type": "string", "description": "Confirmed code commit produced by this safe output, when available.", "pattern": "^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$" },
+        "headSha": { "type": "string", "description": "Final remote branch head after all safe-output pushes, when confirmed.", "pattern": "^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$" },
+        "revisionStatus": { "type": "string", "enum": ["confirmed", "unavailable"], "description": "Whether the final remote branch head was confirmed for this result." },
+        "operation_outcome": { "type": "string", "const": "indeterminate", "description": "The operation may have applied even though processing failed to confirm it." },
+        "execution_trace": { "type": "string", "description": "Ordered four-letter branch mnemonics joined by underscores, not a correlation ID.", "pattern": "^[A-Za-z]{4}(?:_[A-Za-z]{4})*$", "minLength": 4, "maxLength": 1024 },
+        "artifact": { "$ref": "#/definitions/PullRequestArtifactEvidence" },
+        "artifacts": { "type": "array", "items": { "$ref": "#/definitions/PullRequestArtifactResultEvidence" } }
+      },
+      "additionalProperties": false
+    },
+    "SafeOutputResultData": {
+      "type": "object",
+      "properties": {
+        "type": { "$ref": "#/definitions/JsonValue" },
+        "repo": { "$ref": "#/definitions/JsonValue" },
+        "number": { "$ref": "#/definitions/JsonValue" },
+        "provider": { "$ref": "#/definitions/JsonValue" },
+        "identifier": { "$ref": "#/definitions/JsonValue" },
+        "url": { "$ref": "#/definitions/JsonValue" },
+        "status": { "$ref": "#/definitions/JsonValue" },
+        "errorCode": { "$ref": "#/definitions/JsonValue" },
+        "output_id": { "type": "string" },
+        "messageIndex": { "type": "number" },
+        "staged": { "type": "boolean" },
+        "headRepo": { "type": "string", "description": "Repository containing the published commits and branch head, as owner/repo.", "pattern": "^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$", "maxLength": 200 },
+        "commitSha": { "type": "string", "description": "Confirmed code commit produced by this safe output, when available.", "pattern": "^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$" },
+        "headSha": { "type": "string", "description": "Final remote branch head after all safe-output pushes, when confirmed.", "pattern": "^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$" },
+        "revisionStatus": { "type": "string", "enum": ["confirmed", "unavailable"], "description": "Whether the final remote branch head was confirmed for this result." },
+        "operation_outcome": { "type": "string", "const": "indeterminate", "description": "The operation may have applied even though processing failed to confirm it." },
+        "execution_trace": { "type": "string", "description": "Ordered four-letter branch mnemonics joined by underscores, not a correlation ID.", "pattern": "^[A-Za-z]{4}(?:_[A-Za-z]{4})*$", "minLength": 4, "maxLength": 1024 },
+        "artifact": { "$ref": "#/definitions/PullRequestArtifactEvidence" },
+        "artifacts": { "type": "array", "items": { "$ref": "#/definitions/PullRequestArtifactResultEvidence" } },
+        "metadata": {
+          "type": "object",
+          "properties": { "fallback_used": { "type": "boolean", "const": true } },
+          "required": ["fallback_used"],
+          "additionalProperties": false,
+          "description": "Explicit create-pull-request fallback evidence; arbitrary metadata is omitted."
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionCheckpointData": {
+      "type": "object",
+      "properties": {
+        "algorithm": { "type": "string", "const": "sha256" },
+        "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$(?![\\s\\S])" },
+        "eventCount": { "$ref": "#/definitions/SessionCount" },
+        "version": { "type": "number", "const": 1 }
+      },
+      "required": ["algorithm", "digest", "eventCount", "version"],
+      "additionalProperties": false,
+      "description": "Known essential payloads. Unknown native extensions remain open."
+    },
+    "SessionCompactionEndData": {
+      "type": "object",
+      "properties": {
+        "compactionId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "agentId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "conversationId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "beforeSegmentId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "strategy": { "type": "string" },
+        "trigger": { "type": "string" },
+        "preContextTokens": { "$ref": "#/definitions/SessionCount" },
+        "afterSegmentId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "postContextTokens": { "$ref": "#/definitions/SessionCount" },
+        "summaryTokens": { "$ref": "#/definitions/SessionCount" },
+        "inferenceCallIds": { "type": "array", "items": { "$ref": "#/definitions/SessionDiagnosticName" } },
+        "status": { "type": "string", "enum": ["success", "failed"] },
+        "durationMs": { "$ref": "#/definitions/SessionMetric" }
+      }
+    },
+    "SessionCompactionStartData": {
+      "type": "object",
+      "properties": {
+        "compactionId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "agentId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "conversationId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "beforeSegmentId": { "$ref": "#/definitions/SessionDiagnosticName" },
+        "strategy": { "type": "string" },
+        "trigger": { "type": "string" },
+        "preContextTokens": { "$ref": "#/definitions/SessionCount" }
+      },
+      "additionalProperties": {},
+      "description": "Older engines may publish native observations without canonical fields."
     },
     "SessionCount": { "type": "number", "minimum": 0, "maximum": 9007199254740991, "multipleOf": 1 },
     "SessionDiagnosticName": { "type": "string", "minLength": 1 },
@@ -1436,6 +2010,112 @@
       "additionalProperties": false,
       "description": "Steering notice delivered because a budget percentage was crossed."
     },
+    "StructuralDiffCoverageData": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "version": { "type": "number", "const": 1 },
+            "status": { "type": "string", "enum": ["complete", "partial", "unavailable"] },
+            "provenance": {
+              "type": "object",
+              "properties": { "source": { "type": "string", "const": "agent-worktree-snapshots" }, "analysis": { "type": "string", "const": "isolated-lsp" }, "attested": { "type": "boolean", "const": false } },
+              "required": ["source", "analysis", "attested"],
+              "additionalProperties": false,
+              "description": "Describes the evidence sources, not an attestation of agent edits."
+            },
+            "summary": { "$ref": "#/definitions/StructuralDiffSummary" },
+            "coverage": { "$ref": "#/definitions/Record%3CStructuralDiffFeature%2CStructuralDiffFeatureCounts%3E" },
+            "capture": { "type": "object", "properties": { "skippedFiles": { "$ref": "#/definitions/SessionCount" } }, "required": ["skippedFiles"], "additionalProperties": false }
+          },
+          "required": ["version", "status", "provenance", "summary", "coverage"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "version": { "type": "number", "const": 1 },
+            "status": { "type": "string", "const": "unavailable" },
+            "reason": { "type": "string", "enum": ["download_unavailable", "missing_artifact", "invalid_artifact", "redacted"] }
+          },
+          "required": ["version", "status", "reason"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "StructuralDiffCrossRunFingerprint": {
+      "type": "object",
+      "properties": { "version": { "type": "number", "const": 1 }, "sha256": { "$ref": "#/definitions/StructuralDiffSHA256" } },
+      "required": ["version", "sha256"],
+      "additionalProperties": false
+    },
+    "StructuralDiffEdit": {
+      "type": "object",
+      "properties": {
+        "op": { "$ref": "#/definitions/StructuralDiffOperation" },
+        "fp": { "$ref": "#/definitions/StructuralDiffFingerprint" },
+        "ev": { "type": "array", "items": { "$ref": "#/definitions/StructuralDiffFeature" }, "maxItems": 4, "uniqueItems": true },
+        "xfp": { "$ref": "#/definitions/StructuralDiffCrossRunFingerprint" }
+      },
+      "required": ["op", "fp", "ev"],
+      "additionalProperties": false
+    },
+    "StructuralDiffFeature": { "type": "string", "enum": ["symbols", "semanticTokens", "selectionRanges", "references"] },
+    "StructuralDiffFeatureCounts": {
+      "type": "object",
+      "properties": {
+        "available": { "$ref": "#/definitions/SessionCount" },
+        "partial": { "$ref": "#/definitions/SessionCount" },
+        "unsupported": { "$ref": "#/definitions/SessionCount" },
+        "missing": { "$ref": "#/definitions/SessionCount" }
+      },
+      "required": ["available", "partial", "unsupported", "missing"],
+      "additionalProperties": false
+    },
+    "StructuralDiffFingerprint": { "type": "string", "pattern": "^s1:[a-f0-9]{64}(?![\\s\\S])" },
+    "StructuralDiffGroupData": {
+      "type": "object",
+      "properties": {
+        "fp": { "$ref": "#/definitions/StructuralDiffFingerprint" },
+        "op": { "$ref": "#/definitions/StructuralDiffOperation" },
+        "n": { "type": "number", "minimum": 2, "maximum": 384, "multipleOf": 1 },
+        "pathIds": { "type": "array", "items": { "$ref": "#/definitions/StructuralDiffPathId" }, "minItems": 2, "maxItems": 64, "uniqueItems": true }
+      },
+      "required": ["fp", "op", "n", "pathIds"],
+      "additionalProperties": false
+    },
+    "StructuralDiffObservationData": {
+      "type": "object",
+      "properties": {
+        "pathId": { "$ref": "#/definitions/StructuralDiffPathId" },
+        "op": { "$ref": "#/definitions/StructuralDiffOperation" },
+        "mode": { "type": "string", "enum": ["structural", "mixed", "textual", "unavailable"] },
+        "fp": { "anyOf": [{ "$ref": "#/definitions/StructuralDiffFingerprint" }, { "type": "null" }] },
+        "edits": { "type": "array", "items": { "$ref": "#/definitions/StructuralDiffEdit" }, "maxItems": 16 },
+        "omitted": { "$ref": "#/definitions/SessionCount" }
+      },
+      "required": ["pathId", "op", "mode", "fp", "edits", "omitted"],
+      "additionalProperties": false
+    },
+    "StructuralDiffOperation": { "type": "string", "enum": ["added", "deleted", "modified"] },
+    "StructuralDiffPathId": { "type": "string", "pattern": "^p1:[a-f0-9]{64}(?![\\s\\S])" },
+    "StructuralDiffSHA256": { "type": "string", "pattern": "^[a-f0-9]{64}(?![\\s\\S])" },
+    "StructuralDiffSummary": {
+      "type": "object",
+      "properties": {
+        "inputFiles": { "$ref": "#/definitions/SessionCount" },
+        "structuralFiles": { "$ref": "#/definitions/SessionCount" },
+        "mixedFiles": { "$ref": "#/definitions/SessionCount" },
+        "textualFiles": { "$ref": "#/definitions/SessionCount" },
+        "unavailableFiles": { "$ref": "#/definitions/SessionCount" },
+        "unchangedFiles": { "$ref": "#/definitions/SessionCount" },
+        "skippedFiles": { "$ref": "#/definitions/SessionCount" },
+        "groups": { "$ref": "#/definitions/SessionCount" },
+        "omittedGroups": { "$ref": "#/definitions/SessionCount" }
+      },
+      "required": ["inputFiles", "structuralFiles", "mixedFiles", "textualFiles", "unavailableFiles", "unchangedFiles", "skippedFiles", "groups", "omittedGroups"],
+      "additionalProperties": false
+    },
     "UnifiedMessageData": {
       "type": "object",
       "properties": {
@@ -1472,6 +2152,13 @@
         "mode": { "$ref": "#/definitions/JsonValue" },
         "selectedId": { "$ref": "#/definitions/JsonValue" },
         "routerVersion": { "$ref": "#/definitions/JsonValue" },
+        "selectionSource": { "type": "string", "enum": ["router", "fallback"], "description": "Whether AWF selected the model via the router or the fallback walk; absent on older AWF releases." },
+        "fallbackReason": { "type": ["string", "null"], "description": "Routing failure code that triggered fallback, or null on a router pick; absent on older AWF releases." },
+        "fallbackTier": {
+          "type": ["string", "null"],
+          "enum": ["standard", "premium", "unclassified", "lightweight", "none", null],
+          "description": "Coding tier chosen by the fallback walk, or null on a router pick; absent on older AWF releases."
+        },
         "failureCode": { "$ref": "#/definitions/JsonValue" }
       },
       "additionalProperties": false
@@ -1534,6 +2221,7 @@
         "durationMs": { "$ref": "#/definitions/JsonValue" },
         "steering": { "$ref": "#/definitions/SteeringNotice" },
         "steeringDelivery": { "$ref": "#/definitions/SteeringDelivery" },
+        "modelFallback": { "$ref": "#/definitions/RequestModelFallback", "description": "Per-request model recovery metadata recorded by AWF when fallback switched the request away from the requested model." },
         "usage": { "anyOf": [{ "$ref": "#/definitions/UnifiedSessionUsage" }, { "type": "null" }] }
       },
       "additionalProperties": false
@@ -1542,13 +2230,17 @@
       "type": "object",
       "properties": {
         "engineId": { "$ref": "#/definitions/JsonValue" },
+        "systemPromptMode": { "type": "string", "enum": ["eager", "lazy"] },
         "engineHarness": { "type": "string", "enum": ["copilot-cli", "copilot-sdk"], "description": "Compiled Copilot harness; absent means unknown, never inferred from engineId." },
-        "agentVersion": { "$ref": "#/definitions/JsonValue" },
+        "agentVersion": { "$ref": "#/definitions/JsonValue", "description": "Configured engine version from aw_info.agent_version, not an observed installed version." },
         "cliVersion": { "$ref": "#/definitions/JsonValue" },
         "awfVersion": { "$ref": "#/definitions/JsonValue" },
         "mcpgVersion": { "$ref": "#/definitions/JsonValue" },
+        "cacheMemory": { "type": "boolean", "const": true },
+        "subagentModels": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "model": { "type": "string" } }, "required": ["name"], "additionalProperties": false } },
         "model": { "$ref": "#/definitions/JsonValue" },
         "requestedModel": { "$ref": "#/definitions/JsonValue" },
+        "fallbackModel": { "$ref": "#/definitions/JsonValue" },
         "modelRouting": { "$ref": "#/definitions/UnifiedModelRoutingData" },
         "modelSelection": { "$ref": "#/definitions/ModelSelectionData" },
         "triggerType": { "$ref": "#/definitions/JsonValue" },
@@ -1556,8 +2248,18 @@
         "workflow": { "$ref": "#/definitions/JsonValue" },
         "workflowId": { "$ref": "#/definitions/JsonValue", "description": "Executing workflow reference supplied by the compiler from job.workflow_ref." },
         "workflowRef": { "$ref": "#/definitions/JsonValue", "description": "Executing workflow reference (job.workflow_ref); same value as workflowId." },
+        "workflowSha": { "type": "string", "description": "Executing workflow commit from job.workflow_sha, never the caller's GITHUB_WORKFLOW_SHA.", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$" },
+        "executionEnvironment": {
+          "type": "object",
+          "properties": { "os": { "type": "string" }, "architecture": { "type": "string" }, "imageOS": { "type": "string" }, "imageVersion": { "type": "string" } },
+          "additionalProperties": false,
+          "description": "Allowlisted activation runner metadata; absence means unknown, not an engine-host attestation."
+        },
         "workflowCallId": { "$ref": "#/definitions/JsonValue", "description": "Current workflow invocation ID from aw_info, separate from the caller's ID." },
         "callerWorkflowRef": { "$ref": "#/definitions/JsonValue", "description": "GITHUB_WORKFLOW_REF; identifies the top-level caller in reusable workflows." },
+        "splitSignature": { "type": "string", "description": "Split contract signature recorded by the executing reusable workflow.", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "splitFormatVersion": { "type": "number", "minimum": 1 },
+        "splitCalleeVersion": { "type": "string", "description": "Compiler version of the executing callee, not the caller or local CLI." },
         "repository": { "$ref": "#/definitions/JsonValue" },
         "runId": { "$ref": "#/definitions/JsonValue" },
         "runAttempt": { "$ref": "#/definitions/JsonValue" },
@@ -1567,6 +2269,7 @@
         "actor": { "$ref": "#/definitions/JsonValue" },
         "targetRepo": { "$ref": "#/definitions/JsonValue" },
         "awContext": { "$ref": "#/definitions/Record%3Cstring%2CJsonValue%3E" },
+        "githubEvent": { "$ref": "#/definitions/GithubEventInfo", "description": "Allowlisted identifiers from the triggering GitHub event; never the raw payload, titles, bodies, or inputs." },
         "episode": { "anyOf": [{ "$ref": "#/definitions/EpisodeLineageData" }, { "type": "null" }] }
       },
       "additionalProperties": false

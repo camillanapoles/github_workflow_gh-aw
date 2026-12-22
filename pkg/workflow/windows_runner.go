@@ -11,8 +11,12 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
 	"go.yaml.in/yaml/v3"
 )
+
+var windowsRunnerLog = logger.New("workflow:windows_runner")
 
 const windowsWSLBootstrapStep = `      - name: Initialize WSL runtime
         shell: pwsh
@@ -54,36 +58,44 @@ func windowsWSLNodeBootstrapStep(nodeSetupID string) string {
 }
 
 func renderStepForRunner(jobYAML, runsOn, jobName string) string {
-	return renderStepForRunnerWithEnvironment(jobYAML, runsOn, jobName, windowsJobEnvironmentVariableNames(jobYAML))
+	rendered, _ := renderStepForRunnerWithOrigins(jobYAML, runsOn, jobName, nil)
+	return rendered
 }
 
-func renderStepForRunnerWithEnvironment(jobYAML, runsOn, jobName string, jobEnvironmentVariables []string) string {
-	if strings.TrimSpace(strings.TrimPrefix(runsOn, "runs-on:")) != "windows-latest" {
-		return jobYAML
+func isWindowsWSLRunner(runsOn string) bool {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(runsOn), "runs-on:")) == "windows-latest"
+}
+
+func renderStepForRunnerWithOrigins(jobYAML, runsOn, jobName string, origins []int) (string, []int) {
+	if !isWindowsWSLRunner(runsOn) {
+		return jobYAML, origins
 	}
 	if _, isFrameworkJob := runtimeFeaturesBuiltInJobNames[jobName]; !isFrameworkJob {
-		return jobYAML
+		return jobYAML, origins
 	}
 
 	stepsHeader := "    steps:\n"
 	headerIndex := strings.Index(jobYAML, stepsHeader)
+	jobEnvironmentVariables := windowsJobEnvironmentVariableNames(jobYAML)
 	if headerIndex < 0 {
-		renderedSteps, hasWSLRun := renderWindowsSteps(jobYAML, jobEnvironmentVariables)
-		if !hasWSLRun {
-			return jobYAML
-		}
-		return renderedSteps
+		rendered, _, renderedOrigins := renderWindowsSteps(jobYAML, jobEnvironmentVariables, origins)
+		return rendered, renderedOrigins
 	}
 
 	headerEnd := headerIndex + len(stepsHeader)
-	renderedSteps, hasWSLRun := renderWindowsSteps(jobYAML[headerEnd:], jobEnvironmentVariables)
+	renderedSteps, hasWSLRun, renderedOrigins := renderWindowsSteps(jobYAML[headerEnd:], jobEnvironmentVariables, origins)
 	if !hasWSLRun {
-		return jobYAML
+		windowsRunnerLog.Printf("No WSL run steps found; skipping WSL bootstrap: job=%s", jobName)
+		return jobYAML, renderedOrigins
 	}
-	return jobYAML[:headerEnd] + windowsWSLBootstrapStep + renderedSteps
+	windowsRunnerLog.Printf("Injecting WSL bootstrap step: job=%s", jobName)
+	if renderedOrigins != nil {
+		renderedOrigins = slices.Insert(renderedOrigins, 0, 0)
+	}
+	return jobYAML[:headerEnd] + windowsWSLBootstrapStep + renderedSteps, renderedOrigins
 }
 
-func renderWindowsSteps(stepsYAML string, jobEnvironmentVariables []string) (string, bool) {
+func renderWindowsSteps(stepsYAML string, jobEnvironmentVariables []string, origins []int) (string, bool, []int) {
 	var steps []string
 	var currentStep strings.Builder
 	for _, line := range strings.SplitAfter(stepsYAML, "\n") {
@@ -99,22 +111,44 @@ func renderWindowsSteps(stepsYAML string, jobEnvironmentVariables []string) (str
 
 	hasWSLRun := slices.ContainsFunc(steps, isWindowsPOSIXRunStep)
 	if !hasWSLRun {
-		return stepsYAML, false
+		return stepsYAML, false, origins
 	}
 
 	var renderedSteps strings.Builder
-	for _, step := range steps {
+	var renderedOrigins []int
+	// If the renderer's physical boundaries disagree with the parsed sequence,
+	// leave provenance unavailable so final lint reports the mismatch.
+	trackOrigins := origins != nil && len(origins) == len(steps)
+	line := 1
+	for i, step := range steps {
+		if trackOrigins {
+			origin := origins[i] //nolint:uncheckedsliceindex // The lengths match above.
+			trackOrigins = origin == 0 || origin == line
+			renderedOrigins = append(renderedOrigins, origin)
+			line += jobsteps.LineBreaks(step)
+		}
 		step = rewriteWindowsSetupActionPath(step)
 		step = rewriteWindowsActionTempPath(step)
 		if isWindowsNodeSetupStep(step) {
 			step, nodeSetupID := addWindowsNodeSetupID(step)
 			renderedSteps.WriteString(step)
 			renderedSteps.WriteString(windowsWSLNodeBootstrapStep(nodeSetupID))
+			if trackOrigins {
+				renderedOrigins = append(renderedOrigins, 0)
+			}
 			continue
 		}
 		renderedSteps.WriteString(renderWindowsPOSIXRunStep(step, jobEnvironmentVariables))
+		if strings.Contains(step, "\n          GH_AW_ROUTING_SUBAGENTS_AUTO: ") {
+			// The host stager publishes admitted role/alias pairs via GITHUB_ENV.
+			jobEnvironmentVariables = append(slices.Clone(jobEnvironmentVariables), "GH_AW_ROUTED_SIZE_ALIASES")
+		}
 	}
-	return renderedSteps.String(), true
+	if !trackOrigins {
+		windowsRunnerLog.Printf("Step origin tracking unavailable after Windows rewrite: steps=%d", len(steps))
+		renderedOrigins = nil
+	}
+	return renderedSteps.String(), true, renderedOrigins
 }
 
 func isWindowsNodeSetupStep(step string) bool {
@@ -342,7 +376,20 @@ func rewriteWindowsArtifactPathLine(line string) string {
 	return indent + constants.GhAwRootDir + strings.TrimPrefix(path, constants.TmpGhAwDir) + newline
 }
 
-func renderWindowsPOSIXRunStep(step string, jobEnvironmentVariables []string) string {
+// Render before the installer is combined with workflow-authored steps, which
+// must not opt in to forwarding credentials through a YAML marker or step name.
+func renderWindowsTypeScriptLSPInstallStep(step GitHubActionStep) GitHubActionStep {
+	rendered := renderWindowsPOSIXRunStep(strings.Join(step, "\n")+"\n", []string{
+		"NPM_CONFIG_REGISTRY", "NPM_CONFIG_USERCONFIG", "NODE_AUTH_TOKEN",
+	})
+	var lines GitHubActionStep
+	for line := range strings.Lines(rendered) {
+		lines = append(lines, strings.TrimRight(line, "\r\n"))
+	}
+	return lines
+}
+
+func renderWindowsPOSIXRunStep(step string, additionalEnvironmentVariables []string) string {
 	fields, ok := parseWindowsStep(step)
 	if !ok {
 		return step
@@ -370,7 +417,7 @@ func renderWindowsPOSIXRunStep(step string, jobEnvironmentVariables []string) st
 		return step
 	}
 
-	environmentVariables := append(jobEnvironmentVariables, windowsStepEnvironmentVariableNames(fields)...)
+	environmentVariables := append(windowsStepEnvironmentVariableNames(fields), additionalEnvironmentVariables...)
 	wrapper := windowsWSLRunWrapper(script, environmentVariables)
 	var rendered strings.Builder
 	for i, line := range lines {
@@ -443,6 +490,7 @@ func rewriteWindowsPathOutputs(stepName, script string) string {
 		copyCommand,
 	)
 	script = strings.ReplaceAll(script, copyCommand, guardedCopy)
+	script = rewriteWindowsSafeCopyPaths(script)
 
 	switch stepName {
 	case "Set runtime paths":
@@ -479,6 +527,61 @@ func rewriteWindowsPathOutputs(stepName, script string) string {
 		return updated.String()
 	default:
 		return script
+	}
+}
+
+// The WSL bootstrap makes /tmp/gh-aw a symlink to $RUNNER_TEMP/gh-aw, and
+// safe_copy.sh refuses symlinked path components, so its arguments are given
+// the runner-temp paths instead.
+func rewriteWindowsSafeCopyPaths(script string) string {
+	const helperSuffix = "/actions/safe_copy.sh"
+	if !strings.Contains(script, helperSuffix) {
+		return script
+	}
+	var updated strings.Builder
+	for _, line := range strings.SplitAfter(script, "\n") {
+		if strings.Contains(line, helperSuffix) {
+			line = rewriteWindowsSafeCopyLine(line)
+		}
+		updated.WriteString(line)
+	}
+	return updated.String()
+}
+
+func rewriteWindowsSafeCopyLine(line string) string {
+	const tokenTerminators = " \t;\n\"'"
+	var rendered strings.Builder
+	for {
+		index := strings.Index(line, constants.TmpGhAwDir)
+		if index < 0 {
+			rendered.WriteString(line)
+			return rendered.String()
+		}
+		end := index + len(constants.TmpGhAwDir)
+		previous := byte(' ')
+		if index > 0 {
+			previous = line[index-1]
+		}
+		if end < len(line) && !strings.ContainsRune("/"+tokenTerminators, rune(line[end])) {
+			rendered.WriteString(line[:end])
+			line = line[end:]
+			continue
+		}
+		switch previous {
+		case '"':
+			rendered.WriteString(line[:index] + constants.GhAwRootDirShell)
+			line = line[end:]
+		case ' ', '\t':
+			tokenEnd := len(line)
+			if offset := strings.IndexAny(line[end:], tokenTerminators); offset >= 0 {
+				tokenEnd = end + offset
+			}
+			rendered.WriteString(line[:index] + `"` + constants.GhAwRootDirShell + line[end:tokenEnd] + `"`)
+			line = line[tokenEnd:]
+		default:
+			rendered.WriteString(line[:end])
+			line = line[end:]
+		}
 	}
 }
 
@@ -558,7 +661,7 @@ func windowsWSLEnvironmentSetup(environmentVariables []string) []string {
 	}
 	return []string{
 		"$ErrorActionPreference = 'Stop'",
-		"$pathVariables = @('GITHUB_WORKSPACE', 'RUNNER_TEMP', 'RUNNER_TOOL_CACHE', 'GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'GITHUB_EVENT_PATH', 'GH_AW_AGENT_OUTPUT', 'GH_AW_SAFE_OUTPUTS', 'GH_AW_SAFE_OUTPUTS_CONFIG_PATH', 'GH_AW_SAFE_OUTPUTS_TOOLS_PATH', 'GH_AW_WSL_WORKING_DIRECTORY', 'HOME', 'TEMP', 'TMP', 'TMPDIR')",
+		"$pathVariables = @('GITHUB_WORKSPACE', 'RUNNER_TEMP', 'RUNNER_TOOL_CACHE', 'GITHUB_ENV', 'GITHUB_OUTPUT', 'GITHUB_PATH', 'GITHUB_STEP_SUMMARY', 'GITHUB_EVENT_PATH', 'GH_AW_AGENT_OUTPUT', 'GH_AW_SAFE_OUTPUTS', 'GH_AW_SAFE_OUTPUTS_CONFIG_PATH', 'GH_AW_SAFE_OUTPUTS_TOOLS_PATH', 'GH_AW_WSL_WORKING_DIRECTORY', 'HOME', 'NPM_CONFIG_USERCONFIG', 'TEMP', 'TMP', 'TMPDIR')",
 		"$pathVariableSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)",
 		"foreach ($name in $pathVariables) { [void]$pathVariableSet.Add($name) }",
 		"$allowedEnvironmentVariables = @(" + strings.Join(powerShellAllowedVariables, ", ") + ")",

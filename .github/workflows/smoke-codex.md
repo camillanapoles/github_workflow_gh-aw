@@ -34,6 +34,7 @@ imports:
   - shared/trufflehog.md
   - shared/otlp.md
   - shared/token-telemetry-check.md
+  - shared/check-detection-verdict.md
   - shared/smoke-test-brevity.md
   - shared/playwright-title-test.md
 network:
@@ -61,7 +62,7 @@ tools:
   web-fetch:
 runtimes:
   go:
-    version: "1.27.4"
+    version: "1.27.5"
 safe-outputs:
     allowed-domains: [default-safe-outputs]
     add-comment:
@@ -71,7 +72,7 @@ safe-outputs:
       expires: 2h
       close-older-issues: true
       close-older-key: "smoke-codex"
-      labels: [automation, testing]
+      labels: [automation, testing, "backlog:smoke-tests"]
     set-issue-field:
       max: 1
       allowed-fields: ["*"]
@@ -99,8 +100,6 @@ timeout-minutes: 15
 checkout:
   - fetch-depth: 2
     current: true
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf

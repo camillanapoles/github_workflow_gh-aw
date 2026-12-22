@@ -29,11 +29,15 @@ imports:
     with:
       title-prefix: "[spdd] "
       expires: 3d
-      labels: [spdd, specifications, planning, automation]
+      labels: [spdd, specifications, planning, automation, "backlog:reports"]
       assignees: [copilot]
 
   - shared/otlp.md
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   cli-proxy: true
   github:
     mode: gh-proxy
@@ -82,7 +86,7 @@ evals:
   - id: prioritized_plan_reported
     question: Did the agent report a prioritized plan with actionable specification work items?
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}

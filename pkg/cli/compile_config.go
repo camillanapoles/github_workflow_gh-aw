@@ -10,6 +10,7 @@ import (
 // CompileConfig holds configuration options for compiling workflows
 type CompileConfig struct {
 	MarkdownFiles             []string // Files to compile (empty for all files)
+	Workers                   int      // Directory concurrency; only the compile command resolves auto to GOMAXPROCS.
 	Verbose                   bool     // Enable verbose output
 	EngineOverride            string   // Override AI engine setting
 	Validate                  bool     // Enable schema validation
@@ -19,6 +20,7 @@ type CompileConfig struct {
 	SkipLint                  bool     // Disable built-in Actions/AW AST linting
 	ReadOnly                  bool     // Disable compilation side effects for untrusted MCP callers
 	NoLogo                    bool     // Omit the ASCII logo from generated workflow headers
+	Split                     bool     // Emit a reusable workflow with a split deployment contract
 	Purge                     bool     // Remove orphaned lock files
 	TrialMode                 bool     // Enable trial mode (suppress safe outputs)
 	TrialLogicalRepoSlug      string   // Target repository for trial mode
@@ -30,6 +32,7 @@ type CompileConfig struct {
 	RequireSelfHostedRunners  bool     // Require every generated job to select a self-hosted runner
 	Dependabot                bool     // Generate Dependabot manifests for npm dependencies
 	ActionsLock               bool     // Run gh actions-lock --no-narrow after successful compilation
+	SBOM                      bool     // Generate a CycloneDX companion bound to the final lock file
 	ForceOverwrite            bool     // Force overwrite of existing files (dependabot.yml)
 	RefreshStopTime           bool     // Force regeneration of stop-after times instead of preserving existing ones
 	ForceRefreshActionPins    bool     // Force refresh of action pins by clearing cache and resolving from GitHub API
@@ -56,14 +59,16 @@ type CompileConfig struct {
 	ScheduleSeed              string   // Override repository slug used for fuzzy schedule scattering (e.g. owner/repo)
 	Approve                   bool     // Approve all safe update changes, skipping safe update enforcement regardless of strict mode setting.
 	ValidateImages            bool     // Require Docker to be available for container image validation (fail instead of skipping when Docker is unavailable)
-	PriorManifestFile         string   // Path to a JSON file containing pre-cached manifests (map[lockFile]*GHAWManifest) collected at MCP server startup; takes precedence over git HEAD / filesystem reads for safe update enforcement
+	PriorManifestFile         string   // Path to a JSON file containing pre-cached manifests (map[lockFile]*lockmanifest.Manifest) collected at MCP server startup; takes precedence over git HEAD / filesystem reads for safe update enforcement
 	MCPProgressFile           string   // Hidden: path for streaming completed workflow results to the MCP server
 	GHESCompat                bool     // Enable GHES-compatible v3 artifact actions (overrides aw.json ghes field)
 	activeModels              *activeModelInventory
+	defaultGHHost             string // Repository host captured before starting the compiler.
 	modelValidationWarnings   []string
 	dryRunReport              *DryRunCompileReport
 	dryRunBaseline            *dryRunScannerBaseline
 	dryRunWorkflowDir         string
+	actionlintStats           *ActionlintStats
 
 	// ExplicitBoolFlags records user-supplied flags, including false, separately from omitted defaults.
 	ExplicitBoolFlags map[string]bool
@@ -91,4 +96,13 @@ type ValidationResult struct {
 	Labels               []string                       `json:"labels,omitempty"` // Labels referenced in safe-outputs configurations
 	DryRun               *DryRunCompileReport           `json:"dry_run,omitempty"`
 	WebhookSubscriptions []workflow.WebhookSubscription `json:"webhook_subscriptions,omitempty"`
+	// ConnectorRemediation carries machine-readable details for connector trigger
+	// configuration failures in compile JSON output.
+	ConnectorRemediation []workflow.ConnectorRemediationMetadata `json:"connector_remediation,omitempty"`
+	workflowData         *workflow.WorkflowData
+	compileResult        *workflow.CompileResult
+}
+
+func (c CompileConfig) validateSBOM() bool {
+	return c.Validate && (c.NoEmit || c.DryRun || c.ExplicitBoolFlags["validate"])
 }

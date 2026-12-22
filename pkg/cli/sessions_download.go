@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,7 +17,7 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 var sessionsDownloadLog = logger.New("cli:sessions_download")
@@ -51,7 +52,7 @@ func downloadSession(ctx context.Context, run *parser.GitHubURLComponents, forma
 			}
 			return formatSession(ctx, content, sessionPath, format)
 		}
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("failed to read published session: %w", err)
 		}
 	}
@@ -104,7 +105,7 @@ func reconstructSession(ctx context.Context, run *parser.GitHubURLComponents, ho
 	legacyDirectory := filepath.Join(agentDirectory, "tmp", "gh-aw")
 	if info, err := os.Stat(legacyDirectory); err == nil && info.IsDir() {
 		sourceDirectory = legacyDirectory
-	} else if err != nil && !os.IsNotExist(err) {
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("failed to inspect agent artifact layout: %w", err)
 	}
 	if err := flattenArtifactTree(sourceDirectory, agentDirectory, root, "agent", verbose); err != nil {
@@ -161,7 +162,7 @@ func downloadSessionArtifact(ctx context.Context, run *parser.GitHubURLComponent
 			return fmt.Errorf("failed to write session artifact diagnostic: %w", err)
 		}
 	}
-	output, err := workflow.ExecGHContext(ctx, args...).CombinedOutput()
+	output, err := ghcli.ExecGHContext(ctx, args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("failed to download %s artifact for run %d: %w: %s", name, run.Number, err, strings.TrimSpace(string(output)))
 	}
@@ -174,7 +175,7 @@ func sessionEngine(ctx context.Context, run *parser.GitHubURLComponents, hostnam
 		if err == nil {
 			return info.EngineID, nil
 		}
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("failed to read session engine metadata: %w", err)
 		}
 	}
@@ -199,7 +200,7 @@ func sessionEngine(ctx context.Context, run *parser.GitHubURLComponents, hostnam
 		if err == nil {
 			return info.EngineID, nil
 		}
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("failed to read session engine metadata: %w", err)
 		}
 	}
@@ -214,12 +215,20 @@ func formatSession(ctx context.Context, content []byte, sessionPath, format stri
 		return nil, err
 	}
 	if format == "markdown" {
+		if prefix, hasCheckpoint := sessionCheckpointPrefix(content); hasCheckpoint {
+			if err := os.WriteFile(sessionPath, prefix, constants.FilePermSensitive); err != nil {
+				return nil, fmt.Errorf("failed to remove verified checkpoint before formatting session: %w", err)
+			}
+		}
 		return runSessionParser(ctx, "markdown", sessionPath)
 	}
 	return content, nil
 }
 
 func validateSessionJSONL(content []byte) error {
+	if _, err := verifyUnifiedSessionCheckpoint(content); err != nil {
+		return fmt.Errorf("invalid unified session checkpoint: %w", err)
+	}
 	records := 0
 	hasAgentExecution := false
 	for index, line := range bytes.Split(content, []byte("\n")) {

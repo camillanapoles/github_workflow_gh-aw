@@ -62,7 +62,7 @@ imports:
   - shared/otlp.md
   - shared/reporting.md
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: blog_entry_generated
     question: Did the agent generate a daily 'Agent of the Day' blog entry with narrative content and SEO metadata?

@@ -85,7 +85,7 @@
   },
   {
     "name": "ledger_append",
-    "description": "Submit a custom record or a typed operation to a configured Git-backed ledger. Supported built-in types: counter, log, set, table. For map ledgers, use ledger_map_put or ledger_map_delete instead. Use `record` only for custom ledgers; for counter, log, set, and table ledgers send `operation` plus `value` (or `key`/`patch`/`name`/`amount`) and no `record`. `record` and `value` must be real JSON objects, never JSON-encoded strings. Persistence follows trusted validation.",
+    "description": "Append to a ledger. Pass objects as objects, never as JSON-encoded strings. Submit a custom record or a typed operation to a configured Git-backed ledger. Supported built-in types: counter, log, set, table. For map ledgers, use ledger_map_put or ledger_map_delete instead. Use `record` only for custom ledgers; it must be a JSON object. For built-in ledgers send `operation` plus `value` (or `key`/`patch`/`name`/`amount`) and no `record`. Match `value` to the configured ledger type/schema; pass an object when required (including table `insert`/`upsert`), not a JSON-encoded string. Persistence follows trusted validation.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -97,7 +97,11 @@
           "enum": ["append", "add", "remove", "put", "delete", "insert", "update", "upsert", "increment", "decrement"],
           "description": "Built-in ledger operation (allowed operations depend on its configured type)."
         },
-        "value": { "type": ["object", "array", "string", "number", "boolean", "null"], "x-preserve-blank": true, "description": "Value for append, add, remove, put, insert, or upsert." },
+        "value": {
+          "type": ["object", "array", "string", "number", "boolean", "null"],
+          "x-preserve-blank": true,
+          "description": "Value for append, add, remove, put, insert, or upsert. For a log ledger whose configured schema requires an object, or a table `insert`/`upsert`, pass a JSON object such as `{\"head_sha\":\"abc\",\"finding_count\":1}` directly, not a JSON-encoded string such as `\"{\\\"head_sha\\\":...}\"`; in these cases the string is rejected with `value must be a object`. Other ledger types/schema may accept scalar values."
+        },
         "key": { "type": "string", "description": "String key for put, delete, or update." },
         "patch": { "type": "object", "description": "Shallow object merge patch for table update." },
         "name": { "type": "string", "description": "Counter name." },
@@ -183,6 +187,17 @@
             },
             "additionalProperties": false
           }
+        },
+        "planning_status": {
+          "type": ["string", "integer"],
+          "x-preserve-blank": true,
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": ".*\\S.*",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Optional native planning status name or integer ID. Must be in an open category (backlog, planned, started) and in allowed-statuses when configured.",
+          "x-synonyms": ["planningStatus"]
         },
         "fields": {
           "type": "array",
@@ -361,7 +376,7 @@
         },
         "discussion_number": {
           "type": ["number", "string"],
-          "description": "Discussion number to close. This is the numeric ID from the GitHub URL (e.g., 678 in github.com/owner/repo/discussions/678). If omitted, closes the discussion that triggered this workflow (requires a discussion event trigger).",
+          "description": "Discussion number to close. Required when the workflow target is '*' (any discussion); ignored for triggering or fixed targets.",
           "x-synonyms": ["discussionNumber"]
         },
         "secrecy": {
@@ -374,6 +389,12 @@
         }
       },
       "additionalProperties": false
+    },
+    "x-safe-outputs-target-requirements": {
+      "*": {
+        "primary": "discussion_number",
+        "anyOf": ["discussion_number"]
+      }
     }
   },
   {
@@ -587,6 +608,49 @@
           "description": "Unique temporary identifier for this pull request. Canonical form: '#aw_' followed by 3 to 12 alphanumeric or underscore characters (A-Za-z0-9_) \u2014 e.g., '#aw_pr1', '#aw_fix_123'. The bare 'aw_pr1' form is also accepted and normalised to '#aw_pr1'. Use this same '#aw_ID' form in body text to cross-reference this PR; these references are replaced with the real pull request number after creation.",
           "x-synonyms": ["temporaryId"]
         },
+        "artifacts": {
+          "type": "array",
+          "maxItems": 5,
+          "description": "Optional review evidence to publish on the new PR's Artifacts tab (GitHub.com, workflow repository only; disabled by default, enable with max-artifacts 1-5). Each item needs a stable name and exactly one of content or file. For Markdown PNG attachments, pass each basename in attachments and reference it in content as ![description](filename.png). '#aw_ID' temporary ID references in content, including this PR's temporary_id, are replaced with real numbers before publishing. Never include secrets, private logs or external resources.",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 231,
+                "description": "Stable, nonnumeric report name, e.g. Verification. Start and end with a letter or number; internal spaces, periods, underscores and hyphens are allowed."
+              },
+              "artifact_type": {
+                "type": "string",
+                "enum": ["generic", "embedded_html"],
+                "default": "generic",
+                "description": "Markdown or self-contained HTML. Use details/summary for interaction, without scripts, attributes or external resources."
+              },
+              "content": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32768,
+                "description": "Complete UTF-8 report within max-size, including final attachment URLs."
+              },
+              "file": {
+                "type": "string",
+                "description": "Basename of a generated UTF-8 report directly under /tmp/gh-aw/agent. Respect max-size and allowed-extensions."
+              },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 3,
+                "uniqueItems": true,
+                "description": "Markdown only: generated PNG basenames within max-attachments and max-attachments-size. Reference each as ![description](filename.png). Keep all serialized safe outputs below 64 KiB."
+              }
+            },
+            "additionalProperties": false
+          }
+        },
         "secrecy": {
           "type": "string",
           "description": "Confidentiality level of the message content (e.g., \"public\", \"internal\", \"private\")."
@@ -618,6 +682,12 @@
           "type": "string",
           "description": "Review comment content in Markdown. Provide specific, actionable feedback about the code at this location. Oversized agent content is automatically redacted to fit the published body without shortening footers or markers.",
           "maxLength": 524288
+        },
+        "temporary_id": {
+          "type": "string",
+          "pattern": "^#?aw_[A-Za-z0-9_]{3,12}$",
+          "description": "Unique temporary identifier for this inline comment. Use #aw_ID as a Markdown link destination in the summary of the same review, e.g. [Finding](#aw_find1). The optional # prefix is accepted on the identifier.",
+          "x-synonyms": ["temporaryId"]
         },
         "pull_request_number": {
           "type": ["number", "string"],
@@ -658,7 +728,7 @@
   },
   {
     "name": "submit_pull_request_review",
-    "description": "WRITE-ONCE: do NOT call this tool with empty or placeholder arguments to probe or discover its schema \u2014 this call must include a non-empty `body` for `REQUEST_CHANGES`, or for `APPROVE`/`COMMENT` be preceded by at least one create_pull_request_review_comment call when `body` is omitted; if you are not ready to submit the real review, call `noop` instead. A minimal valid call for the triggering PR looks like {\"body\": \"Looks good overall.\", \"event\": \"COMMENT\"} (add `pull_request_number` when `target: \"*\"`). Submit a pull request review with a status decision. By default this tool targets the pull request that triggered the workflow. When the workflow is configured with `target: \"*\"`, you must specify `pull_request_number` to indicate which PR to target. REQUIRED: every call must include either a non-empty body or be preceded by at least one create_pull_request_review_comment call; calling with no body and no prior comments is rejected with ERR_VALIDATION. All preceding create_pull_request_review_comment outputs are automatically attached as inline comments. If this tool is not called, buffered review comments are submitted as a COMMENT review at workflow end. Use COMMENT for non-blocking feedback; use REQUEST_CHANGES only for merge-blocking. Example (inline-only review): call create_pull_request_review_comment one or more times, then call this tool with event: COMMENT and no body. This tool records a real review-submission intent. Do not use it for placeholder reviews, auth checks, or probing. Call it only when the final review is ready; otherwise use noop or report_incomplete.",
+    "description": "WRITE-ONCE: do NOT call this tool with empty or placeholder arguments to probe or discover its schema \u2014 this call must include a non-empty `body` for `REQUEST_CHANGES`, or for `APPROVE`/`COMMENT` be preceded by at least one create_pull_request_review_comment call when `body` is omitted; if you are not ready to submit the real review, call `noop` instead. A minimal valid call for the triggering PR looks like {\"body\": \"Looks good overall.\", \"event\": \"COMMENT\"} (add `pull_request_number` when `target: \"*\"`). Submit a pull request review with a status decision. By default this tool targets the pull request that triggered the workflow. When the workflow is configured with `target: \"*\"`, you must specify `pull_request_number` to indicate which PR to target. REQUIRED: every call must include either a non-empty body or be preceded by at least one create_pull_request_review_comment call; calling with no body and no prior comments is rejected with ERR_VALIDATION. All preceding create_pull_request_review_comment outputs are automatically attached as inline comments. Do not pass those comments' output_ids in depends-on; they are attached automatically. If this tool is not called, buffered review comments are submitted as a COMMENT review at workflow end. Use COMMENT for non-blocking feedback; use REQUEST_CHANGES only for merge-blocking. Example (inline-only review): call create_pull_request_review_comment one or more times, then call this tool with event: COMMENT and no body. This tool records a real review-submission intent. Do not use it for placeholder reviews, auth checks, or probing. Call it only when the final review is ready; otherwise use noop or report_incomplete.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1229,6 +1299,38 @@
     }
   },
   {
+    "name": "create_issue_artifact",
+    "description": "Experimental. Attach one new artifact to an existing GitHub issue without editing the issue or its existing artifacts. Provide artifact.name and exactly one of artifact.body or artifact.path. issue_number is required only for target: '*'.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["artifact"],
+      "properties": {
+        "artifact": {
+          "type": "object",
+          "description": "Artifact to attach, with a name and exactly one of inline body or file path, e.g. {\"name\":\"Report\",\"body\":\"Summary\"}.",
+          "required": ["name"],
+          "oneOf": [{ "required": ["body"] }, { "required": ["path"] }],
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "pattern": ".*\\S.*" },
+            "type": { "type": "string", "enum": ["generic", "plan", "link", "embedded_html"], "default": "generic" },
+            "body": { "type": "string", "minLength": 1, "description": "Inline artifact content: Markdown, a URL, or HTML source, according to type." },
+            "path": { "type": "string", "pattern": "^/", "description": "Literal absolute path to a UTF-8 text file in the workspace or /tmp/gh-aw/agent. The backend reads it before recording the request." }
+          },
+          "additionalProperties": false
+        },
+        "issue_number": {
+          "type": ["integer", "string"],
+          "description": "Positive issue number or temporary issue ID. Applies only when the workflow sets target: '*'."
+        },
+        "repo": { "type": "string", "description": "Optional destination repository allowed by workflow configuration." }
+      },
+      "additionalProperties": false
+    },
+    "x-safe-outputs-target-requirements": {
+      "*": { "primary": "issue_number", "anyOf": ["issue_number"] }
+    }
+  },
+  {
     "name": "update_issue",
     "description": "Update an existing GitHub issue's title, body, labels, assignees, milestone, or artifacts WITHOUT closing it. This tool is primarily for editing issue metadata and content. REQUIRED: Provide at least one of: status, title, body, labels, assignees, milestone, or artifacts. While it supports changing status between 'open' and 'closed', use close_issue instead when you want to close an issue with a closing comment. Body updates support replacing, appending to, prepending content, or updating a per-run \"island\" section. IMPORTANT: The behavior of this tool depends on the workflow's `update-issue: target:` configuration. When `target: triggering` (the default), the tool always updates the issue that triggered the workflow and `issue_number` is ignored. When `target: '*'`, the `issue_number` field controls which issue is updated. The tool will fail (not skip silently) when `target: triggering` and there is no triggering issue (e.g., in scheduled or workflow_dispatch workflows).",
     "inputSchema": {
@@ -1505,14 +1607,14 @@
   },
   {
     "name": "upload_asset",
-    "description": "Upload a file as a URL-addressable asset that can be referenced in issues, PRs, or comments. The file is stored on an orphaned git branch and returns a permanent URL. Use this for images, diagrams, or other files that need to be embedded in GitHub content.",
+    "description": "Upload a file as a URL-addressable asset that can be referenced in issues, PRs, or comments. The file is stored on an orphaned git branch and returns a permanent URL. Use this for images and diagrams that need to be embedded in GitHub content. Only image extensions are accepted unless the workflow configures more; non-image files (for example .csv, .json, .md, .txt, .pdf) are rejected with \"File extension ... is not allowed\". For tabular or text data, embed it inline in the report body, or use upload_artifact if it is available.",
     "inputSchema": {
       "type": "object",
       "required": ["path"],
       "properties": {
         "path": {
           "type": "string",
-          "description": "Absolute file path to upload (e.g., '/tmp/chart.png'). Must be under the workspace or /tmp directory. By default, only image files (.png, .jpg, .jpeg) are allowed; other file types require workflow configuration."
+          "description": "Absolute file path to upload (e.g., '/tmp/chart.png'). Must be under the workspace or /tmp directory. By default, only image files (.png, .jpg, .jpeg) are allowed; a workflow may configure a different extension list (for example adding .svg). Any other extension, such as .csv, .json, .md or .txt, fails validation, so do not call this tool for non-image files."
         },
         "secrecy": {
           "type": "string",
@@ -1577,14 +1679,14 @@
   },
   {
     "name": "upload_code_coverage",
-    "description": "Upload a code coverage report (e.g. a Cobertura XML file) to GitHub's code coverage API via actions/upload-code-coverage. Before calling this tool, write or copy the coverage report file into the upload-code-coverage staging directory at /tmp/gh-aw/safeoutputs/upload-code-coverage/ (or provide an absolute path / workspace-relative path, which will be auto-copied into staging). Shell variable syntax (for example, \"$VAR/...\") must NOT appear in file values because variables are not expanded in JSON strings. Only one coverage report can be uploaded per run.",
+    "description": "Upload a code coverage report (e.g. a Cobertura XML file) to GitHub's code coverage API via actions/upload-code-coverage. Ordinary calls use /tmp/gh-aw/safeoutputs/upload-code-coverage/ and cannot read its reserved claims/ subtree; Claim-scoped calls use their private claims/<namespace>/ staging directory. Nested reports are copied to the applicable staging root, which requires Linux; on macOS and Windows, place the report directly at that root. A root-level report does not need copying. Shell variable syntax (for example, \"$VAR/...\") must NOT appear in file values because variables are not expanded in JSON strings. Only one coverage report can be uploaded per run.",
     "inputSchema": {
       "type": "object",
       "required": ["file", "language", "label"],
       "properties": {
         "file": {
           "type": "string",
-          "description": "Path to the Cobertura XML coverage report. Three formats are accepted: (1) filename or relative path (e.g., \"cobertura.xml\" or \"coverage/cobertura.xml\") for files already in the upload staging directory at /tmp/gh-aw/safeoutputs/upload-code-coverage/; (2) absolute path (e.g., \"/tmp/gh-aw/coverage/cobertura.xml\") to auto-copy from disk into the staging directory; (3) workspace-relative path resolved from the workspace root. Do NOT use shell variable syntax like \"$VAR/...\" because shell variables are not expanded in JSON string values."
+          "description": "Path to the Cobertura XML coverage report. Three formats are accepted: (1) filename or relative path (e.g., \"cobertura.xml\" or \"coverage/cobertura.xml\") for files already in the applicable staging directory; (2) absolute path (e.g., \"/tmp/gh-aw/coverage/cobertura.xml\") to auto-copy from disk into the staging directory; (3) workspace-relative path resolved from the workspace root. Copying nested or external files requires Linux; on macOS and Windows, place the report directly at the applicable staging root. Ordinary calls cannot read from the reserved claims/ subtree. Do NOT use shell variable syntax like \"$VAR/...\" because shell variables are not expanded in JSON string values."
         },
         "language": {
           "type": "string",
@@ -1669,17 +1771,35 @@
     }
   },
   {
-    "name": "noop",
-    "description": "Log a transparency message when no significant actions are needed. Use this to confirm workflow completion and provide visibility when analysis is complete but no changes or outputs are required (e.g., 'No issues found', 'All checks passed'). This ensures the workflow produces human-visible output even when no other actions are taken.",
+    "name": "request_continuation",
+    "description": "Record a request for follow-up work with the reason and task to continue in message. This is metadata only: it does not dispatch a workflow, resume work, or confirm that a continuation occurred. It does not mark the current task completed.",
     "inputSchema": {
       "type": "object",
       "required": ["message"],
       "properties": {
         "message": {
           "type": "string",
-          "description": "Status or completion message to log. Should explain what was analyzed and the outcome (e.g., 'Code review complete - no issues found', 'Analysis complete - all tests passing'). This is the only content field noop accepts; common aliases (reason, summary, details, text, note, status) are accepted and mapped to message. Serialize any metrics or structured run summary into this single string; other named fields (for example processed, skipped) are not accepted and cause a missing-message error.",
+          "minLength": 1,
+          "pattern": "\\S",
           "maxLength": 65536,
-          "x-synonyms": ["reason", "summary", "details", "text", "note", "status"]
+          "description": "Nonempty reason for requesting follow-up and the task to continue."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "noop",
+    "description": "Log a transparency message when no significant actions are needed. Use this to confirm workflow completion and provide visibility when analysis is complete but no changes or outputs are required (e.g., 'No issues found', 'All checks passed'). This ensures the workflow produces human-visible output even when no other actions are taken. If your own task could not be finished or published because of a failure or blocker, use report_incomplete instead.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["message"],
+      "properties": {
+        "message": {
+          "type": "string",
+          "description": "Status or completion message to log. Should explain what was analyzed and the outcome (e.g., 'Code review complete - no issues found', 'Analysis complete - all tests passing'). Use message or its alias body. Serialize any metrics or structured run summary into this single string; other named fields (for example processed, skipped) are not accepted.",
+          "maxLength": 65536,
+          "x-synonyms": ["reason", "summary", "details", "text", "note", "status", "body"]
         },
         "secrecy": {
           "type": "string",
@@ -1750,6 +1870,46 @@
         "integrity": {
           "type": "string",
           "description": "Trustworthiness level of the message source (e.g., \"low\", \"medium\", \"high\")."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "set_issue_status",
+    "description": "Set a GitHub issue's native planning status by name or integer ID. Use this to track issue planning independently of update_issue.status (legacy open/closed state). Closing or reopening requires explicit workflow permission. Pull requests are not supported.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "issue_number": {
+          "type": ["number", "string"],
+          "description": "Issue number or temporary issue ID. Defaults to the issue that triggered this workflow.",
+          "x-synonyms": ["issueNumber"]
+        },
+        "status": {
+          "type": ["string", "integer"],
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": ".*\\S.*",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Native planning status name (e.g., \"Todo\", \"In progress\", \"Done\") or a positive integer ID returned by the repository planning-statuses API."
+        },
+        "duplicate_of": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Canonical issue number in the target repository when the status category is duplicate.",
+          "x-synonyms": ["duplicateOf"]
+        },
+        "secrecy": {
+          "type": "string",
+          "description": "Confidentiality level of the message content."
+        },
+        "integrity": {
+          "type": "string",
+          "description": "Trustworthiness level of the message source."
         }
       },
       "additionalProperties": false
@@ -2019,19 +2179,28 @@
   },
   {
     "name": "report_incomplete",
-    "description": "Signal that the task could not be completed due to an infrastructure or tool failure (e.g., MCP server crash, missing authentication, inaccessible repository). Use this when required tools or data are unavailable and the task cannot be meaningfully performed. This is distinct from noop (no action needed) \u2014 it indicates an active failure that prevented the task from running. Provide a specific reason and optional details so downstream issue aggregation can preserve complete incomplete-signal context. The workflow framework will treat this as a failure signal even when the agent exits successfully.",
+    "description": "Signal that the task could not be completed due to an infrastructure or tool failure (e.g., MCP server crash, missing authentication, inaccessible repository, a check that could not run). Use this when required tools or data are unavailable and the task cannot be meaningfully performed. This is distinct from noop (no action needed) \u2014 it indicates an active failure that prevented the task from running. Do not use it for negative or unresolved findings when reporting them is your task (e.g., a review requesting changes, bugs found, checks on the reviewed code that ran and reported failures, or follow-up left for humans); those are completed outcomes. If your task is to fix or resolve something, merely identifying the problem is not completion. Provide a specific reason and optional details so downstream issue aggregation can preserve complete incomplete-signal context. The required field is `reason`, NOT `message` (`message` belongs to noop); put long diagnostics in `details`. The workflow framework will treat this as a failure signal even when the agent exits successfully.",
     "inputSchema": {
       "type": "object",
       "required": ["reason"],
       "properties": {
         "reason": {
           "type": "string",
-          "description": "A concise explanation of why the task could not be completed (max 1024 characters). Be specific about which tools or resources were unavailable."
+          "description": "A concise explanation of why the task could not be completed (max 1024 characters). Be specific about which tools or resources were unavailable. Use reason, not message (message is the noop field).",
+          "x-synonyms": ["message"]
         },
         "details": {
           "type": "string",
           "description": "Optional extended details or diagnostic context about the failure (max 65000 characters).",
           "maxLength": 65536
+        },
+        "secrecy": {
+          "type": "string",
+          "description": "Confidentiality level of the message content (e.g., \"public\", \"internal\", \"private\")."
+        },
+        "integrity": {
+          "type": "string",
+          "description": "Trustworthiness level of the message source (e.g., \"low\", \"medium\", \"high\")."
         }
       },
       "additionalProperties": false
@@ -2219,18 +2388,55 @@
   },
   {
     "name": "push_repo_memory",
-    "description": "Validate repo-memory files are within configured size limits before the workflow completes. Call this after writing files to memory to check that the total size is within limits. Returns an error if files are too large, with guidance on how to reduce memory size so the memory can be saved successfully.",
+    "description": "Validate repo-memory files are within configured size limits before the workflow completes. Call this after writing files to memory to check that the total size is within limits. Returns an error if files are too large, with guidance on how to reduce memory size so the memory can be saved successfully. Usually call with no arguments: memory_id is optional and defaults to 'default', which is the directory name under /tmp/gh-aw/repo-memory/.",
     "inputSchema": {
       "type": "object",
       "required": [],
       "properties": {
         "memory_id": {
           "type": "string",
-          "description": "Memory identifier to validate. Defaults to 'default' if not specified.",
+          "description": "Optional. Memory identifier to validate: the directory name under /tmp/gh-aw/repo-memory/ (usually 'default'). Defaults to 'default' if not specified. Do NOT use the repo-memory branch-name suffix (e.g. from memory/<suffix>), the workflow name, or any other guess; an unknown ID fails with the list of available IDs.",
           "x-synonyms": ["memoryId"]
         }
       },
       "additionalProperties": false
+    }
+  },
+  {
+    "name": "create_pull_request_artifact",
+    "description": "Publish versioned review evidence on the PR Artifacts tab, not a conversation comment or downloadable Actions artifact. Evaluate the PR head, not the merge commit. Reuse the same name and type across runs. Provide content OR file. For Markdown PNG attachments, pass each basename in attachments and reference it in content as ![description](filename.png). Never include secrets, private logs or external resources.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 231,
+          "description": "Stable, nonnumeric report name, e.g. Verification. Start and end with a letter or number; internal spaces, periods, underscores and hyphens are allowed."
+        },
+        "artifact_type": {
+          "type": "string",
+          "enum": ["generic", "embedded_html"],
+          "default": "generic",
+          "description": "Markdown or self-contained HTML. Use details/summary for interaction, without scripts, attributes or external resources."
+        },
+        "content": { "type": "string", "minLength": 1, "maxLength": 32768, "description": "Complete UTF-8 report within max-size, including final attachment URLs." },
+        "file": { "type": "string", "description": "Basename of a generated UTF-8 report directly under /tmp/gh-aw/agent. Respect max-size and allowed-extensions." },
+        "attachments": {
+          "type": "array",
+          "items": { "type": "string" },
+          "maxItems": 3,
+          "uniqueItems": true,
+          "description": "Markdown only: generated PNG basenames within max-attachments and max-attachments-size. Reference each as ![description](filename.png). Keep all serialized safe outputs below 64 KiB."
+        },
+        "pull_request_number": { "type": "integer", "minimum": 1, "description": "PR in this repository; required for target: '*'. Otherwise inferred." },
+        "head_sha": { "type": "string", "pattern": "^[a-f0-9]{40}([a-f0-9]{24})?$", "description": "Full head SHA evaluated. Required when the event does not supply the target PR head; never substitute a newer head." }
+      },
+      "additionalProperties": false
+    },
+    "x-safe-outputs-target-requirements": {
+      "*": { "primary": "pull_request_number", "anyOf": ["pull_request_number"] }
     }
   },
   {

@@ -6,7 +6,7 @@ sidebar:
   order: 1360
 ---
 
-**Version**: 1.2.0
+**Version**: 1.3.0
 **Status**: Draft Specification  
 **Latest Version**: [fuzzy-schedule-specification](/gh-aw/specs/fuzzy-schedule-specification/)  
 **Editor**: GitHub Agentic Workflows Team
@@ -111,11 +111,12 @@ A fuzzy schedule expression MUST conform to the following ABNF grammar:
 fuzzy-schedule  = daily-schedule / hourly-schedule / weekly-schedule / interval-schedule
 
 daily-schedule  = "daily" [time-constraint]
-weekly-schedule = "weekly" ["on" weekday] [time-constraint]
+weekly-schedule = "weekly" ["on" weekday-list [weekly-constraint]]
 hourly-schedule = "hourly" / ("every" hour-interval)
 interval-schedule = "every" (minute-interval / hour-interval / day-interval / week-interval)
 
 time-constraint = around-constraint / between-constraint
+weekly-constraint = around-constraint / (["early" / "late"] "morning")
 around-constraint = "around" time-spec
 between-constraint = "between" time-spec "and" time-spec
 
@@ -129,6 +130,8 @@ utc-offset      = "utc" ("+" / "-") (hours / hours ":" minutes)
 
 weekday         = "sunday" / "monday" / "tuesday" / "wednesday" 
                 / "thursday" / "friday" / "saturday"
+                / "sun" / "mon" / "tue" / "wed" / "thu" / "fri" / "sat"
+weekday-list    = weekday *("and" weekday)
 
 hour-24         = 1*2DIGIT  ; 0-23
 hour-12         = 1*2DIGIT  ; 1-12
@@ -214,35 +217,39 @@ The execution SHALL be scattered across all seven days of the week and all hours
 
 #### 3.3.2 Weekly with Day Specification
 
-A weekly day schedule expression SHALL take the form:
+A weekly day schedule expression SHALL take the following form:
 
 ```yaml
-weekly on <weekday>
+weekly on <weekday-list>
 ```
 
-An implementation MUST generate a fuzzy cron placeholder: `FUZZY:WEEKLY:DOW * * DOW`
+A weekday list is one or more distinct weekdays joined by `and`. An implementation MUST map them to a sorted, comma-separated string of cron day-of-week numbers (`DAYS`) and generate `FUZZY:WEEKLY:DAYS * * *`.
 
 **Example**:
 ```yaml
 weekly on monday
-# Generates: FUZZY:WEEKLY:1 * * 1
+# Generates: FUZZY:WEEKLY:1 * * *
 # Scatters across all hours on Monday
 ```
 
 #### 3.3.3 Weekly with Time Constraints
 
-A weekly schedule MAY include time constraints using `around` or `between`:
+A weekly schedule with named days MAY include `around <time-spec>`, `morning`, `early morning`, or `late morning`:
 
 ```yaml
-weekly on <weekday> around <time-spec>
-weekly on <weekday> between <start-time> and <end-time>
+weekly on <weekday-list> around <time-spec>
+weekly on <weekday-list> morning
+weekly on <weekday-list> early morning
+weekly on <weekday-list> late morning
 ```
+
+The windows are `[06:00, 12:00)` for `morning`, `[06:00, 09:00)` for `early morning`, and `[09:00, 12:00)` for `late morning`, in the schedule's timezone. Every named day MUST use the same scattered time, independent of the order in which the days were listed.
 
 **Example**:
 ```yaml
-weekly on friday around 17:00
-# Generates: FUZZY:WEEKLY:5:AROUND:17:0 * * 5
-# Scatters Friday 16:00-18:00
+weekly on tuesday and wednesday morning
+# Generates: FUZZY:WEEKLY_MORNING:2,3:morning * * *
+# Scatters Tuesday and Wednesday within [06:00, 12:00)
 ```
 
 ### 3.4 Hourly Schedules
@@ -276,16 +283,16 @@ every <N> hours
 every <N> hour
 ```
 
-Where `<N>` MUST be a positive integer.
+Where `<N>` MUST be a positive integer that divides 24 evenly.
 
-An implementation MUST generate a fuzzy cron placeholder: `FUZZY:HOURLY:<N> * * *`
+An implementation MUST generate a fuzzy cron placeholder: `FUZZY:HOURLY/<N> * * *`
 
-Valid hour intervals SHOULD be: 1, 2, 3, 4, 6, 8, 12 (factors of 24 for even distribution).
+Valid hour intervals are 1, 2, 3, 4, 6, 8, 12, and 24.
 
 **Example**:
 ```yaml
 every 2h
-# Generates: FUZZY:HOURLY:2 * * *
+# Generates: FUZZY:HOURLY/2 * * *
 # Might scatter to: 53 */2 * * * (runs at minute 53 every 2 hours)
 ```
 
@@ -299,9 +306,9 @@ A bi-weekly schedule expression SHALL take the form:
 bi-weekly
 ```
 
-An implementation MUST generate a fuzzy cron placeholder: `FUZZY:BI-WEEKLY * * *`
+An implementation MUST generate a fuzzy cron placeholder: `FUZZY:BI_WEEKLY * * *`
 
-The schedule SHALL execute once every 14 days with scattered time.
+The schedule uses a 14-day step in the day-of-month field with scattered time; the step resets each month.
 
 #### 3.5.2 Tri-weekly Schedule
 
@@ -311,9 +318,9 @@ A tri-weekly schedule expression SHALL take the form:
 tri-weekly
 ```
 
-An implementation MUST generate a fuzzy cron placeholder: `FUZZY:TRI-WEEKLY * * *`
+An implementation MUST generate a fuzzy cron placeholder: `FUZZY:TRI_WEEKLY * * *`
 
-The schedule SHALL execute once every 21 days with scattered time.
+The schedule uses a 21-day step in the day-of-month field with scattered time; the step resets each month.
 
 ### 3.6 Interval Schedules
 
@@ -328,6 +335,10 @@ Where:
 - `<N>` MUST be a positive integer
 - `<unit>` MUST be one of: `minutes`, `minute`, `hours`, `hour`, `days`, `day`
 - `<short-unit>` MUST be one of: `m`, `h`, `d`, `w`, `mo`. Weeks and months MUST use this short form (for example, `every 2w` and `every 2mo`); long-form weeks and months are not supported.
+- Minute intervals MUST be at least 5 and divide 60 evenly: 5, 6, 10, 12, 15, 20, 30, or 60.
+- Hour intervals MUST divide 24 evenly: 1, 2, 3, 4, 6, 8, 12, or 24.
+
+Implementations MUST reject other minute and hour intervals. This changes previously accepted expressions such as `every 90 minutes` and `every 5h`, which produced uneven cron schedules. Use a supported interval or an external scheduler for a different elapsed-time cadence.
 
 An implementation MUST generate appropriate cron expressions based on the unit:
 
@@ -338,6 +349,7 @@ An implementation MUST generate appropriate cron expressions based on the unit:
 - Months: `FUZZY:MONTHLY_INTERVAL/N * * *`, scattered to `M H D * *` (N=1) or `M H D */N *`, with a hashed day of month `D` in `[1, 28]`
 
 Day, week, and month intervals MUST use the same weighted daily time slot as `daily` for `H` and `M`, so that workflows sharing an interval do not fire at the same time.
+Day intervals greater than one and week intervals greater than one use day-of-month steps that reset at the start of each month; they do not guarantee a fixed elapsed-day cadence.
 
 **Example**:
 ```yaml
@@ -705,14 +717,14 @@ cron = "53 */2 * * *"  (runs at minute 53 every 2 hours)
 
 #### 6.3.5 Weekly Schedule Scattering
 
-For `FUZZY:WEEKLY * * *` and `FUZZY:WEEKLY:DOW * * *`:
+For `FUZZY:WEEKLY * * *` and `FUZZY:WEEKLY:DAYS * * *`:
 
 1. Select day-of-week: `weekday = hash(workflow_identifier) % 7` (0=Sunday, 6=Saturday)  
-   For `FUZZY:WEEKLY:DOW`, the day is fixed from the expression instead.
+   For `FUZZY:WEEKLY:DAYS`, the day-of-week field is taken from the expression instead.
 2. Select time from the **weighted daily time slot pool** (Section 6.3.1)
 3. Generate cron: `<minute> <hour> * * <day>`
 
-Both patterns use the same weighted pool as the daily schedule, ensuring execution times prefer the BEST/GOOD/OK tiers rather than distributing flatly across the full day.
+Both patterns use the same weighted pool as the daily schedule, ensuring execution times prefer the BEST/GOOD/OK tiers rather than distributing flatly across the full day. `FUZZY:WEEKLY_AROUND:DAYS:HH:MM` uses the same time scattering as `daily around`. `FUZZY:WEEKLY_MORNING:DAYS:WINDOW` uses the same scattering as `daily between` for the named window. Both preserve the specified day-of-week field.
 
 **Example**:
 ```
@@ -826,9 +838,9 @@ Where:
 | Hourly | `FUZZY:HOURLY * * *` |
 | Hour interval | `FUZZY:HOURLY:N * * *` |
 | Weekly | `FUZZY:WEEKLY * * *` |
-| Weekly with day | `FUZZY:WEEKLY:DOW * * DOW` |
-| Weekly day around | `FUZZY:WEEKLY:DOW:AROUND:HH:MM * * DOW` |
-| Weekly day between | `FUZZY:WEEKLY:DOW:BETWEEN:SH:SM:EH:EM * * DOW` |
+| Weekly with named days | `FUZZY:WEEKLY:DAYS * * *` |
+| Weekly named days around | `FUZZY:WEEKLY_AROUND:DAYS:HH:MM * * *` |
+| Weekly named days with a morning window | `FUZZY:WEEKLY_MORNING:DAYS:WINDOW * * *`, where `WINDOW` is `morning`, `early_morning`, or `late_morning` |
 | Bi-weekly | `FUZZY:BI-WEEKLY * * *` |
 | Tri-weekly | `FUZZY:TRI-WEEKLY * * *` |
 
@@ -912,7 +924,7 @@ Valid weekdays: sunday, monday, tuesday, wednesday, thursday, friday, saturday
 
 ```
 Error: Invalid interval '5' in 'every 5h'
-Valid hour intervals: 1h, 2h, 3h, 4h, 6h, 8h, 12h
+Valid hour intervals: 1h, 2h, 3h, 4h, 6h, 8h, 12h, 24h
 ```
 
 ### 9.2 Semantic Errors
@@ -996,7 +1008,7 @@ A conforming implementation MUST pass all Level 1 tests. Implementations claimin
 
 - **T-SYNTAX-001**: Parse `daily` to `FUZZY:DAILY * * *`
 - **T-SYNTAX-002**: Parse `weekly` to `FUZZY:WEEKLY * * *`
-- **T-SYNTAX-003**: Parse `weekly on monday` to `FUZZY:WEEKLY:1 * * 1`
+- **T-SYNTAX-003**: Parse `weekly on monday` to `FUZZY:WEEKLY:1 * * *`
 - **T-SYNTAX-004**: Parse all weekday names correctly
 - **T-SYNTAX-005**: Reject invalid schedule types
 - **T-SYNTAX-006**: Reject invalid weekday names
@@ -1039,13 +1051,15 @@ A conforming implementation MUST pass all Level 1 tests. Implementations claimin
 #### 10.2.5 Hourly and Interval Tests (Level 2/3)
 
 - **T-HOURLY-001**: Parse `hourly` to `FUZZY:HOURLY * * *`
-- **T-HOURLY-002**: Parse `every 2h` to `FUZZY:HOURLY:2 * * *`
-- **T-HOURLY-003**: Parse `every 6 hours` to `FUZZY:HOURLY:6 * * *`
+- **T-HOURLY-002**: Parse `every 2h` to `FUZZY:HOURLY/2 * * *`
+- **T-HOURLY-003**: Parse `every 6 hours` to `FUZZY:HOURLY/6 * * *`
 - **T-INTERVAL-001**: Parse `every 5 minutes` to `FUZZY:EVERY_MINUTE/5 * * * *`
 - **T-INTERVAL-002**: Parse `every 2 days` to `FUZZY:DAILY_INTERVAL/2 * * *` and scatter it to `M H */2 * *`
 - **T-INTERVAL-003**: Reject `every 3 minutes` (below 5-minute minimum)
-- **T-INTERVAL-004**: Parse `bi-weekly` to `FUZZY:BI-WEEKLY * * *`
-- **T-INTERVAL-005**: Parse `tri-weekly` to `FUZZY:TRI-WEEKLY * * *`
+- **T-INTERVAL-004**: Parse `bi-weekly` to `FUZZY:BI_WEEKLY * * *`
+- **T-INTERVAL-005**: Parse `tri-weekly` to `FUZZY:TRI_WEEKLY * * *`
+- **T-INTERVAL-006**: Accept `every 6m` and `every 12m`; reject `every 90 minutes` and `every 5h`.
+- **T-INTERVAL-007**: Parse `every 5 days` to `FUZZY:DAILY_INTERVAL/5 * * *` and scatter it to `M H */5 * *`.
 
 #### 10.2.6 Scattering Algorithm Tests (Level 1-3)
 
@@ -1182,12 +1196,12 @@ schedule: weekly
 
 # Weekly on specific day
 schedule: weekly on monday
-# Fuzzy: FUZZY:WEEKLY:1 * * 1
+# Fuzzy: FUZZY:WEEKLY:1 * * *
 # Might generate: 18 14 * * 1 (Monday 2:18 PM)
 
 # Weekly with time constraint
 schedule: weekly on friday around 17:00
-# Fuzzy: FUZZY:WEEKLY:5:AROUND:17:0 * * 5
+# Fuzzy: FUZZY:WEEKLY_AROUND:5:17:0 * * *
 # Might generate: 42 16 * * 5 (Friday 4:42 PM, within 4-6 PM)
 ```
 
@@ -1210,8 +1224,8 @@ schedule: every 5 minutes
 
 # Bi-weekly
 schedule: bi-weekly
-# Fuzzy: FUZZY:BI-WEEKLY * * *
-# Might generate: 43 5 */14 * * (every 14 days at 5:43 AM)
+# Fuzzy: FUZZY:BI_WEEKLY * * *
+# Might generate: 43 5 */14 * * (day-of-month step, reset each month)
 ```
 
 #### A.4 Timezone Conversion Examples
@@ -1225,7 +1239,7 @@ schedule: daily between 9am utc+9 and 5pm utc+9
 # EST (UTC-5) afternoon meeting
 schedule: weekly on monday around 3pm utc-5
 # Converts to: weekly on monday around 20:00 (UTC)
-# Fuzzy: FUZZY:WEEKLY:1:AROUND:20:0 * * 1
+# Fuzzy: FUZZY:WEEKLY_AROUND:1:20:0 * * *
 
 # IST (UTC+5:30) morning standup
 schedule: daily around 9:30am utc+05:30
@@ -1397,6 +1411,11 @@ that expose this output in structured form (for testing, diagnostics, or interna
 | `workflow_count` | `number` | Count of scheduled workflows represented by the calendar. | Optional |
 | `styled` | `boolean` | Whether ANSI styling was applied in the rendered output. | Optional |
 
+### Version 1.3.0 (Draft)
+
+- **Changed**: Minute and hour interval values must divide their cron field evenly; previously accepted uneven intervals are rejected.
+- **Clarified**: Day-of-month steps reset each month and do not guarantee fixed elapsed-day intervals.
+
 ### Version 1.2.0 (Draft) — 2026-05-12
 
 - **Changed**: Daily, weekly, bi-weekly, and tri-weekly scattering now share the weighted 622-slot
@@ -1481,6 +1500,7 @@ unsupported period types into supported schedules.
 
 ### Version 1.2.0 (Draft)
 
+- **Changed**: Named weekly placeholders use `FUZZY:WEEKLY:DAYS * * *` instead of `FUZZY:WEEKLY:DOW * * DOW`; consumers matching the old shape must accept the new day list and wildcard field.
 - **Changed**: Section 6.3.1 — Replaced flat hash-modulo-1440 daily scatter with a **622-entry weighted daily time slot pool** (BEST 02–05 UTC ×3, GOOD 10–12 UTC ×2, OK 19–23 UTC ×1)
 - **Changed**: Sections 6.3.5–6.3.6 — Weekly, bi-weekly, and tri-weekly scatter now uses the same weighted pool as the daily schedule
 - **Added**: Section 6.4 — **Peak Minutes Avoidance** documenting:

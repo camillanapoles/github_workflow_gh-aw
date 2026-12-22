@@ -33,7 +33,7 @@ safe-outputs:
   create-issue:
     expires: 2d
     max: 100  # 1 epic + vulnerability tasks
-    labels: [security, campaign-tracker, cookie]
+    labels: [security, campaign-tracker, scooby-snack]
     group: true
 
 imports:
@@ -49,6 +49,8 @@ tools:
     file-glob: "security-compliance-*/**"
 
 
+features:
+  system-prompt: lazy
 ---
 
 # Security Compliance Campaign

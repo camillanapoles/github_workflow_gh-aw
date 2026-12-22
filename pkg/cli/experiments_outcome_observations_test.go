@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/feature/evals"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -204,7 +205,7 @@ func TestOutcomeMetricCoverageForMatureRuns(t *testing.T) {
 	assert.Equal(t, &OutcomeMetricCoverage{StalePending: 1, Unavailable: 3, NoOp: 1}, set.Coverage["control"])
 
 	cfg := &workflow.ExperimentConfig{Metric: "adoption:accepted", Variants: []string{"control", "candidate"}, MinSamples: 2}
-	analysis := computeExperimentAnalysisWithObservationBundle(experiments[0], cfg, nil, nil, set, nil)
+	analysis := computeExperimentAnalysisWithObservationBundle(experiments[0], cfg, evals.Config{}, nil, set, nil)
 	assert.Equal(t, ExperimentReadinessCollecting, analysis.Readiness)
 	assert.Equal(t, "binary", analysis.MetricType)
 	variants := variantsByName(analysis.Variants)
@@ -223,7 +224,7 @@ func TestEmptyOutcomeMetricObservationsDoNotInferBinaryType(t *testing.T) {
 	exp := ExperimentVariantStats{
 		Name: "prompt", Variants: map[string]int{"control": 1, "candidate": 1}, Total: 2,
 	}
-	analysis := computeExperimentAnalysisWithObservationBundle(exp, cfg, nil, nil, set, nil)
+	analysis := computeExperimentAnalysisWithObservationBundle(exp, cfg, evals.Config{}, nil, set, nil)
 	assert.Empty(t, analysis.MetricType)
 	assert.Empty(t, analysis.Comparisons, "no observations must not run statistical tests")
 }
@@ -309,6 +310,36 @@ func TestResolveOutcomeMetricReferences(t *testing.T) {
 	require.ErrorContains(t, err, "adoption:typo")
 }
 
+func TestSecondaryMetricUsesItsOwnCompatibleAnalysisType(t *testing.T) {
+	config := &workflow.ExperimentConfig{
+		Variants:         []string{"control", "candidate"},
+		AnalysisType:     "proportion_test",
+		SecondaryMetrics: []string{"run_duration_ms"},
+	}
+	set := &graderMetricObservationSet{
+		MetricID: "run_duration_ms", Direction: "lower_is_better",
+		ByVariant: map[string][]GraderMetricObservation{
+			"control": {
+				{Variant: "control", Value: 120_000}, {Variant: "control", Value: 130_000},
+			},
+			"candidate": {
+				{Variant: "candidate", Value: 90_000}, {Variant: "candidate", Value: 100_000},
+			},
+		},
+	}
+
+	got := computeOutcomeSecondaryMetricAnalyses(
+		config, map[string]*graderMetricObservationSet{"run_duration_ms": set},
+		[]VariantAnalysis{{Name: "control"}, {Name: "candidate"}},
+	)
+
+	require.Len(t, got, 1)
+	assert.Equal(t, "continuous", got[0].MetricType)
+	require.Len(t, got[0].Comparisons, 1)
+	assert.Equal(t, "t_test", got[0].Comparisons[0].AnalysisType)
+	assert.Empty(t, got[0].Comparisons[0].Error)
+}
+
 func TestOutcomeMetricAnalysisCoverageAndDefaults(t *testing.T) {
 	for _, tc := range []struct {
 		name, testType string
@@ -336,7 +367,7 @@ func TestOutcomeMetricAnalysisCoverageAndDefaults(t *testing.T) {
 				GuardrailMetrics: []workflow.GuardrailMetric{{Name: "adoption:zero_touch", Threshold: ">=0"}},
 			}
 			exp := ExperimentVariantStats{Name: "prompt", Variants: map[string]int{"control": 10, "candidate": 10}, Total: 20}
-			analysis := computeExperimentAnalysisWithObservationBundle(exp, cfg, nil, nil, set, map[string]*graderMetricObservationSet{"adoption:zero_touch": set})
+			analysis := computeExperimentAnalysisWithObservationBundle(exp, cfg, evals.Config{}, nil, set, map[string]*graderMetricObservationSet{"adoption:zero_touch": set})
 			require.Len(t, analysis.Comparisons, 1)
 			assert.Equal(t, tc.testType, analysis.Comparisons[0].AnalysisType)
 			assert.Empty(t, analysis.Comparisons[0].Error)
@@ -467,7 +498,7 @@ func TestLoadOutcomeObservationSetsUsesLiveCollector(t *testing.T) {
 	assert.Equal(t, 1, bundle.Primary["prompt"].Coverage["candidate"].Immature)
 	assert.Equal(t, "default", bundle.Primary["prompt"].OutcomeWindow.Source)
 	analyses := computeExperimentAnalysesWithObservationBundle(
-		details.Experiments, frontmatter.ExperimentConfigs, nil, nil, bundle,
+		details.Experiments, frontmatter.ExperimentConfigs, evals.Config{}, nil, bundle, nil, nil,
 	)
 	require.Len(t, analyses, 1)
 	require.Len(t, analyses[0].SecondaryMetrics, 1)

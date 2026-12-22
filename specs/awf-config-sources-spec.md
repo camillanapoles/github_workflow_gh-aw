@@ -10,7 +10,7 @@ sidebar:
 **Version**: 0.1.0  
 **Status**: Working Draft  
 **Date**: 2026-05-10  
-**Last Updated**: 2026-11-20<br>
+**Last Updated**: 2026-12-11<br>
 **Editors**: GitHub gh-aw Team
 
 ---
@@ -138,9 +138,10 @@ The following fields previously existed in schema but were missed in spec CLI ma
 |---|---|---|
 | `apiProxy.anthropicAutoCache` | `--anthropic-auto-cache` | `pkg/workflow/awf_config_test.go` |
 | `apiProxy.anthropicCacheTailTtl` | `--anthropic-cache-tail-ttl` | `pkg/workflow/awf_config_test.go` |
-| `apiProxy.models` | config-only (model alias rewriting) | `pkg/workflow/awf_config_test.go` |
+| `apiProxy.models` | config-only (model alias rewriting; omitted when `engine.model-catalog: false`) | `pkg/workflow/awf_config_test.go`, `pkg/workflow/model_routing_policy_test.go` |
 | `apiProxy.modelMultipliers` | config-only (AI Credits accounting) | `pkg/workflow/awf_config_test.go` |
-| `apiProxy.modelFallback` | config-only (model fallback policy; set `sandbox.agent.model-fallback: false` to prevent deployment-name rewriting for BYOK Azure) | `pkg/workflow/awf_config_test.go` (`TestAWFConfig_ModelFallback*`) |
+| `apiProxy.modelFallback` | config-only (AWF v0.29.22+ same-provider coding-tier runtime recovery; legacy `strategy: middle_power` is a deprecated no-op; custom targets default off, and explicit chains or connector inference always disable automatic substitution) | `pkg/workflow/awf_config_test.go` (`TestBuildAWFConfigJSON`), `pkg/workflow/engine_fallback_awf_test.go` |
+| `apiProxy.routing.supportedEfforts`, `apiProxy.routing.allowNoEffort` | config-only (AWF and API-proxy image v0.29.22+; compiler emits driver-supported efforts matching non-routed `POST /select-model`, excluding `max` on Pi 1.0 to 1.2, and leaving effort-free models eligible via the upstream `allowNoEffort: true` default) | `pkg/workflow/model_routing_policy_test.go` (`TestBuildAWFConfigJSON_ModelRoutingSupportedEfforts`), `pkg/workflow/awf_config_test.go` |
 | `apiProxy.fallbackModels` | config-only (AWF v0.28.31+ ordered request-level fallback; `engine.fallback-models` uses this for concrete same-provider chains, with model-policy and budget guards unchanged) | `pkg/workflow/engine_fallback_awf_test.go` |
 | `apiProxy.enableTokenSteering` | config-only (set `sandbox.agent.token-steering: false` to turn off AWF budget notices) | `pkg/workflow/awf_config_test.go` |
 | `apiProxy.maxRuns` | config-only (LLM invocation hard cap) | `pkg/workflow/awf_config_test.go` |
@@ -156,10 +157,21 @@ The following fields previously existed in schema but were missed in spec CLI ma
 | `rateLimiting.maxGithubApiPointsRest` | `--max-github-api-points-rest` (requires `security.difcProxy.host`; AWF enforces this dependency at runtime rather than in JSON Schema) | `pkg/workflow/awf_config_test.go` (`TestValidateAWFConfigJSON_GitHubAPIPointBudgets`) |
 | `rateLimiting.maxGithubApiPointsGraphql` | `--max-github-api-points-graphql` (requires `security.difcProxy.host`; AWF enforces this dependency at runtime rather than in JSON Schema) | `pkg/workflow/awf_config_test.go` (`TestValidateAWFConfigJSON_GitHubAPIPointBudgets`) |
 | `experimental.modelRouting` | config-only (required and `true` when `apiProxy.routing` is present) | `pkg/workflow/awf_config_test.go` (`TestValidateAWFConfigJSON_ModelRoutingGate`) |
+| `apiProxy.routing.endpoints` | config-only (engine-supported routing endpoints; gated to AWF v0.29.21+ and apiProxy image v0.29.21+ via `AWFModelRoutingFallbackMinVersion`) | `pkg/workflow/model_routing_policy_test.go` (`TestBuildAWFConfigJSON_ModelRoutingEndpoints`) |
 
-AWF v0.29.17 restricts `apiProxy.routing.objective.goal` to `cost`. Its backward-compatible reader accepts legacy routing-table bundles, not `cost-speed` requests. gh-aw rejects `cost-speed` for effective AWF versions v0.29.17 and newer while retaining it in the embedded schema for older pinned versions. Existing feature minimums remain unchanged; `AWFCostOnlyModelRoutingMinVersion` gates this retirement.
+AWF v0.29.17 restricts `apiProxy.routing.objective.goal` to `cost`. Its backward-compatible reader accepts legacy routing-table bundles, not `cost-speed` requests. gh-aw restricts `apiProxy.routing.objective.goal` to `cost` in both compiler validation and the embedded schema across all AWF versions (including older pins). Existing feature minimums remain unchanged.
+
+AWF v0.29.24 packages v3 cost-only routing tables and removes legacy `cost-speed` table loading. gh-aw already emits only `goal: cost` and uses the release-pinned router image, so no config migration or minimum-version change is required. The published schema, runtime schema, and release schema asset add optional `apiProxy.steering.deadlineMs` for an absolute advisory deadline; gh-aw does not emit it, so generation and the embedded schema remain unchanged. Exposing it requires a version gate and a timestamp derived from the Actions step start, not AWF agent start. Adaptive routing accepts older summaries without `last_ok` and ignores legacy suspension/share fields; aligning gh-aw's learning summaries with the new selector remains follow-up work. Native Unified Agent Session JSONL evidence is emitted by AWF without a new compiler config field.
+
+AWF v0.29.25 adds optional `apiProxy.routing.subagentsFile` for routing sub-agents with or without a main-agent task. gh-aw does not emit this field. Its main-agent routing config still supplies both `task` and `objective`, so the embedded schema and feature minimums need no change.
+
+AWF v0.29.26 selects the fail-closed self-hosted profile for Cloud Hypervisor and NVX primary agents from `GITHUB_ACTIONS` and `RUNNER_ENVIRONMENT`. gh-aw preserves those values across sudo rather than emitting `cloudHypervisor.selfHosted` based on a runner label. That optional AWF field requires a self-hosted runner; it is not needed to enable the profile.
 
 The v0.29.17 published schema, runtime schema, and release schema asset also add optional `apiProxy.routing.topK` (integer, 1–32). gh-aw does not emit this field; exposing ranked routing options remains follow-up work. The upstream spec additionally documents CLI-only `--home` and the optional Azure Foundry provider port; neither requires a new compiler-emitted config field.
+
+AWF v0.29.21 adds optional `apiProxy.routing.endpoints`, `apiProxy.routing.adaptiveSummaryFile`, `apiProxy.auth.databricksHost`, `apiProxy.auth.databricksClientId`, `apiProxy.targets.{openai,anthropic}.authScheme`, and `filesystem.privateHostSocketDirs`. The embedded schema includes these additions while retaining compatibility definitions for older pinned versions. gh-aw emits `apiProxy.routing.endpoints` for routed workflows when both the effective AWF release and `apiProxy` image are `v0.29.21` or newer (`AWFModelRoutingFallbackMinVersion`), omitting it on older pins to preserve strict-schema compatibility. For federated connector readers, gh-aw supplies the actual broker directories to `filesystem.privateHostSocketDirs` at runtime and requires AWF v0.29.21 or later. Databricks OIDC and static authentication schemes require the effective AWF release and API proxy image to be v0.29.21 or newer. Compiler support for `adaptiveSummaryFile` remains follow-up work. Omitting routing endpoints preserves the default provider protocol behavior, and omitting an adaptive summary preserves ordinary routing. Databricks OIDC requires an explicit nonblank audience and an HTTPS workspace origin; static authentication schemes do not affect OIDC exchange.
+
+The v0.29.21 specification also documents NVX support for `filesystem.allowWrite`, reserved trusted-service trace headers (`traceparent`, `tracestate`, `baggage`), and deterministic eligible-model fallback when the router cannot select a model. These behaviors are enforced by AWF; no new compiler-emitted field is required. Existing feature minimums remain unchanged.
 
 Agents SHOULD treat this class of mismatch as a regression signal and open a corrective PR when detected.
 
@@ -344,6 +356,14 @@ Every invocation (scheduled, manual, or ad hoc) **MUST** attempt to refresh the 
 4. The workflow **SHOULD** open or update a tracking issue when canonical source unavailability persists from one daily scheduled cron invocation through the next. Manual reruns and ad hoc invocations still perform the refresh and freshness checks above, but do not advance this consecutive-scheduled-run threshold. This persistence threshold applies only to unavailable-source reporting; the daily cadence in §7.4 applies to the full drift check. (T-DR-SAFE-004; see the [fixture index](awf-config-sources-compliance/README.md#safeguards-conformance-tests))
 
 ## Change Log
+
+### 2026-12-11
+
+- Replaced the safeguard test-ID lookup with portable AWK and confirmed the Section 5 test references exist. Related documentation updates: `specs/awf-config-sources-compliance/README.md`, `specs/awf-config-sources-spec.md`, `specs/advisory-handoff/README.md`, `specs/outcomes/README.md`, and `specs/outcomes/lean/README.md`.
+
+### 2026-12-06
+
+- Reconciled the Last Updated date with this specification review.
 
 ### 2026-11-17
 

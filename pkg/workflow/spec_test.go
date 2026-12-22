@@ -6,89 +6,10 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// TestSpec_Permissions_ContentsWritePRWrite validates the documented permission combination
-// for NewPermissionsContentsWritePRWrite as described in the workflow package README.md.
-// Spec: "NewPermissionsContentsWritePRWrite — contents:write + pull-requests:write"
-func TestSpec_Permissions_ContentsWritePRWrite(t *testing.T) {
-	p := workflow.NewPermissionsContentsWritePRWrite()
-	require.NotNil(t, p, "NewPermissionsContentsWritePRWrite must return a non-nil Permissions")
-
-	level, ok := p.Get(workflow.PermissionContents)
-	assert.True(t, ok, "contents scope must be present")
-	assert.Equal(t, workflow.PermissionWrite, level, "contents must be write")
-
-	level, ok = p.Get(workflow.PermissionPullRequests)
-	assert.True(t, ok, "pull-requests scope must be present")
-	assert.Equal(t, workflow.PermissionWrite, level, "pull-requests must be write")
-}
-
-// TestSpec_Permissions_ContentsWriteIssuesWritePRWrite validates the documented permission combination.
-// Spec: "NewPermissionsContentsWriteIssuesWritePRWrite — contents:write + issues:write + pull-requests:write"
-func TestSpec_Permissions_ContentsWriteIssuesWritePRWrite(t *testing.T) {
-	p := workflow.NewPermissionsContentsWriteIssuesWritePRWrite()
-	require.NotNil(t, p, "NewPermissionsContentsWriteIssuesWritePRWrite must return a non-nil Permissions")
-
-	contentsLevel, ok := p.Get(workflow.PermissionContents)
-	assert.True(t, ok, "contents scope must be present")
-	assert.Equal(t, workflow.PermissionWrite, contentsLevel, "contents must be write")
-
-	issuesLevel, ok := p.Get(workflow.PermissionIssues)
-	assert.True(t, ok, "issues scope must be present")
-	assert.Equal(t, workflow.PermissionWrite, issuesLevel, "issues must be write")
-
-	prLevel, ok := p.Get(workflow.PermissionPullRequests)
-	assert.True(t, ok, "pull-requests scope must be present")
-	assert.Equal(t, workflow.PermissionWrite, prLevel, "pull-requests must be write")
-}
-
-// TestSpec_Permissions_ContentsReadDiscussionsWrite validates the documented permission combination.
-// Spec: "NewPermissionsContentsReadDiscussionsWrite — contents:read + discussions:write"
-func TestSpec_Permissions_ContentsReadDiscussionsWrite(t *testing.T) {
-	p := workflow.NewPermissionsContentsReadDiscussionsWrite()
-	require.NotNil(t, p, "NewPermissionsContentsReadDiscussionsWrite must return a non-nil Permissions")
-
-	contentsLevel, ok := p.Get(workflow.PermissionContents)
-	assert.True(t, ok, "contents scope must be present")
-	assert.Equal(t, workflow.PermissionRead, contentsLevel, "contents must be read")
-
-	discussionsLevel, ok := p.Get(workflow.PermissionDiscussions)
-	assert.True(t, ok, "discussions scope must be present")
-	assert.Equal(t, workflow.PermissionWrite, discussionsLevel, "discussions must be write")
-}
-
-// TestSpec_Permissions_ContentsReadPRWrite validates the documented permission combination.
-// Spec: "NewPermissionsContentsReadPRWrite — contents:read + pull-requests:write"
-func TestSpec_Permissions_ContentsReadPRWrite(t *testing.T) {
-	p := workflow.NewPermissionsContentsReadPRWrite()
-	require.NotNil(t, p, "NewPermissionsContentsReadPRWrite must return a non-nil Permissions")
-
-	contentsLevel, ok := p.Get(workflow.PermissionContents)
-	assert.True(t, ok, "contents scope must be present")
-	assert.Equal(t, workflow.PermissionRead, contentsLevel, "contents must be read")
-
-	prLevel, ok := p.Get(workflow.PermissionPullRequests)
-	assert.True(t, ok, "pull-requests scope must be present")
-	assert.Equal(t, workflow.PermissionWrite, prLevel, "pull-requests must be write")
-}
-
-// TestSpec_Permissions_ContentsReadSecurityEventsWrite validates the documented permission combination.
-// Spec: "NewPermissionsContentsReadSecurityEventsWrite — contents:read + security-events:write"
-func TestSpec_Permissions_ContentsReadSecurityEventsWrite(t *testing.T) {
-	p := workflow.NewPermissionsContentsReadSecurityEventsWrite()
-	require.NotNil(t, p, "NewPermissionsContentsReadSecurityEventsWrite must return a non-nil Permissions")
-
-	contentsLevel, ok := p.Get(workflow.PermissionContents)
-	assert.True(t, ok, "contents scope must be present")
-	assert.Equal(t, workflow.PermissionRead, contentsLevel, "contents must be read")
-
-	secLevel, ok := p.Get(workflow.PermissionSecurityEvents)
-	assert.True(t, ok, "security-events scope must be present")
-	assert.Equal(t, workflow.PermissionWrite, secLevel, "security-events must be write")
-}
 
 // TestSpec_SafeOutputs_SafeOutputsConfigFromKeys validates that SafeOutputsConfigFromKeys
 // builds a minimal SafeOutputsConfig from a list of safe-output key names, as documented
@@ -144,7 +65,7 @@ func TestSpec_SafeOutputs_SafeOutputsConfigFromKeys(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := workflow.SafeOutputsConfigFromKeys(tt.keys)
+			cfg := safeoutputs.SafeOutputsConfigFromKeys(tt.keys)
 			tt.validate(t, cfg)
 		})
 	}
@@ -165,7 +86,7 @@ func TestSpec_SafeOutputs_HasSafeOutputsEnabled(t *testing.T) {
 	})
 
 	t.Run("config built from a key reports safe outputs enabled", func(t *testing.T) {
-		cfg := workflow.SafeOutputsConfigFromKeys([]string{"add-comment"})
+		cfg := safeoutputs.SafeOutputsConfigFromKeys([]string{"add-comment"})
 		assert.True(t, workflow.HasSafeOutputsEnabled(cfg),
 			"a config with an enabled output must report safe outputs enabled")
 	})

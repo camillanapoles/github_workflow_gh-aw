@@ -70,11 +70,27 @@ test("save: snapshots core folders, hidden resources, and root files; skips abse
   const f = fixture(t);
   const names = [".github/skills/SKILL.md", ".agents/agent.md", ".claude/commands/cmd.md", ".claude/workflows/review.js", ".claude/workflows/references/.context", "AGENTS.md", "CLAUDE.md"];
   names.forEach(name => f.write(name));
-  f.run("save");
+  f.run("save", { env: { GH_AW_NODE: null } });
   names.forEach(name => f.write(name, "untrusted"));
-  f.run("restore");
+  f.run("restore", { env: { GH_AW_NODE: null } });
   names.forEach(name => assert.equal(f.read(name), "trusted"));
   assert.equal(f.exists(".gemini"), false);
+});
+
+test("save: uses the setup-provided Node for save and restore when PATH has no node", t => {
+  const f = fixture(t);
+  const bin = path.join(f.root, "bin");
+  fs.mkdirSync(bin);
+  for (const command of ["bash", "cp", "mkdir", "rm", "tar"]) {
+    const lookup = spawnSync("bash", ["-c", 'type -P "$1"', "bash", command], { encoding: "utf8" });
+    assert.equal(lookup.status, 0, `Could not find ${command}`);
+    fs.symlinkSync(lookup.stdout.trim(), path.join(bin, command));
+  }
+  f.write("AGENTS.md", "trusted snapshot content");
+  f.run("save", { env: { PATH: bin, GH_AW_NODE: process.execPath } });
+  f.write("AGENTS.md", "checkout content");
+  f.run("restore", { env: { PATH: bin, GH_AW_NODE: process.execPath } });
+  assert.equal(f.read("AGENTS.md"), "trusted snapshot content");
 });
 
 test("save: empty or unset lists remove stale snapshot; reruns replace old content", t => {
@@ -93,6 +109,20 @@ test("save: empty or unset lists remove stale snapshot; reruns replace old conte
   f.run("restore");
   assert.equal(f.exists(".github/old.md"), false);
   assert.equal(f.read(".github/new.md"), "trusted");
+});
+
+test("save: SDK agents are staged separately from the execution checkout", t => {
+  const f = fixture(t);
+  f.write(".github/agents/reader.agent.md", "Base version.");
+  f.write(".github/agents/notes.md", "Not an SDK agent.");
+  const staged = path.join(f.base, "copilot-agents");
+  f.run("save", { env: { GH_AW_STAGE_COPILOT_SDK_AGENTS: "true" } });
+  f.write(".github/agents/reader.agent.md", "Checkout version.");
+  f.write(".github/agents/new.agent.md", "Checkout only.");
+  assert.deepEqual(fs.readdirSync(staged), ["reader.agent.md"]);
+  assert.equal(fs.readFileSync(path.join(staged, "reader.agent.md"), "utf8"), "Base version.");
+  f.run("save");
+  assert.equal(fs.existsSync(staged), false);
 });
 
 test("save: root instruction symlinks are materialized with trusted mode", t => {
@@ -137,6 +167,23 @@ test("save: external skill targets are materialized; internal links and modes su
   const execution = spawnSync(path.join(f.workspace, ".agents/scripts/link"), [], { encoding: "utf8" });
   assert.equal(execution.status, 0);
   assert.equal(execution.stdout.trim(), "ok");
+});
+
+test("save and restore: materializes skills linked outside agent folders", t => {
+  const f = fixture(t);
+  f.write("skills/mui-renovate-fix/SKILL.md", "trusted base skill");
+  fs.mkdirSync(path.join(f.workspace, ".agents/skills"), { recursive: true });
+  f.link(".agents/skills/mui-renovate-fix", "../../skills/mui-renovate-fix");
+  fs.mkdirSync(path.join(f.workspace, ".claude/skills"), { recursive: true });
+  f.link(".claude/skills/mui-renovate-fix", "../../.agents/skills/mui-renovate-fix");
+  f.run("save");
+  f.write("skills/mui-renovate-fix/SKILL.md", "untrusted PR skill");
+  f.run("restore");
+  for (const folder of [".agents", ".claude"]) {
+    const skill = `${folder}/skills/mui-renovate-fix`;
+    assert.equal(f.read(`${skill}/SKILL.md`), "trusted base skill");
+    assert.equal(fs.lstatSync(path.join(f.workspace, skill)).isSymbolicLink(), false);
+  }
 });
 
 test("save: invalid candidates fail closed in both lists", t => {

@@ -151,9 +151,12 @@ func TestSpec_PublicAPI_DefaultBuiltInRules(t *testing.T) {
 	}{
 		{"TemplateInjectionRule", lint.TemplateInjectionRule},
 		{"PromptExpressionRule", lint.PromptExpressionRule},
+		{"PromptConditionSyntaxRule", lint.PromptConditionSyntaxRule},
 		{"SecretLeakRule", lint.SecretLeakRule},
 		{"OTLPSecretLeakRule", lint.OTLPSecretLeakRule},
+		{"OverprovisionedSecretsRule", lint.OverprovisionedSecretsRule},
 		{"ActionPinRule", lint.ActionPinRule},
+		{"KnownVulnerableActionsRule", lint.KnownVulnerableActionsRule},
 		{"VersionCheckRule", lint.VersionCheckRule},
 		{"JobTimeoutRule", lint.JobTimeoutRule},
 		{"NeedsConsistencyRule", lint.NeedsConsistencyRule},
@@ -164,7 +167,9 @@ func TestSpec_PublicAPI_DefaultBuiltInRules(t *testing.T) {
 		{"InstallScriptsRule", lint.InstallScriptsRule},
 		{"GatewayDispatchLiteralsRule", lint.GatewayDispatchLiteralsRule},
 		{"BashCasePatternRule", lint.BashCasePatternRule},
+		{"UnquotedCommandAssignmentRule", lint.UnquotedCommandAssignmentRule},
 		{"ObfuscationRule", lint.ObfuscationRule},
+		{"UnsoundContainsRule", lint.UnsoundContainsRule},
 		{"PermissionScopeRule", lint.PermissionScopeRule},
 		{"ExcessivePermissionsRule", lint.ExcessivePermissionsRule},
 		{"CustomJobDetectionRule", lint.CustomJobDetectionRule},
@@ -174,19 +179,29 @@ func TestSpec_PublicAPI_DefaultBuiltInRules(t *testing.T) {
 		{"PullRequestTargetRolesRule", lint.PullRequestTargetRolesRule},
 		{"UntrustedRolesDetectionRule", lint.UntrustedRolesDetectionRule},
 		{"PullRequestTargetCheckoutRule", lint.PullRequestTargetCheckoutRule},
+		{"BotConditionsRule", lint.BotConditionsRule},
+		{"DangerousTriggersRule", lint.DangerousTriggersRule},
 		{"NetworkScopeRule", lint.NetworkScopeRule},
 		{"PushTargetRule", lint.PushTargetRule},
 		{"AllowedLabelsRule", lint.AllowedLabelsRule},
 		{"ToolScopeRule", lint.ToolScopeRule},
 		{"ImageArgumentRule", lint.ImageArgumentRule},
+		{"UnpinnedImagesRule", lint.UnpinnedImagesRule},
+		{"HardcodedContainerCredentialsRule", lint.HardcodedContainerCredentialsRule},
 		{"SandboxConfigRule", lint.SandboxConfigRule},
 		{"FirewallSSLBumpRule", lint.FirewallSSLBumpRule},
 		{"SafeOutputShellExpansionRule", lint.SafeOutputShellExpansionRule},
 		{"SafeOutputCredentialsRule", lint.SafeOutputCredentialsRule},
 		{"ArtifactExecutionRule", lint.ArtifactExecutionRule},
+		{"InsecureCommandsRule", lint.InsecureCommandsRule},
+		{"RemoteScriptExecutionRule", lint.RemoteScriptExecutionRule},
+		{"ImpostorCommitRule", lint.ImpostorCommitRule},
+		{"UnpinnedPackageExecRule", lint.UnpinnedPackageExecRule},
 		{"ArtipackedRule", lint.ArtipackedRule},
 		{"CachePoisoningRule", lint.CachePoisoningRule},
+		{"EnvironmentFileInjectionRule", lint.EnvironmentFileInjectionRule},
 		{"GraderFileIORule", lint.GraderFileIORule},
+		{"FileAccessRule", lint.FileAccessRule},
 	}
 	for _, tt := range constructors {
 		t.Run(tt.name, func(t *testing.T) {
@@ -197,21 +212,81 @@ func TestSpec_PublicAPI_DefaultBuiltInRules(t *testing.T) {
 	}
 }
 
-func TestSpec_PublicAPI_SeverityString(t *testing.T) {
-	// SPEC_MISMATCH: README.md promises Severity.String, but Severity does not
-	// implement that method. Keep the regression visible and enable its label
-	// assertions automatically when the documented method becomes available.
-	if _, ok := any(lint.Error).(interface{ String() string }); !ok {
-		t.Skip("SPEC_MISMATCH: documented Severity.String is absent for Error and Warning")
-	}
-	for _, severity := range []lint.Severity{lint.Error, lint.Warning} {
-		t.Run(string(severity), func(t *testing.T) {
-			label, ok := any(severity).(interface{ String() string })
-			require.True(t, ok, "README documents Severity.String for the diagnostic label")
-			assert.NotEmpty(t, label.String(), "a severity diagnostic label must not be empty")
+// TestSpec_PublicAPI_UnquotedCommandAssignmentExclusions checks README.md /
+// Built-in Rules: quoted literals, command substitution, and environment
+// assignments preceding a command are intentional shell constructs.
+func TestSpec_PublicAPI_UnquotedCommandAssignmentExclusions(t *testing.T) {
+	runner, err := lint.New(lint.UnquotedCommandAssignmentRule())
+	require.NoError(t, err, "the documented assignment rule must construct a runner")
+	for _, tt := range []struct {
+		name   string
+		script string
+	}{
+		{"documented environment assignment", "x=pr echo ok"},
+		{"quoted literal", "x=\"pr\""},
+		{"command substitution", "x=$(printf '%s' pr)"},
+		{"exported quoted literal", "export x=\"pr\""},
+		{"declared quoted literal", "declare x=\"pr\""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			diagnostics, err := runner.Run(context.Background(), lint.Input{
+				Document:           &aw.Document{},
+				SourcePath:         "workflow.md",
+				ResolvedMCPScripts: map[string]string{"example": tt.script},
+			})
+			require.NoError(t, err, "intentional shell syntax must be accepted for %s", tt.name)
+			assert.Empty(t, diagnostics, "the assignment rule must accept %s", tt.name)
 		})
 	}
 }
 
+// TestSpec_PublicAPI_UnpinnedPackageExecWarnings checks README.md / Built-in
+// Rules: package commands without exact or immutable versions produce warnings
+// in MCP scripts. Scripts are lint inputs only and are never executed.
+func TestSpec_PublicAPI_UnpinnedPackageExecWarnings(t *testing.T) {
+	rule := lint.UnpinnedPackageExecRule()
+	runner, err := lint.New(rule)
+	require.NoError(t, err, "the documented package execution rule must construct a runner")
+	for _, tt := range []struct {
+		name   string
+		script string
+	}{
+		{"npx", "npx prettier"},
+		{"npm exec", "npm exec -- prettier"},
+		{"npm global install", "npm install -g prettier"},
+		{"uvx", "uvx ruff"},
+		{"uv tool", "uv tool install ruff"},
+		{"pipx", "pipx run ruff"},
+		{"pip", "pip install ruff"},
+		{"uv pip", "uv pip install ruff"},
+		// SPEC_AMBIGUITY: Without @version, Go commands may use dependency
+		// versions selected by the current module. Use explicitly floating
+		// @latest to exercise the documented unpinned-package contract.
+		{"go install", "go install example.com/tools/check@latest"},
+		{"go run", "go run example.com/tools/check@latest"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			diagnostics, err := runner.Run(context.Background(), lint.Input{
+				Document:           &aw.Document{},
+				SourcePath:         "workflow.md",
+				ResolvedMCPScripts: map[string]string{"example": tt.script},
+			})
+			require.NoError(t, err, "package execution linting must succeed for %s", tt.name)
+			require.NotEmpty(t, diagnostics, "%s without an exact or immutable package version must produce a finding", tt.name)
+			for _, diagnostic := range diagnostics {
+				assert.Equal(t, rule.ID, diagnostic.RuleID, "the finding must identify the package execution rule for %s", tt.name)
+				assert.Equal(t, lint.Warning, diagnostic.Severity, "unversioned package execution must be warning-only for %s", tt.name)
+				assert.NotEmpty(t, diagnostic.Path, "the finding must identify a source path for %s", tt.name)
+			}
+		})
+	}
+}
+
+func TestSpec_PublicAPI_SeverityString(t *testing.T) {
+	assert.Equal(t, "error", string(lint.Error))
+	assert.Equal(t, "warning", string(lint.Warning))
+}
+
 // SPEC_AMBIGUITY: README.md does not specify custom-rule validation criteria,
-// exact severity labels, or the individual built-in detection policies.
+// exact/immutable package-version syntax, or most
+// individual built-in detection policies.

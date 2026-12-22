@@ -12,9 +12,10 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/feature/runtimes"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 // GitHub Packages is a documented exception, tested separately below.
@@ -30,6 +31,34 @@ var githubPackageRegistryDomains = []string{
 	"nuget.pkg.github.com",
 	"maven.pkg.github.com",
 	"rubygems.pkg.github.com",
+}
+
+var githubTransportNetworkConfigs = []struct {
+	name    string
+	allowed []string
+	blocked []string
+}{
+	{name: "empty"},
+	{name: "node", allowed: []string{"node"}},
+	{name: "dotnet", allowed: []string{"dotnet"}},
+	{name: "java", allowed: []string{"java"}},
+	{name: "ruby", allowed: []string{"ruby"}},
+	{name: "blocked despite opt-in", allowed: []string{"node"}, blocked: []string{"pkg.github.com"}},
+}
+
+func assertGitHubTransportReachability(t *testing.T, allowed, blocked []string) {
+	t.Helper()
+	for _, host := range append([]string{"github.com", "api.github.com"}, githubPackageRegistryDomains...) {
+		reachable, denied := false, false
+		for _, rule := range allowed {
+			reachable = reachable || awfDomainAllowsHost(rule, host)
+		}
+		for _, rule := range blocked {
+			denied = denied || awfDomainAllowsHost(rule, host)
+		}
+		assert.Equal(t, len(blocked) == 0 || !slices.Contains(githubPackageRegistryDomains, host), reachable && !denied,
+			"host %s; allow=%v block=%v", host, allowed, blocked)
+	}
 }
 
 // AWF treats both bare domains and leading wildcards as suffix rules. Do not use
@@ -63,6 +92,38 @@ func TestAWFDomainRulesOverlap(t *testing.T) {
 		t.Run(tt.a+"/"+tt.b, func(t *testing.T) {
 			assert.Equal(t, tt.want, awfDomainRulesOverlap(tt.a, tt.b))
 			assert.Equal(t, tt.want, awfDomainRulesOverlap(tt.b, tt.a))
+		})
+	}
+}
+
+func TestChromeDomainsRequireSeparateOptIns(t *testing.T) {
+	tests := []struct {
+		ecosystem string
+		host      string
+	}{
+		{"gemini-vendor", "generativelanguage.googleapis.com"},
+		{"node", "storage.googleapis.com"},
+		{"go", "storage.googleapis.com"},
+		{"dart", "storage.googleapis.com"},
+		{"java", "maven-central.storage-download.googleapis.com"},
+		{"java", "maven.google.com"},
+		{"java", "dl.google.com"},
+		{"linux-distros", "packages.cloud.google.com"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.ecosystem+"/"+tt.host, func(t *testing.T) {
+			for _, optIn := range []bool{false, true} {
+				allowed := []string{"chrome"}
+				if optIn {
+					allowed = append(allowed, tt.ecosystem)
+				}
+				domains := GetAllowedDomains(&NetworkPermissions{Allowed: allowed})
+				reachable := false
+				for _, rule := range domains {
+					reachable = reachable || awfDomainAllowsHost(rule, tt.host)
+				}
+				assert.Equal(t, optIn, reachable, "host %q with %q opt-in=%t", tt.host, tt.ecosystem, optIn)
+			}
 		})
 	}
 }
@@ -157,8 +218,7 @@ type engineEcosystemDomainOverlap struct {
 
 func engineDefaultEcosystemOverlaps(ecosystems, defaults map[string][]string) []engineEcosystemDomainOverlap {
 	// These categories describe shared transport or vendor services rather than
-	// gated package ecosystems. Chrome's broad Google vendor rules also cover
-	// Gemini's inference API.
+	// gated package ecosystems.
 	excludedEcosystems := []string{
 		"chrome", "codex-vendor", "copilot-vendor", "defaults", "dev-tools", "gemini-vendor",
 		"fonts", "gh-aw", "github", "github-actions", "local", "threat-detection",
@@ -222,7 +282,7 @@ func TestBehaviorDefinedEngineDefaultsDoNotOverlapEcosystems(t *testing.T) {
 		}
 		checkedBehaviorDefinedEngines++
 		network := definition.Behaviors.Network
-		defaults[path+"/defaults"] = network.Defaults
+		defaults[path+"/defaults"] = expandAllowedDomains(network.Defaults)
 		for provider, domain := range network.ProviderDomains {
 			defaults[path+"/provider/"+provider] = []string{domain}
 		}
@@ -300,17 +360,60 @@ func TestGitHubTransportPackageRegistryException(t *testing.T) {
 		network := &NetworkPermissions{Allowed: []string{"github"}, Blocked: []string{"pkg.github.com"}}
 		allowed := GetAllowedDomains(network)
 		blocked := GetBlockedDomains(network)
-		for _, host := range append([]string{"github.com", "api.github.com"}, githubPackageRegistryDomains...) {
-			reachable, denied := false, false
-			for _, rule := range allowed {
-				reachable = reachable || awfDomainAllowsHost(rule, host)
-			}
-			for _, rule := range blocked {
-				denied = denied || awfDomainAllowsHost(rule, host)
-			}
-			assert.Equal(t, !slices.Contains(githubPackageRegistryDomains, host), reachable && !denied, host)
-		}
+		assertGitHubTransportReachability(t, allowed, blocked)
 	})
+}
+
+func TestBehaviorEngineGitHubTransportEffectiveRules(t *testing.T) {
+	baseline := []string{"host.docker.internal", "github.com", "raw.githubusercontent.com"}
+	native := append(slices.Clone(baseline), "api.github.com", "objects.githubusercontent.com")
+	for _, tt := range []struct {
+		name     string
+		expected []string
+	}{
+		{"aider", native},
+		{"crush", append(slices.Clone(native), "release-assets.githubusercontent.com")},
+		{"deepseek-harness", native},
+		{"goose", append(slices.Clone(native), "release-assets.githubusercontent.com")},
+		{"opencode", baseline},
+		{"cursor", native},
+		{"kiro", native},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			source, err := os.ReadFile("../../.github/workflows/shared/" + tt.name + ".md")
+			require.NoError(t, err)
+			parts := strings.SplitN(string(source), "---", 3)
+			require.Len(t, parts, 3)
+			var frontmatter struct {
+				Engine EngineDefinition `yaml:"engine"`
+			}
+			require.NoError(t, yaml.Unmarshal([]byte(parts[1]), &frontmatter))
+			engine, err := NewBehaviorDefinedEngine(&frontmatter.Engine)
+			require.NoError(t, err)
+			for _, config := range githubTransportNetworkConfigs {
+				t.Run(config.name, func(t *testing.T) {
+					data := &WorkflowData{
+						Model:   "copilot/auto",
+						Engine:  &EngineConfig{ID: tt.name},
+						Network: NetworkPermissions{Allowed: config.allowed, Blocked: config.blocked, ExplicitlyDefined: true},
+					}
+					command := engine.buildFirewallCommand(frontmatter.Engine.Behaviors.Execution, NewMainEngineRun(data), "/tmp/gh-aw/agent-stdio.log", "agent", UniversalLLMBackendCopilot)
+					allowed := firewallDomainRules(t, command, "allowDomains")
+					if len(config.allowed) == 0 {
+						assert.ElementsMatch(t, tt.expected, allowed)
+					} else {
+						assert.Subset(t, allowed, getEcosystemDomains(config.allowed[0]))
+					}
+					var blocked []string
+					if len(config.blocked) > 0 {
+						blocked = firewallDomainRules(t, command, "blockDomains")
+						assert.Equal(t, config.blocked, blocked)
+					}
+					assertGitHubTransportReachability(t, allowed, blocked)
+				})
+			}
+		})
+	}
 }
 
 // TestNetworkPermissionsGatePackageRegistries is the end-to-end guarantee: a restrictive
@@ -320,7 +423,7 @@ func TestNetworkPermissionsGatePackageRegistries(t *testing.T) {
 	tests := []struct {
 		name              string
 		network           *NetworkPermissions
-		runtimes          map[string]any
+		runtimes          map[string]runtimes.Entry
 		expectContains    []string
 		expectNotContains []string
 	}{
@@ -355,13 +458,13 @@ func TestNetworkPermissionsGatePackageRegistries(t *testing.T) {
 		{
 			name:           "node runtime declaration includes npm",
 			network:        &NetworkPermissions{Allowed: []string{"defaults"}},
-			runtimes:       map[string]any{"node": map[string]any{"version": "24"}},
+			runtimes:       map[string]runtimes.Entry{"node": {Version: "24"}},
 			expectContains: []string{"registry.npmjs.org"},
 		},
 		{
 			name:           "python runtime declaration includes pypi",
 			network:        &NetworkPermissions{Allowed: []string{"defaults"}},
-			runtimes:       map[string]any{"python": map[string]any{"version": "3.12"}},
+			runtimes:       map[string]runtimes.Entry{"python": {Version: "3.12"}},
 			expectContains: []string{"pypi.org", "files.pythonhosted.org"},
 		},
 	}

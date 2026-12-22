@@ -8,6 +8,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/workflow/actionslanguageservice"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 	"github.com/goccy/go-yaml"
 )
 
@@ -15,13 +16,13 @@ import (
 const promptGitHubScriptToken = "no-authentication"
 
 func promptValueUsesCredentials(value string) bool {
-	return slices.ContainsFunc(interpolationReferences(value), isCredentialReference)
+	return slices.ContainsFunc(conditions.InterpolationReferences(value), isCredentialReference)
 }
 
 func isCredentialReference(path []string) bool {
-	return referenceHasPrefix(path, []string{"secrets"}) ||
-		referenceHasPrefix(path, []string{"github", "token"}) ||
-		referenceHasPrefix(path, []string{"github", "*"}) ||
+	return conditions.ReferenceHasPrefix(path, []string{"secrets"}) ||
+		conditions.ReferenceHasPrefix(path, []string{"github", "token"}) ||
+		conditions.ReferenceHasPrefix(path, []string{"github", "*"}) ||
 		slices.EqualFunc(path, []string{"github"}, strings.EqualFold)
 }
 
@@ -70,31 +71,33 @@ func valueUsesCredentialReference(value string) bool {
 	return false
 }
 
-func validatePromptSecretBindings(data *WorkflowData, localImports string) error {
-	env := parseEnvYAMLSection(data.Env)
-	prompt := removeXMLComments(data.MarkdownContent + "\n" + data.MainWorkflowMarkdown + "\n" + data.PromptMarkdown + "\n" + data.ImportedMarkdown + "\n" + localImports)
-	for _, ref := range interpolationReferences(wrapExpressionsInTemplateConditionals(prompt)) {
+func validatePromptSecretBindings(config *PromptConfig, localImports string, env map[string]any) error {
+	prompt := removeXMLComments(config.MarkdownContent + "\n" + config.MainWorkflowMarkdown + "\n" + config.PromptMarkdown + "\n" + config.ImportedMarkdown + "\n" + localImports)
+	for _, ref := range conditions.InterpolationReferences(wrapExpressionsInTemplateConditionals(prompt)) {
 		if len(ref) < 2 || !strings.EqualFold(ref[0], "env") { //nolint:uncheckedsliceindex // Short-circuiting checks the context bounds.
 			continue
 		}
 		name := ref[1] //nolint:uncheckedsliceindex // The context and variable name are checked above.
-		credential := false
-		switch strings.ToUpper(name) {
-		case "GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN", "GH_AW_GITHUB_TOKEN", "GH_AW_GITHUB_MCP_SERVER_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN":
-			credential = true
-		}
-		for key, value := range env {
-			if strings.EqualFold(key, name) {
-				if text, ok := value.(string); ok {
-					credential = credential || promptValueUsesCredentials(text)
-				}
-			}
-		}
-		if credential {
+		if promptEnvironmentVariableUsesCredentials(env, name) {
 			return fmt.Errorf("prompt expression env.%s references a credential; prompt creation has no secrets available. Use a non-secret environment variable or pass credentials only to the step that needs them", name)
 		}
 	}
 	return nil
+}
+
+func promptEnvironmentVariableUsesCredentials(env map[string]any, name string) bool {
+	switch strings.ToUpper(name) {
+	case "GITHUB_TOKEN", "GH_TOKEN", "COPILOT_GITHUB_TOKEN", "GH_AW_GITHUB_TOKEN", "GH_AW_GITHUB_MCP_SERVER_TOKEN", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN":
+		return true
+	}
+	for key, value := range env {
+		if strings.EqualFold(key, name) {
+			if text, ok := value.(string); ok && promptValueUsesCredentials(text) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func configureCredentialFreePromptAction(step *WorkflowStep) error {
@@ -125,7 +128,7 @@ func configureCredentialFreePromptAction(step *WorkflowStep) error {
 }
 
 // Prompt modules receive no authenticated API client or inherited credentials.
-func writeCredentialFreePromptSteps(output *strings.Builder, content string, data *WorkflowData, intendedPromptContent map[string]string) error {
+func writeCredentialFreePromptSteps(output *strings.Builder, content string, envNames []string, intendedPromptContent map[string]string) error {
 	var steps []WorkflowStep
 	comments := yaml.CommentMap{}
 	if err := yaml.UnmarshalWithOptions([]byte(content), &steps, yaml.CommentToMap(comments)); err != nil {
@@ -148,7 +151,7 @@ func writeCredentialFreePromptSteps(output *strings.Builder, content string, dat
 		}
 		// Inherited workflow env is not a prompt capability. Explicit expression
 		// bindings are evaluated by Actions against the enclosing env context.
-		for key := range parseEnvYAMLSection(data.Env) {
+		for _, key := range envNames {
 			if _, selected := step.Env[key]; !selected {
 				step.Env[key] = ""
 			}

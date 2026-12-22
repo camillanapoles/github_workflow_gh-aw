@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -21,11 +22,27 @@ var ErrUnsupportedSyntax = errors.New("unsupported schedule syntax")
 // durationPattern matches short duration format: number followed by unit (pre-compiled for performance)
 var durationPattern = regexp.MustCompile(`^(\d+)([hdwm]|mo)$`)
 
+// scheduleExpressionCharacters keeps schedule text safe to embed in generated workflows.
+var scheduleExpressionCharacters = regexp.MustCompile(`^[A-Za-z0-9:+*/, -]{1,128}$`)
+
 // ScheduleParser parses human-friendly schedule expressions into cron expressions
 type ScheduleParser struct {
 	input  string
 	tokens []string
 	pos    int
+}
+
+// NormalizeScheduleExpression validates schedule text and collapses whitespace,
+// preserving the expression rather than replacing it with its compiled cron.
+func NormalizeScheduleExpression(input string) (string, error) {
+	expression := strings.Join(strings.Fields(input), " ")
+	if !scheduleExpressionCharacters.MatchString(expression) {
+		return "", errors.New("must be a schedule expression of at most 128 letters, digits, spaces, and : + - * / ,")
+	}
+	if _, _, err := ParseSchedule(expression); err != nil {
+		return "", fmt.Errorf("invalid schedule expression: %w", err)
+	}
+	return expression, nil
 }
 
 // ParseSchedule converts a human-friendly schedule expression into a cron expression
@@ -162,7 +179,7 @@ func (p *ScheduleParser) parseShortDurationInterval(hasWeekdaysSuffix bool) (str
 	if err := p.validateIntervalTimeClause(2, hasWeekdaysSuffix); err != nil {
 		return "", true, err
 	}
-	if err := validateMinimumInterval(interval, unit); err != nil {
+	if err := validateScheduleInterval(interval, unit); err != nil {
 		return "", true, err
 	}
 
@@ -215,7 +232,7 @@ func (p *ScheduleParser) parseLongInterval(hasWeekdaysSuffix bool) (string, erro
 	if err := p.validateIntervalTimeClause(3, hasWeekdaysSuffix); err != nil {
 		return "", err
 	}
-	if err := validateMinimumInterval(interval, unit); err != nil {
+	if err := validateScheduleInterval(interval, unit); err != nil {
 		return "", err
 	}
 	return formatLongIntervalCron(interval, unit, hasWeekdaysSuffix)
@@ -264,13 +281,24 @@ func (p *ScheduleParser) validateIntervalTimeClause(startPos int, hasWeekdaysSuf
 	return nil
 }
 
-func validateMinimumInterval(interval int, unit string) error {
+func validateScheduleInterval(interval int, unit string) error {
 	totalMinutes, err := intervalToMinutes(interval, unit)
 	if err != nil {
 		return err
 	}
 	if totalMinutes < 5 {
 		return fmt.Errorf("minimum schedule interval is 5 minutes, got %d minute(s)", totalMinutes)
+	}
+	// Cron steps reset at the hour or day boundary.
+	switch unit {
+	case "m", "minutes":
+		if 60%interval != 0 {
+			return fmt.Errorf("minute interval %d is not supported: it must divide 60 evenly (5, 6, 10, 12, 15, 20, 30, 60). Use a different interval or an external scheduler", interval)
+		}
+	case "h", "hours":
+		if 24%interval != 0 {
+			return fmt.Errorf("hour interval %d is not supported: it must divide 24 evenly (1, 2, 3, 4, 6, 8, 12, 24). Use a different interval or an external scheduler", interval)
+		}
 	}
 	return nil
 }
@@ -446,25 +474,61 @@ func (p *ScheduleParser) parseWeeklyBase() (string, error) {
 	if len(p.tokens) < 3 || p.tokens[1] != "on" {
 		return "", errors.New("weekly schedule requires 'on <weekday>' or use 'weekly' alone for fuzzy schedule")
 	}
+	return p.parseWeeklyDaySchedule()
+}
 
-	weekdayStr := p.tokens[2]
-	weekday := mapWeekday(weekdayStr)
-	if weekday == "" {
-		return "", fmt.Errorf("invalid weekday '%s'", weekdayStr)
-	}
-	if len(p.tokens) == 3 {
-		return fmt.Sprintf("FUZZY:WEEKLY:%s * * *", weekday), nil
-	}
-	if p.tokens[3] != "around" {
-		return "", fmt.Errorf("'weekly on <weekday> at <time>' syntax is not supported. Use fuzzy schedules like 'weekly on %s' (scattered), 'weekly on %s around <time>', or standard cron syntax (e.g., '30 6 * * %s'): %w", weekdayStr, weekdayStr, weekday, ErrUnsupportedSyntax)
+func (p *ScheduleParser) parseWeeklyDaySchedule() (string, error) {
+	const start = 2 // Skip "weekly on".
+	var weekdays []string
+	next := start
+	for {
+		if next == len(p.tokens) {
+			return "", fmt.Errorf("expected weekday after 'and': %w", ErrUnsupportedSyntax)
+		}
+		day := p.tokens[next]
+		weekday := mapWeekday(day)
+		if weekday == "" {
+			if next > start {
+				return "", fmt.Errorf("invalid weekday '%s' after 'and': %w", day, ErrUnsupportedSyntax)
+			}
+			return "", fmt.Errorf("invalid weekday '%s'", day)
+		}
+		if slices.Contains(weekdays, weekday) {
+			return "", fmt.Errorf("duplicate weekday '%s': %w", day, ErrUnsupportedSyntax)
+		}
+		weekdays = append(weekdays, weekday)
+		next++
+		if next == len(p.tokens) || p.tokens[next] != "and" {
+			break
+		}
+		next++
 	}
 
-	timeStr, err := p.extractTime(4)
-	if err != nil {
-		return "", err
+	slices.Sort(weekdays)
+	days := strings.Join(weekdays, ",")
+	if next == len(p.tokens) {
+		return fmt.Sprintf("FUZZY:WEEKLY:%s * * *", days), nil
 	}
-	minute, hour := parseTime(timeStr)
-	return fmt.Sprintf("FUZZY:WEEKLY_AROUND:%s:%s:%s * * *", weekday, hour, minute), nil
+	switch p.tokens[next] {
+	case "morning", "early", "late":
+		window := strings.Join(p.tokens[next:], " ")
+		switch window {
+		case "morning", "early morning", "late morning":
+			return fmt.Sprintf("FUZZY:WEEKLY_MORNING:%s:%s * * *", days, strings.ReplaceAll(window, " ", "_")), nil
+		default:
+			return "", fmt.Errorf("expected 'morning', 'early morning', or 'late morning' after weekdays; use a separate 'timezone' field for local time: %w", ErrUnsupportedSyntax)
+		}
+	case "around":
+		timeStr, err := p.extractTime(next + 1)
+		if err != nil {
+			return "", err
+		}
+		minute, hour := parseTime(timeStr)
+		return fmt.Sprintf("FUZZY:WEEKLY_AROUND:%s:%s:%s * * *", days, hour, minute), nil
+	default:
+		dayList := strings.Join(p.tokens[start:next], " ")
+		return "", fmt.Errorf("'weekly on <weekday> at <time>' syntax is not supported. Use fuzzy schedules like 'weekly on %s' (scattered), 'weekly on %s around <time>', or standard cron syntax (e.g., '30 6 * * %s'): %w", dayList, dayList, days, ErrUnsupportedSyntax)
+	}
 }
 
 func (p *ScheduleParser) parseNamedFuzzyBase(name, cronExpr string) (string, error) {

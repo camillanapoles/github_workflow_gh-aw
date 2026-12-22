@@ -4,9 +4,21 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/workqueue/protocol"
 )
+
+// dispatchPoolName validates pool names, which name generated wq-<pool>.yml workflows.
+var dispatchPoolName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+// deadlineDurationPattern matches a positive integer followed by an optional space and unit.
+var deadlineDurationPattern = regexp.MustCompile(`^([1-9][0-9]{0,5}) ?(m|minutes?|h|hours?|d|days?|w|weeks?)$`)
 
 // IssuesSettings describes optional Issues projection, not queue authority.
 // Nil Settings.Issues means disabled; true or {} uses the default label and title prefix.
@@ -16,18 +28,42 @@ type IssuesSettings struct {
 	OrphanedAfterDays int    `json:"orphaned_after_days"`
 }
 
+// defaultIssuesSettings is the Issues projection of `issues: true`, and of project mode when `issues` is omitted.
+func defaultIssuesSettings() *IssuesSettings {
+	return &IssuesSettings{Label: "work", TitlePrefix: "[WQ]", OrphanedAfterDays: 30}
+}
+
+// DecodeIssues decodes a JSON- or YAML-decoded work_queue.issues value.
+func DecodeIssues(raw any) (*IssuesSettings, error) {
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, settingsError("work_queue.issues", "must be JSON data")
+	}
+	return parseIssuesSettings(data)
+}
+
+// MaxBackoff bounds the producer backoff size and step.
+const MaxBackoff = runtimeBackoff
+
+// BackoffConfig is the compiled GH_AW_WORK_QUEUE_BACKOFF of a scheduled producer.
+type BackoffConfig struct {
+	Size      int      `json:"size"`
+	Step      int      `json:"step,omitempty"`
+	Schedules []string `json:"schedules"`
+}
+
 func parseIssuesSettings(data []byte) (*IssuesSettings, error) {
 	switch string(bytes.TrimSpace(data)) {
 	case "false":
 		return nil, nil
 	case "true":
-		return &IssuesSettings{Label: "work", TitlePrefix: "[work queue]", OrphanedAfterDays: 30}, nil
+		return defaultIssuesSettings(), nil
 	}
 	fields, err := settingsObject(data, "work_queue.issues", []string{"label", "title_prefix", "orphaned_after_days"})
 	if err != nil {
 		return nil, fmt.Errorf("work_queue.issues: use true, false, or an object with optional literal label, title_prefix, and orphaned_after_days: %w", err)
 	}
-	issues := &IssuesSettings{Label: "work", TitlePrefix: "[work queue]", OrphanedAfterDays: 30}
+	issues := defaultIssuesSettings()
 	if data, exists := fields["label"]; exists {
 		var label string
 		if json.Unmarshal(data, &label) != nil || strings.TrimSpace(label) == "" || len(label) > 33 ||
@@ -55,14 +91,6 @@ func parseIssuesSettings(data []byte) (*IssuesSettings, error) {
 }
 
 func decodeSettingsScalars(fields map[string]json.RawMessage, settings *Settings) error {
-	if value, ok := fields["mode"]; ok {
-		var mode string
-		if json.Unmarshal(value, &mode) != nil ||
-			(mode != "weighted-priority" && mode != "strict-priority") {
-			return settingsError("work_queue.mode", "must be weighted-priority or strict-priority")
-		}
-		settings.Mode = mode
-	}
 	for _, field := range []string{"concurrency", "pending_limit"} {
 		if value, ok := fields[field]; ok {
 			target := &settings.Concurrency
@@ -79,51 +107,6 @@ func decodeSettingsScalars(fields map[string]json.RawMessage, settings *Settings
 	return nil
 }
 
-func parseSettingsClassWeights(data []byte) ([]int, error) {
-	var values []json.RawMessage
-	if json.Unmarshal(data, &values) != nil || len(values) != 5 {
-		return nil, settingsError("work_queue.class_weights", "must contain exactly five integer weights in 1..1000")
-	}
-	weights := make([]int, 0, len(values))
-	for index, raw := range values {
-		weight, err := settingsInteger(raw, fmt.Sprintf("work_queue.class_weights[%d]", index), 1000)
-		if err != nil {
-			return nil, err
-		}
-		weights = append(weights, weight)
-	}
-	return weights, nil
-}
-
-func parseSettingsAccountingWeights(data []byte) (map[string]int, error) {
-	values, err := settingsObject(data, "work_queue.accounting_weights", nil)
-	if err != nil {
-		return nil, err
-	}
-	if len(values) > 1024 {
-		return nil, settingsError("work_queue.accounting_weights", "must contain at most 1024 keys")
-	}
-	weights := map[string]int{"": 1}
-	for _, key := range sortedSettingsKeys(values) {
-		property := "work_queue.accounting_weights." + key
-		if !validKey(key) {
-			return nil, settingsError(property, "must be an accounting key of at most 128 UTF-8 bytes without control characters")
-		}
-		weight, err := settingsInteger(values[key], property, 1000)
-		if err != nil {
-			return nil, err
-		}
-		if key == "" && weight != 1 {
-			return nil, settingsError(property, "the default accounting key must have weight 1")
-		}
-		weights[key] = weight
-	}
-	if len(weights) > 1024 {
-		return nil, settingsError("work_queue.accounting_weights", "must contain at most 1024 keys including the default key")
-	}
-	return weights, nil
-}
-
 func parseSettingsPools(data []byte, settings Settings) (map[string]PoolSettings, error) {
 	values, err := settingsObject(data, "work_queue.pools", nil)
 	if err != nil {
@@ -133,14 +116,20 @@ func parseSettingsPools(data []byte, settings Settings) (map[string]PoolSettings
 		return nil, settingsError("work_queue.pools", "must contain at most 64 scheduling pools")
 	}
 	pools := map[string]PoolSettings{}
-	for _, name := range sortedSettingsKeys(values) {
+	names := map[string]string{"default": "default"} // The implicit pool also generates a workflow.
+	for _, name := range sliceutil.SortedKeys(values) {
 		property := "work_queue.pools." + name
-		if !validIdentity(name, false, 256) {
-			return nil, settingsError(property, "pool name must be a nonempty identity of at most 256 UTF-8 bytes")
+		if !dispatchPoolName.MatchString(name) {
+			return nil, settingsError(property, "pool name must start with an ASCII letter or digit and contain 1..64 ASCII letters, digits, '_' or '-' because it names the generated wq-<pool>.yml dispatcher workflow")
 		}
+		folded := strings.ToLower(name)
+		if existing, ok := names[folded]; ok && existing != name {
+			return nil, settingsError(property, fmt.Sprintf("pool name collides with %q because dispatcher workflow file names are case-insensitive", existing))
+		}
+		names[folded] = name
 		pool, err := parsePoolSettings(values[name], property, PoolSettings{
-			Concurrency: settings.Concurrency, Retry: settings.Retry,
-		})
+			Concurrency: settings.Concurrency, Retry: settings.Retry, Frequency: DefaultFrequency, Mode: settings.Mode,
+		}, settings)
 		if err != nil {
 			return nil, err
 		}
@@ -149,22 +138,19 @@ func parseSettingsPools(data []byte, settings Settings) (map[string]PoolSettings
 	return pools, nil
 }
 
-func parsePoolSettings(data []byte, property string, defaults PoolSettings) (PoolSettings, error) {
-	fields, err := settingsObject(data, property, []string{"concurrency", "per_account_limit", "retry"})
+func parsePoolSettings(data []byte, property string, defaults PoolSettings, settings Settings) (PoolSettings, error) {
+	fields, err := settingsObject(data, property, []string{"concurrency", "retry", "frequency", "mode", "deadline"})
 	if err != nil {
 		return PoolSettings{}, err
 	}
-	for _, field := range []string{"concurrency", "per_account_limit"} {
-		if raw, ok := fields[field]; ok {
-			target := &defaults.Concurrency
-			if field == "per_account_limit" {
-				target = &defaults.PerAccountLimit
-			}
-			value, err := settingsInteger(raw, property+"."+field, 4096)
-			if err != nil {
-				return PoolSettings{}, err
-			}
-			*target = value
+	if raw, ok := fields["mode"]; ok {
+		if defaults.Mode, err = parseSettingsMode(raw, property+".mode"); err != nil {
+			return PoolSettings{}, err
+		}
+	}
+	if raw, ok := fields["concurrency"]; ok {
+		if defaults.Concurrency, err = settingsInteger(raw, property+".concurrency", 4096); err != nil {
+			return PoolSettings{}, err
 		}
 	}
 	if raw, ok := fields["retry"]; ok {
@@ -173,5 +159,87 @@ func parsePoolSettings(data []byte, property string, defaults PoolSettings) (Poo
 			return PoolSettings{}, err
 		}
 	}
+	if raw, ok := fields["frequency"]; ok {
+		var frequency string
+		if json.Unmarshal(raw, &frequency) != nil {
+			return PoolSettings{}, settingsError(property+".frequency", `must be a schedule expression such as "every 10m", "hourly", "daily around 9:00", or a cron expression`)
+		}
+		defaults.Frequency, err = parser.NormalizeScheduleExpression(frequency)
+		if err != nil {
+			return PoolSettings{}, settingsError(property+".frequency", err.Error())
+		}
+	}
+	var explicitDeadline *int
+	if raw, ok := fields["deadline"]; ok {
+		minutes, err := parseSettingsDeadline(raw, property+".deadline")
+		if err != nil {
+			return PoolSettings{}, err
+		}
+		explicitDeadline = &minutes
+	}
+	defaults.Deadline = resolvePoolDeadline(settings, defaults.Frequency, explicitDeadline)
 	return defaults, nil
+}
+
+// parseSettingsMode accepts only the tracker modes "issue" and "project".
+func parseSettingsMode(raw json.RawMessage, property string) (string, error) {
+	var mode string
+	if json.Unmarshal(raw, &mode) != nil || mode != ModeIssue && mode != ModeProject {
+		return "", settingsError(property, `must be "issue" or "project"`)
+	}
+	return mode, nil
+}
+
+// parseSettingsDeadline parses false (no deadline, 0) or a duration string in 1..DeadlineMinutesMax minutes.
+func parseSettingsDeadline(raw json.RawMessage, property string) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("false")) {
+		return 0, nil
+	}
+	var text string
+	if json.Unmarshal(trimmed, &text) != nil {
+		return 0, settingsError(property, `must be false or a duration such as "3 days", "12h" or "2 weeks", at most 365 days`)
+	}
+	match := deadlineDurationPattern.FindStringSubmatch(text)
+	if match == nil {
+		return 0, settingsError(property, `must be false or a duration such as "3 days", "12h" or "2 weeks", at most 365 days`)
+	}
+	count, err := strconv.Atoi(match[1])
+	if err != nil {
+		return 0, settingsError(property, `must be false or a duration such as "3 days", "12h" or "2 weeks", at most 365 days`)
+	}
+	var multiplier int
+	switch match[2] {
+	case "m", "minute", "minutes":
+		multiplier = 1
+	case "h", "hour", "hours":
+		multiplier = 60
+	case "d", "day", "days":
+		multiplier = 1440
+	case "w", "week", "weeks":
+		multiplier = 10080
+	default:
+		return 0, settingsError(property, `must be false or a duration such as "3 days", "12h" or "2 weeks", at most 365 days`)
+	}
+	if count > protocol.DeadlineMinutesMax/multiplier {
+		return 0, settingsError(property, `must be false or a duration such as "3 days", "12h" or "2 weeks", at most 365 days`)
+	}
+	minutes := count * multiplier
+	return minutes, nil
+}
+
+// resolvePoolDeadline selects the pool's Work deadline in minutes (0 = none):
+// pool override -> repository default (including explicit false) -> 3 days for daily frequency -> none.
+func resolvePoolDeadline(settings Settings, frequency string, explicit *int) int {
+	if explicit != nil {
+		return *explicit
+	}
+	if settings.deadlineSet || settings.Deadline != 0 {
+		return settings.Deadline
+	}
+	cron, _, err := parser.ParseSchedule(frequency)
+	if err == nil && parser.IsDailySchedule(cron) {
+		return dailyDeadlineMinutes
+	}
+	return 0
 }

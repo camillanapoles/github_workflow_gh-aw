@@ -18,7 +18,7 @@ as validity predicates; it does not prove that the implementation refines them.
 
 Use Java 21 and the repository's checksum-pinned TLA+ Tools v1.7.4
 (TLC 2.19), following the
-[formal-methods runtime instructions](../../.github/aw/formal-methods.md).
+[formal-methods runtime instructions](../../.github/aw/tla.md).
 On macOS, the installer supports `--jar-only` with separately installed Java.
 The checker verifies the pinned jar digest before executing it.
 
@@ -46,6 +46,10 @@ model, checks 18 single-fault mutations against exact expected invariant
 failures, then checks six reachability witnesses with security invariants still
 enabled. Parse errors, timeouts, deadlocks, wrong invariant failures, missing
 traces, wrong tooling and incomplete baseline searches are failures.
+
+Sync note (2026-12-07): the 18 invariant names in `WebhookGateway.cfg` and the
+18 single-fault rows in `check.py`'s `CONTROLS` list match the counts stated
+above.
 
 ## Abstraction and ordering
 

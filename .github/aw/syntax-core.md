@@ -4,6 +4,10 @@ description: Core GitHub Actions frontmatter fields supported by GitHub Agentic 
 
 ## Complete Frontmatter Schema
 
+See [syntax.md](syntax.md) for the schema index. Before setting any field below, read its complete entry for type, defaults, and security limits. Treat `pkg/parser/schemas/main_workflow_schema.json` as authoritative if an entry conflicts with it.
+
+<!-- instruction-prefix-end -->
+
 The YAML frontmatter supports these fields:
 
 ### Core GitHub Actions Fields
@@ -12,11 +16,11 @@ The YAML frontmatter supports these fields:
   - String: `"push"`, `"issues"`, etc.
   - Object: Complex trigger configuration
   - Special: `slash_command:` for /mention triggers
-  - **`forks:`** - Fork allowlist for `pull_request` triggers (array or string). By default, workflows block all forks and only allow same-repo PRs. Use `["*"]` to allow all forks, or specify patterns like `["org/*", "user/repo"]`
+  - **`forks:`** - Fork allowlist for `pull_request` triggers (array or string; or object `{author-association: [...]}` with values such as `MEMBER` or `COLLABORATOR`, where an empty list allows only same-repo PRs). By default, workflows block all forks and only allow same-repo PRs. Use `["*"]` to allow all forks, or specify patterns like `["org/*", "user/repo"]`
   - **`stop-after:`** - Can be included in the `on:` object to set a deadline for workflow execution. Supports absolute timestamps ("YYYY-MM-DD HH:MM:SS"), relative time deltas (+25h, +3d, +1d12h), or a GitHub Actions expression (e.g. `${{ inputs.stop-after }}`) resolved at runtime instead of compile time. The minimum unit for relative/literal deltas is hours (h). Literal values use precise date calculations that account for varying month lengths; recompile with `gh aw compile --refresh-stop-time` to reset a literal deadline.
   - **`cooldown:`** - Can be included in the `on:` object to block the `agent` job from starting again shortly after the most recent completed run. Value must be a literal Go duration string of at least 5 minutes (e.g. `"30m"`, `"2h"`); GitHub Actions expressions are rejected. Fails open (allows activation) if run history cannot be queried.
   - **`reaction:`** - Add emoji reactions to triggering items
-  - **`status-comment:`** - Post status comments when workflow starts/completes on the triggering issue, pull request, or discussion (boolean, or object with `issues`/`pull-requests`/`discussions` booleans to control trigger groups independently). Defaults to `true` for `slash_command` and `label_command` triggers; defaults to `false` for all other triggers. Must be explicitly enabled for non-command triggers with `status-comment: true`.
+  - **`status-comment:`** - Post status comments when workflow starts/completes on the triggering issue, pull request, or discussion (boolean, or object with `issues`/`pull-requests`/`discussions` booleans to control trigger groups independently). Defaults to `true` for `slash_command` and `label_command` triggers; defaults to `false` for all other triggers. Must be explicitly enabled for non-command triggers with `status-comment: true`. For `slash_command` and `label_command` only, `status-comment: failure-only` keeps the reaction, skips start/success comments, and posts a run link after an accepted command fails.
   - **`manual-approval:`** - Require manual approval using environment protection rules
   - **`skip-roles:`** - Skip workflow execution for users with specific repository roles (array)
     - Available roles: `admin`, `maintainer`/`maintain`, `write`, `triage`, `read`
@@ -57,6 +61,11 @@ The YAML frontmatter supports these fields:
 
     - Query is automatically scoped to the current repository (use `scope: none` for cross-repo queries)
     - Use to gate workflows on preconditions (e.g., only run if open PRs exist)
+  - **Efficient skip-if queries**: prefer the subset evaluated via GraphQL/REST instead of the rate-limited search API (30 req/min):
+    - Allowed: `is:`/`type:`/`state:` (`issue`, `pr`, `open`, `closed`, `merged`), `label:` (one or more, AND), `author:`, `assignee:`, `mentions:` (plain logins), `sort:`
+    - Must stay scoped to one repository (default scope; not `scope: none`)
+    - Falls back to search: free text, `in:title`/`in:body`, negation (`-label:`), comma label lists (`label:a,b`), `org:`, `@me`, other qualifiers
+    - Prefer a marker label (`is:issue is:open label:my-workflow`) over title/body text matching when designing dedup gates
   - **`skip-if-check-failing:`** - Skip workflow execution when CI checks are failing on the triggering ref (boolean or object)
     - Boolean format: `skip-if-check-failing: true` (skip if any check is failing or pending)
     - Object format with filtering:
@@ -103,6 +112,10 @@ The YAML frontmatter supports these fields:
 
   - **`report-blocked-version:`** - Whether the activation job creates/updates a notification issue when compiled with a blocked `gh-aw` version (boolean, default: `true`). Set `false` to suppress just the notification issue while keeping the blocked-version hard failure active; independent of `check-for-updates` (disables the whole check) and `safe-outputs.report-failure-as-issue`.
 
+  - **`activation-context:`** - Commit the activation checkout uses on `pull_request`, `pull_request_review`, and `pull_request_review_comment` events (`base` or `current`, default: `base`)
+    - `base` pins to the PR base SHA so PR authors cannot change the instructions used to process their own PR
+    - `current` uses the run's own commit (the PR merge commit); use it for workflows introduced by the PR, such as in stacked PRs. PR authors then control the prompt, runtime imports, skills, and agent configuration
+
 - **`github-app:`** - Top-level GitHub App credentials, used as a fallback for every nested `github-app` token-minting operation (`on.github-app`, `safe-outputs.github-app`, `checkout.github-app`, `tools.github.github-app`, `dependencies.github-app`) that does not define its own. Same fields as `on.github-app` above (`client-id`/`app-id`, `private-key`, `owner`, `repositories`).
 
 - **`permissions:`** - GitHub token permissions
@@ -115,7 +128,7 @@ The YAML frontmatter supports these fields:
 - **`runs-on-slim:`** - Runner type for all framework/generated jobs (activation, safe-outputs, unlock, etc.). Defaults to `ubuntu-slim`. `safe-outputs.runs-on` takes precedence for safe-output jobs specifically.
 - **`runner:`** - Runner configuration (object).
   - `topology: arc-dind` (only enum value) targets GitHub ARC runners with rootless Docker-in-Docker: gh-aw emits the topology in the AWF config, redirects the tool cache to a shared volume, and validates that no generated step requires root. AWF then activates split-filesystem handling, network isolation, sysroot staging, and DinD pre-staging automatically.
-  - `installation: rootless | privileged` sets install privilege for the Copilot CLI and threat-detect binaries in agent and detection jobs. `rootless` installs to the job-scoped `$RUNNER_TEMP/gh-aw/bin` (AWF mounts it read-only) without `sudo`; `privileged` uses `sudo` into `/usr/local/bin` and is rejected with `arc-dind`. When omitted, installers choose rootless for `arc-dind` or when the runner is neither root nor able to `sudo -n true`. It does not change AWF runtime privileges; leave `topology` unset on native runners.
+  - `installation: rootless | privileged` sets install privilege for the Copilot CLI in agent and detection jobs. `rootless` installs to the job-scoped `$RUNNER_TEMP/gh-aw/bin` (AWF mounts it read-only) without `sudo`; `privileged` uses `sudo` into `/usr/local/bin` and is rejected with `arc-dind`. When omitted, the installer chooses rootless for `arc-dind` or when the runner is neither root nor able to `sudo -n true`. It does not change AWF runtime privileges; leave `topology` unset on native runners.
 
   ```yaml
   runner:
@@ -154,9 +167,9 @@ The YAML frontmatter supports these fields:
 - **`pre-steps:`** - Custom workflow steps to run at the very beginning of the agent job, before checkout (object). Use for token minting or setup that must happen before the repository is checked out. Step outputs are available via `${{ steps.<id>.outputs.<name> }}` and can be referenced in `checkout.github-token` to avoid masked-value cross-job boundary issues. Same security restrictions apply as for `steps:`.
   - For job-scoped hooks under `jobs.<job-id>`, `setup-steps` run before framework GitHub App token minting and checkout, while `pre-steps` run after compiler setup and before the job's main steps.
   - Give an official `actions/create-github-app-token` pre-step the reserved `id: create-token` to have the compiler prefer its output for compiler-owned default GitHub token bindings later in the same generated job, and to auto-grant `id-token: write` on the minting job (unless `id-token: none` or `safe-outputs.id-token: none` disables it). Only that action with that exact ID triggers this wiring; authored step environments and explicitly configured credentials are left unchanged.
-- **`steps:`** - Custom workflow steps before AI execution (object). **Security Notice**: Custom steps run OUTSIDE the firewall sandbox with standard GitHub Actions security but NO network egress controls. Use only for deterministic data preparation, not agentic compute. **Secrets restriction**: Using `${{ secrets.* }}` expressions (other than `secrets.GITHUB_TOKEN`) in custom steps is an error in strict mode and a warning otherwise — move secret-dependent operations to a separate job outside the agent job. **App-token scoping**: a manually-authored `actions/create-github-app-token` step must set explicit `repositories:` and at least one `permission-*` input — missing either is an error in strict mode and a warning otherwise (declarative `github-app:` blocks compute these automatically and are unaffected).
+- **`steps:`** - Custom workflow steps before AI execution (object). **Security Notice**: Custom steps run outside the firewall sandbox with standard GitHub Actions security and no network egress controls unless a `run:` step declares [step-level `network:` or `sandbox:`](../../docs/src/content/docs/reference/steps-jobs.md#sandboxed-run-steps-experimental). Use ordinary host steps only for deterministic data preparation. **Secrets restriction**: Using `${{ secrets.* }}` expressions (other than `secrets.GITHUB_TOKEN`) in custom steps is an error in strict mode and a warning otherwise — move secret-dependent operations to a separate job outside the agent job. **App-token scoping**: a manually-authored `actions/create-github-app-token` step must set explicit `repositories:` and at least one `permission-*` input — missing either is an error in strict mode and a warning otherwise (declarative `github-app:` blocks compute these automatically and are unaffected).
 - **`pre-agent-steps:`** - Custom workflow steps to run before MCP gateway startup (object or array). Use when preparation must install or configure MCP dependencies before the gateway starts. Same security restrictions apply as for `steps:`.
-- **`post-steps:`** - Custom workflow steps after AI execution (object). **Security Notice**: Post-execution steps run OUTSIDE the firewall sandbox. Use only for deterministic cleanup, artifact uploads, or notifications—not agentic compute or untrusted AI execution. Same secrets restriction applies as for `steps:`. **Compile-time enforcement**: user-provided `post-steps:` cannot create issues (`gh issue create`, REST `POST /repos/.../issues`, octokit `.issues.create()`/`.request('POST /repos/.../issues')`) or read safe-output storage (`GH_AW_AGENT_OUTPUT`, `GH_AW_SAFE_OUTPUTS`, `agent_output.json`, `outputs.jsonl`) — these are compiler errors, not just discouraged patterns.
+- **`post-steps:`** - Custom workflow steps after AI execution (object). **Security Notice**: Post-execution steps run outside the firewall sandbox unless a `run:` step declares step-level `network:` or `sandbox:`. Use ordinary host steps only for deterministic cleanup, artifact uploads, or notifications. Same secrets restriction applies as for `steps:`. **Compile-time enforcement**: user-provided `post-steps:` cannot create issues (`gh issue create`, REST `POST /repos/.../issues`, octokit `.issues.create()`/`.request('POST /repos/.../issues')`) or read safe-output storage (`GH_AW_AGENT_OUTPUT`, `GH_AW_SAFE_OUTPUTS`, `agent_output.json`, `outputs.jsonl`) — these are compiler errors, not just discouraged patterns.
 - **`environment:`** - Environment that the job references for protection rules (string or object `{name, url, deployment}`). Set `deployment: false` to use the environment's secrets and protection rules without creating a GitHub deployment.
 - **`container:`** - Container to run job steps in (string or object)
 - **`services:`** - Service containers that run alongside the job (object)

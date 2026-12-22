@@ -28,7 +28,7 @@ runtimes:
   python:
     version: "3.11"
   go:
-    version: "1.27.4"
+    version: "1.27.5"
   java:
     version: "21"
   dotnet:
@@ -64,8 +64,6 @@ imports:
   - shared/token-telemetry-check.md
   - shared/reporting.md
   - shared/playwright-title-test.md
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf

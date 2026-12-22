@@ -5,6 +5,7 @@ package workflow
 import (
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,7 +50,7 @@ func TestNativeExpressionSafetyReferences(t *testing.T) {
 		"${{ github['event']['issue']['number'] }}",
 		"${{ inputs.branch == 'constructor' }}",
 	} {
-		require.NoError(t, validateExpressionSafety(allowed), allowed)
+		require.NoError(t, conditions.ValidateExpressionSafety(allowed), allowed)
 	}
 	for _, denied := range []string{
 		"${{ github['event']['comment']['body'] }}",
@@ -57,9 +58,9 @@ func TestNativeExpressionSafetyReferences(t *testing.T) {
 		"${{ inputs.branch == secrets['TOKEN'] }}",
 		"${{ inputs[secrets.TOKEN] }}",
 	} {
-		require.Error(t, validateExpressionSafety(denied), denied)
+		require.Error(t, conditions.ValidateExpressionSafety(denied), denied)
 	}
-	tree, err := ParseExpression("!inputs.enabled == true")
+	tree, err := conditions.ParseExpression("!inputs.enabled == true")
 	require.NoError(t, err)
 	require.Equal(t, "!inputs.enabled == true", tree.Render(), "NOT binds to the left comparison operand, not to the comparison")
 }
@@ -72,10 +73,10 @@ func TestNativeSecretReferenceExtraction(t *testing.T) {
 	require.True(t, ContainsJobOutputExpr("${{ format('}}{0}', needs['auth']['outputs']['token']) }}"))
 	require.True(t, ContainsJobOutputExpr("${{ needs[inputs.job].outputs.token }}"))
 	require.NotContains(t,
-		replaceEnvExpressionsWithPrefixedEnvVars("${{ env['HOST'] || '}}' }}", "${"),
+		conditions.ReplaceEnvExpressionsWithPrefix("${{ env['HOST'] || '}}' }}", "${"),
 		"{{")
 	unsafeName := "${{ env['A[$(command)]'] }}"
 	require.Empty(t, ExtractEnvExpressionsFromValue(unsafeName))
-	require.Equal(t, unsafeName, replaceEnvExpressionsWithPrefixedEnvVars(unsafeName, "${"),
+	require.Equal(t, unsafeName, conditions.ReplaceEnvExpressionsWithPrefix(unsafeName, "${"),
 		"property names cannot become shell parameter syntax")
 }

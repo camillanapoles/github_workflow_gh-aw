@@ -8,29 +8,33 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/require"
 )
 
 func TestAuthorizationInventoryIncludesUnconfiguredRoutes(t *testing.T) {
 	for _, authorized := range []bool{false, true} {
 		raw := map[string]any{
-			"create-issue":   map[string]any{},
-			"upload-asset":   map[string]any{},
-			"call-workflow":  map[string]any{"workflows": []any{"worker"}},
-			"scripts":        map[string]any{"custom": map[string]any{"script": "throw new Error('must not initialize')"}},
-			"actions":        map[string]any{"publish": map[string]any{"uses": "./action"}},
-			"jobs":           map[string]any{"notify": map[string]any{"steps": []any{map[string]any{"run": "exit 93"}}}},
-			"claim-adapters": map[string]any{"custom": map[string]any{"mode": "prepared", "effect-type": "update_issue", "target-repo": "owner/repo"}},
+			"create-issue":         map[string]any{},
+			"upload-asset":         map[string]any{},
+			"call-workflow":        map[string]any{"workflows": []any{"worker"}},
+			"request-continuation": map[string]any{"route": "workqueue"},
+			"scripts":              map[string]any{"custom": map[string]any{"script": "throw new Error('must not initialize')"}},
+			"actions":              map[string]any{"publish": map[string]any{"uses": "./action"}},
+			"jobs":                 map[string]any{"notify": map[string]any{"steps": []any{map[string]any{"run": "exit 93"}}}},
+			"claim-adapters":       map[string]any{"custom": map[string]any{"mode": "prepared", "effect-type": "update_issue", "target-repo": "owner/repo"}},
 		}
 		if authorized {
 			raw["authorization"] = authorizationTestAuthority("https://authority.example/a")
 		}
 		config := authorizationTestConfig(t, raw)
 		data := &WorkflowData{
-			SafeOutputs: config, CommentMemoryConfig: &CommentMemoryConfig{},
-			RepoMemoryConfig: &RepoMemoryConfig{Memories: []RepoMemoryEntry{{ID: "notes", Ledger: &RepoMemoryLedgerConfig{}}}},
-			LedgerConfig:     &LedgerToolConfig{Ledgers: []LedgerConfig{{Name: "events", Compaction: &LedgerCompactionConfig{}}}},
-			Tools:            map[string]any{"work-queue": map[string]any{"worker": true}},
+			SafeOutputs: config,
+			Tools: &ToolsConfig{
+				WorkQueue: workQueueWorkerSlice(),
+				Memory:    memory.Config{Comment: &CommentMemoryConfig{}, Repo: &RepoMemoryConfig{Memories: []RepoMemoryEntry{{ID: "notes", Ledger: &RepoMemoryLedgerConfig{}}}}, Ledger: &LedgerToolConfig{Ledgers: []LedgerConfig{{Name: "events", Compaction: &LedgerCompactionConfig{}}}}},
+			},
 		}
 		require.NoError(t, resolveWorkflowSafeOutputAuthorizations(data))
 		routes := map[string]AuthorizationRoute{}
@@ -39,13 +43,21 @@ func TestAuthorizationInventoryIncludesUnconfiguredRoutes(t *testing.T) {
 		}
 		for _, name := range []string{
 			"create_issue", "upload_asset", "call_workflow", "call_workflow:launch:worker",
+			"request_continuation", safeoutputs.RequestContinuationAdmitAuthorization,
 			"custom", "custom:prepare_claim_adapter", "publish", "notify",
-			commentMemoryHandlerKey, ledgerMutationHandlerKey, "ledger_append", ledgerRequestCompactionHandlerKey,
+			safeoutputs.CommentMemoryHandlerKey, safeoutputs.LedgerMutationHandlerKey, "ledger_append", safeoutputs.LedgerRequestCompactionHandlerKey,
 		} {
 			route, exists := routes[name]
 			require.True(t, exists, name)
 			require.False(t, route.Exempt, name)
 			require.Equal(t, authorized, route.Authorization != nil, name)
+		}
+		admission := routes[safeoutputs.RequestContinuationAdmitAuthorization]
+		require.Equal(t, "queue", admission.Executor)
+		if authorized {
+			require.Equal(t, "queue", admission.Coverage)
+		} else {
+			require.Equal(t, "unconfigured", admission.Coverage)
 		}
 		for _, name := range []string{"noop", "report_missing_tool", "report_missing_data", "report_incomplete"} {
 			require.True(t, routes[name].Exempt, name)
@@ -87,19 +99,43 @@ func TestAuthorizationCompilerRejectsUncontrolledInputs(t *testing.T) {
 
 	for _, stop := range []string{"+48h", "2030-01-02 03:04:05"} {
 		compiler := NewAuthorizationVerificationCompiler(root)
-		data := &WorkflowData{StopTime: stop}
+		data := &WorkflowData{}
 		// A forged lock's timestamp must not be used as a compiler input.
 		require.NoError(t, os.WriteFile(filepath.Join(root, "workflow.lock.yml"), []byte("# gh-aw-metadata: {\"stop_time\":\"2099-12-31 00:00:00\"}\n"), 0o600))
-		err := compiler.resolveAndApplyStopTime(data, path, stop)
 		if stop == "+48h" {
 			require.NoError(t, os.WriteFile(path, []byte("---\non:\n  workflow_dispatch:\n  stop-after: +48h\npermissions:\n  contents: read\n---\n# Test\nDo nothing.\n"), 0o600))
-			_, _, err = compiler.CompileAuthorizationSnapshot(path)
+			_, _, _, err = compiler.CompileAuthorizationSnapshot(path)
 			require.ErrorContains(t, err, "absolute")
 		} else {
+			err := compiler.resolveRunGating(map[string]any{"on": map[string]any{"stop-after": stop}}, data, path)
 			require.NoError(t, err)
-			require.Equal(t, stop, data.StopTime)
+			require.Equal(t, stop, data.Triggers.RunGating.StopAfter)
 		}
 	}
-	_, _, err = NewCompiler().CompileAuthorizationSnapshot(path)
+	_, _, _, err = NewCompiler().CompileAuthorizationSnapshot(path)
 	require.ErrorContains(t, err, "read-only")
+}
+
+func TestAuthorizationCompilerRejectsUnresolvedActionPins(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "workflow.md")
+	content := `---
+on: workflow_dispatch
+permissions:
+  contents: read
+strict: false
+steps:
+  - name: Unpinned action
+    uses: unknown-org/unpinned-action@v1
+---
+
+# Unpinned Authorization Test
+
+Do nothing.
+`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+
+	compiler := NewAuthorizationVerificationCompiler(root)
+	_, _, _, err := compiler.CompileAuthorizationSnapshot(path)
+	require.ErrorContains(t, err, "protected verification requires all action references to be pinned")
 }

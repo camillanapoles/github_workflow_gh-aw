@@ -172,6 +172,21 @@ describe("parseDeepSeekLog", () => {
     expect(result.logEntries.some(event => event.type === "session.result")).toBe(false);
   });
 
+  it("ignores pre-configuration tier-selector logs and records the selected concrete model", () => {
+    const withSelectorLogs = [
+      "[deepseek-harness] model selector: engine=deepseek-harness role=main provider=copilot selected=gpt-6.2-sol endpoint=/responses effort=medium tier=standard",
+      "[deepseek-harness] inference routing: mode=awf-tier-selector model=gpt-6.2-sol effort=medium endpoint=/responses",
+      fixture.replace("model=claude-sonnet-4.5", "model=gpt-6.2-sol"),
+    ].join("\n");
+
+    const result = parseDeepSeekLog(withSelectorLogs);
+    expect(isDeepSeekLog(withSelectorLogs)).toBe(true);
+    expect(result.logEntries).toEqual([
+      { type: "session.init", data: { sourceEngine: "deepseek-harness", provider: "github", model: "gpt-6.2-sol" } },
+      { type: "assistant.message", data: { content: answer } },
+    ]);
+  });
+
   it("does not attribute an unframed Error line, provider warning, or a quoted stack to the engine", () => {
     const text = "The tool failed:\nError: tool build download forbidden\n    at tool.js:1\nTry another mirror.";
     const quoted = parseDeepSeekLog(fixture.replace(answer, text));
@@ -268,7 +283,9 @@ describe("parseDeepSeekLog", () => {
       const persisted = writeUnifiedSession({ rootDir: root, engine: "deepseek-harness", dailyAIC: {} });
       const jsonl = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
       expect(jsonl.endsWith("\n")).toBe(true);
-      expect(jsonl.trimEnd().split("\n").map(JSON.parse)).toEqual(persisted);
+      const persistedRecords = jsonl.trimEnd().split("\n").map(JSON.parse);
+      expect(persistedRecords.slice(0, -1)).toEqual(JSON.parse(JSON.stringify(persisted)));
+      expect(persistedRecords.at(-1)).toMatchObject({ type: "session.checkpoint", data: { eventCount: persisted.length }, provenance: { component: "collector" } });
       expect(persisted[0]).toMatchObject({ type: "session.format", data: { version: 1 } });
       expect(agent(persisted)).toEqual(agent(reparsed));
       for (const event of persisted.filter(event => event.provenance?.component === "agent")) {

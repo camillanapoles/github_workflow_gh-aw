@@ -7,7 +7,7 @@ sidebar:
 
 # GitHub Agentic Workflows Security Architecture Specification
 
-**Version**: 1.1.10<br>
+**Version**: 1.1.14<br>
 **Status**: Candidate Recommendation  
 **Latest Version**: https://github.com/github/gh-aw/blob/main/specs/security-architecture-spec.md  
 **Editors**: GitHub Next (GitHub, Inc.)
@@ -24,7 +24,7 @@ The security architecture employs defense-in-depth principles including input sa
 
 This is a Candidate Recommendation specification and represents the current state of the GitHub Agentic Workflows security architecture. This specification is subject to updates based on security research, community feedback, and operational experience. Future versions may introduce additional security controls or refine existing requirements.
 
-**Publication Date**: November 11, 2026  
+**Publication Date**: December 1, 2026
 **Governance**: This specification is maintained by GitHub Next and governed by GitHub's security and research processes.
 
 ## Table of Contents
@@ -317,7 +317,8 @@ This prevents unintended notifications and bot trigger abuse.
 
 #### 4.3.4 URL Filtering and Validation
 
-**IS-07**: The implementation MUST validate and filter URLs:
+**IS-07**: Before URL validation, allowlist matching, protocol sanitization, or redaction, the implementation MUST decode ASCII-producing HTML5 named character references in URL-bearing content, including repeatedly encoded or double-encoded forms. The implementation MUST then validate and filter URLs:
+- URL destination checks MUST account for tabs, carriage returns, and newlines ignored by browsers. When the code-region preservation policy is enabled, literal code-region content MUST remain unchanged by this decoding.
 - Only HTTPS URLs SHOULD be allowed (HTTP URLs MAY be permitted for specific allowlisted domains)
 - URLs MUST match the network allowlist configuration
 - Non-compliant URLs MUST be replaced with `(redacted)`
@@ -328,6 +329,7 @@ This prevents unintended notifications and bot trigger abuse.
 - Compare against allowed domains from network configuration
 - Support wildcard matching (e.g., `*.github.com` matches `api.github.com`)
 - Log redacted domains for security audit
+- Domain extraction and comparison MUST use the decoded URL.
 
 **IS-07b**: Protocol sanitization MUST:
 - Strip `javascript:` pseudo-protocol to prevent XSS
@@ -545,9 +547,9 @@ Destination authorization, endpoint authentication, and artifact authentication 
 
 | Requirement | Contract and evidence |
 |---|---|
-| **TT-01 TLS policy** | The following hardened bootstrap curl paths MUST restrict both initial and redirected URLs to HTTPS and MUST retain hostname/chain validation: `install_awf_binary.sh`, `install_copilot_cli.sh`, `install_threat_detect_binary.sh`, the GitHub CLI key installer (`install_gh_cli.sh`), Cloud Hypervisor setup downloads (including `cloud_hypervisor_setup_bundle.sh`'s latest-release API probe), and the generated Compose installer in `copilot_engine_installation.go`. No insecure certificate override or HTTP retry is permitted on these paths. The inline Maven bootstrap in `copilot_engine_installation.go` remains outside this TLS policy and TT-02's independent archive-integrity guarantees. |
-| **TT-02 Independent release integrity** | AWF and downloaded Copilot CLI archives MUST authenticate their checksum manifest against a release-bound SHA256 digest before consuming it. The trusted setup action's `release_integrity.sh` supplies built-in pins; literal workflow `sandbox.agent.checksums-sha256` (AWF `checksums.txt`) and `engine.checksums-sha256` (Copilot `SHA256SUMS.txt`) MUST allow independently provisioned overrides for explicit semantic release versions. Missing, duplicate or malformed trusted pins and mismatched bytes MUST fail installation before archive extraction, installation or execution. Explicit Copilot pins MUST bypass toolcache activation and verify both host and requested musl guest archives. Pins MUST propagate with their versions to matching detection/eval installations; engine normalization MUST NOT carry another engine's version or pin. Replacing both the artifact and its network-served checksum MUST NOT bypass authentication. A bundle integrity failure MUST NOT trigger an AWF binary fallback. Threat-detect retains compiler-supplied asset digests; Compose retains architecture-specific compiler digests and an inline verifier in the generated installer, without sourcing a job-writable helper; `install_gh_cli.sh` authenticates the GitHub CLI apt signing key before installation. Cloud Hypervisor/NVX attestation checks remain independent requirements. |
-| **TT-03 Toolchain evidence** | Release builds MUST reject Go toolchains older than 1.27.4 and development/prerelease toolchains. `scripts/check-go-toolchain.sh` checks the actual compiler; `scripts/build-release.sh` inspects each native binary's embedded toolchain and records `dist/build-toolchain.txt`. Repository modules, lint tooling, the devcontainer and owned workflow Go pins use 1.27.4; user-selected Go runtimes remain author-controlled and are not attested by compilation. Generated root capture and Serena setup MUST clear inherited `GOROOT` when discovering the selected local toolchain and refresh the host environment before subsequent builds. |
+| **TT-01 TLS policy** | The following hardened bootstrap curl paths MUST restrict both initial and redirected URLs to HTTPS and MUST retain hostname/chain validation: `install_awf_binary.sh`, `install_copilot_cli.sh`, the GitHub CLI key installer (`install_gh_cli.sh`), Cloud Hypervisor setup downloads (including `cloud_hypervisor_setup_bundle.sh`'s latest-release API probe), and the generated Compose installer in `copilot_engine_installation.go`. No insecure certificate override or HTTP retry is permitted on these paths. The inline Maven bootstrap in `copilot_engine_installation.go` remains outside this TLS policy and TT-02's independent archive-integrity guarantees. |
+| **TT-02 Independent release integrity** | AWF and downloaded Copilot CLI archives MUST authenticate their checksum manifest against a release-bound SHA256 digest before consuming it. The trusted setup action's `release_integrity.sh` supplies built-in pins; literal workflow `sandbox.agent.checksums-sha256` (AWF `checksums.txt`) and `engine.checksums-sha256` (Copilot `SHA256SUMS.txt`) MUST allow independently provisioned overrides for explicit semantic release versions. Missing, duplicate or malformed trusted pins and mismatched bytes MUST fail installation before archive extraction, installation or execution. Explicit Copilot pins MUST bypass toolcache activation and verify both host and requested musl guest archives. Pins MUST propagate with their versions to matching detection/eval installations; engine normalization MUST NOT carry another engine's version or pin. Replacing both the artifact and its network-served checksum MUST NOT bypass authentication. A bundle integrity failure MUST NOT trigger an AWF binary fallback. Compose retains architecture-specific compiler digests and an inline verifier in the generated installer, without sourcing a job-writable helper; `install_gh_cli.sh` authenticates the GitHub CLI apt signing key before installation. Cloud Hypervisor/NVX attestation checks remain independent requirements. |
+| **TT-03 Toolchain evidence** | Release builds MUST reject Go toolchains older than 1.27.5 and development/prerelease toolchains. `scripts/check-go-toolchain.sh` checks the actual compiler; `scripts/build-release.sh` inspects each native binary's embedded toolchain and records `dist/build-toolchain.txt`. Repository modules, lint tooling, the devcontainer and owned workflow Go pins use 1.27.5; user-selected Go runtimes remain author-controlled and are not attested by compilation. Generated root capture and Serena setup MUST clear inherited `GOROOT` when discovering the selected local toolchain and refresh the host environment before subsequent builds. |
 | **TT-04 Runtime evidence** | Setup MUST log a bounded inventory of available host TLS consumers without credentials, environment dumps, or authenticated URLs. Missing inspection tools and uninspected container/proxy trust stores MUST be identified rather than reported as compliant. `runtime_trust_inventory.sh` supplies host versions; image operators retain responsibility for image contents and actual trust-store selection. |
 
 The trusted bootstrap baseline includes the setup action and its digest table, literal author-supplied version/pin pairs, compiler, GitHub Actions control plane, and runner/toolcache provisioning. It excludes attacker-controlled network responses. A preinstalled Copilot CLI from a trusted runner toolcache retains the existing cache policy only when no explicit manifest pin is supplied; cache contents are not newly authenticated by download checks. An arbitrary runner binary, compromised setup action, or malicious workflow author is not repaired by a digest table.
@@ -575,7 +577,7 @@ Compiler validation MUST reject malformed or nonliteral supplied digests, missin
 
 #### Conformance evidence and limits
 
-`release_integrity_test.sh`, `install_awf_binary_test.sh`, `install_threat_detect_binary_test.sh`, `scripts/check-go-toolchain_test.sh`, and the focused Go installer/compiler tests exercise these controls. `TestTransportTrustRejectsCompromisedCAKeysAcrossCrossSigns` checks a representative original/cross-signed public-certificate pair against Go's native key-level distrust using explicit trust anchors; `TestTransportTrustAcceptsUnaffectedCA` is the valid-chain control. These are offline verifier tests, not live TLS or comprehensive vendor/store attestations. `TestTransportTrustBootstrapRedirectPolicy` uses a local trusted HTTPS server to verify that an HTTP redirect is refused before its destination is contacted. Broader package-manager downloads and upstream images need their own signature/lockfile and vendor deployment evidence; this change does not attest or patch upstream images. A compiler-wide rejection rule for unauthenticated downloads is a candidate, not an active `CTR-*` rule, until implementation and deployment evidence satisfy the compiler specification's candidacy process.
+`release_integrity_test.sh`, `install_awf_binary_test.sh`, `scripts/check-go-toolchain_test.sh`, and the focused Go installer/compiler tests exercise these controls. `TestTransportTrustRejectsCompromisedCAKeysAcrossCrossSigns` checks a representative original/cross-signed public-certificate pair against Go's native key-level distrust using explicit trust anchors; `TestTransportTrustAcceptsUnaffectedCA` is the valid-chain control. These are offline verifier tests, not live TLS or comprehensive vendor/store attestations. `TestTransportTrustBootstrapRedirectPolicy` uses a local trusted HTTPS server to verify that an HTTP redirect is refused before its destination is contacted. Broader package-manager downloads and upstream images need their own signature/lockfile and vendor deployment evidence; this change does not attest or patch upstream images. A compiler-wide rejection rule for unauthenticated downloads is a candidate, not an active `CTR-*` rule, until implementation and deployment evidence satisfy the compiler specification's candidacy process.
 
 ---
 
@@ -834,7 +836,10 @@ threat-detection:
 }
 ```
 
-**TD-09**: If any threat is detected (`true`), the workflow MUST fail and safe outputs MUST NOT execute.
+**TD-09**: If any threat is detected (`true`), the implementation MUST apply the configured detection mode:
+
+- In strict mode (`continue-on-error: false`), the workflow MUST fail and safe outputs MUST NOT execute.
+- In warn mode (`continue-on-error: true`), the workflow MUST conclude with a warning and MUST enforce the applicable safe-output warn-mode requirements defined by WTD1, WTD1a, WTD2, and WTD3 in the Safe Outputs MCP Gateway Specification. Reviewable outputs MUST receive the required threat annotation, convertible outputs MUST be transformed into their mapped reviewable type, and non-reviewable outputs MUST NOT be applied. A warning MUST NOT be treated as a passed detection or as an access grant.
 
 **TD-10**: The `reasons` array SHOULD contain human-readable explanations for detected threats.
 
@@ -885,7 +890,26 @@ safe-outputs:
         run: ./scan.sh
 ```
 
-The current parser accepts the following `safe-outputs.threat-detection` option set: `enabled` (boolean or expression; `false` disables the detection job), `prompt`, `steps`, `post-steps`, `engine-timeout`, `max-turns`, `retries`, `max-ai-credits`, `runs-on`, `continue-on-error` (boolean or expression; default `true`), and `engine`. The `engine` field may be a string engine ID, `false` to skip AI-powered detection while retaining custom steps, or an engine configuration object parsed with the same `EngineConfig` rules as the primary workflow engine. Detection engine configuration inherits the primary engine when no detection-specific engine is provided; detection-specific engine fields take precedence, and `max-ai-credits` is resolved independently from the main agent budget.
+The current parser accepts the following `safe-outputs.threat-detection` option
+set: `enabled` (boolean or expression; `false` disables the detection job),
+`prompt`, `steps`, `post-steps`, `engine-timeout`, `max-turns`, `retries`,
+`max-ai-credits`, `runs-on`, `continue-on-error` (boolean or expression; default
+`true`), `engine`, and the opt-in `npm-lockfile-packages` list. The latter MUST
+contain one through eight unique compiler-validated npm package names and is
+available only to the external/default JavaScript detector. It supplies bounded,
+untrusted lockfile corroboration evidence; it does not create a threat verdict,
+grant model network access, or authorize a runner request by itself.
+
+When enabled, runner-side metadata retrieval MUST use only the fixed
+`registry.npmjs.org` HTTPS endpoint under the effective network policy. It MUST
+not receive credentials or patch-derived request values, and it MUST be omitted
+when the policy does not explicitly permit the registry through `node` or an
+equivalent allowance. A metadata match is not a safety determination; a
+mismatch requires investigation; unavailable or incomplete metadata is not a
+threat. Existing threat-detection, network-isolation, safe-output, and
+warn/strict enforcement requirements remain unchanged.
+
+The `engine` field may be a string engine ID, `false` to skip AI-powered detection while retaining custom steps, or an engine configuration object parsed with the same `EngineConfig` rules as the primary workflow engine. Detection engine configuration inherits the primary engine when no detection-specific engine is provided; detection-specific engine fields take precedence, and `max-ai-credits` is resolved independently from the main agent budget.
 
 ---
 
@@ -1014,7 +1038,7 @@ if: github.event.pull_request.head.repo.id == github.repository_id
    - **Fork-runtime rejection** (`workflow_dispatch` PR replay ONLY): the runtime repository MUST NOT be a fork. This check MUST NOT be evaluated for other PR-capable triggers (`pull_request`, `pull_request_target`, `pull_request_review`, `pull_request_review_comment`, `issue_comment`), because a structurally forked base repository is a legitimate topology for those triggers and rejecting it produces a false positive (see the risk matrix below). The payload MUST contain `repository.fork` as the boolean `false`; missing or malformed fork metadata MUST fail closed rather than be treated as trusted.
    - **Permission floor** (all PR checkout paths except the same-repository bot cases below): the actor MUST hold write-or-higher repository permission. For centralized command or label dispatches where the runtime actor is `github-actions[bot]`, the platform-set `sender.type` MUST be `Bot`, a command/label marker MUST be present, and the originating `aw_context.actor` MUST be a different identity with write-or-higher permission. Missing or inconsistent identity metadata MUST fail closed before permission lookup.
    - **Same-repository bot PR events**: `pull_request` or `pull_request_target` `opened`, `synchronize`, `ready_for_review`, or `reopened` events MAY bypass the collaborator-permission lookup only when `sender.type == "Bot"`, `sender.login` matches the triggering actor, and the positive runtime repository ID, PR head repository ID, and PR base repository ID are equal. `edited` events MAY also use this exception under the same identity and repository checks, but only when the actor is explicitly listed in `on.bots` (the App slug and its `[bot]` form are equivalent) and `changes` contains a non-null object-valued `body` field and no other fields. Missing or malformed `changes`, edits without a body change, and edits that also change the title or base MUST NOT use this exception. `ready_for_review` and `reopened` are lifecycle events, not evidence of a branch push; they are trusted only as explicitly allowed event actions under the same Bot identity and same-repository provenance checks. Missing or inconsistent identity or repository metadata, forked PRs, unlisted actors on `edited` events, and all other event actions, including `labeled`, MUST NOT use this exception and MUST satisfy the permission floor.
-   - **Same-repository allow-listed bot comments and reviews**: `issue_comment`, `pull_request_review_comment`, and `pull_request_review` events MAY bypass the collaborator-permission lookup only when `sender.type == "Bot"`, `sender.login` exactly matches `comment.user.login` or `review.user.login` as appropriate, the sender login is canonically equivalent to the triggering actor (the App slug and its `[bot]` form are equivalent), the actor is explicitly listed in `on.bots`, and the positive runtime repository ID equals both the fetched PR head and base repository IDs. Missing or mismatched identities, an unlisted actor, missing or mismatched repository IDs, and fork PRs MUST NOT use this exception and MUST satisfy the permission floor. Failure to fetch or verify the PR details MUST fail closed.
+   - **Same-repository allow-listed bot comments and reviews**: `issue_comment`, `pull_request_review_comment`, and `pull_request_review` events MAY bypass the collaborator-permission lookup only when `sender.type == "Bot"`, `sender.login` exactly matches `comment.user.login` or `review.user.login` as appropriate, the sender login is canonically equivalent to the triggering actor (the App slug and its `[bot]` form are equivalent), the actor is explicitly listed in `on.bots`, and the positive runtime repository ID equals both the fetched PR head and base repository IDs. A centralized `workflow_dispatch` replay MAY use this same exception only when `context.actor` and `payload.sender.login` are both `github-actions[bot]`, `aw_context.command_name` is present, `aw_context.event_type` is one of `issue_comment`, `pull_request_review_comment`, or `pull_request_review`, `aw_context.comment_id` is a positive canonical integer, `aw_context.actor` is explicitly listed in `on.bots`, the runtime repository ID is positive, the fetched PR head and base repository IDs both equal that runtime repository ID, and the GitHub API confirms that the comment or review identified by `comment_id` belongs to that PR and has `user.type == "Bot"` with a login canonically matching `aw_context.actor`. Missing or mismatched identities, an unlisted actor, missing or mismatched repository IDs, invalid or unavailable comment/review data, and fork PRs MUST NOT use either exception and MUST satisfy the permission floor. Failure to fetch or verify the PR details MUST fail closed.
 3. **Parse resilience** (`workflow_dispatch` PR contexts): Malformed `aw_context` JSON, non-object contexts, and invalid PR item numbers MUST explicitly fail checkout with a diagnostic. Absent context or a valid non-PR context MAY skip PR checkout; invalid supplied context MUST NOT be treated as a successful skip.
 4. **Revision isolation**: The selected revision MUST be a full 40-character hexadecimal commit SHA, fetched from the current repository's `origin` using array-based execution (no shell interpolation). The actual checked-out `HEAD` MUST match that SHA before reporting success or exporting an incremental-patch baseline. A moving `refs/pull/N/head`, an existing local branch, or the previous workspace MUST NOT substitute for the selected commit.
    - Revision-evidence rules below apply by default. A literal `checkout.pull-request-floating-head: true` MAY explicitly select current-head execution instead, workflow-wide if any checkout entry enables it. This opt-in MUST warn that it is not revision approval; it MAY ignore event/review SHA and comment freshness evidence, but MUST resolve and validate the current API head, use its commit count for fetch depth, recheck it after fetch, and verify actual `HEAD`. Actor authorization, fork/bot restrictions, dispatch-context validation, credential constraints, and checkout-disable policies MUST remain enforced. The default MUST be `false`.
@@ -1236,6 +1260,12 @@ A conforming implementation MUST provide a compliance test suite covering all MU
 - **T-RS-009**: Verify concurrency control configuration
 - **T-RS-010**: Verify cancel-in-progress behavior
 - **T-RS-011**: Verify dynamic group identifier generation
+
+These `T-RS-*` IDs belong to this specification's Runtime Security test namespace. They are
+not part of the Compiler Threat Detection compliance map in
+[`compiler-threat-detection-compliance/README.md`](compiler-threat-detection-compliance/README.md),
+which maps `CTR-*` rules and Section 6 norms to `T-CTR-*` IDs. The two ranges are separate;
+the README does not define or crosswalk `T-RS-009` through `T-RS-011`.
 
 #### 12.2.9 Companion GitHub MCP Access-Control Tests
 
@@ -2099,6 +2129,41 @@ roles: [admin, maintainer]  # Restrict to trusted roles
 
 ## Change Log
 
+### Version 1.1.14 (HTML Entity Decoding Before URL Validation)
+
+**Published**: December 3, 2026
+
+- Clarifies that ASCII-producing HTML5 named entities, including double-encoded forms, MUST be decoded before URL allowlist, domain, protocol, and redaction checks.
+- Preserves all existing IS-07, IS-07a, and IS-07b security obligations.
+- Adds no new threat identifier or permission.
+
+### Version 1.1.13 (Opt-In npm Lockfile Corroboration)
+
+**Published**: December 2, 2026
+
+- Documents `safe-outputs.threat-detection.npm-lockfile-packages` as an opt-in, bounded corroboration input for the external/default JavaScript detector.
+- Distinguishes runner-side fixed-registry metadata retrieval from model access and preserves the existing network-isolation and threat-enforcement guarantees.
+- Clarifies that matches are not safety determinations, mismatches require investigation, and unavailable or incomplete evidence is not a threat.
+- Adds no permission grant, threat verdict authority, `CTR-*` rule, or compiler compliance-test identifier.
+- Evidence: `pkg/workflow/threat_detection_steps_test.go` and `actions/setup/js/threat_assessment.test.cjs`.
+
+### Version 1.1.12 (RS-05a Centralized Router Bot Comment/Review Checkout)
+
+**Published**: December 1, 2026
+
+- Extends the narrowly scoped same-repository allow-listed-bot checkout exception to centralized `workflow_dispatch` replays originating from routed issue comments, pull-request review comments, and pull-request reviews.
+- Requires the `github-actions[bot]` router identity, `aw_context.command_name`, an allowed event type, a positive canonical comment/review ID, an explicitly `on.bots`-allowlisted originating actor, positive matching runtime/PR repository IDs, and API verification that the bot-authored comment or review belongs to the PR.
+- Preserves the collaborator-permission floor for failed or unavailable verification, human or unlisted actors, forks, mismatched repositories, unrelated dispatches, and all other centralized dispatches.
+- Adds no new permission, revision-isolation exception, or compiler threat-detection rule.
+
+### Version 1.1.11 (Warn-Mode Threat Enforcement Clarification)
+
+**Published**: November 23, 2026
+
+- Clarifies TD-09 to distinguish strict-mode blocking from warn-mode threat surfacing.
+- Aligns TD-09 with the existing §11.9 threat-detection gate and Safe Outputs requirements WTD1, WTD1a, WTD2, and WTD3.
+- Preserves mandatory blocking in strict mode and all existing safe-output security requirements.
+
 ### Version 1.1.10 (Go Toolchain Security Baseline)
 
 **Published**: November 11, 2026
@@ -2280,7 +2345,7 @@ The revalidation cadence **SHOULD** also include a review of `specs/security-arc
 
 The most recent full validation pass against this specification was completed on **2026-11-08**. The results and remaining evidence gaps are recorded in `specs/security-architecture-spec-validation.md`. Any changes to MUST-level requirements after this date require a new validation pass per the triggers above.
 
-Sync check on **2026-08-25** found no new minor-version bump, reported security incident, or reference-implementation change requiring a full revalidation since the 2026-07-15 pass. This maintenance pass synchronized §9/§11 prose to the existing `pkg/workflow/threat_detection_config.go` parser and `pkg/workflow/threat_detection_inline_engine.go` runtime behavior; because it clarifies MUST-level runtime sequencing text, a targeted §9/§11 revalidation was scheduled with the Security Architecture maintainers by **2026-09-01**. That deadline was missed. On **2026-11-15**, Security Architecture maintainers formally rescheduled the targeted revalidation to **2026-11-30**; it remains incomplete, with no result claimed. The known Appendix G.10 partial-coverage gaps remain tracked in `specs/security-architecture-spec-validation.md`.
+Sync check on **2026-08-25** found no new minor-version bump, reported security incident, or reference-implementation change requiring a full revalidation since the 2026-07-15 pass. This maintenance pass synchronized §9/§11 prose to the existing `pkg/workflow/threat_detection_config.go` parser and `pkg/workflow/threat_detection_inline_engine.go` runtime behavior; because it clarifies MUST-level runtime sequencing text, a targeted §9/§11 revalidation was scheduled with the Security Architecture maintainers by **2026-09-01**. That deadline was missed. On **2026-11-15**, the targeted revalidation was rescheduled to **2026-11-30**; that deadline also passed without a recorded result. Tracking owner: Security Architecture maintainers; new target: **2026-12-17**, pending owner confirmation. No revalidation result is claimed. The known Appendix G.10 partial-coverage gaps remain tracked in `specs/security-architecture-spec-validation.md`.
 
 On **2026-10-09**, RS-05a was targeted-revalidated against the allow-listed same-repository App comment implementation, unit tests, and Z3 safety model for Version 1.1.1. On **2026-11-09**, the bounded RS-05a authorization model was revalidated: `checkout_pr_branch_z3.test.cjs` passed all 14 expected query results (11 `unsat`, 3 `sat`), alongside the runtime and Go formal tests recorded in `security-architecture-spec-validation.md` §7b. The model does not prove webhook change-field semantics, revision freshness, fetch-time races, checked-out commit identity, or live GitHub SHA-fetch support. The November 8, 2026 full revalidation confirms runtime mappings for v1.1.2 through v1.1.8, verifies PM-08 default fork denial and configured allowlisting, and records the separate TT-01–04 evidence gap. The prior RS-05a branch-event revalidation was completed on 2026-10-01.
 

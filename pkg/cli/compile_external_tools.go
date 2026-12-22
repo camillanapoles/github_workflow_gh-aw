@@ -41,8 +41,12 @@ var compileExternalToolsLog = logger.New("cli:compile_external_tools")
 // RunActionlintOnFiles runs actionlint on multiple lock files in a single batch.
 // This is more efficient than running actionlint once per file.
 func RunActionlintOnFiles(ctx context.Context, lockFiles []string, verbose bool, strict bool) error {
+	return runActionlintBatch(ctx, lockFiles, verbose, strict, nil)
+}
+
+func runActionlintBatch(ctx context.Context, lockFiles []string, verbose bool, strict bool, stats *ActionlintStats) error {
 	return runBatchLockFileTool("actionlint", lockFiles, verbose, strict, func(files []string, runVerbose bool, runStrict bool) error {
-		err := runActionlintOnFiles(ctx, files, runVerbose, runStrict)
+		err := runActionlintOnFiles(ctx, files, runVerbose, runStrict, stats)
 		if err != nil {
 			reportCompileScannerResult(ctx, "actionlint", err)
 		}
@@ -91,7 +95,7 @@ func RunYamllintOnFiles(lockFiles []string, verbose bool, strict bool) error {
 // from lock files and shell script resources defined in workflow frontmatter.
 func RunShellcheckOnLockFilesAndResources(ctx context.Context, lockFiles []string, resources []workflow.ShellScriptResource, verbose bool, strict bool) error {
 	if len(lockFiles) == 0 && len(resources) == 0 {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Running shellcheck on run steps (0 lock files and 0 frontmatter resources found)"))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Running shellcheck on run steps (0 lock files and 0 frontmatter resources found)"))
 		compileExternalToolsLog.Printf("No shell script resources to process with shellcheck")
 		return nil
 	}
@@ -113,7 +117,7 @@ func RunSyftOnLockFiles(lockFiles []string, verbose bool, strict bool) error {
 // distinguish "tool ran with zero input" from "tool was never invoked".
 func runBatchLockFileTool(toolName string, lockFiles []string, verbose bool, strict bool, runner func([]string, bool, bool) error) error {
 	if len(lockFiles) == 0 {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage(fmt.Sprintf("Running %s (0 lock files found)", toolName)))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Running %s (0 lock files found)", toolName)))
 		compileExternalToolsLog.Printf("No lock files to process with %s", toolName)
 		return nil
 	}
@@ -137,7 +141,7 @@ func handleBatchToolError(toolName string, err error, strict, verbose bool) erro
 		return nil
 	}
 	var fatal *fatalFindingError
-	if strict || errors.As(err, &fatal) {
+	if strict || errors.As(err, &fatal) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%s failed: %w", toolName, err)
 	}
 	// In non-strict mode, errors are warnings

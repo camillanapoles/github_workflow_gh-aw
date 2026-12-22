@@ -5,7 +5,11 @@ package workflow
 import (
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/runtimes"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,7 +23,7 @@ func TestFormal_CTR016_NilManifestSkipsEnforcement(t *testing.T) {
 
 func TestFormal_CTR016_EmptyManifestRejectsNewSecret(t *testing.T) {
 	err := EnforceSafeUpdate(SafeUpdateOptions{
-		Manifest:    &GHAWManifest{Version: currentGHAWManifestVersion},
+		Manifest:    &lockmanifest.Manifest{Version: lockmanifest.Version},
 		SecretNames: []string{"MY_SECRET"},
 	})
 	require.Error(t, err)
@@ -28,7 +32,7 @@ func TestFormal_CTR016_EmptyManifestRejectsNewSecret(t *testing.T) {
 
 func TestFormal_CTR016_GitHubTokenExempt_BareForm(t *testing.T) {
 	err := EnforceSafeUpdate(SafeUpdateOptions{
-		Manifest:    &GHAWManifest{Version: currentGHAWManifestVersion},
+		Manifest:    &lockmanifest.Manifest{Version: lockmanifest.Version},
 		SecretNames: []string{"GITHUB_TOKEN"},
 	})
 	require.NoError(t, err)
@@ -36,7 +40,7 @@ func TestFormal_CTR016_GitHubTokenExempt_BareForm(t *testing.T) {
 
 func TestFormal_CTR016_GitHubTokenExempt_PrefixedForm(t *testing.T) {
 	err := EnforceSafeUpdate(SafeUpdateOptions{
-		Manifest:    &GHAWManifest{Version: currentGHAWManifestVersion},
+		Manifest:    &lockmanifest.Manifest{Version: lockmanifest.Version},
 		SecretNames: []string{"secrets.GITHUB_TOKEN"},
 	})
 	require.NoError(t, err)
@@ -44,14 +48,14 @@ func TestFormal_CTR016_GitHubTokenExempt_PrefixedForm(t *testing.T) {
 
 func TestFormal_CTR016_GhAwInternalSecretExempt(t *testing.T) {
 	err := EnforceSafeUpdate(SafeUpdateOptions{
-		Manifest:    &GHAWManifest{Version: currentGHAWManifestVersion},
+		Manifest:    &lockmanifest.Manifest{Version: lockmanifest.Version},
 		SecretNames: []string{"GH_AW_GITHUB_TOKEN"},
 	})
 	require.NoError(t, err)
 }
 
 func TestFormal_CTR016_SecretPrefixNormalization(t *testing.T) {
-	manifest := &GHAWManifest{Version: currentGHAWManifestVersion, Secrets: []string{"MY_SECRET"}}
+	manifest := &lockmanifest.Manifest{Version: lockmanifest.Version, Secrets: []string{"MY_SECRET"}}
 	err := EnforceSafeUpdate(SafeUpdateOptions{
 		Manifest:    manifest,
 		SecretNames: []string{"secrets.MY_SECRET"},
@@ -60,7 +64,7 @@ func TestFormal_CTR016_SecretPrefixNormalization(t *testing.T) {
 }
 
 func TestFormal_CTR016_NewActionDriftRejected(t *testing.T) {
-	manifest := &GHAWManifest{Version: currentGHAWManifestVersion, Actions: []GHAWManifestAction{{Repo: "actions/checkout", SHA: "abc1234", Version: "v4"}}}
+	manifest := &lockmanifest.Manifest{Version: lockmanifest.Version, Actions: []lockmanifest.Action{{Repo: "actions/checkout", SHA: "abc1234", Version: "v4"}}}
 	err := EnforceSafeUpdate(SafeUpdateOptions{
 		Manifest:   manifest,
 		ActionRefs: []string{"actions/checkout@abc1234 # v4", "evil-org/steal@deadbeef # v1"},
@@ -70,7 +74,7 @@ func TestFormal_CTR016_NewActionDriftRejected(t *testing.T) {
 }
 
 func TestFormal_CTR016_RemovedActionDriftRejected(t *testing.T) {
-	manifest := &GHAWManifest{Version: currentGHAWManifestVersion, Actions: []GHAWManifestAction{{Repo: "my-org/approved-action", SHA: "abc1234", Version: "v1"}}}
+	manifest := &lockmanifest.Manifest{Version: lockmanifest.Version, Actions: []lockmanifest.Action{{Repo: "my-org/approved-action", SHA: "abc1234", Version: "v1"}}}
 	err := EnforceSafeUpdate(SafeUpdateOptions{Manifest: manifest})
 	require.Error(t, err)
 	require.ErrorContains(t, err, "Previously-approved action")
@@ -78,7 +82,7 @@ func TestFormal_CTR016_RemovedActionDriftRejected(t *testing.T) {
 }
 
 func TestFormal_CTR016_KnownActionPinUpdateAllowed(t *testing.T) {
-	manifest := &GHAWManifest{Version: currentGHAWManifestVersion, Actions: []GHAWManifestAction{{Repo: "my-org/action", SHA: "abc1234", Version: "v1"}}}
+	manifest := &lockmanifest.Manifest{Version: lockmanifest.Version, Actions: []lockmanifest.Action{{Repo: "my-org/action", SHA: "abc1234", Version: "v1"}}}
 	err := EnforceSafeUpdate(SafeUpdateOptions{
 		Manifest:   manifest,
 		ActionRefs: []string{"my-org/action@def5678 # v2"},
@@ -87,7 +91,7 @@ func TestFormal_CTR016_KnownActionPinUpdateAllowed(t *testing.T) {
 }
 
 func TestFormal_CTR016_RedirectWhitespaceNormalization(t *testing.T) {
-	manifest := &GHAWManifest{Version: currentGHAWManifestVersion, Redirect: "owner/repo/workflows/new.md@main"}
+	manifest := &lockmanifest.Manifest{Version: lockmanifest.Version, Redirect: "owner/repo/workflows/new.md@main"}
 	err := EnforceSafeUpdate(SafeUpdateOptions{
 		Manifest:        manifest,
 		CurrentRedirect: "  owner/repo/workflows/new.md@main  ",
@@ -96,7 +100,7 @@ func TestFormal_CTR016_RedirectWhitespaceNormalization(t *testing.T) {
 }
 
 func TestFormal_CTR016_RedirectChangeRejected(t *testing.T) {
-	manifest := &GHAWManifest{Version: currentGHAWManifestVersion, Redirect: "owner/repo/workflows/old.md@main"}
+	manifest := &lockmanifest.Manifest{Version: lockmanifest.Version, Redirect: "owner/repo/workflows/old.md@main"}
 	err := EnforceSafeUpdate(SafeUpdateOptions{
 		Manifest:        manifest,
 		CurrentRedirect: "owner/repo/workflows/new.md@main",
@@ -109,14 +113,14 @@ func TestFormal_CTR016_RedirectChangeRejected(t *testing.T) {
 func TestFormal_CTR001_WritePermissionsRejected(t *testing.T) {
 	// PermissionIdToken: id-token:write is allowed for OIDC auth and does not grant repo write access.
 	// PermissionMetadata: metadata is always implicitly read-only, so it is excluded from the write-rejection rule.
-	for _, scope := range GetAllPermissionScopes() {
+	for _, scope := range permissions.TokenScopes() {
 		if scope == PermissionIdToken || scope == PermissionMetadata {
 			continue
 		}
 		t.Run(string(scope), func(t *testing.T) {
-			perms := NewPermissions()
+			perms := permissions.New()
 			perms.Set(scope, PermissionWrite)
-			err := validateDangerousPermissions(&WorkflowData{Permissions: "permissions: {}"}, perms)
+			err := validateDangerousPermissions(&WorkflowData{Permissions: permissions.NewEmpty()}, perms)
 			require.Error(t, err)
 			require.ErrorContains(t, err, "write permissions")
 		})
@@ -126,11 +130,10 @@ func TestFormal_CTR001_WritePermissionsRejected(t *testing.T) {
 func TestFormal_CTR001_IDTokenWriteIsInformational(t *testing.T) {
 	for name, strict := range map[string]bool{"strict": true, "non-strict": false} {
 		t.Run(name, func(t *testing.T) {
-			compiler := NewCompiler()
-			compiler.SetStrictMode(strict)
+			compiler := NewFileCompiler(CompilerOptions{StrictMode: strict})
 			stderr := testutil.CaptureStderr(t, func() {
-				perms, err := compiler.validatePermissions(&WorkflowData{
-					Permissions: "permissions:\n  contents: read\n  id-token: write\n",
+				perms, err := compiler.standaloneSteps().validatePermissions(&WorkflowData{
+					Permissions: permissions.NewFromMap(map[PermissionScope]PermissionLevel{PermissionContents: PermissionRead, PermissionIdToken: PermissionWrite}),
 				}, "workflow.md")
 				require.NoError(t, err)
 				level, exists := perms.Get(PermissionIdToken)
@@ -140,26 +143,26 @@ func TestFormal_CTR001_IDTokenWriteIsInformational(t *testing.T) {
 			require.Contains(t, stderr, "info: This workflow grants id-token: write permission")
 			require.Contains(t, stderr, "Ensure proper audience validation and trust policies are configured.")
 			require.NotContains(t, stderr, "warning: This workflow grants id-token: write permission")
-			require.Zero(t, compiler.GetWarningCount())
+			require.Zero(t, compiler.BatchReport().WarningCount)
 		})
 	}
 }
 
 func TestFormal_CTR001_ReadOnlyPermissionsAllowed(t *testing.T) {
-	perms := NewPermissions()
-	for _, scope := range GetAllPermissionScopes() {
+	perms := permissions.New()
+	for _, scope := range permissions.TokenScopes() {
 		// PermissionIdToken is intentionally omitted because GitHub Actions treats it as write-or-absent, not read-or-write.
 		if scope == PermissionIdToken {
 			continue
 		}
 		perms.Set(scope, PermissionRead)
 	}
-	err := validateDangerousPermissions(&WorkflowData{Permissions: "permissions: {}"}, perms)
+	err := validateDangerousPermissions(&WorkflowData{Permissions: permissions.NewEmpty()}, perms)
 	require.NoError(t, err)
 }
 
 func TestFormal_CTR001_EmptyPermissionsAllowed(t *testing.T) {
-	err := validateDangerousPermissions(&WorkflowData{Permissions: ""}, NewPermissions())
+	err := validateDangerousPermissions(&WorkflowData{Permissions: nil}, permissions.New())
 	require.NoError(t, err)
 }
 
@@ -224,24 +227,22 @@ func TestFormal_CTR015_NilConfigAllowed(t *testing.T) {
 }
 
 func TestFormal_CTR014_StrictModeEnabledRejected(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.SetStrictMode(true)
-	err := compiler.validateRunInstallScripts(&WorkflowData{RunInstallScripts: true})
+	compiler := NewFileCompiler(CompilerOptions{StrictMode: true})
+	err := compiler.validateRunInstallScripts(&WorkflowData{Runtimes: runtimes.Resolved{RunInstallScripts: true}})
 	require.Error(t, err)
 	require.ErrorContains(t, err, "strict mode")
 }
 
 func TestFormal_CTR014_DisabledAlwaysAllowed(t *testing.T) {
 	t.Run("strict mode", func(t *testing.T) {
-		compiler := NewCompiler()
-		compiler.SetStrictMode(true)
-		err := compiler.validateRunInstallScripts(&WorkflowData{RunInstallScripts: false})
+		compiler := NewFileCompiler(CompilerOptions{StrictMode: true})
+		err := compiler.validateRunInstallScripts(&WorkflowData{})
 		require.NoError(t, err)
 	})
 
 	t.Run("non-strict mode", func(t *testing.T) {
 		compiler := NewCompiler()
-		err := compiler.validateRunInstallScripts(&WorkflowData{RunInstallScripts: false})
+		err := compiler.validateRunInstallScripts(&WorkflowData{})
 		require.NoError(t, err)
 	})
 }

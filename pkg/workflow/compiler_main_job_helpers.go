@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,12 +11,15 @@ import (
 	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/workflow/aw"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/ghaccess"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 // buildMainJobCondition computes the if-condition string for the main agent job.
 // When the activation job exists it clears or rewrites the condition appropriately,
 // and appends the daily-AIC-guardrail guard expression when configured.
-func (c *Compiler) buildMainJobCondition(data *WorkflowData, activationJobCreated bool) string {
+func (c *compilerInputs) buildMainJobCondition(data *WorkflowData, activationJobCreated bool) string {
 	customJobsBeforeActivation := c.getCustomJobsDependingOnPreActivation(data.Jobs)
 
 	jobCondition := data.If
@@ -35,16 +37,24 @@ func (c *Compiler) buildMainJobCondition(data *WorkflowData, activationJobCreate
 	if activationJobCreated && hasMaxDailyAICGuardrail(data) {
 		compilerMainJobLog.Print("Applying daily-AIC guardrail to main job condition")
 		guardExpression := fmt.Sprintf("needs.%s.outputs.daily_ai_credits_exceeded != 'true'", constants.ActivationJobName)
-		if !data.MaxDailyAICContinueOnError {
+		if !data.DailyAICredits.ContinueOnError {
 			// A handled GitHub API quota stop leaves accounting unverified. It skips
 			// the agent instead of failing activation; warning mode stays fail-open.
 			guardExpression += fmt.Sprintf(" && needs.%s.outputs.daily_ai_credits_guardrail_status != 'quota_blocked'", constants.ActivationJobName)
 		}
-		guard := &ExpressionNode{Expression: guardExpression}
+		guard := &conditions.ExpressionNode{Expression: guardExpression}
 		if jobCondition == "" {
 			jobCondition = RenderCondition(guard)
 		} else {
-			jobCondition = RenderCondition(BuildAnd(&ExpressionNode{Expression: stripExpressionWrapper(jobCondition)}, guard))
+			jobCondition = RenderCondition(BuildAnd(&conditions.ExpressionNode{Expression: conditions.StripExpressionWrapper(jobCondition)}, guard))
+		}
+	}
+	if activationJobCreated && workQueueRequiresAssignment(data) {
+		open := workQueueAssignmentOpenCondition()
+		if jobCondition == "" {
+			jobCondition = RenderCondition(open)
+		} else {
+			jobCondition = RenderCondition(BuildAnd(&conditions.ExpressionNode{Expression: conditions.StripExpressionWrapper(jobCondition)}, open))
 		}
 	}
 	compilerMainJobLog.Printf("Built main job condition: activationJobCreated=%v, hasCondition=%v", activationJobCreated, jobCondition != "")
@@ -53,7 +63,7 @@ func (c *Compiler) buildMainJobCondition(data *WorkflowData, activationJobCreate
 
 // buildMainJobDependencies builds the list of jobs that the main agent job depends on and
 // returns the engine.env content string so that callers can warn about built-in job references.
-func (c *Compiler) buildMainJobDependencies(data *WorkflowData, activationJobCreated bool) (depends []string, engineEnvContent string) {
+func (c *compilerInputs) buildMainJobDependencies(data *WorkflowData, activationJobCreated bool) (depends []string, engineEnvContent string) {
 	if activationJobCreated {
 		depends = []string{string(constants.ActivationJobName)} // Depend on the activation job only if it exists
 	}
@@ -83,24 +93,24 @@ func (c *Compiler) buildMainJobDependencies(data *WorkflowData, activationJobCre
 	// Also check custom steps from the frontmatter, which are also added to the agent job.
 	// Also check engine.env values, which may contain needs.<job>.outputs.* expressions.
 	var contentBuilder strings.Builder
-	contentBuilder.WriteString(data.MarkdownContent)
-	if data.CustomSteps != "" {
+	contentBuilder.WriteString(data.Prompt.MarkdownContent)
+	for _, step := range data.Steps {
 		contentBuilder.WriteByte('\n')
-		contentBuilder.WriteString(data.CustomSteps)
+		fmt.Fprint(&contentBuilder, step)
 	}
 	// Compute engine.env content once; returned for use in the built-in job reference warning.
-	if data.EngineConfig != nil && len(data.EngineConfig.Env) > 0 {
+	if data.Engine != nil && len(data.Engine.Env) > 0 {
 		var engineEnvBuilder strings.Builder
-		for _, envValue := range data.EngineConfig.Env {
+		for _, envValue := range data.Engine.Env {
 			engineEnvBuilder.WriteByte('\n')
 			engineEnvBuilder.WriteString(envValue)
 		}
 		engineEnvContent = engineEnvBuilder.String()
 		contentBuilder.WriteString(engineEnvContent)
-		compilerMainJobLog.Printf("Including %d engine.env values in agent job dependency scan", len(data.EngineConfig.Env))
+		compilerMainJobLog.Printf("Including %d engine.env values in agent job dependency scan", len(data.Engine.Env))
 	}
 
-	referencedJobs := c.getReferencedCustomJobs(contentBuilder.String(), data.Jobs)
+	referencedJobs := getReferencedCustomJobs(contentBuilder.String(), data.Jobs)
 	for _, jobName := range referencedJobs {
 		// References cannot make post-agent jobs available before the agent.
 		if isBuiltinJobName(jobName) || graph.DependsOn(jobName, string(constants.AgentJobName)) {
@@ -111,14 +121,13 @@ func (c *Compiler) buildMainJobDependencies(data *WorkflowData, activationJobCre
 			compilerMainJobLog.Printf("Added direct dependency on custom job '%s' because it's referenced in workflow content or engine.env", jobName)
 		}
 	}
-	data.AgentJobNeeds = depends
 	return depends, engineEnvContent
 }
 
 // warnBuiltinJobEnvReferences emits a warning when engine.env values reference built-in
 // job names in needs expressions.  Built-in jobs are managed by the compiler and cannot be
 // added as direct agent dependencies, so such expressions silently evaluate to empty at runtime.
-func (c *Compiler) warnBuiltinJobEnvReferences(depends []string, engineEnvContent string) {
+func (c *compilerInputs) warnBuiltinJobEnvReferences(depends []string, engineEnvContent string) {
 	if engineEnvContent == "" {
 		return
 	}
@@ -141,8 +150,7 @@ func (c *Compiler) warnBuiltinJobEnvReferences(depends []string, engineEnvConten
 					"this expression will silently evaluate to an empty string at runtime.",
 				builtinJobName,
 			)
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warningMsg))
-			c.IncrementWarningCount()
+			c.emitCountedWarning(console.FormatWarningMessage(warningMsg))
 		}
 	}
 }
@@ -150,7 +158,7 @@ func (c *Compiler) warnBuiltinJobEnvReferences(depends []string, engineEnvConten
 // buildMainJobCoreOutputs returns the fixed output declarations that every main agent job exposes.
 func buildMainJobCoreOutputs(data *WorkflowData) map[string]string {
 	usageStepID := constants.ParseMCPGatewayStepID
-	if isFirewallEnabled(data) || data.AI == string(constants.CopilotEngine) {
+	if workflowFirewallEnabled(data) || ResolveEngineID(data) == string(constants.CopilotEngine) {
 		usageStepID = constants.ParseTokenUsageStepID
 	}
 	outputs := map[string]string{
@@ -184,7 +192,7 @@ func buildMainJobCoreOutputs(data *WorkflowData) map[string]string {
 
 // addMainJobEngineErrorOutputs adds engine error detection output declarations to outputs when the
 // configured engine provides an error-detection script ID.
-func (c *Compiler) addMainJobEngineErrorOutputs(outputs map[string]string, data *WorkflowData) {
+func (c engineBinding) addMainJobEngineErrorOutputs(outputs map[string]string, data *WorkflowData) {
 	// Add inference_access_error, mcp_policy_error, agentic_engine_timeout,
 	// model_not_supported_error, model_endpoint_mismatch_error, http_400_response_error, invocation_cap_exceeded,
 	// and shell_expansion_guard_rejected outputs for engines
@@ -192,7 +200,7 @@ func (c *Compiler) addMainJobEngineErrorOutputs(outputs map[string]string, data 
 	// These outputs are written by the host-runner detect-agent-errors step (via the
 	// engine's GetErrorDetectionScriptId script) rather than from inside the AWF container,
 	// because GITHUB_OUTPUT is not accessible inside the sandbox.
-	engine, engineErr := c.getAgenticEngine(data.AI)
+	engine, engineErr := c.getAgenticEngine(ResolveEngineID(data))
 	if engineErr != nil {
 		return
 	}
@@ -225,10 +233,19 @@ func (c *Compiler) addMainJobEngineErrorOutputs(outputs map[string]string, data 
 }
 
 // buildMainJobOutputs builds the complete outputs map for the main agent job.
-func (c *Compiler) buildMainJobOutputs(data *WorkflowData) map[string]string {
+func (c *compilerInputs) buildMainJobOutputs(engines engineBinding, data *WorkflowData) map[string]string {
 	outputs := buildMainJobCoreOutputs(data)
-	if checkoutError := dynamicCheckoutFailureOutput(data.CheckoutConfigs); checkoutError != "" {
+	if needsDetectionCheckoutState(data) {
+		outputs["checkout_state"] = "${{ steps.capture_checkout_state.outputs.state }}"
+	}
+	if checkoutError := dynamicCheckoutFailureOutput(data.Checkout.Entries); checkoutError != "" {
 		outputs["checkout_error"] = checkoutError
+	}
+	if data.EffectiveTools().LSP.StructuralDiffs && !c.effectiveUseSamples(data) {
+		outputs["structural_snapshots"] = "${{ steps.upload_structural_snapshots.outcome == 'success' }}"
+	}
+	if workflowFirewallEnabled(data) {
+		outputs["awf_agent_runtime_invocation_id"] = "${{ steps.redact_secrets.outputs.awf_agent_runtime_invocation_id }}"
 	}
 
 	// Note: secret_verification_result is now an output of the activation job (not the agent job).
@@ -237,21 +254,23 @@ func (c *Compiler) buildMainJobOutputs(data *WorkflowData) map[string]string {
 	// Propagate the artifact prefix from the activation job so that downstream jobs depending
 	// only on the agent job (e.g. update_cache_memory, safe-jobs) can still access the prefix
 	// without needing a direct dependency on the activation job.
-	if hasWorkflowCallTrigger(data.On) {
+	if hasWorkflowCallTrigger(data.Triggers.YAML) {
 		outputs[constants.ArtifactPrefixOutputName] = "${{ needs.activation.outputs.artifact_prefix }}"
 		compilerMainJobLog.Print("Added artifact_prefix output to agent job (workflow_call context)")
 	}
 
 	// Add safe-output specific outputs if the workflow uses the safe-outputs feature
 	if data.SafeOutputs != nil {
-		outputs["output"] = "${{ steps.collect_output.outputs.output }}"
+		// Artifact bodies can exceed the Actions job-output limit. Consumers use the uploaded file.
+		if data.SafeOutputs.CreateIssueArtifact == nil && data.SafeOutputs.CreatePullRequestArtifact == nil {
+			outputs["output"] = "${{ steps.collect_output.outputs.output }}"
+		}
 		outputs["output_types"] = "${{ steps.collect_output.outputs.output_types }}"
 		outputs["has_patch"] = "${{ steps.collect_output.outputs.has_patch }}"
+		if safeoutputs.IsRoutedRequestContinuation(data.SafeOutputs) {
+			outputs["continuation_evidence"] = "${{ steps." + continuationEvidenceStepID + ".outputs.continuation_evidence }}"
+		}
 	}
-	if isWorkQueueParticipant(data) {
-		outputs["work_queue_origin"] = "${{ steps.work_queue_intent_origin.outputs.work_queue_origin }}"
-	}
-
 	// Add checkout_pr_success output to track PR checkout status only if the checkout-pr step will be generated
 	// This is used by the conclusion job to skip failure handling when checkout fails
 	// (e.g., when PR is merged and branch is deleted)
@@ -266,25 +285,34 @@ func (c *Compiler) buildMainJobOutputs(data *WorkflowData) map[string]string {
 
 	// Expose restore step outputs so downstream failure handling can compute whether
 	// any cache-memory restore matched an existing cache entry.
-	if data.CacheMemoryConfig != nil && len(data.CacheMemoryConfig.Caches) > 0 {
-		for i := range data.CacheMemoryConfig.Caches {
+	if data.EffectiveTools().Memory.Cache != nil && len(data.EffectiveTools().Memory.Cache.Caches) > 0 {
+		for i := range data.EffectiveTools().Memory.Cache.Caches {
 			stepID := fmt.Sprintf("restore_cache_memory_%d", i)
 			outputs[fmt.Sprintf("cache_memory_restore_%d_matched_key", i)] = fmt.Sprintf("${{ steps.%s.outputs.cache-matched-key || '' }}", stepID)
 			outputs[fmt.Sprintf("cache_memory_restore_%d_cache_hit", i)] = fmt.Sprintf("${{ steps.%s.outputs.cache-hit || 'false' }}", stepID)
 		}
 	}
 
-	c.addMainJobEngineErrorOutputs(outputs, data)
+	engines.addMainJobEngineErrorOutputs(outputs, data)
 	addRepoMemoryBaseCommitOutputs(outputs, data)
+	if c.adaptiveRoutingActive(data) {
+		// Default to 'false' only when prepare was skipped (earlier agent step failed before AWF ran),
+		// while preserving empty output on a prepare failure so push_routing_history fails closed.
+		outputs["adaptive_routing_explore_allowed"] = "${{ steps." + prepareRoutingHistoryStepID + ".outcome == 'skipped' && 'false' || steps." + prepareRoutingHistoryStepID + ".outputs.adaptive_routing_explore_allowed }}"
+		outputs["adaptive_routing_explore_reason"] = "${{ steps." + prepareRoutingHistoryStepID + ".outputs.adaptive_routing_explore_reason }}"
+		if shouldVerifyPullRequestRoutingTrust(data) {
+			outputs["adaptive_routing_trusted"] = "${{ steps." + prepareRoutingHistoryStepID + ".outputs.adaptive_routing_trusted }}"
+		}
+	}
 	return outputs
 }
 
 // buildMainJobEnv builds the job-level environment variable map for the main agent job.
-func (c *Compiler) buildMainJobEnv(data *WorkflowData) map[string]string { //nolint:largefunc // Existing environment assembly remains explicit.
+func (c *compilerInputs) buildMainJobEnv(data *WorkflowData) map[string]string { //nolint:largefunc // Existing environment assembly remains explicit.
 	var env map[string]string
-	if data != nil && data.EngineConfig != nil && data.EngineConfig.Version != "" {
+	if data != nil && data.Engine != nil && data.Engine.Version != "" {
 		env = make(map[string]string)
-		env["GH_AW_ENGINE_VERSION"] = fmt.Sprintf("%q", data.EngineConfig.Version)
+		env["GH_AW_ENGINE_VERSION"] = fmt.Sprintf("%q", data.Engine.Version)
 	}
 	if isWorkQueueEnabled(data) {
 		if env == nil {
@@ -292,16 +320,13 @@ func (c *Compiler) buildMainJobEnv(data *WorkflowData) map[string]string { //nol
 		}
 		env["GH_AW_WORK_QUEUE_ENABLED"] = `"true"`
 		env["GH_AW_WORK_QUEUE_ROLE"] = fmt.Sprintf("%q", workQueueRuntimeRole(data))
-		if isWorkQueueParticipant(data) {
-			env["GH_AW_WORK_QUEUE_INTENT_ORIGIN"] = `"${{ needs.activation.outputs.work_queue_origin }}"`
-		}
 	}
 
 	// Disable the Chromium process sandbox for playwright CLI mode.
 	// GitHub Actions runners are containerised environments where kernel namespace
 	// sandboxing is unavailable, which causes playwright-cli to abort with
 	// "Playwright can't run in this sandbox environment".
-	if isPlaywrightCLIMode(data.Tools) {
+	if hasPlaywrightTool(data.Tools) {
 		if env == nil {
 			env = make(map[string]string)
 		}
@@ -379,110 +404,67 @@ func (c *Compiler) buildMainJobEnv(data *WorkflowData) map[string]string { //nol
 	return env
 }
 
-// buildMainJobPermissions builds the final permissions string for the main agent job.
+// buildMainJobPermissions builds the final permissions for the main agent job.
 // It optionally adds contents: read for dev/script mode, then infers additional read
 // permissions from gh CLI commands found in all agent job step sections.
-func (c *Compiler) buildMainJobPermissions(data *WorkflowData) (string, error) {
-	permissions := augmentPermissionsForDevMode(c, data, filterJobLevelPermissions(data.Permissions, data.CachedPermissions))
-	permissions = augmentPermissionsForLedger(data, permissions)
+func (c *compilerInputs) buildMainJobPermissions(data *WorkflowData, needsCheckout bool) (*Permissions, error) {
+	permissions := data.Permissions.ForJob()
+	if needsCheckout || (data.EffectiveTools().Memory.Ledger != nil && data.EffectiveTools().Memory.Ledger.Enabled()) {
+		if level, exists := permissions.Get(PermissionContents); !exists || level == PermissionNone {
+			permissions.Set(PermissionContents, PermissionRead)
+		}
+	}
+	c.augmentPermissionsForAdaptiveRouting(data, permissions)
 	if isWorkQueueParticipant(data) {
-		perms := NewPermissionsParser(permissions).ToPermissions()
-		perms.Set(PermissionActions, PermissionRead)
-		permissions = filterJobLevelPermissions(perms.RenderToYAML())
+		permissions.Set(PermissionActions, PermissionRead)
 	}
 
-	agentAllScripts := collectAgentJobScripts(data)
+	agentAllScripts, err := collectAgentJobScripts(data)
+	if err != nil {
+		return nil, err
+	}
 	if len(agentAllScripts) == 0 {
 		return permissions, nil
 	}
 	compilerMainJobLog.Printf("Analyzing %d agent job script(s) for gh command permissions", len(agentAllScripts))
 
-	writeCmds, err := detectWriteCommandsInShellScripts(agentAllScripts)
+	writeCmds, err := ghaccess.WriteCommands(agentAllScripts)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if len(writeCmds) > 0 {
 		compilerMainJobLog.Printf("Rejecting main job: %d write gh command(s) found in agent steps", len(writeCmds))
-		return "", fmt.Errorf(
+		return nil, fmt.Errorf(
 			"agent job uses write gh command(s) [%s]; write operations are not permitted in agent job steps because the agent job runs with read-only permissions. Use safe-outputs for write operations. See: https://github.github.com/gh-aw/reference/safe-outputs/",
 			strings.Join(writeCmds, ", "),
 		)
 	}
 
-	// Infer read permissions unless the user explicitly zeroed out all permissions.
-	// Check data.Permissions (the original value) since augmentPermissionsForDevMode above may have
-	// already expanded "permissions: {}" into an explicit block.
-	// Uses the same exact-string check as tools.go (the YAML parser always normalizes
-	// "permissions: {}" to this canonical form when parsing the frontmatter).
-	if data.Permissions != "permissions: {}" && permissions != "" {
-		inferred, err := inferPermissionsFromShellScripts(agentAllScripts)
+	// A required checkout may have added contents: read to an explicit denial.
+	if !data.Permissions.IsExplicitEmpty() && permissions.HasJobPermissions() {
+		inferred, err := ghaccess.SuggestReads(agentAllScripts)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		if len(inferred) > 0 {
 			compilerMainJobLog.Printf("Inferred %d read permission(s) from agent shell scripts", len(inferred))
-			permissions = mergeInferredIntoPermissionsYAML(permissions, inferred)
+			permissions.MergeInferred(inferred)
 		}
 	}
 
 	return permissions, nil
 }
 
-func augmentPermissionsForLedger(data *WorkflowData, permissions string) string {
-	if data.LedgerConfig == nil || !data.LedgerConfig.Enabled() {
-		return permissions
+func collectAgentJobScripts(data *WorkflowData) ([]string, error) {
+	steps, err := data.AgentJobSteps()
+	if err != nil {
+		return nil, err
 	}
-	if permissions == "" {
-		return NewPermissionsContentsRead().RenderToYAML()
+	var scripts []string
+	for _, step := range steps {
+		if run, _ := step.Fields["run"].(string); run != "" {
+			scripts = append(scripts, run)
+		}
 	}
-	parsed := NewPermissionsParser(permissions).ToPermissions()
-	if level, exists := parsed.Get(PermissionContents); !exists || level == PermissionNone {
-		parsed.Set(PermissionContents, PermissionRead)
-		return filterJobLevelPermissions(parsed.RenderToYAML())
-	}
-	return permissions
-}
-
-// augmentPermissionsForDevMode adds contents: read to permissions when the compiler is in
-// dev or script mode and the actions folder checkout is needed.
-//
-// GitHub App-only permissions (e.g., members, administration) are filtered out before
-// rendering to the job-level permissions block because they are not valid GitHub Actions
-// workflow permissions and cause a parse error when queued.
-func augmentPermissionsForDevMode(c *Compiler, data *WorkflowData, permissions string) string {
-	needsContentsRead := (c.actionMode.IsDev() || c.actionMode.IsScript()) && len(c.generateCheckoutActionsFolder(data)) > 0
-	if !needsContentsRead {
-		return permissions
-	}
-	compilerMainJobLog.Print("Augmenting main job permissions with contents: read for dev/script mode")
-	if permissions == "" {
-		perms := NewPermissionsContentsRead()
-		return filterJobLevelPermissions(perms.RenderToYAML())
-	}
-	// Parse the already-filtered permissions string (not the raw data.Permissions)
-	// since filterJobLevelPermissions may have adjusted the indentation/format.
-	parser := NewPermissionsParser(permissions)
-	perms := parser.ToPermissions()
-	if level, exists := perms.Get(PermissionContents); !exists || level == PermissionNone {
-		perms.Set(PermissionContents, PermissionRead)
-		return filterJobLevelPermissions(perms.RenderToYAML())
-	}
-	return permissions
-}
-
-// collectAgentJobScripts gathers the shell `run` scripts from all step sections that are
-// injected into the agent job. Only top-level frontmatter sections and the agent job's
-// setup-steps / pre-steps sub-sections are included; other jobs.agent.* sections are
-// ignored because applyBuiltinJobPreSteps does not inject them.
-func collectAgentJobScripts(data *WorkflowData) []string {
-	agentJobName := string(constants.AgentJobName)
-	scripts := extractRunScriptsFromSectionYAML(data.PreSteps, "pre-steps")
-	scripts = append(scripts, extractRunScriptsFromSectionYAML(data.CustomSteps, "steps")...)
-	scripts = append(scripts, extractRunScriptsFromSectionYAML(data.PreAgentSteps, "pre-agent-steps")...)
-	scripts = append(scripts, extractRunScriptsFromSectionYAML(data.PostSteps, "post-steps")...)
-	if data.Jobs != nil {
-		scripts = append(scripts, extractRunScriptsFromJobSection(data.Jobs, agentJobName, "setup-steps")...)
-		scripts = append(scripts, extractRunScriptsFromJobSection(data.Jobs, agentJobName, "pre-steps")...)
-	}
-	return scripts
+	return scripts, nil
 }

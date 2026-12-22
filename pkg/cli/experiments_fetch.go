@@ -17,6 +17,9 @@ import (
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/feature/evals"
+	"github.com/github/gh-aw/pkg/workflow/feature/experiments"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 type evalResultRecord struct {
@@ -148,12 +151,12 @@ func summarizeMetricEvalResults(records []evalResultRecord) map[string]MetricEva
 // from a workflow's frontmatter.
 type experimentFrontmatterResult struct {
 	ExperimentConfigs map[string]*workflow.ExperimentConfig
-	Evals             *workflow.EvalsConfig
+	Evals             evals.Config
 	Graders           *workflow.GradersConfig
 }
 
 // loadLocalExperimentConfigs reads the workflow .md file for the given experiment name
-// and returns the ExperimentConfig map and EvalsConfig from its frontmatter.
+// and returns the ExperimentConfig map and evals config from its frontmatter.
 // experimentName is the sanitized workflow ID (the part after "experiments/" in the branch name).
 // Returns a zero-value result when the workflow file cannot be found or parsed.
 func loadLocalExperimentConfigs(experimentName string) experimentFrontmatterResult {
@@ -195,23 +198,11 @@ func loadLocalExperimentConfigs(experimentName string) experimentFrontmatterResu
 		return experimentFrontmatterResult{}
 	}
 
-	cfg, err := workflow.ParseFrontmatterConfig(result.Frontmatter)
-	if err != nil {
-		experimentsLog.Printf("Failed to parse frontmatter config from %s: %v", filePath, err)
-		return experimentFrontmatterResult{}
-	}
-
-	evals, graders := parseExperimentMetricConfigs(result.Frontmatter, filePath)
-
-	return experimentFrontmatterResult{
-		ExperimentConfigs: cfg.ExperimentConfigs,
-		Evals:             evals,
-		Graders:           graders,
-	}
+	return parseExperimentFrontmatter(result.Frontmatter, filePath)
 }
 
 // loadRemoteExperimentConfigs fetches the workflow .md file from the repository default branch
-// via the GitHub API and returns the ExperimentConfig map and EvalsConfig from its frontmatter.
+// via the GitHub API and returns the ExperimentConfig map and evals config from its frontmatter.
 // Returns a zero-value result when the file cannot be fetched or parsed.
 func loadRemoteExperimentConfigs(repoOverride, experimentName string) experimentFrontmatterResult {
 	experimentsLog.Printf("Loading remote experiment configs for %s from %s", experimentName, repoOverride)
@@ -237,7 +228,7 @@ func loadRemoteExperimentConfigs(repoOverride, experimentName string) experiment
 			experimentsLog.Printf("Rejecting remote workflow path %q: %v", apiPath, err)
 			continue
 		}
-		cmd := workflow.ExecGH(args...)
+		cmd := ghcli.ExecGH(args...)
 		out, err := cmd.Output()
 		if err != nil {
 			continue
@@ -254,20 +245,10 @@ func loadRemoteExperimentConfigs(repoOverride, experimentName string) experiment
 			continue
 		}
 
-		cfg, err := workflow.ParseFrontmatterConfig(result.Frontmatter)
-		if err != nil {
-			continue
-		}
-
-		evals, graders := parseExperimentMetricConfigs(result.Frontmatter, apiPath)
-
+		cfg := parseExperimentFrontmatter(result.Frontmatter, apiPath)
 		if len(cfg.ExperimentConfigs) > 0 {
 			experimentsLog.Printf("Loaded remote configs from %s", apiPath)
-			return experimentFrontmatterResult{
-				ExperimentConfigs: cfg.ExperimentConfigs,
-				Evals:             evals,
-				Graders:           graders,
-			}
+			return cfg
 		}
 	}
 
@@ -283,11 +264,18 @@ func isSafeRemoteExperimentName(experimentName string) bool {
 	return true
 }
 
-func parseExperimentMetricConfigs(
-	frontmatter map[string]any,
-	source string,
-) (*workflow.EvalsConfig, *workflow.GradersConfig) {
-	evals, err := workflow.ParseEvalsFromFrontmatter(frontmatter)
+func parseExperimentFrontmatter(frontmatter map[string]any, source string) experimentFrontmatterResult {
+	// Invalid workflows must not filter historical counts against current variants.
+	if _, err := workflow.ParseFrontmatterConfig(frontmatter); err != nil {
+		experimentsLog.Printf("Failed to parse frontmatter config from %s: %v", source, err)
+		return experimentFrontmatterResult{}
+	}
+	cfg, err := experiments.Decode(frontmatter[experiments.FieldName])
+	if err != nil {
+		experimentsLog.Printf("Failed to parse experiments from %s: %v", source, err)
+		return experimentFrontmatterResult{}
+	}
+	evalsCfg, err := evals.Decode(frontmatter[evals.FieldName])
 	if err != nil {
 		experimentsLog.Printf("Failed to parse evals config from %s: %v", source, err)
 	}
@@ -295,7 +283,7 @@ func parseExperimentMetricConfigs(
 	if err != nil {
 		experimentsLog.Printf("Failed to parse graders config from %s: %v", source, err)
 	}
-	return evals, graders
+	return experimentFrontmatterResult{ExperimentConfigs: cfg.Experiments, Evals: evalsCfg, Graders: graders}
 }
 
 // findRemoteWorkflowFilenameForExperiment lists .md files in .github/workflows/ via the
@@ -310,7 +298,7 @@ func findRemoteWorkflowFilenameForExperiment(repoOverride, experimentName string
 		experimentsLog.Printf("Rejecting remote workflow listing endpoint: %v", err)
 		return ""
 	}
-	cmd := workflow.ExecGH(args...)
+	cmd := ghcli.ExecGH(args...)
 	out, err := cmd.Output()
 	if err != nil {
 		experimentsLog.Printf("Failed to list remote workflow files from %s: %v", repoOverride, err)
@@ -428,32 +416,46 @@ func fetchLocalExperiments() ([]ExperimentInfo, error) {
 func fetchRemoteExperiments(repoOverride string) ([]ExperimentInfo, error) {
 	experimentsLog.Printf("Fetching remote experiment branches: repo=%s", repoOverride)
 
-	args, err := repositoryAPIArgs(repoOverride, "", "branches",
-		"--paginate",
-		"--jq", `[.[] | select(.name | startswith("`+experimentsBranchPrefix+`")) | .name]`,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("invalid remote branches endpoint: %w", err)
-	}
-	cmd := workflow.ExecGH(args...)
-	output, err := cmd.Output()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return nil, fmt.Errorf("failed to fetch branches (exit %d): %s", exitErr.ExitCode(), strings.TrimSpace(string(exitErr.Stderr)))
+	var branchNames []string
+	const pageSize = 100
+	for page := 1; ; page++ {
+		args, err := repositoryAPIArgs(repoOverride, "", "branches",
+			"--method", "GET", "--raw-field", fmt.Sprintf("per_page=%d", pageSize),
+			"--raw-field", fmt.Sprintf("page=%d", page), "--jq", `[.[].name]`,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("invalid remote branches endpoint: %w", err)
 		}
-		return nil, fmt.Errorf("failed to fetch branches: %w", err)
-	}
-
-	branchNames, err := parsePagedJSONArray[string](string(output))
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse branch list: %w", err)
+		cmd := ghcli.ExecGH(args...)
+		output, err := cmd.Output()
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				return nil, fmt.Errorf("failed to fetch branches (exit %d): %s", exitErr.ExitCode(), strings.TrimSpace(string(exitErr.Stderr)))
+			}
+			return nil, fmt.Errorf("failed to fetch branches: %w", err)
+		}
+		var names []string
+		if err := json.Unmarshal(output, &names); err != nil {
+			return nil, fmt.Errorf("failed to parse branch list: %w", err)
+		}
+		for _, name := range names {
+			if strings.HasPrefix(name, experimentsBranchPrefix) {
+				branchNames = append(branchNames, name)
+			}
+		}
+		if len(names) < pageSize {
+			break
+		}
 	}
 
 	var experiments []ExperimentInfo
 	for _, branchName := range branchNames {
 		workflowID := strings.TrimPrefix(branchName, experimentsBranchPrefix)
-		state := readRemoteExperimentState(repoOverride, branchName)
+		state, err := readRemoteExperimentState(repoOverride, branchName)
+		if err != nil {
+			return nil, err
+		}
 		experiments = append(experiments, experimentInfoFromState(workflowID, branchName, state))
 	}
 
@@ -489,7 +491,7 @@ func fetchRemoteExperimentDetails(repoOverride, branchName, workflowID string) (
 	if err != nil {
 		return nil, fmt.Errorf("invalid experiment branch endpoint: %w", err)
 	}
-	checkCmd := workflow.ExecGH(checkArgs...)
+	checkCmd := ghcli.ExecGH(checkArgs...)
 	if _, err := checkCmd.Output(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -502,6 +504,9 @@ func fetchRemoteExperimentDetails(repoOverride, branchName, workflowID string) (
 		return nil, fmt.Errorf("failed to fetch experiment branch: %w", err)
 	}
 
-	state := readRemoteExperimentState(repoOverride, branchName)
+	state, err := readRemoteExperimentState(repoOverride, branchName)
+	if err != nil {
+		return nil, err
+	}
 	return experimentDetailsFromState(workflowID, branchName, state), nil
 }

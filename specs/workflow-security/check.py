@@ -37,6 +37,7 @@ MUTATIONS = {
     "artifact-invocation": "ArtifactProvenance",
     "policy-downgrade": "DetectionGate",
     "failure-token-retention": "TokenLifetime",
+    "agent-intent": "DetectionIntentProvenance",
 }
 MUTATION_EFFECTS = {"retained-push-token": "pull-request"}
 MUTATION_SETTINGS = {
@@ -122,6 +123,23 @@ MCP_COMPILE_WITNESSES = {
     "actor-denial": "NoActorDenial",
     "nested-include-success": "NoNestedIncludeSuccess",
     "trusted-no-emit-import-refresh": "NoTrustedNoEmitImportRefresh",
+}
+HOST_COPY_MUTATIONS = {
+    "follow-leaf": "TrustedModuleIntegrity",
+    "follow-parent": "TrustedModuleIntegrity",
+    "fallback-copy": "TrustedModuleIntegrity",
+    "unguarded-consolidation": "TrustedModuleIntegrity",
+    "follow-source": "HostSecretConfinement",
+    "refusal-success": "RefusalStatus",
+    "silent-refusal": "DiagnosedRefusal",
+    "log-link-target": "PrivacyPreservingLogs",
+    "unsanitized-name": "NoLogInjection",
+}
+HOST_COPY_WITNESSES = {
+    "artifact-copied": "NoArtifactCopied",
+    "refusal": "NoRefusal",
+    "trusted-load": "NoTrustedLoad",
+    "actions-excluded": "NoExclusion",
 }
 ADMISSION_MUTATIONS = {
     "shared-agent-oidc": "AdmissionOIDCScope",
@@ -231,6 +249,7 @@ DELTAS = {
     "artifact-invocation": "Runtime mutation: accept another reusable invocation's artifact under the same run.",
     "policy-downgrade": "Compiler mutation: omit required detection without an authorized policy opt-out.",
     "failure-token-retention": "Runtime mutation: omit app-token revocation in the safe-output action post step after job failure.",
+    "agent-intent": "Compiler mutation: stage the detection prompt from the agent artifact instead of the activation artifact.",
 }
 
 
@@ -279,19 +298,91 @@ def check_result(status, text, invariant=None):
     return {"generated": int(match[1]), "distinct": int(match[2])}
 
 
-def normalize_trace(raw):
-    if not isinstance(raw, dict) or not isinstance(raw.get("counterexample"), dict):
-        raise RuntimeError("Expected TLC counterexample object")
-    states = raw["counterexample"].get("state")
-    if not isinstance(states, list) or len(states) < 2:
+def normalize_trace(text):
+    """Parse the full state records printed by the pinned TLC 2.19."""
+    header = "Error: The behavior up to this point is:\n"
+    if header not in text:
+        raise RuntimeError("TLC did not print a counterexample")
+    trace_text = text.split(header, 1)[1]
+    matches = list(re.finditer(r"(?m)^State (\d+): <([^\n]+)>\n", trace_text))
+    if len(matches) < 2:
         raise RuntimeError("Counterexample has no transition")
-    normalized = []
-    for entry in states:
-        if (not isinstance(entry, list) or len(entry) != 2
-                or not isinstance(entry[1], dict) or "s" not in entry[1]):
+    states, actions = [], []
+    for i, match in enumerate(matches):
+        if int(match.group(1)) != i + 1:
+            raise RuntimeError("Unexpected TLC state numbering")
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(trace_text)
+        body = trace_text[match.end():end]
+        if not body.startswith("s = "):
             raise RuntimeError("Unexpected TLC state encoding")
-        normalized.append({"index": entry[0], **entry[1]})
-    return {"states": normalized, "actions": raw["counterexample"].get("action", [])}
+        tokens = re.compile(r'\s*("(?:\\.|[^"\\])*"|-?\d+|'
+                            r'[A-Za-z_][A-Za-z_0-9]*|\|->|<<|>>|:>|@@|[\[\]{}(),])')
+        pos = 4
+
+        def token():
+            nonlocal pos
+            found = tokens.match(body, pos)
+            if not found:
+                raise RuntimeError("Unexpected TLC value encoding")
+            pos = found.end()
+            return found.group(1)
+
+        def peek():
+            found = tokens.match(body, pos)
+            if not found:
+                raise RuntimeError("Unexpected end of TLC value")
+            return found.group(1)
+
+        def value():
+            item = token()
+            if item.startswith('"'):
+                return json.loads(item)
+            if item in ("TRUE", "FALSE"):
+                return item == "TRUE"
+            if re.fullmatch(r"-?\d+", item):
+                return int(item)
+            if item == "(":
+                entries = []
+                while True:
+                    key = value()
+                    if token() != ":>":
+                        raise RuntimeError("Expected TLC function mapping")
+                    entries.append([key, value()])
+                    separator = token()
+                    if separator == ")":
+                        return entries
+                    if separator != "@@":
+                        raise RuntimeError("Expected TLC function separator")
+            if item in ("{", "<<", "["):
+                closing = {"{": "}", "<<": ">>", "[": "]"}[item]
+                values = {} if item == "[" else []
+                while peek() != closing:
+                    if values:
+                        if token() != ",":
+                            raise RuntimeError("Expected comma in TLC value")
+                    if item == "[":
+                        key = token()
+                        if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key) or key in values or token() != "|->":
+                            raise RuntimeError("Unexpected TLC record field")
+                        values[key] = value()
+                    else:
+                        values.append(value())
+                token()
+                return values
+            raise RuntimeError("Unexpected TLC value encoding")
+
+        state = value()
+        if not isinstance(state, dict) or not isinstance(state.get("lastEvent"), str):
+            raise RuntimeError("TLC state is missing lastEvent")
+        remaining = body[pos:]
+        if i + 1 < len(matches):
+            if remaining.strip():
+                raise RuntimeError("Unexpected text after TLC state")
+        elif not re.match(r"\s*\d+ states generated, \d+ distinct states found", remaining):
+            raise RuntimeError("Unexpected text after final TLC state")
+        states.append({"index": i + 1, "s": state})
+        actions.append(match.group(2))
+    return {"states": states, "actions": actions}
 
 
 def concretize(fault, invariant, destination, trace):
@@ -358,8 +449,6 @@ def run_case(java, jar, results, name, fault="none", profile="sparse",
         "-workers", "1", "-seed", "1", "-fp", "0",
         "-config", "model.cfg", "-metadir", "states",
     ]
-    if invariant:
-        command += ["-dumpTrace", "json", str(destination / "tlc-trace.json")]
     command += [f"{model}.tla"]
     (destination / "command.json").write_text(
         json.dumps({"cwd": str(destination), "argv": command}, indent=2) + "\n"
@@ -378,7 +467,7 @@ def run_case(java, jar, results, name, fault="none", profile="sparse",
     try:
         counts = check_result(result.returncode, text, invariant)
         if invariant:
-            trace = normalize_trace(json.loads((destination / "tlc-trace.json").read_text()))
+            trace = normalize_trace(text)
             (destination / "trace.json").write_text(json.dumps(trace, indent=2) + "\n")
             (destination / "events.txt").write_text(
                 "\n".join(state["s"]["lastEvent"] for state in trace["states"]) + "\n"
@@ -533,6 +622,18 @@ def check_mcp_compile(java, jar, results):
     return cases
 
 
+def check_host_artifact_copy(java, jar, results):
+    model = "HostArtifactCopy"
+    cases = [run_case(java, jar, results, "secure-host-artifact-copy", model=model)]
+    for fault, invariant in HOST_COPY_MUTATIONS.items():
+        cases.append(run_case(java, jar, results, f"host-copy-{fault}", fault,
+                              invariant=invariant, model=model))
+    for name, invariant in HOST_COPY_WITNESSES.items():
+        cases.append(run_case(java, jar, results, f"host-copy-{name}",
+                              invariant=invariant, witness=True, model=model))
+    return cases
+
+
 def check_issue_relationships(java, jar, results):
     model = "IssueRelationshipAuthorization"
     cases = [run_case(java, jar, results, "secure-issue-relationships", model=model)]
@@ -550,6 +651,47 @@ def check_issue_relationships(java, jar, results):
         "deferred-retry": "NoDeferredRetry",
     }.items():
         cases.append(run_case(java, jar, results, f"issue-relationships-{name}",
+                              invariant=invariant, witness=True, model=model))
+    return cases
+
+
+def check_safe_output_targets(java, jar, results):
+    model = "SafeOutputTargetAuthorization"
+    cases = [run_case(java, jar, results, "secure-safe-output-targets", model=model)]
+    for fault, invariant in {
+        "message-override": "TrustedDiscussion",
+        "ignored-temp-deferral": "EffectiveDeferralOnly",
+        "egress-context-bypass": "EgressContextRequired",
+        "wildcard-number-omitted": "WildcardNumberRequired",
+        "raw-context": "RoutedContextAvailable",
+        "live-context": "BoundEffect",
+        "live-temporary": "BoundEffect",
+        "empty-allowlist": "DispatchContainment",
+        "wildcard-default": "DispatchContainment",
+        "context-default": "DispatchContainment",
+        "case-sensitive": "DispatchAvailability",
+        "lowercase-effect": "BoundEffect",
+        "staged-write": "StagedNoEffect",
+        "artifact-warn-write": "ArtifactCleanDetection",
+        "artifact-unreadable-scan": "ArtifactCleanDetection",
+        "artifact-path-handoff": "ArtifactBodyOnly",
+        "artifact-ignore-limit": "ArtifactGuardrails",
+    }.items():
+        cases.append(run_case(java, jar, results, f"safe-output-targets-{fault}",
+                              fault, invariant=invariant, model=model))
+    for name, invariant in {
+        "update": "NoUpdate",
+        "close": "NoClose",
+        "routed-update": "NoRoutedUpdate",
+        "deferred-retry": "NoDeferredRetry",
+        "ignored-temporary": "NoIgnoredTemporary",
+        "frozen-context": "NoFrozenContext",
+        "dispatch": "NoDispatch",
+        "wildcard-dispatch": "NoWildcardDispatch",
+        "rejected-dispatch": "NoRejectedDispatch",
+        "file-artifact": "NoFileArtifact",
+    }.items():
+        cases.append(run_case(java, jar, results, f"safe-output-targets-{name}",
                               invariant=invariant, witness=True, model=model))
     return cases
 
@@ -674,13 +816,14 @@ def check_workflow_models(java, jar, results):
                               invariant=invariant, witness=True,
                               model="RuntimeRepositoryCheckout"))
     cases.extend(check_mcp_compile(java, jar, results))
+    cases.extend(check_host_artifact_copy(java, jar, results))
     return cases
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", choices=["all", "admission", "conclusion", "issue-relationships"], default="all",
-                        help="Check all models, admission and conclusion, only conclusion, or issue relationships")
+    parser.add_argument("--model", choices=["all", "admission", "conclusion", "issue-relationships", "safe-output-targets"], default="all",
+                        help="Check all models or a selected boundary (admission includes conclusion)")
     parser.add_argument("--results", type=Path, help="New directory for all reports and traces")
     parser.add_argument("--compiler", type=Path, help="Local gh-aw binary for source acceptance/rejection checks")
     parser.add_argument("--write-examples", action="store_true", help="Regenerate checked-in representative traces")
@@ -712,6 +855,8 @@ def main():
         cases.extend(check_admission_conclusion(java, jar, results))
     if args.model in {"all", "issue-relationships"}:
         cases.extend(check_issue_relationships(java, jar, results))
+    if args.model in {"all", "safe-output-targets"}:
+        cases.extend(check_safe_output_targets(java, jar, results))
     current_hashes = {model: hashlib.sha256((ROOT / f"{model}.tla").read_bytes()).hexdigest()
                       for model in {case["model"] for case in cases}}
     if any(case["model_sha256"] != current_hashes[case["model"]] for case in cases):

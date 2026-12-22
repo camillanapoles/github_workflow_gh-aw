@@ -630,6 +630,18 @@ describe("schema-validation.cjs", () => {
       expect(violations[0].actualLength).toBe(0);
     });
 
+    it("should enforce minLength for string members of a union type", async () => {
+      const { validateStringMinLengths } = await import("./schema-validation.cjs");
+
+      const args = { planning_status: " \t\n" };
+      const schema = {
+        type: "object",
+        properties: { planning_status: { type: ["string", "integer"], minLength: 1 } },
+      };
+
+      expect(validateStringMinLengths(args, schema)).toEqual([{ field: "planning_status", minLength: 1, actualLength: 0 }]);
+    });
+
     it("should accept a value at exactly minLength", async () => {
       const { validateStringMinLengths } = await import("./schema-validation.cjs");
 
@@ -730,6 +742,22 @@ describe("schema-validation.cjs", () => {
 
       expect(validateArgumentsAgainstSchema({ issue_number: 42 }, schema)).toMatchObject({ path: "status", message: "is required" });
       expect(validateArgumentsAgainstSchema({ issue_number: 42, status: "open" }, schema)).toBeNull();
+    });
+
+    it("validates sibling constraints after matching an anyOf branch", async () => {
+      const { validateValueAgainstSchema } = await import("./schema-validation.cjs");
+      const schema = {
+        type: "object",
+        properties: { message: { type: "string" }, body: { type: "string" } },
+        required: ["message"],
+        anyOf: [{ required: ["message"] }, { required: ["body"] }],
+        additionalProperties: false,
+      };
+
+      expect(validateValueAgainstSchema({ message: "ok" }, schema)).toBeNull();
+      expect(validateValueAgainstSchema({ body: "ok" }, schema)).toMatchObject({ path: "message", message: "is required" });
+      expect(validateValueAgainstSchema({ message: 42 }, schema)).toMatchObject({ path: "message" });
+      expect(validateValueAgainstSchema({ message: "ok", extra: true }, schema)).toMatchObject({ path: "extra" });
     });
 
     it("validates nested array item objects and required fields", async () => {

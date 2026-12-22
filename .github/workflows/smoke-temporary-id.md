@@ -35,7 +35,7 @@ safe-outputs:
     title-prefix: "[smoke-temporary-id] "
     max: 5
     group: true
-    labels: [ai-generated, automation, testing]
+    labels: [ai-generated, automation, testing, "backlog:smoke-tests"]
     close-older-issues: true
   link-sub-issue:
     max: 3
@@ -73,8 +73,6 @@ experiments:
     start_date: "2026-05-23"
     analysis_type: t_test
     tags: [cost-efficiency, sub-agents, smoke-tests]
-features:
-  gh-aw-detection: false
 evals:
   - id: sub_agent_strategy_goal_met
     question: Does the agent output show that the objective for experiment sub_agent_strategy was successfully completed?

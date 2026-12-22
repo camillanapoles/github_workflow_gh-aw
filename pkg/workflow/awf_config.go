@@ -88,12 +88,15 @@ type AWFConfigFile struct {
 	// APIProxy contains API proxy (LLM gateway) configuration.
 	APIProxy *AWFAPIProxyConfig `json:"apiProxy,omitempty"`
 
-	// Enclaves configures the unified AWF-owned script and agent enclave subsystem.
+	// Enclaves configures repository executors or a standalone HTTP server.
 	Enclaves           []map[string]any `json:"enclaves,omitempty"`
 	EnclaveDebugPublic *bool            `json:"enclaveDebugPublic,omitempty"`
 
 	// Container contains container execution configuration.
 	Container *AWFContainerConfig `json:"container,omitempty"`
+
+	// Environment controls which host environment variables reach the agent container.
+	Environment *AWFEnvironmentConfig `json:"environment,omitempty"`
 
 	// CloudHypervisor contains Cloud Hypervisor microVM execution configuration.
 	CloudHypervisor *AWFCloudHypervisorConfig `json:"cloudHypervisor,omitempty"`
@@ -127,7 +130,7 @@ type AWFNetworkConfig struct {
 	// AllowDomains is the list of allowed egress domains.
 	// Supports wildcards (e.g. "*.github.com") and exact matches.
 	// Maps to: --allow-domains <comma-separated>
-	AllowDomains []string `json:"allowDomains,omitempty"`
+	AllowDomains []string `json:"allowDomains,omitzero"`
 
 	// BlockDomains is the list of explicitly blocked egress domains.
 	// Maps to: --block-domains <comma-separated>
@@ -182,10 +185,9 @@ type AWFAPIProxyConfig struct {
 	// MaxAICredits is the explicit per-run AI credits budget enforced by the API proxy.
 	MaxAICredits int64 `json:"maxAiCredits,omitempty"`
 
-	// ModelFallback configures the model fallback policy for unresolved model selections.
-	// When nil, the AWF default (enabled=true, strategy=middle_power) is used.
-	// Set enabled=false to prevent AWF from silently rewriting deployment names, which
-	// is needed for BYOK Azure OpenAI deployments where rewriting causes HTTP 404.
+	// ModelFallback configures automatic recovery for unavailable models.
+	// When nil, AWF enables same-provider coding-tier recovery on v0.29.22+.
+	// Set enabled=false to preserve provider-specific deployment names.
 	ModelFallback  *AWFModelFallbackConfig `json:"modelFallback,omitempty"`
 	FallbackModels []string                `json:"fallbackModels,omitempty"`
 
@@ -230,10 +232,14 @@ type AWFAPIProxyConfig struct {
 type AWFModelRoutingConfig struct {
 	// Provider is the native routing provider ("anthropic" or "openai"). It is
 	// omitted for GitHub Copilot routing, which is AWF's default provider.
-	Provider        string                   `json:"provider,omitempty"`
-	Objective       AWFModelRoutingObjective `json:"objective"`
-	Task            AWFModelRoutingTask      `json:"task"`
-	CandidateModels []string                 `json:"candidateModels,omitempty"`
+	Provider            string                    `json:"provider,omitempty"`
+	Objective           *AWFModelRoutingObjective `json:"objective,omitempty"`
+	Task                *AWFModelRoutingTask      `json:"task,omitempty"`
+	CandidateModels     []string                  `json:"candidateModels,omitempty"`
+	Endpoints           []string                  `json:"endpoints,omitempty"`
+	SupportedEfforts    []string                  `json:"supportedEfforts,omitempty"`
+	AdaptiveSummaryFile string                    `json:"adaptiveSummaryFile,omitempty"`
+	SubagentsFile       string                    `json:"subagentsFile,omitempty"`
 }
 
 type AWFModelRoutingObjective struct {
@@ -260,9 +266,10 @@ type AWFHostedWebPolicy struct {
 }
 
 // AWFModelFallbackConfig is the "apiProxy.modelFallback" section of the AWF config file.
-// It controls whether model fallback is enabled for unresolved model selections.
+// It controls automatic recovery when a requested model is unavailable.
 type AWFModelFallbackConfig struct {
-	// Enabled controls whether middle-power fallback is applied when model resolution fails.
+	// Enabled controls same-provider coding-tier recovery on AWF v0.29.22+.
+	// Older releases use legacy middle-power fallback.
 	// It accepts literal booleans and GitHub Actions expressions. A nil value omits the field,
 	// letting AWF use its default.
 	Enabled *TemplatableBool `json:"enabled,omitempty"`
@@ -284,6 +291,7 @@ type AWFAPITargetConfig struct {
 	// that require "api-key: <rawkey>" in place of the standard provider scheme.
 	// Maps to: --openai-api-auth-header / --anthropic-api-auth-header
 	AuthHeader string `json:"authHeader,omitempty"`
+	AuthScheme string `json:"authScheme,omitempty"`
 
 	// ExtraHeaders holds additional non-sensitive headers injected on Copilot BYOK upstream
 	// requests. Only valid for the "copilot" provider target (copilotTarget in the AWF schema).
@@ -324,6 +332,14 @@ type AWFContainerConfig struct {
 
 	// ContainerWorkDir selects the guest working directory.
 	ContainerWorkDir string `json:"containerWorkDir,omitempty"`
+
+	// Mounts are custom volume mounts ("host:container[:ro|rw]").
+	// Maps to: --mount <spec> (CLI --mount flags replace this list entirely)
+	Mounts []string `json:"mounts,omitempty"`
+
+	// MemoryLimit is the Docker memory limit for the agent container (e.g. "4g").
+	// Maps to: --memory-limit <value>
+	MemoryLimit string `json:"memoryLimit,omitempty"`
 
 	// Images is the closed manifest of digest-pinned AWF infrastructure images,
 	// keyed by AWF image role (squid, agent, apiProxy, ...). Mapped from the
@@ -387,6 +403,21 @@ type AWFLoggingConfig struct {
 	// AuditDir is the directory path for audit logs (policy-manifest.json, squid.conf, etc).
 	// Maps to: --audit-dir <path>
 	AuditDir string `json:"auditDir,omitempty"`
+
+	// LogLevel is the AWF log verbosity (debug, info, warn, error).
+	// Maps to: --log-level <level>
+	LogLevel string `json:"logLevel,omitempty"`
+}
+
+// AWFEnvironmentConfig is the "environment" section of the AWF config file.
+type AWFEnvironmentConfig struct {
+	// EnvAll forwards all host environment variables into the agent container.
+	// Maps to: --env-all
+	EnvAll bool `json:"envAll"`
+
+	// ExcludeEnv lists variable names withheld when EnvAll is true.
+	// Maps to: --exclude-env <name> (repeatable)
+	ExcludeEnv []string `json:"excludeEnv,omitempty"`
 }
 
 // AWFChrootConfig is the "chroot" section of the AWF config file.

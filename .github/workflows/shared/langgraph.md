@@ -2,6 +2,8 @@
 runtimes:
   python:
     version: "3.12"
+  uv:
+    version: "0.13.14"
 excluded-env:
   - COPILOT_GITHUB_TOKEN
   - OPENAI_API_KEY
@@ -34,8 +36,9 @@ engine:
       package-name: langgraph
       step-name: Install LangGraph Python packages
       docs-url: https://docs.langchain.com/oss/python/langgraph/quickstart
-      # Complete Linux x86-64 / CPython 3.12 wheel lock. Regenerate with
-      # pip download --only-binary=:all: and sha256sum.
+      # Use the patched fork and compatibility shim instead of the SDK's orjson dependency.
+      exclude-dependencies: [orjson]
+      # Linux x86-64 / CPython 3.12 wheel lock, excluding orjson.
       requirements:
         - name: annotated_types
           version: "0.8.0"
@@ -112,15 +115,18 @@ engine:
         - name: langsmith
           version: "0.15.0"
           sha256: d6f7aa67e4c984ce7c7b6a1bdb7fc50ce3caaca032b42805f0f6a2d6458f42be
+        - name: meteorjson
+          version: "3.13.0"
+          sha256: 2cebda4463266ab9fa4cb7d6131412c4d3f3e99575a324b26e14648a8c7f196d
+        - name: meteorjson-orjson
+          version: "0.1.0"
+          sha256: a6fb3a285d6a8388b5aaf9de3ff721acedcb3b195a98c9767f4ede9998e6db40
         - name: openai
           version: "3.55.1"
           sha256: 9136b1a760401aa150d084b0a673a4eca5b434917f3afe0378321cf544d5bdc2
         - name: opentelemetry_api
           version: "1.45.2"
           sha256: 2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34
-        - name: orjson
-          version: "3.13.0"
-          sha256: bceadfd314bd238f584fc229a4bbaf0e573597e7a026dec5429fbf29fd66c641
         - name: ormsgpack
           version: "1.13.1"
           sha256: f817950f3c268af028bcd764a7d9c7c9743f358d00f34ea0962a9dbfee3b3889
@@ -211,6 +217,9 @@ engine:
           from pathlib import Path
 
           sys.path.insert(0, os.environ["GH_AW_PYTHON_PACKAGES"])
+          # Direct sys.path insertion does not process .pth files.
+          import _meteorjson_orjson
+          _meteorjson_orjson.install()
           assert version("langgraph") == os.environ["GH_AW_ENGINE_VERSION"]
 
           from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage, messages_to_dict
@@ -274,14 +283,19 @@ engine:
           tools = [run_shell, read_file, write_file]
           tools_by_name = {entry.name: entry for entry in tools}
           model_with_tools = model.bind_tools(tools)
+          model_calls = 0
           system = SystemMessage(
               "You are an autonomous software engineering agent running non-interactively in a GitHub Actions sandbox. "
               f"The repository working directory is {cwd}. Use the run_shell, read_file, and write_file tools to "
               "complete the task. gh-aw tools and safe outputs are available as shell commands. "
-              "When the task is complete, reply with a concise final summary and do not call any tools."
+              "Continue calling tools until the task is complete, including any terminal safe output required by "
+              "the workflow. If blocked, use the workflow's requested incomplete output instead. Only then reply "
+              "with a concise final summary."
           )
 
           def llm_call(state: MessagesState):
+              global model_calls
+              model_calls += 1
               return {"messages": [model_with_tools.invoke([system] + state["messages"])]}
 
           def tool_node(state: MessagesState):
@@ -313,21 +327,56 @@ engine:
           os.close(fd)
           messages = [HumanMessage(Path(os.environ["GH_AW_PROMPT"]).read_text())]
           status = "Failed"
+          completion_checked = False
           try:
               # Each model call and tool execution is one superstep, so this bounds model calls to `limit`.
-              for state in agent.stream({"messages": messages}, {"recursion_limit": 2 * limit}, stream_mode="values"):
-                  messages = state["messages"]
-              final = messages[-1]
-              if final.type == "ai" and not final.tool_calls:
-                  status = "Completed"
+              while True:
+                  for state in agent.stream({"messages": messages}, {"recursion_limit": 2 * (limit - model_calls)}, stream_mode="values"):
+                      messages = state["messages"]
+                  final = messages[-1]
+                  if final.type != "ai" or final.tool_calls:
+                      break
+                  if not completion_checked and model_calls < limit:
+                      completion_checked = True
+                      messages.append(HumanMessage(
+                          "Before finishing, check whether you completed the requested work and emitted any required "
+                          "terminal safe output. If not, continue using tools or report the blocker as instructed. "
+                          "If already complete, do not repeat any safe output; give your final summary."
+                      ))
+                      continue
+                  safe_outputs = os.environ.get("GH_AW_SAFE_OUTPUTS")
+                  if safe_outputs and (not Path(safe_outputs).is_file() or Path(safe_outputs).stat().st_size == 0):
+                      status = "Incomplete"
+                  else:
+                      status = "Completed"
                   print(final.text, flush=True)
+                  break
           except GraphRecursionError:
               status = "LimitsExceeded"
           finally:
-              trajectory.write_text(json.dumps({"exit_status": status, "messages": messages_to_dict(messages)}, indent=2))
+              snapshot = {"exit_status": status, "messages": messages_to_dict(messages)}
+              trajectory.write_text(json.dumps(snapshot, indent=2))
               print(f"LangGraph exit status: {status}", flush=True)
           if status != "Completed":
               raise SystemExit(1)
+    log-parser: |
+      function parseLog(content) {
+        const fs = require("fs");
+        const path = require("path");
+        const root = path.dirname(process.env.GH_AW_AGENT_OUTPUT || "/tmp/gh-aw/agent-stdio.log");
+        const file = path.join(root, "agent", "langgraph.traj.json");
+        if (fs.existsSync(file)) {
+          const { lstatGuard } = require("./symlink_guard.cjs");
+          if (!lstatGuard(path.join(root, "agent"))?.isDirectory() || !lstatGuard(file)?.isFile()) {
+            throw new Error("Invalid LangGraph trajectory file");
+          }
+          content = fs.readFileSync(file, "utf8");
+        }
+        const result = require("./langgraph_session.cjs").parseLangGraphLog(content);
+        const { collectArtifactSecretValues, redactManifestValue } = require("./safe_output_manifest.cjs");
+        result.logEntries = redactManifestValue(result.logEntries, collectArtifactSecretValues());
+        return result;
+      }
     harness-script: |
       const { spawnSync } = require("child_process");
       const { constants } = require("os");
@@ -357,7 +406,12 @@ engine:
         if (!process.env.GH_AW_PROMPT || !process.env.GITHUB_WORKSPACE) {
           throw new Error("GH_AW_PROMPT and GITHUB_WORKSPACE are required");
         }
-        const reflected = await fetchAWFReflect({ logger: log });
+        const cwd = resolve(process.env.GITHUB_WORKSPACE, process.env.GH_AW_ENGINE_CWD || ".");
+        const detection = process.env.GH_AW_PHASE === "detection";
+        const reflected = await fetchAWFReflect({
+          logger: log,
+          ...(detection ? { outputPath: resolve(cwd, "awf-reflect.json") } : {}),
+        });
         if (!reflected.ok || !reflected.reflectData) {
           throw new Error(`Unable to discover the LangGraph LLM endpoint: ${reflected.reason || "empty /reflect response"}`);
         }
@@ -380,7 +434,7 @@ engine:
           "NO_PROXY", "no_proxy",
           "GH_AW_MCP_DEFERRED_SERVERS", "GH_AW_SAFE_OUTPUTS_TOOLS_PATH",
           "ENGINE_CONFORMANCE_SENTINEL",
-          "GH_AW_PROMPT", "GH_AW_ENGINE_VERSION", "GH_AW_PYTHON_PACKAGES",
+          "GH_AW_PROMPT", "GH_AW_ENGINE_VERSION", "GH_AW_PYTHON_PACKAGES", "GH_AW_SAFE_OUTPUTS",
           "GH_AW_LANGGRAPH_TRAJECTORY",
         ]) {
           if (process.env[name] !== undefined) env[name] = process.env[name];
@@ -398,7 +452,8 @@ engine:
         Object.assign(env, {
           LANGSMITH_TRACING: "false",
           LANGCHAIN_TRACING_V2: "false",
-          GH_AW_ENGINE_CWD: resolve(process.env.GITHUB_WORKSPACE, process.env.GH_AW_ENGINE_CWD || "."),
+          GH_AW_ENGINE_CWD: cwd,
+          ...(detection ? { GH_AW_LANGGRAPH_TRAJECTORY: resolve(cwd, "langgraph.traj.json") } : {}),
           GH_AW_LANGGRAPH_CLIENT: provider === "anthropic" ? "anthropic" : "openai",
           GH_AW_LANGGRAPH_MODEL: selected.slice(separator + 1),
           GH_AW_LANGGRAPH_API_BASE: base,
@@ -425,12 +480,16 @@ This unsupported experimental sample runs a [LangGraph](https://docs.langchain.c
 tool-calling agent built with the Graph API: a `StateGraph` over
 `MessagesState` with an `llm_call` node, a `tool_node`, and a conditional edge
 that ends the graph when the model stops requesting tools.
+Before accepting the first tool-free response, it asks the model once to check
+completion and any required terminal safe output, within the configured turn limit.
+If the configured safe-output file remains empty, it reports an incomplete run;
+the safe-output collector validates the recorded output.
 
 It pins `langgraph==1.2.23`, `langchain-openai==1.8.3`, and
 `langchain-anthropic==1.7.11` from PyPI on Python 3.12 / Linux x86-64. The
 imported definition declares the complete version-and-SHA256 wheel lock in
 `behaviors.installation.requirements`. Before AWF starts, the compiler-generated
-installation step runs `pip install --require-hashes --only-binary=:all:` into
+installation step runs hash-checked, binary-only `uv pip install` into
 `/tmp/gh-aw/agent/langgraph-python/site-packages`, verifies the installed
 `langgraph` version, and exposes the directory as `GH_AW_PYTHON_PACKAGES`.
 Isolated Python ignores workspace imports and Python environment search paths; only the
@@ -467,11 +526,24 @@ recursion limit, defaulting to 20.
 
 There is no native MCP client: configured tools and safe outputs are available
 through gh-aw's shell CLI proxies. Native shell command allowlists, disabling
-file edits, Agent Plugins, LangGraph checkpointers, and structured session
-parsing are not supported. The private message trajectory at
+file edits, Agent Plugins, and LangGraph checkpointers are not supported.
+The native message trajectory at
 `/tmp/gh-aw/agent/langgraph.traj.json` is retained as untrusted diagnostic data
 in the unified agent artifact after secret redaction and recovery-envelope
-validation succeed; it is not verified tool or token-accounting evidence.
+validation succeed. The declared parser normalizes native messages, tool calls
+and results, per-response token usage, and the observed exit status into the
+unified agent session. The parser reads the private trajectory for redacted
+canonical session capture; the trajectory is never printed to public stdout.
+During bundled threat detection, the harness writes its trajectory and AWF
+reflection snapshot into the detector's private working directory instead.
+These temporary diagnostics are removed with that directory after the attempt;
+the main agent's evidence stays read-only and the verdict is submitted through
+`threat_detection_result`.
+Collection prefers an existing canonical session, then the native file, without
+duplicating historical stdout snapshots. Unknown message
+types and invalid tool calls remain explicit LangGraph observations. Missing
+timestamps are not invented. Native ToolMessage status is not verified shell
+success, and native token metadata is not authoritative billing evidence.
 
 Treat issue, comment, and repository text as untrusted input. AWF network
 restrictions, credential exclusion, inference budgets, and policy-controlled

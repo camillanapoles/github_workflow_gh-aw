@@ -8,7 +8,72 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestCompileMCPServerNames(t *testing.T) {
+	tests := []struct {
+		name     string
+		imported bool
+		reserved bool
+	}{
+		{name: "__proto__", reserved: true},
+		{name: "constructor", reserved: true},
+		{name: "prototype", reserved: true},
+		{name: "toString", imported: true, reserved: true},
+		{name: "prototype-tools"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			workflowPath := filepath.Join(dir, "workflow.md")
+			servers := "mcp-servers:\n  " + tt.name + ":\n    url: https://example.com/mcp\n"
+			if tt.imported {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "shared.md"), []byte("---\n"+servers+"---\n"), 0644))
+				servers = "imports:\n  - shared.md\n"
+			}
+			content := "---\non: workflow_dispatch\nstrict: false\nengine: copilot\n" + servers + "---\nTest MCP server names.\n"
+			require.NoError(t, os.WriteFile(workflowPath, []byte(content), 0644))
+
+			err := NewCompiler(WithNoEmit(true)).CompileWorkflow(workflowPath)
+			if !tt.reserved {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "mcp-servers."+tt.name)
+			require.ErrorContains(t, err, "reserved JavaScript property name")
+			require.ErrorContains(t, err, "Rename the MCP server")
+		})
+	}
+}
+
+func TestCompileMCPServerNamesFromBodyIncludes(t *testing.T) {
+	for _, directive := range []string{"@include", "@import"} {
+		for _, section := range []string{"mcp-servers", "tools"} {
+			for _, name := range []string{"__proto__", "prototype-tools"} {
+				t.Run(directive+"/"+section+"/"+name, func(t *testing.T) {
+					dir := t.TempDir()
+					shared := "---\n" + section + ":\n  " + name + ":\n    url: https://example.com/mcp\n---\n"
+					require.NoError(t, os.WriteFile(filepath.Join(dir, "shared.md"), []byte(shared), 0644))
+					workflowPath := filepath.Join(dir, "workflow.md")
+					content := "---\non: workflow_dispatch\nstrict: false\nengine: copilot\n---\n" + directive + " shared.md\n"
+					require.NoError(t, os.WriteFile(workflowPath, []byte(content), 0644))
+
+					err := NewCompiler(WithNoEmit(true)).CompileWorkflow(workflowPath)
+					if name != "__proto__" {
+						require.NoError(t, err)
+						return
+					}
+					require.ErrorContains(t, err, "mcp-servers."+name)
+					require.ErrorContains(t, err, "reserved JavaScript property name")
+					require.ErrorContains(t, err, "Rename the MCP server")
+				})
+			}
+		}
+	}
+}
 
 func TestMCPDebugLoggingOnDemand(t *testing.T) {
 	for _, engine := range []string{"copilot", "claude", "codex"} {
@@ -33,7 +98,6 @@ Test on-demand MCP debug logging.
 				t.Fatal(err)
 			}
 			compiler := NewCompiler()
-			compiler.SetSkipValidation(true)
 			data, err := compiler.ParseWorkflowFile(workflowPath)
 			if err != nil {
 				t.Fatal(err)
@@ -58,8 +122,20 @@ Test on-demand MCP debug logging.
 	}
 }
 
-// TestMCPServersCompilation verifies that mcp-servers configuration is properly compiled into workflows
-// TestMCPEnvVarsAlphabeticallySorted verifies that env vars in MCP configs are sorted alphabetically
+func requireRenderedMCPServer(t *testing.T, yamlContent, quotedName string) string {
+	t.Helper()
+	// Select the config entry, not later references in the mount list or agent configuration.
+	_, config, found := strings.Cut(yamlContent, "            \"mcpServers\": {\n")
+	require.True(t, found, "generated YAML has no gateway server configuration")
+	config, _, _ = strings.Cut(config, "\n            }")
+	_, afterName, found := strings.Cut("\n"+config, "\n              "+quotedName+": {\n")
+	require.True(t, found, "generated gateway configuration has no entry for %s", quotedName)
+	entry, _, found := strings.Cut(afterName, "\n              }")
+	require.True(t, found, "unterminated gateway entry for %s", quotedName)
+	return entry
+}
+
+// TestMCPEnvVarsAlphabeticallySorted verifies that env vars in MCP configs are sorted alphabetically.
 func TestMCPEnvVarsAlphabeticallySorted(t *testing.T) {
 	// Create a temporary markdown file with mcp-servers configuration containing env vars
 	workflowContent := `---
@@ -100,7 +176,6 @@ This workflow tests that MCP server env vars are sorted alphabetically.
 
 	// Create compiler and compile workflow
 	compiler := NewCompiler()
-	compiler.SetSkipValidation(true)
 
 	// Generate YAML
 	workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
@@ -113,24 +188,10 @@ This workflow tests that MCP server env vars are sorted alphabetically.
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
-	// Find the test-server env section in the generated YAML
-	// Look for "test-server" first, then find the env section after it
-	testServerIndex := strings.LastIndex(yamlContent, `"test-server"`)
-	if testServerIndex == -1 {
-		t.Fatalf("Could not find test-server section in generated YAML")
-	}
-
-	// Find env section after test-server
-	envIndex := strings.Index(yamlContent[testServerIndex:], `"env": {`)
-	if envIndex == -1 {
-		t.Fatalf("Could not find env section for test-server in generated YAML")
-	}
-
-	// Adjust envIndex to be relative to the full yamlContent
-	envIndex += testServerIndex
-
-	// Extract a portion of YAML starting from env section (next 300 chars should be enough)
-	envSection := yamlContent[envIndex : envIndex+300]
+	server := requireRenderedMCPServer(t, yamlContent, `"test-server"`)
+	_, envSection, found := strings.Cut(server, `"env": {`)
+	require.True(t, found, "generated test-server has no env section")
+	envSection, _, _ = strings.Cut(envSection, "\n                }")
 
 	// Verify that ALPHA_VAR appears before BETA_VAR and ZEBRA_VAR
 	alphaIndex := strings.Index(envSection, `"ALPHA_VAR"`)
@@ -393,15 +454,7 @@ Test workflow.
 				t.Fatalf("Failed to generate YAML: %v", err)
 			}
 
-			// Find the server-specific block in the YAML
-			serverIndex := strings.LastIndex(yamlContent, tt.serverName)
-			if serverIndex == -1 {
-				t.Fatalf("Could not find server %s in generated YAML", tt.serverName)
-			}
-
-			// Extract the server block (next 500 chars should be sufficient)
-			endIdx := min(serverIndex+500, len(yamlContent))
-			serverBlock := yamlContent[serverIndex:endIdx]
+			serverBlock := requireRenderedMCPServer(t, yamlContent, tt.serverName)
 
 			for _, content := range tt.expectedContent {
 				if !strings.Contains(serverBlock, content) {
@@ -483,8 +536,7 @@ This workflow tests that agentic-workflows uses the correct container in dev mod
 			tmpFile.Close()
 
 			// Compile the workflow with the specified action mode
-			compiler := NewCompiler()
-			compiler.SetActionMode(tt.actionMode)
+			compiler := NewFileCompiler(CompilerOptions{ActionMode: tt.actionMode})
 
 			if err := compiler.CompileWorkflow(tmpFile.Name()); err != nil {
 				t.Fatalf("Failed to compile workflow: %v", err)
@@ -633,7 +685,6 @@ mcp-servers:
 			tmpFile.Close()
 
 			compiler := NewCompiler()
-			compiler.SetSkipValidation(true)
 
 			workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
 			if err != nil {
@@ -645,12 +696,7 @@ mcp-servers:
 				t.Fatalf("Failed to generate YAML: %v", err)
 			}
 
-			serverIdx := strings.LastIndex(yamlContent, `"my-server"`)
-			if serverIdx == -1 {
-				t.Fatal("Could not find my-server block in generated YAML")
-			}
-			endIdx := min(serverIdx+800, len(yamlContent))
-			serverBlock := yamlContent[serverIdx:endIdx]
+			serverBlock := requireRenderedMCPServer(t, yamlContent, `"my-server"`)
 
 			// container must be auto-assigned
 			if !strings.Contains(serverBlock, `"container": "`+tt.wantImage+`"`) {
@@ -717,7 +763,6 @@ Do nothing.
 	tmpFile.Close()
 
 	compiler := NewCompiler()
-	compiler.SetSkipValidation(true)
 
 	workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
 	if err != nil {
@@ -729,12 +774,7 @@ Do nothing.
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
-	// Locate the my-server block.
-	serverIdx := strings.LastIndex(yamlContent, `"my-server"`)
-	if serverIdx == -1 {
-		t.Fatal("Could not find my-server block in generated YAML")
-	}
-	serverBlock := yamlContent[serverIdx:min(serverIdx+1000, len(yamlContent))]
+	serverBlock := requireRenderedMCPServer(t, yamlContent, `"my-server"`)
 
 	// The secret placeholder must appear with a SINGLE backslash.
 	// In a Go raw string literal, \$ is the two-character sequence backslash-dollar,
@@ -794,7 +834,6 @@ Do nothing.
 	tmpFile.Close()
 
 	compiler := NewCompiler()
-	compiler.SetSkipValidation(true)
 
 	workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
 	if err != nil {
@@ -806,20 +845,12 @@ Do nothing.
 		t.Fatalf("Failed to generate YAML: %v", err)
 	}
 
-	serverIdx := strings.LastIndex(yamlContent, `"datadog"`)
-	if serverIdx == -1 {
-		t.Fatal("Could not find datadog block in generated YAML")
-	}
-	serverBlock := yamlContent[serverIdx:min(serverIdx+1000, len(yamlContent))]
-
-	// The header secret must appear with a SINGLE backslash in the headers section.
-	if !strings.Contains(serverBlock, `"DD_API_KEY": "\${DD_API_KEY}"`) {
-		t.Errorf("expected single-backslash placeholder in headers section; got server block:\n%s", serverBlock)
-	}
-
-	// The env passthrough section must also use a single backslash.
-	if !strings.Contains(serverBlock, `"DD_API_KEY": "\${DD_API_KEY}"`) {
-		t.Errorf("expected single-backslash placeholder in env passthrough section; got server block:\n%s", serverBlock)
+	serverBlock := requireRenderedMCPServer(t, yamlContent, `"datadog"`)
+	for _, field := range []string{`"headers": {`, `"env": {`} {
+		_, section, found := strings.Cut(serverBlock, field)
+		require.True(t, found, "generated datadog config has no %s section", field)
+		section, _, _ = strings.Cut(section, "\n                }")
+		require.Contains(t, section, `"DD_API_KEY": "\${DD_API_KEY}"`)
 	}
 
 	// There must be NO double-escaped form in either section.
@@ -955,7 +986,6 @@ Do nothing.
 			tmpFile.Close()
 
 			compiler := NewCompiler()
-			compiler.SetSkipValidation(true)
 
 			workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
 			if err != nil {
@@ -967,11 +997,7 @@ Do nothing.
 				t.Fatalf("Failed to generate YAML: %v", err)
 			}
 
-			serverIdx := strings.LastIndex(yamlContent, tt.serverName)
-			if serverIdx == -1 {
-				t.Fatalf("Could not find server %s in generated YAML", tt.serverName)
-			}
-			serverBlock := yamlContent[serverIdx:min(serverIdx+1500, len(yamlContent))]
+			serverBlock := requireRenderedMCPServer(t, yamlContent, tt.serverName)
 
 			for _, want := range tt.wantSingle {
 				if !strings.Contains(serverBlock, want) {
@@ -1025,7 +1051,6 @@ This workflow tests that non-critical MCP servers are marked as such.
 	tmpFile.Close()
 
 	compiler := NewCompiler()
-	compiler.SetSkipValidation(true)
 
 	workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
 	if err != nil {

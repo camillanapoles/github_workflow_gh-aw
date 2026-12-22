@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -495,6 +496,7 @@ func TestParseAndDisplayZizmorOutput(t *testing.T) {
 }
 
 func TestParseAndDisplayZizmorOutputReturnsScannerErrors(t *testing.T) {
+	t.Parallel()
 	_, _, err := parseAndDisplayZizmorOutputWithOptions("", strings.Repeat("x", 64*1024+1), false, zizmorResultOptions{})
 	if err == nil || !strings.Contains(err.Error(), "failed to scan zizmor stderr") {
 		t.Fatalf("expected scanner error, got %v", err)
@@ -520,6 +522,7 @@ func TestBuildZizmorContainerScanPath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			got, err := buildZizmorContainerScanPath(tt.scanPath)
 			if tt.wantErr != "" {
 				if err == nil {
@@ -548,6 +551,18 @@ func TestZizmorImageIsPinnedAndValid(t *testing.T) {
 	}
 	if !strings.Contains(ref, "@sha256:") {
 		t.Fatalf("ZizmorImage must be pinned by digest, got %q", ref)
+	}
+}
+
+func TestZizmorDockerArgsPreservesDynamicValuesAsArguments(t *testing.T) {
+	t.Parallel()
+	mount := "/tmp/checkout with spaces:/workdir"
+	paths := []string{"./--help", "./file;echo unexpected.lock.yml"}
+	args := zizmorDockerArgs(ZizmorImage, mount, paths)
+	want := []string{"run", "--rm", "-v", mount, "-w", "/workdir", ZizmorImage,
+		"--persona", "auditor", "--format", "json", paths[0], paths[1]}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("unexpected docker arguments: got %q, want %q", args, want)
 	}
 }
 

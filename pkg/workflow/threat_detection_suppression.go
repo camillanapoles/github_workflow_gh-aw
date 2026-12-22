@@ -1,21 +1,18 @@
 package workflow
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/github/gh-aw/pkg/workflow/model"
 )
 
 var threatDetectionSuppressionRulePattern = regexp.MustCompile(`^CTR-\d{3}$`)
 
-type ThreatDetectionSuppression struct {
-	Rule    string `json:"rule"`
-	Reason  string `json:"reason"`
-	Expires string `json:"expires,omitempty"`
-}
+type ThreatDetectionSuppression = model.ThreatDetectionSuppression
 
 type threatDetectionDiagnosticError struct {
 	Rule string
@@ -46,24 +43,6 @@ func validateThreatDetectionSuppressions(suppressions []ThreatDetectionSuppressi
 		}
 	}
 	return nil
-}
-
-func parseThreatDetectionSuppressions(value any) ([]ThreatDetectionSuppression, error) {
-	if value == nil {
-		return nil, nil
-	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return nil, fmt.Errorf("marshal threat-detection-suppress: %w", err)
-	}
-	var suppressions []ThreatDetectionSuppression
-	if err := json.Unmarshal(data, &suppressions); err != nil {
-		return nil, fmt.Errorf("parse threat-detection-suppress: %w", err)
-	}
-	if err := validateThreatDetectionSuppressions(suppressions); err != nil {
-		return nil, err
-	}
-	return suppressions, nil
 }
 
 // activeThreatDetectionSuppressions treats expires as the last active UTC

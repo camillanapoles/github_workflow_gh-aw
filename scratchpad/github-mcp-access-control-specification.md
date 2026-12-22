@@ -8,7 +8,7 @@ sidebar:
 # GitHub MCP Server Access Control Specification
 
 **Version**: 1.1.0  
-**Status**: Draft  
+**Status**: Implemented in part (compiler-side; runtime enforcement is external; Complete Conformance deferred)<br>
 **Latest Version**: [github-mcp-access-control-specification](/gh-aw/scratchpad/github-mcp-access-control-specification/)  
 **JSON Schema**: [mcp-gateway-config.schema.json](/gh-aw/schemas/mcp-gateway-config.schema.json)  
 **Editors**: GitHub Agentic Workflows Team
@@ -21,7 +21,7 @@ This specification defines access control extensions for the GitHub MCP (Model C
 
 ## Status of This Document
 
-This section describes the status of this document at the time of publication. This is a draft specification and may be updated, replaced, or made obsolete by other documents at any time.
+The compiler-side guard-policy integration is implemented; runtime enforcement is provided by the external MCP Gateway. Complete Conformance remains deferred as described in §2.1.
 
 This document is governed by the GitHub Agentic Workflows project specifications process.
 
@@ -149,8 +149,11 @@ A **Complete Conforming Implementation** MUST satisfy Basic Conformance and:
 - Enforce all access controls at runtime through gateway middleware
 - Support all configuration fields in combination
 
-These are normative target requirements, not a claim that the local `gh-aw`
-compiler implements every field. As verified on 2026-11-16, `roles` and
+These are normative target requirements. The local `gh-aw` compiler implements
+the configuration and validation portions of Basic Conformance; runtime
+enforcement and standardized responses depend on the external MCP Gateway, so
+this document does not claim end-to-end Basic Conformance for the compiler.
+Complete Conformance is not claimed. As verified on 2026-11-16, `roles` and
 `private-repos` remain deferred in the local compiler; use of either field is
 rejected rather than silently ignored. Track local support in
 [issue #78412](https://github.com/github/gh-aw/issues/78412). The local
@@ -263,7 +266,7 @@ tools:
       - "get_repository"
       - "list_issues"
     # Access Control Extensions (this specification)
-    allowed-repos:            # OPTIONAL: Repository allowlist (formerly 'repos', which is deprecated)
+    allowed-repos:            # OPTIONAL: Repository allowlist ('repos' is no longer supported)
       - "owner/repo"                  # Exact match
       - "owner/*"                     # Wildcard: all repos in owner
       - "*/infrastructure"            # Wildcard: repos named infrastructure
@@ -562,7 +565,7 @@ github-app:
 **Benefits**:
 - Fine-grained permissions per repository
 - Short-lived tokens (auto-expire)
-- Better security posture than PATs
+- Actions attributed to the App identity rather than a personal account
 - Audit trail through GitHub App
 
 **Example**:
@@ -597,7 +600,7 @@ This section defines the three new access control fields introduced by this spec
 **Required**: No  
 **Default**: Not specified (all accessible repositories allowed)
 
-The `repos` field is the gateway-internal repository scope field derived from the workflow frontmatter key `allowed-repos` (with `repos` retained as a deprecated frontmatter alias for backward compatibility). **Retention decision (2026-11-16)**: no removal version is scheduled; retain the alias until an explicit versioned migration decision is made. When defined, the GitHub MCP server can ONLY access repositories matching at least one pattern in the list.
+The `repos` field is the gateway-internal repository scope field derived from the workflow frontmatter key `allowed-repos`. The frontmatter alias `repos` was removed on 2026-12-04; its use is rejected with `'tools.github.repos' is no longer supported; use 'tools.github.allowed-repos' instead`. When defined, the GitHub MCP server can ONLY access repositories matching at least one pattern in the list.
 
 **Syntax**:
 - Exact match: `"owner/repo-name"` - matches single repository
@@ -1092,7 +1095,7 @@ The index covers every top-level field named in Sections 4.1–4.4. Go entities 
 | `lockdown` | `GitHubToolConfig.Lockdown` |
 | `github-app` | `GitHubToolConfig.GitHubApp` (`GitHubAppConfig`) |
 | `allowed-repos` | `GitHubToolConfig.AllowedRepos` (`GitHubReposScope`) |
-| `repos` (deprecated alias) | `GitHubToolConfig.Repos` (`GitHubReposScope`); `parseGitHubTool()` normalizes it into `AllowedRepos` |
+| `repos` (removed frontmatter alias) | Rejected by `parseGitHubTool()` with migration guidance to `allowed-repos`; `repos` remains a gateway-internal field |
 | `roles` | No `tools.github.roles` field in `GitHubToolConfig`; `WorkflowData.Roles` represents top-level workflow trigger roles and is not equivalent to this field. Deferred locally; the compiler rejects this field. Track: [#78412](https://github.com/github/gh-aw/issues/78412). |
 | `private-repos` | No corresponding field in `GitHubToolConfig` or `pkg/workflow/` gateway model. Deferred locally; the compiler rejects this field. Track: [#78412](https://github.com/github/gh-aw/issues/78412). |
 | `min-integrity` | `GitHubToolConfig.MinIntegrity` (`GitHubIntegrityLevel`) |
@@ -1644,7 +1647,7 @@ The complete integrity evaluation MUST occur in this order. Each step is labeled
 4. All integrity checks passed: ALLOW
 ```
 
-This order ensures that blocked users can never be promoted by labels, and that label promotion is always considered before the threshold check. Concretely: P5_NotBlocked (step 1) is evaluated and MUST fire before P6_IntegrityMet (step 3); label promotion (step 2) only mutates the `effective_integrity` value consumed by P6_IntegrityMet and never overrides a P5_NotBlocked denial. Note that P5_NotBlocked and P6_IntegrityMet are themselves evaluated after the repository/role/visibility predicates P1–P4 in §4.5.3's guard evaluation order; §8.5 covers only the internal ordering of the two integrity-related predicates.
+This order ensures that blocked users can never be promoted by labels, and that label promotion is always considered before the threshold check. Concretely: P5_NotBlocked (step 1) is evaluated and MUST fire before P6_IntegrityMet (step 3); label promotion (step 2) only mutates the `effective_integrity` value consumed by P6_IntegrityMet and never overrides a P5_NotBlocked denial. P5_NotBlocked and P6_IntegrityMet are evaluated after tool selection and repository/role/visibility checks in §4.5; §8.5 covers only the internal ordering of the two integrity-related predicates.
 
 ---
 
@@ -1872,14 +1875,14 @@ The compiler SHOULD emit a warning when both `lockdown: true` and one or more gu
 
 **Example warning message:**
 
-```
+```text
 warning: 'tools.github.lockdown: true' is set; GitHub guard policy fields ('allowed-repos', 'min-integrity', 'blocked-users', 'trusted-users', 'approval-labels') will be ignored.
 Guard policies are only evaluated when lockdown is not active.
 ```
 
 #### 9.5.3 Rationale
 
-Lockdown is an emergency or security stop that MUST NOT be weakened by other configuration. Guard policies narrow access within an otherwise-open tool session; they do not grant access that lockdown has revoked. This design ensures that `lockdown: true` can always be relied upon as a simple, unconditional safety switch without hidden interactions.
+Lockdown is an emergency or security stop that MUST NOT be weakened by other configuration. Guard policies narrow access within an otherwise-open tool session; they do not grant access that lockdown has revoked. This design ensures that `lockdown: true` can always be relied upon as an unconditional safety switch without hidden interactions.
 
 See also: [guard-policies-specification.md §Resolved Decisions](guard-policies-specification.md#resolved-decisions), decision record for question #3.
 
@@ -1895,7 +1898,7 @@ This subsection specifies normative failure-mode behavior for the case where gua
 
 ### 9.7 Resolved Decisions
 
-1. **Should the `--strict` compile-time guard-policy dry-run report (§4.7, deferred design in [guard-policies-specification.md Resolved Decisions, decision record #4](guard-policies-specification.md#resolved-decisions)) also surface the effective lockdown/guard-policy precedence outcome, so operators can see at a glance which fields are ignored?**
+1. **Should the `--strict` compile-time guard-policy dry-run report (§4.7, deferred design in [guard-policies-specification.md Resolved Decisions, decision record #4](guard-policies-specification.md#resolved-decisions)) also surface the effective lockdown/guard-policy precedence outcome, so operators can see which fields are ignored?**
 
    **Decision**: Yes. The `--strict` dry-run report MUST include a `lockdown` indicator alongside the reported `allowed-repos`/`min-integrity`/`blocked-users`/`trusted-users`/`approval-labels` values, so that operators reviewing the report can immediately see that guard-policy fields are ignored at runtime when `lockdown: true` is set (§9.5.1). This is implemented in `pkg/cli/compile_guard_policy_report.go` and covered by `pkg/cli/compile_guard_policy_report_test.go` (`TestBuildGuardPolicyDryRunReport_Lockdown`, `TestBuildGuardPolicyDryRunReport_LockdownDeprecatedRepos`).
    *Rationale*: A dry-run report that omits the lockdown/guard-policy precedence relationship would be misleading — it would list "permitted" repositories that are, in fact, never consulted at runtime because lockdown supersedes them. Surfacing the precedence outcome directly in the report keeps the report consistent with the runtime enforcement behavior it is meant to preview, and reuses the same conflict-detection logic (`hasGitHubLockdownGuardPolicyConflict()`) already used for the compile-time warning (§9.5.2).
@@ -2331,7 +2334,7 @@ tools:
     # Agent has full access to all accessible repositories
 ```
 
-**Use Case**: Trusted internal workflows, maximum flexibility
+**Use Case**: Trusted internal workflows that do not need scope restrictions
 
 #### A.7 Fine-Grained Tool Restriction with Access Control
 
@@ -2354,7 +2357,7 @@ tools:
     private-repos: false
 ```
 
-**Use Case**: Highly restricted documentation analysis agent with minimal tool access
+**Use Case**: Documentation analysis agent restricted to a limited tool set and repository scope
 
 **Note**: Using `toolsets` is recommended over individual `tools` for most workflows. See [GitHub MCP Server Documentation](/gh-aw/skills/github-mcp-server/) for details.
 
@@ -2388,7 +2391,7 @@ tools:
 
 #### A.9 Read-Only Mode with Access Control
 
-Combine read-only mode with repository access control for maximum security:
+Combine read-only mode with repository access control to layer restrictions:
 
 ```yaml
 tools:
@@ -2465,7 +2468,7 @@ tools:
 **GitHub App Benefits**:
 - Short-lived tokens (auto-expire)
 - Fine-grained permissions per repository
-- Better audit trail than PATs
+- Actions attributed to the App identity rather than a personal account
 - Automatic token invalidation at workflow end
 
 **Access Control Interaction**:
@@ -2538,7 +2541,7 @@ tools:
 4. The agent can now act on the item (`approved` ≥ `min-integrity: "approved"`)
 5. Items from `external-bot` are blocked regardless of labels
 
-**Use Case**: Open-source project workflows where external contributions must be human-vetted before agent automation triggers. Provides a clean audit trail via GitHub label history.
+**Use Case**: Open-source project workflows where external contributions must be human-vetted before agent automation triggers. Label changes are recorded in GitHub label history, providing an audit trail.
 
 
 #### B.1 Repository Not in Allowlist
@@ -2716,7 +2719,7 @@ GitHub API rate limits apply to:
 - Repository visibility queries
 
 **Best Practices**:
-- Implement aggressive caching (5-15 minute TTL)
+- Cache results with a 5-15 minute TTL
 - Use conditional requests (ETag headers)
 - Monitor rate limit consumption
 - Implement exponential backoff for rate limit errors
@@ -2787,7 +2790,7 @@ This section records the current mapping of Section 4 configuration fields to th
 |---|---|---|
 | `mode`, `toolsets`, `read-only`, `github-token`, `version`, `args`, `lockdown`, `github-app` | Corresponding `GitHubToolConfig` fields and parser cases | Present in `pkg/workflow/tools_types.go` and `pkg/workflow/tools_parser.go` |
 | `tools` | Compiler field is `GitHubToolConfig.Allowed` (`allowed`), not `tools` | Naming difference; see Section 4.8 |
-| `allowed-repos`, `repos` | `GitHubToolConfig.AllowedRepos` / `Repos`; parsing and validation in `tools_parser.go` and `tools_validation_github.go` | Present; `repos` is deprecated |
+| `allowed-repos`, `repos` | `GitHubToolConfig.AllowedRepos`; parsing in `tools_parser.go` rejects the removed `repos` alias | `allowed-repos` supported; `repos` removed 2026-12-04 |
 | `min-integrity`, `blocked-users`, `trusted-users`, `approval-labels` | Corresponding `GitHubToolConfig` fields, parsed in `tools_parser.go` and validated in `tools_validation_github.go` | Present |
 | `roles` | No `tools.github.roles` field in the current `pkg/workflow/` model; `WorkflowData.Roles` is unrelated | Deferred and not enforced. Normal main-workflow frontmatter is rejected by the schema; relaxed imported configurations and direct `NewTools` callers are rejected by `validateGitHubGuardPolicy()`. Track: [#78412](https://github.com/github/gh-aw/issues/78412). |
 | `private-repos` | No matching field in the current `pkg/workflow/` model | Deferred and not enforced. Normal main-workflow frontmatter is rejected by the schema; relaxed imported configurations and direct `NewTools` callers are rejected by `validateGitHubGuardPolicy()`. Track: [#78412](https://github.com/github/gh-aw/issues/78412). |
@@ -2803,14 +2806,14 @@ Cross-reference of `scratchpad/github-mcp-access-control-specification.md` and `
 
 | Topic | Spec says | Implementation in code | Status |
 |---|---|---|---|
-| Frontmatter field name for repository scope | `allowed-repos` (§4.4.1 of this spec uses `repos` as the access-control field name, but §4.1 configuration structure example and guard-policies-spec use `allowed-repos` as the frontmatter key) | `pkg/workflow/mcp_github_config.go` reads `allowed-repos` (preferred) with `repos` as deprecated alias; compiled gateway config uses `repos` internally (line ~323) | **Resolved; re-confirmed 2026-08-16** — frontmatter uses `allowed-repos`; `repos` is a deprecated alias supported for backwards compatibility. Compliance fixtures under `specs/github-mcp-access-control-compliance/` and preferred-path tests in `pkg/workflow/tools_validation_test.go` use `allowed-repos`; legacy alias coverage remains explicit where needed. |
+| Frontmatter field name for repository scope | `allowed-repos` (§4.4.1 uses `repos` as the gateway-internal field) | `pkg/workflow/tools_parser.go` rejects frontmatter `repos`; the gateway config uses `repos` internally | **Resolved 2026-12-04** — frontmatter `repos` is no longer supported; use `allowed-repos`. |
 | GP-01 `allowed-repos` forms | `allowed-repos` accepts `"all"`, `"public"`, `${{ github.repository }}`, or a non-empty array of supported patterns | `parseGitHubReposScope()` in `pkg/workflow/tools_parser.go` parses forms; `validateReposScope()` and `validateRepoPattern()` in `pkg/workflow/tools_validation_github.go` validate them | **Consistent; rechecked 2026-11-16** |
 | GP-11 `min-integrity` requirement | Explicit `allowed-repos` requires `min-integrity`; `min-integrity` alone defaults scope to `"all"` | `validateGitHubGuardPolicy()` in `pkg/workflow/tools_validation_github.go`; cases in `pkg/workflow/tools_validation_test.go` cover the required field and default | **Consistent; rechecked 2026-11-16** |
 | Empty `allowed-repos` array rejected | guard-policies-spec §Conformance GP-04 | `pkg/workflow/tools_validation_github.go` rejects empty arrays | **Consistent** |
 | Derived safe-outputs `write-sink` policy | guard-policies-spec §5 normative requirements | `pkg/workflow/mcp_github_config.go` `deriveSafeOutputsGuardPolicyFromGitHub()` | **Consistent** |
 | `lockdown: true` takes precedence over guard policies | §9.5.1 (this spec) and guard-policies-spec Resolved Decisions #3 | `pkg/workflow/tools_validation_github.go` now emits a compile-time warning when `lockdown: true` co-exists with guard-policy fields while preserving runtime precedence | **Resolved** |
 
-**Heading alignment note**: §4.4.1 names `repos` as the gateway-internal field and `allowed-repos` as the frontmatter key. Consumers SHOULD use `allowed-repos` in workflow frontmatter. Retain `repos` as a deprecated frontmatter alias; no removal version is scheduled.
+**Heading alignment note**: §4.4.1 names `repos` as the gateway-internal field and `allowed-repos` as the frontmatter key. The frontmatter alias was removed on 2026-12-04 and is rejected with `'tools.github.repos' is no longer supported; use 'tools.github.allowed-repos' instead`.
 
 **2026-11-16 sync note**: GP-01 parsing and validation agree on the accepted `allowed-repos` forms, and GP-11's cross-field requirement matches `validateGitHubGuardPolicy()` and its tests. The main workflow schema rejects `roles` and `private-repos` before tool validation; explicit guard-policy validation also rejects these fields from relaxed imports and direct `NewTools` callers. The local compiler does not enforce role or private-repository filtering.
 
@@ -2827,11 +2830,12 @@ The 2026-11-10 review reconciled local field status and closed stale follow-ups.
 | Follow-up | Status |
 |---|---|
 | §8.5 evaluation order | Local model and fixture rechecked; carry forward external production-gateway confirmation for any future order change. |
-| §4.4 field changes | `roles` and `private-repos` remain deferred locally and are rejected by the compiler; track further support work in [#78412](https://github.com/github/gh-aw/issues/78412). |
+| §4.4 `roles` | Deferred and not enforced locally; the compiler rejects the field. Track support in [#78412](https://github.com/github/gh-aw/issues/78412). |
+| §4.4 `private-repos` | Deferred and not enforced locally; the compiler rejects the field. Track support in [#78412](https://github.com/github/gh-aw/issues/78412). |
 
 ### After Changing §8.5 Combined Evaluation Order
 
-When the relative order of P5_NotBlocked and P6_IntegrityMet (or any other guard predicates in §4.6.3) changes:
+When the relative order of P5_NotBlocked and P6_IntegrityMet (or other guard checks in §4.5) changes:
 
 1. **Gateway runtime implementation** — The production P1–P6 guard-chain evaluator lives in the gateway implementation (not in this repository). Locate the six-predicate evaluation loop in the gateway and update the ordering and first-failing-guard error-code selection logic accordingly. (The local formal model in `pkg/workflow/github_mcp_access_control_formal_test.go` — function `formalEvaluateAccess` — mirrors the spec ordering for test purposes only; update it in parallel.)
 
@@ -2871,7 +2875,7 @@ When a new access-control field is added (e.g., `trusted-users`, `approval-label
 
 - **[Safe Inputs Spec]** Safe Inputs Specification, GitHub Agentic Workflows. [/gh-aw/reference/safe-inputs-specification/](/gh-aw/reference/safe-inputs-specification/)
 
-- **[Safe Outputs Spec]** Safe Outputs System Specification, GitHub Agentic Workflows. [/gh-aw/scratchpad/safe-outputs-specification/](/gh-aw/scratchpad/safe-outputs-specification/)
+- **[Safe Outputs Spec]** Safe Outputs System Specification, GitHub Agentic Workflows. [/gh-aw/specs/safe-outputs-specification/](/gh-aw/specs/safe-outputs-specification/)
 
 - **[GitHub MCP Server]** GitHub MCP Server Documentation. [/gh-aw/skills/github-mcp-server/](/gh-aw/skills/github-mcp-server/)
 

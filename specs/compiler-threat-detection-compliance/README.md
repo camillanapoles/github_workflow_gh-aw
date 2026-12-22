@@ -45,8 +45,12 @@ Baseline rule implementation and test-file locations are maintained in [spec §7
 | CTR-036 | T-CTR-051 |
 | CTR-037 | T-CTR-052 |
 | CTR-038 | T-CTR-053 |
+| CTR-039 | T-CTR-054 |
+| CTR-040 | T-CTR-055 |
 
-Note: `CTR-025`–`CTR-030` map to `T-CTR-039` and `T-CTR-041`–`T-CTR-045` because `T-CTR-024` through `T-CTR-038` and `T-CTR-040` were already allocated to Section 6 false-positive and optimizer protocol norms. The shared `T-CTR-*` sequence is intentionally non-sequential with respect to `CTR-*` rule IDs.
+`T-CTR-047` has partial persisted-body coverage in [`execution_provenance.test.cjs`](../../actions/setup/js/execution_provenance.test.cjs). Coverage for review comments and replies remains open.
+
+Note: There is no cataloged `CTR-024` rule. `T-CTR-024`–`T-CTR-029` test Section 6 false-positive suppression norms, not a `CTR-024` rule. `CTR-025`–`CTR-030` map to `T-CTR-039` and `T-CTR-041`–`T-CTR-045` because `T-CTR-024` through `T-CTR-038` and `T-CTR-040` were already allocated to Section 6 false-positive and optimizer protocol norms. The shared `T-CTR-*` sequence is intentionally non-sequential with respect to `CTR-*` rule IDs.
 
 The test triggers, expected compiler actions, and stable diagnostics are defined in [Section 8.1](../compiler-threat-detection-spec.md#81-test-id-catalog). The implementation and concrete test-file mappings are defined in [Section 7.1](../compiler-threat-detection-spec.md#71-baseline-rule-mapping).
 
@@ -56,9 +60,9 @@ The test triggers, expected compiler actions, and stable diagnostics are defined
 
 | Boundary | Concrete evidence |
 |---|---|
-| Expanding bodies, exact delimiters, quoting, continuations and tab stripping | `TestHeredocInjectionControls`, `TestHeredocDelimiterSemanticsMatchBash` in `pkg/workflow/template_injection_heredoc_test.go` exercise sanitizer, parsed validators and raw-YAML validation. Escaped quoted delimiters must not hide commands between Bash's decoded close and a later raw close. `compiler_template_injection_both_paths_test.go` covers compiler entry paths. |
+| Expanding bodies, exact delimiters, quoting, continuations and tab stripping | `TestHeredocDelimiterSemanticsMatchBash` in `pkg/workflow/shelltext/shelltext_test.go` checks Bash behavior. `TestHeredocInjectionControls` in `pkg/workflow/template_injection_heredoc_test.go` exercises sanitizer, parsed validators and raw-YAML validation. Escaped quoted delimiters must not hide commands between Bash's decoded close and a later raw close. `compiler_template_injection_both_paths_test.go` covers compiler entry paths. |
 | Quoted-copy compatibility, nested bodies and full-script comments | `TestHeredocSanitizerPreservesQuotedCopy`, `TestHeredocSanitizerPreservesNestedQuotedCopy`, `TestHeredocCommentsPreserveFullScriptContext` in `pkg/workflow/template_injection_heredoc_test.go`. |
-| Conservative failure and diagnostic privacy | `TestHeredocMalformedExpressionFailsValidation`, `TestHeredocUnknownBoundariesPreserveScript`, `TestHeredocParserFailureDoesNotLogScript` in `pkg/workflow/template_injection_heredoc_test.go`. |
+| Conservative failure and diagnostic privacy | `TestHeredocMalformedExpressionFailsValidation`, `TestHeredocUnknownBoundariesPreserveScript` in `pkg/workflow/template_injection_heredoc_test.go`; `TestHeredocParserFailureDoesNotLogScript` in `pkg/workflow/shelltext/shelltext_test.go`. |
 | Command substitution becomes literal environment data | `TestUnquotedHeredocSanitizerPreventsCommandSubstitution` in `pkg/workflow/template_injection_heredoc_test.go` executes a harmless Bash reproduction before and after sanitization. |
 | MCP compiler transport and legacy compatibility | `TestMCPAuthoredExpressionsCompile` covers Copilot, Claude, Codex, Gemini and Agy, including mount transport; `TestMCPExpressionBindingsUseFullDigest`, `TestMCPNormalizeLegacyShellReferences`, `TestMCPExistingAgyConformanceShellURLCompile`, `TestMCPHeredocStringPreservesJSONBytes` in `pkg/workflow/mcp_expression_transport_test.go` cover bindings, legacy references and serialization. Whitespace-equivalent expressions must produce canonical binding values, and mixed-value compatibility must preserve the runtime credential-expansion guard. |
 | Scalar/array transport, built-in mounts and literal shell data | `mcp_expression_transport_regression_test.go` compiles all five engines, parses actual Bash-produced JSON, resolves transported data, rejects unsupported field expressions before emission, and executes mount allowlist exports under strict Bash to check source parity without command evaluation. |

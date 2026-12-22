@@ -11,6 +11,8 @@ permissions:
   copilot-requests: write
 tracker-id: safe-outputs-conformance
 model: router/balanced
+model-routing:
+  adaptive: true
 engine:
   id: claude
   model-provider: github
@@ -49,7 +51,7 @@ evals:
   - id: tasks_created_or_noop
     question: Were conformance violations fixed in validated pull requests, or was noop used when implementation was compliant?
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 ---
 
 # Daily Safe Outputs Conformance Checker

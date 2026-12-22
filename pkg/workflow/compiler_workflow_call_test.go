@@ -13,8 +13,6 @@ import (
 )
 
 func TestInjectWorkflowCallOutputs(t *testing.T) {
-	compiler := NewCompiler()
-
 	tests := []struct {
 		name            string
 		onSection       string
@@ -176,7 +174,7 @@ func TestInjectWorkflowCallOutputs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := compiler.injectWorkflowCallOutputs(tt.onSection, tt.safeOutputs)
+			result := injectWorkflowCallOutputs(tt.onSection, tt.safeOutputs)
 
 			if tt.expectUnchanged {
 				assert.Equal(t, tt.onSection, result, "on section should be unchanged")
@@ -303,6 +301,7 @@ Create an issue and add a comment.
 	// Verify workflow_call outputs section is present
 	assert.Contains(t, yamlOutput, "workflow_call:", "should contain workflow_call trigger")
 	assert.Contains(t, yamlOutput, "outputs:", "should contain outputs section")
+	assert.Contains(t, yamlOutput, "GH_AW_ACTIVATION_CHECK_RUN_ID: ${{ job.check_run_id }}", "artifact names should bind to the activation execution, not the caller inputs")
 
 	// Verify create-issue outputs
 	assert.Contains(t, yamlOutput, "created_issue_number:", "should contain created_issue_number")
@@ -320,12 +319,51 @@ Create an issue and add a comment.
 		"safe_outputs job should expose comment_id")
 }
 
+func TestWorkflowCallDescriptionKeepsManualConcurrency(t *testing.T) {
+	file := filepath.Join(testutil.TempDir(t, "manual-trigger-*"), "manual.md")
+	for _, description := range []string{"Enter a number", "Enter a workflow_call number"} {
+		lock := compileAndReadLock(t, file, `---
+on:
+  workflow_dispatch:
+    inputs:
+      number:
+        description: `+description+`
+        type: string
+---
+# Manual
+Read the number.
+`)
+		assert.Contains(t, lock, "concurrency:\n  group: \"gh-aw-${{ github.workflow }}\"\n  queue: max")
+		assert.NotContains(t, lock, "Compute artifact prefix")
+		assert.NotContains(t, lock, "needs.activation.outputs.artifact_prefix")
+	}
+}
+
 func TestHasWorkflowCallTrigger(t *testing.T) {
 	tests := []struct {
 		name      string
 		onSection string
 		expected  bool
 	}{
+		{
+			name:      "scalar",
+			onSection: "on: workflow_call",
+			expected:  true,
+		},
+		{
+			name:      "quoted list",
+			onSection: "'on': [push, workflow_call]",
+			expected:  true,
+		},
+		{
+			name:      "mapping fragment",
+			onSection: "workflow_call:\nworkflow_dispatch:",
+			expected:  true,
+		},
+		{
+			name:      "comment and nested input",
+			onSection: "on: # workflow_call\n  workflow_dispatch:\n    inputs:\n      workflow_call:\n        type: string",
+		},
 		{
 			name: "workflow_call present in map format",
 			onSection: `"on":
@@ -471,4 +509,61 @@ func TestInjectWorkflowCallSecretsSection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorkflowCallDynamicSecretSelectionRequiresExplicitBoundedNames(t *testing.T) {
+	t.Parallel()
+	directory := testutil.TempDir(t, "workflow-call-dynamic-secret-test")
+	workflow := `---
+on:
+  workflow_call:
+engine: copilot
+steps:
+  - name: Use computed secret
+    env:
+      SELECTED_SECRET: "${{ secrets[vars.SECRET_NAME] }}"
+    run: echo "using secret"
+---
+Run the workflow.
+`
+	path := filepath.Join(directory, "dynamic-secret.md")
+	require.NoError(t, os.WriteFile(path, []byte(workflow), 0644))
+	compiler := NewCompiler()
+	data, err := compiler.ParseWorkflowFile(path)
+	require.NoError(t, err)
+
+	_, _, _, err = compiler.generateYAML(data, path)
+	require.ErrorContains(t, err, "explicitly declared on.workflow_call.secrets names")
+}
+
+func TestWorkflowCallDynamicSecretSelectionIsInventoriedAndRedacted(t *testing.T) {
+	t.Parallel()
+	directory := testutil.TempDir(t, "workflow-call-dynamic-secret-inventory-test")
+	workflow := `---
+on:
+  workflow_call:
+    secrets:
+      DEPLOY_TOKEN:
+        required: false
+engine: copilot
+steps:
+  - name: Use computed secret
+    env:
+      SELECTED_SECRET: "${{ secrets[vars.SECRET_NAME] }}"
+    run: echo "using secret"
+---
+Run the workflow.
+`
+	path := filepath.Join(directory, "dynamic-secret.md")
+	require.NoError(t, os.WriteFile(path, []byte(workflow), 0644))
+	compiler := NewCompiler()
+	data, err := compiler.ParseWorkflowFile(path)
+	require.NoError(t, err)
+
+	yamlOutput, secrets, _, err := compiler.generateYAML(data, path)
+	require.NoError(t, err)
+	require.Contains(t, secrets, "DEPLOY_TOKEN")
+	require.Contains(t, yamlOutput, `GH_AW_DYNAMIC_SECRET_VALUE_0: "${{ secrets[vars.SECRET_NAME] }}"`)
+	require.Contains(t, yamlOutput, "SECRET_DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}")
+	require.Contains(t, yamlOutput, `"dynamic_secret_references":["sha256:`)
 }

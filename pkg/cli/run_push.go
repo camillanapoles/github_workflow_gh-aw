@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/setutil"
@@ -60,7 +61,7 @@ func collectWorkflowFiles(ctx context.Context, workflowPath string, verbose bool
 	runPushLog.Printf("Checking lock file: %s", lockFilePath)
 
 	// Always recompile, but check and log hash status for observability
-	if fileutil.FileExists(lockFilePath) {
+	if _, err := os.Stat(lockFilePath); err == nil {
 		runPushLog.Printf("Lock file exists: %s", lockFilePath)
 		// Check frontmatter hash for observability
 		runPushLog.Print("Checking frontmatter hash for observability")
@@ -78,7 +79,7 @@ func collectWorkflowFiles(ctx context.Context, workflowPath string, verbose bool
 				fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Recompiling workflow..."))
 			}
 		}
-	} else if os.IsNotExist(err) {
+	} else if errors.Is(err, fs.ErrNotExist) {
 		// Lock file doesn't exist
 		runPushLog.Printf("Lock file not found: %s", lockFilePath)
 		if verbose {
@@ -124,7 +125,7 @@ func collectWorkflowFiles(ctx context.Context, workflowPath string, verbose bool
 	result := sliceutil.MapKeys(files)
 
 	// Sort files for stable output
-	sort.Strings(result)
+	slices.Sort(result)
 	runPushLog.Printf("Sorted %d files for stable output", len(result))
 
 	runPushLog.Printf("Collected %d files total", len(result))
@@ -508,7 +509,7 @@ func pushWorkflowFiles(ctx context.Context, workflowName string, files []string,
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, console.FormatErrorMessage("Cannot proceed: there are already staged files in git that are not part of this workflow"))
 		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Extra staged files:"))
+		fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Extra staged files:"))
 		for _, file := range extraStagedFiles {
 			fmt.Fprintf(os.Stderr, "  - %s\n", file)
 		}
@@ -526,7 +527,7 @@ func pushWorkflowFiles(ctx context.Context, workflowName string, files []string,
 
 	// Show what will be committed and ask for confirmation using console helper
 	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Ready to commit and push the following files:"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Ready to commit and push the following files:"))
 	for _, file := range files {
 		fmt.Fprintf(os.Stderr, "  - %s\n", file)
 	}

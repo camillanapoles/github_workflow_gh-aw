@@ -339,8 +339,7 @@ func TestGetCustomJobsDependingOnPreActivationExcludesActivationDependents(t *te
 // buildCustomJobs does NOT auto-add needs: activation to custom jobs whose outputs
 // are referenced in the markdown body (they must run before activation).
 func TestBuildCustomJobsDoesNotAutoAddActivationToOutputReferencedJobs(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
 
 	// Add activation job to manager
 	activationJob := &Job{Name: string(constants.ActivationJobName)}
@@ -349,11 +348,12 @@ func TestBuildCustomJobsDoesNotAutoAddActivationToOutputReferencedJobs(t *testin
 	}
 
 	data := &WorkflowData{
-		Name:   "Test Workflow",
-		AI:     "copilot",
-		RunsOn: "runs-on: ubuntu-latest",
 		// precompute has no explicit needs and its output is referenced in the markdown
-		MarkdownContent: "Action: ${{ needs.precompute.outputs.action }}",
+
+		DisplayName: "Test Workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
+		RunsOn:      "runs-on: ubuntu-latest",
+		Prompt:      PromptConfig{MarkdownContent: "Action: ${{ needs.precompute.outputs.action }}"},
 		Jobs: map[string]any{
 			"precompute": map[string]any{
 				"runs-on": "ubuntu-latest",
@@ -474,8 +474,6 @@ Marker: ${{ needs.select.outputs.marker }}
 }
 
 func TestGetReferencedCustomJobs(t *testing.T) {
-	compiler := NewCompiler()
-
 	tests := []struct {
 		name           string
 		content        string
@@ -543,7 +541,7 @@ func TestGetReferencedCustomJobs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := compiler.getReferencedCustomJobs(tt.content, tt.customJobs)
+			result := getReferencedCustomJobs(tt.content, tt.customJobs)
 			if len(result) != tt.expectedCount {
 				t.Errorf("getReferencedCustomJobs() returned %d jobs, want %d", len(result), tt.expectedCount)
 			}
@@ -569,7 +567,7 @@ func TestShouldAddCheckoutStep(t *testing.T) {
 		{
 			name: "custom steps with checkout",
 			data: &WorkflowData{
-				CustomSteps: "- uses: actions/checkout@v4",
+				Steps: testSteps(t, "- uses: actions/checkout@v4"),
 			},
 			actionMode: ActionModeDev,
 			expected:   false,
@@ -577,7 +575,7 @@ func TestShouldAddCheckoutStep(t *testing.T) {
 		{
 			name: "custom steps without checkout",
 			data: &WorkflowData{
-				CustomSteps: "- run: echo 'test'",
+				Steps: testSteps(t, "- run: echo 'test'"),
 			},
 			actionMode: ActionModeDev,
 			expected:   true,
@@ -593,7 +591,7 @@ func TestShouldAddCheckoutStep(t *testing.T) {
 		{
 			name: "release mode without agent file",
 			data: &WorkflowData{
-				CustomSteps: "",
+				Steps: nil,
 			},
 			actionMode: ActionModeRelease,
 			expected:   true, // Checkout always needed unless already in steps
@@ -601,7 +599,7 @@ func TestShouldAddCheckoutStep(t *testing.T) {
 		{
 			name: "dev mode without agent file",
 			data: &WorkflowData{
-				CustomSteps: "",
+				Steps: nil,
 			},
 			actionMode: ActionModeDev,
 			expected:   true,
@@ -609,7 +607,7 @@ func TestShouldAddCheckoutStep(t *testing.T) {
 		{
 			name: "script mode without agent file",
 			data: &WorkflowData{
-				CustomSteps: "",
+				Steps: nil,
 			},
 			actionMode: ActionModeScript,
 			expected:   true,

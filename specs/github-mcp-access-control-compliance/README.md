@@ -3,24 +3,25 @@
 This directory contains fixture stubs for the Section 11 compliance tests of the
 [GitHub MCP Access Control Specification](../../scratchpad/github-mcp-access-control-specification.md).
 
-**Spec version pinned at commit `3c0818071eacec40f0356b1245a777a8cf9bd54c`.**
+**Spec version pinned at commit `7df8ee9fb3062c6fbf86cd36b4b3e265f7f9579d`.**
 
-## Sync Guard: pinned spec drift check
+## Sync Guard: pinned spec content check
 
-CI runs the pinned-commit comparison in `.github/workflows/ci.yml` whenever this README or the
-pinned specification changes. After committing an intentional specification update, update the pin
-in this README and the matching pin in `.github/workflows/ci.yml` to the spec-changing commit in a
-follow-up commit.
+CI compares the specification file's content at the pinned commit with the checked-out file. This
+allows unrelated commits to the repository without requiring a pin update. When intentionally
+changing the specification, update the pin in this README and `.github/workflows/ci.yml` to a commit
+containing the new content.
 
-CI fetches the full history so the comparison uses the latest commit that changed
-`scratchpad/github-mcp-access-control-specification.md` and fails when it differs from the pin:
+CI fetches the full history so it can read the pinned version of the specification:
 
 ```bash
-PINNED="3c0818071eacec40f0356b1245a777a8cf9bd54c"
-CURRENT="$(git log -n1 --format=%H -- scratchpad/github-mcp-access-control-specification.md)"
+PINNED="7df8ee9fb3062c6fbf86cd36b4b3e265f7f9579d"
+SPEC="scratchpad/github-mcp-access-control-specification.md"
+PINNED_CONTENT="$(git rev-parse --verify "$PINNED:$SPEC")"
+CURRENT_CONTENT="$(git rev-parse --verify "HEAD:$SPEC")"
 
-test "$CURRENT" = "$PINNED" || {
-  echo "Spec pin drift: README pin=$PINNED current=$CURRENT"
+test "$CURRENT_CONTENT" = "$PINNED_CONTENT" || {
+  echo "Spec content drift: README pin=$PINNED does not match $SPEC"
   exit 1
 }
 ```
@@ -58,7 +59,7 @@ ALLOW(r, c) ≜
 Where:
 
 - `P1_ToolAllowed`: if `allowed-tools` is configured, the requested tool name must be present; an empty or absent tool name against a non-empty list also denies. An explicitly empty `allowed-tools` list (`[]`) is treated as list-omitted (not configured), so it allows all tool names, including an empty tool name.
-- `P2_RepoMatch`: if `repos` is configured, repository matches at least one pattern (`owner/repo`, `owner/*`, `*/repo`, `*/*`); omitted `repos` allows all accessible repositories; empty array is a compile-time validation error (§4.4.1)
+- `P2_RepoMatch`: if `allowed-repos` is configured as a pattern list, the repository must match at least one pattern (`owner/repo`, `owner/*`, `*/repo`, `*/*`); omitted scope allows all accessible repositories; an empty array is a compile-time validation error (§4.4.1). The compiler rejects the former `tools.github.repos` frontmatter field.
 - `P3_RoleAllow`: if `roles` is configured, user role matches one configured role (OR-logic)
 - `P4_PrivateRepoAllow`: private repository access is denied when `private-repos: false`
 - `P5_NotBlocked`: blocked users are denied within integrity management (author check)
@@ -86,7 +87,7 @@ on 2026-11-16 in Section 4.8 of the
 | `P1_ToolAllowed` (exact allow) | `TestFormal_ToolNameFilter` | `allowed-tools` allows named tool, denies others; empty tool name denies against non-empty list |
 | `P2_RepoMatch` (exact) | `TestFormal_ExactMatchAllow` | Exact `owner/repo` pattern allows matching repo, denies others |
 | `P2_RepoMatch` (wildcard) | `TestFormal_WildcardMatch` | `owner/*` and `*/repo` wildcard patterns; `*/*` full wildcard |
-| `P2_RepoMatch` (omitted) | `TestFormal_OmittedReposAllowAll` | Omitted `repos` allows all accessible repositories; empty array is invalid config |
+| `P2_RepoMatch` (omitted) | `TestFormal_OmittedReposAllowAll` | Omitted `allowed-repos` allows all accessible repositories; empty array is invalid config |
 | `P3_RoleAllow` | `TestFormal_RoleFilter` | Role OR-logic: matching role allows, insufficient role denies |
 | `P4_PrivateRepoAllow` | `TestFormal_PrivateRepoControl` | `private-repos: false` blocks private repos; public repos unaffected |
 | `P5_NotBlocked` | `TestFormal_BlockedUserDeny` | Blocked user denied within integrity management |
@@ -105,7 +106,7 @@ on 2026-11-16 in Section 4.8 of the
 |---|---|---|
 | `exact-match-allow.yaml` | Exact repository pattern allows matching repo | T-GH-011, T-GH-012 |
 | `wildcard-deny.yaml` | Owner-wildcard pattern denies non-matching owner | T-GH-013, T-GH-014 |
-| `empty-repos-block.yaml` | Empty `repos` array is rejected at compile time | T-GH-015, T-GH-016 |
+| `empty-repos-block.yaml` | Empty `allowed-repos` array is rejected at compile time | T-GH-015, T-GH-016 |
 | `role-deny.yaml` | Role filter denies access when user role is insufficient | T-GH-019, T-GH-020 |
 | `tool-name-filter.yaml` | `allowed-tools` filter allows or denies by tool name | T-GH-031, T-GH-032, T-GH-033 |
 | `empty-tool-name-deny.yaml` | Empty tool name is denied against a non-empty `allowed-tools` list (list-configured state) | P1_ToolAllowed |
@@ -143,7 +144,7 @@ normative specification (Appendix B):
 | Code | Denial Reason |
 |---|---|
 | `-32001` | General access denied (tool not in `allowed-tools` filter) |
-| `-32002` | Repository not in allowlist (`repos` filter) |
+| `-32002` | Repository not in allowlist (`allowed-repos` filter) |
 | `-32003` | Insufficient permissions (`roles` filter) |
 | `-32004` | Repository is private and `private-repos: false` |
 | `-32005` | Content from blocked user (`blocked-users` filter) |

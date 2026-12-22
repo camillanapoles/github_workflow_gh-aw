@@ -36,10 +36,10 @@ safe-outputs:
     group: true
     close-older-issues: true
     close-older-key: "smoke-copilot-routed-claude"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
 timeout-minutes: 10
 features:
-  gh-aw-detection: false
+  system-prompt: lazy
 sandbox:
   agent:
     id: awf
@@ -60,6 +60,7 @@ post-steps:
           allowedModels: ["claude-sonnet-5"],
           mainEndpoint: "/chat/completions",
           routingMode: "auto",
+          expectedSelectionSource: "router",
           expectModelInventory: true,
           copilotInventory: true,
           resolutionRoles: [],

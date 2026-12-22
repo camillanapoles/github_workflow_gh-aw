@@ -118,7 +118,7 @@ func TestConnectorSetupAuthenticationAndBindings(t *testing.T) {
 	require.NoError(t, err)
 	for _, expected := range []string{
 		"audience=https://api.example.test", "renewal=external", "tenant-bound OAuth",
-		"reader-secret: string", "writer-secret: string", "--grant issues=",
+		"reader-secret: string", "writer-secret: string", "--resource-grant issues=",
 		"api: https://api.example.test", "not fetched or added to network.allowed",
 		"Importing selects nothing", "exact declared native methods",
 		"token acquisition, consent, refresh and provider permissions remain external",
@@ -151,7 +151,7 @@ func TestConnectorSetupCanonicalGoldens(t *testing.T) {
 	require.NoError(t, err)
 	for _, provider := range []string{
 		"linear", "jira", "azure-devops", "slack", "teams", "confluence", "sentry",
-		"servicenow", "gitlab", "pagerduty", "datadog", "zendesk", "notion", "asana",
+		"servicenow", "salesforce", "gitlab", "pagerduty", "datadog", "zendesk", "notion", "asana",
 		"azure-web-iq", "azure-monitor",
 	} {
 		t.Run(provider, func(t *testing.T) {
@@ -286,15 +286,11 @@ func TestConnectorSetupGeneratedInstructions(t *testing.T) {
 	t.Parallel()
 	skill, err := renderAgenticWorkflowsSkillContent([]string{"connectors.md"})
 	require.NoError(t, err)
-	agent, err := buildAgenticWorkflowsAgentContent(t.TempDir())
-	require.NoError(t, err)
-	for _, content := range []string{skill, agent} {
-		for _, expected := range []string{
-			"phase-specific credential names/scopes", "local/pinned imports", "golden",
-			"never", "Token acquisition/refresh", "provider permissions remain external",
-		} {
-			require.Contains(t, content, expected)
-		}
+	for _, expected := range []string{
+		"phase-specific credential names/scopes", "local/pinned imports", "golden",
+		"never", "Token acquisition/refresh", "provider permissions remain external",
+	} {
+		require.Contains(t, skill, expected)
 	}
 	bootstrap := newSecretsBootstrapSubcommand()
 	require.Contains(t, bootstrap.Long, "Only required engine/system secrets")

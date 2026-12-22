@@ -23,12 +23,11 @@ add-reviewer
 add_comment
 agentic
 agentic-ops
-agentic-token-optimizer
 agentic-workflows
+agentId
 AGENTS.md
 ai-credits
 aic
-allow-action-refs
 allowed-branches
 allowed-domains
 allowed-files
@@ -45,26 +44,29 @@ artifacts
 audit
 aw.json
 aw.yml
+aw_context
+aw_info.json
+aw_session.jsonl
 bash
-batch-ops
 blocked-users
 branch
 bypassPermissions
 cache
 cache-memory
 call-workflow
-chat-ops
 checkout
 claude
 client-id
 close-issue
 close-pull-request
+Codespaces
 codex
 compilation
 compile
 compiler
 concurrency
 copilot
+copilot-request
 COPILOT_GITHUB_TOKEN
 create-issue
 create-pull-request
@@ -76,7 +78,6 @@ discussion
 discussions
 dispatch-repository
 dispatch-workflow
-docker-host
 DOCKER_HOST
 domains
 dry-run
@@ -97,7 +98,6 @@ experiment
 experiments
 fail-fast
 fallback-to-issue
-feature-flags
 fetch-depth
 file-glob
 firewall
@@ -105,10 +105,10 @@ firewall-audit-logs
 footer
 forcePublicRepos
 frontmatter
-fuzzy-schedule
 gemini
 gemini-flash
 GEMINI_API_KEY
+getToken
 gh-aw
 gh-proxy
 GH_HOST
@@ -128,10 +128,11 @@ integrity
 issue
 issue-ops
 issue_comment
+issue_number
 issues
+job_id
 json
 label
-label-ops
 label_command
 labels
 lock.yml
@@ -147,17 +148,18 @@ mcp-server
 mcp-servers
 merge
 min-integrity
+min_samples
 missing-data
 missing-tool
 model
+model-routing
 multi-repo-ops
 network
 network.allowed
 no-op
 noop
+OIDC
 on.github-app
-on.needs
-on.skip-author-associations
 openai
 OPENAI_API_KEY
 opencode
@@ -166,20 +168,21 @@ opus
 organization
 otlp
 outcomes
-outputs.jsonl
 PAT
-paths-ignore
 permissions
 persist-credentials
 playwright
 pre-activation
 pre-agent
 pre-steps
+pre_activation
 protected-files
 pull-request
 pull-requests
 pull_request
 pull_request_number
+pull_request_review
+pull_request_review_comment
 pull_request_target
 push-to-pull-request-branch
 push_to_pull_request_branch
@@ -191,16 +194,15 @@ replay
 report-as-issue
 report-incomplete
 report_incomplete
+report_missing_data
 report_missing_tool
 repository_dispatch
+REQUEST_CHANGES
 required-labels
 required-title-prefix
 resolve-pull-request-review-thread
-run-failure
 run-name
-run-success
 run_id
-runner-guard
 runs-on
 runtime
 safe-output
@@ -209,11 +211,9 @@ safe_outputs
 safeoutputs
 sandbox
 schedule
-secret-masking
+secrecy
 secrets
 self-hosted
-set-issue-type
-settings.json
 sink-visibility
 skip-if-match
 slash-command
@@ -254,10 +254,10 @@ vulnerability-alerts
 web-fetch
 web-search
 weekly
+work-queue
 workflow
 workflow-call
 workflow-dispatch
-workflow-name
 workflow_call
 workflow_dispatch
 workflow_id
@@ -329,6 +329,9 @@ Common misrecognitions to correct:
 - "trace parent" → "traceparent" (one word)
 - "API target" → "api-target" (hyphenated in YAML context)
 - "target repo" → "target-repo" (hyphenated)
+- "model routing" → "model-routing" (hyphenated)
+- "work queue" → "work-queue" (hyphenated)
+- "copilot request" → "copilot-request" (hyphenated)
 
 ## Clean Up and Improve Text
 

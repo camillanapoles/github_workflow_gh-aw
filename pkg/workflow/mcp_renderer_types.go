@@ -2,6 +2,11 @@ package workflow
 
 import "strings"
 
+type mcpRenderInputs struct {
+	pins             actionPinServices
+	safeOutputInputs map[string]string
+}
+
 // MCPRendererOptions contains configuration options for the unified MCP renderer
 type MCPRendererOptions struct {
 	// IncludeCopilotFields indicates if the engine requires "type" and "tools" fields (true for copilot engine)
@@ -26,6 +31,9 @@ type MCPRendererOptions struct {
 	// references are redirected to the mapped private registry mirror, preserving the digest.
 	// Nil when no container_pins are configured.
 	ContainerPinMappings map[string]string
+	// actionPins carries the compiler's shared action/container pin services.
+	actionPins       actionPinServices
+	safeOutputInputs map[string]string
 }
 
 // MCPConfigRendererUnified provides unified rendering methods for MCP configurations
@@ -52,6 +60,7 @@ type MCPToolRenderers struct {
 
 // JSONMCPConfigOptions defines configuration for JSON-based MCP config rendering
 type JSONMCPConfigOptions struct {
+	diagnosticSink
 	// ConfigPath is the file path for the MCP config (e.g., "${RUNNER_TEMP}/gh-aw/mcp-config/mcp-servers.json")
 	ConfigPath string
 	// Renderers contains engine-specific rendering functions for each tool

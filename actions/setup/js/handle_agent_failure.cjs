@@ -1,13 +1,16 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
 
+const { createHash } = require("node:crypto");
 const { getIssueLabel, getIssueLabelQuery } = require("./issue_label.cjs");
 const { createReportIssue, renderIssueParameters } = require("./issue_report.cjs");
+const { createAuthenticatedLoginResolver } = require("./handler_auth.cjs");
 
 const { iterateJsonl, readJsonlFileEvents, iterateLines } = require("./jsonl_helpers.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { normalizeSafeOutputName } = require("./safe_output_names.cjs");
 const { sanitizeContent } = require("./sanitize_content.cjs");
+const { getFencedCodeRanges } = require("./sanitize_content_core.cjs");
 const { redactAndBoundDiagnostics } = require("./diagnostic_sanitization.cjs");
 const { redactStepSummaryContent } = require("./redact_secrets.cjs");
 const { getDetectionCautionBlocks, getFooterAgentFailureCommentBlocks } = require("./messages_footer.cjs");
@@ -45,9 +48,13 @@ const { resolveFailureIssueRepo } = require("./repo_helpers.cjs");
 const { GITHUB_API_VERSION, STEP_NAME_START_MCP_GATEWAY, TMP_GH_AW_PATH } = require("./constants.cjs");
 const { buildEmptyOutputOutcome, buildCompletionEvidence, EMPTY_OUTPUT_CAUSES, EMPTY_OUTPUT_FAILURE_CAUSES } = require("./empty_output_outcome.cjs");
 const { isAgentExecutionEvent } = require("./agent_execution.cjs");
+const { FIREWALL_AUTH_PROVIDER_HOSTS } = require("./provider_auth.cjs");
 const { collectUnifiedSession, isModelEndpointMismatchData } = require("./unified_session.cjs");
 const { validateSessionFileHeader } = require("./unified_session_render.cjs");
+const { createEventLookups, isRecord } = require("./grader_session.cjs");
 const { isTaskCompleteRegistrationIssue, hasAgentTerminalReasonCompleted, shouldIgnoreTaskCompleteRegistrationReports } = require("./load_agent_output.cjs");
+const { ROUTING_JUDGE_IDS } = require("./evals_constants.cjs");
+const { routingJudgeAnswers } = require("./routing_evidence.cjs");
 const fs = require("fs");
 const https = require("https");
 const path = require("path");
@@ -213,9 +220,10 @@ function renderPromptTemplate(templateName, context = {}) {
  * @returns {Promise<{number: number, html_url: string, head_sha: string, mergeable: boolean | null, mergeable_state: string, updated_at: string} | null>} PR info or null if not found
  */
 async function findPullRequestForCurrentBranch() {
+  if (process.env.GH_AW_ISSUE_ONLY === "true") return null;
   try {
     const { owner, repo } = context.repo;
-    const currentBranch = getCurrentBranch();
+    const currentBranch = getFailureReportBranch();
 
     core.info(`Searching for pull request from branch: ${currentBranch}`);
 
@@ -335,6 +343,7 @@ function buildFailureMatchCategories(options) {
   if (options.secretRedactionFailed) categories.push("secret_redaction_failure");
   if (options.inferenceAccessError) categories.push("inference_access_error");
   if (options.copilotOrgBillingError) categories.push("copilot_org_billing_error");
+  if (options.copilotAuthenticationFailed) categories.push("authentication_failed");
   if (options.copilotAgentNotFound) categories.push("copilot_agent_not_found");
   if (options.mcpPolicyError) categories.push("mcp_policy_error");
   if (options.modelNotSupportedError) categories.push("model_not_supported_error");
@@ -388,8 +397,28 @@ function getAgentSessionPath(agentOutputFile = process.env.GH_AW_AGENT_OUTPUT) {
   return agentOutputFile ? path.join(path.dirname(agentOutputFile), "agent-session.jsonl") : "/tmp/gh-aw/agent-session.jsonl";
 }
 
-/** Read mismatch evidence only from the collector's unified session, never raw logs. */
-function readModelEndpointMismatch() {
+/** @param {any[]} events @returns {ReportBlock[]} */
+function buildGatewayIntegritySummary(events) {
+  const countLimit = 1000;
+  let count = 0;
+  const responses = events.filter(event => event?.type === "mcp.rpc.response" && isRecord(event.data) && isRecord(event.provenance));
+  const lookups = createEventLookups(responses);
+  for (const event of lookups.eventsOfSource("mcp", "agent", new Set(["mcp-logs/rpc-messages.jsonl"]))) {
+    if (event.data.integrityBelowMinimum === true) {
+      if (++count === countLimit) break;
+    }
+  }
+  if (!count) return [];
+
+  const quantity = count === countLimit ? `at least ${countLimit}` : String(count);
+  return [
+    { type: "heading", level: 3, children: [nodes.text("Gateway integrity denials")], agentTainted: false },
+    nodes.paragraph([nodes.text(`Recorded ${quantity} gateway ${count === 1 ? "denial" : "denials"} for content below the minimum integrity threshold. This does not establish why the task was incomplete.`)]),
+  ];
+}
+
+/** Read diagnostic evidence only from the collector's unified session, never raw logs. */
+function readUnifiedFailureEvents() {
   const root = process.env.GH_AW_AGENT_OUTPUT ? path.dirname(process.env.GH_AW_AGENT_OUTPUT) : "/tmp/gh-aw";
   const file = process.env.GH_AW_UNIFIED_SESSION || path.join(root, "usage/aw_session.jsonl");
   try {
@@ -409,19 +438,88 @@ function readModelEndpointMismatch() {
       events = collectUnifiedSession({ rootDir: root, warn: () => {} }).events;
     }
     validateSessionFileHeader(events);
-    const matches = events.filter(
-      event =>
-        event.type === "model_endpoint.mismatch" &&
-        event.provenance?.component === "model_endpoint" &&
-        event.provenance?.path === "agent/model-endpoint-mismatch.json" &&
-        event.provenance?.phase === event.data?.phase &&
-        isModelEndpointMismatchData(event.data)
-    );
-    return matches.at(-1)?.data;
+    return events;
   } catch {
-    core.debug("Unified session unavailable for model/endpoint mismatch classification");
+    core.debug("Unified session unavailable for failure classification");
+    return [];
+  }
+}
+
+function readModelEndpointMismatch(events = readUnifiedFailureEvents()) {
+  const matches = events.filter(
+    event =>
+      event.type === "model_endpoint.mismatch" &&
+      event.provenance?.component === "model_endpoint" &&
+      event.provenance?.path === "agent/model-endpoint-mismatch.json" &&
+      event.provenance?.phase === event.data?.phase &&
+      isModelEndpointMismatchData(event.data)
+  );
+  return matches.at(-1)?.data;
+}
+
+function readCopilotAuthenticationFailure(events = readUnifiedFailureEvents()) {
+  const execution = events.find(event => event.type === "agent.execution" && event.provenance?.component === "execution" && event.provenance?.phase === "agent");
+  try {
+    if (!execution || !isAgentExecutionEvent(execution) || !execution.data.categories.includes("copilot_authentication_failed")) return undefined;
+    return { modelCatalog: execution.data.categories.includes("copilot_models_authentication_failed") };
+  } catch {
     return undefined;
   }
+}
+
+function getFailureReportBranch() {
+  const payload = context.payload || {};
+  const candidates = [
+    payload.workflow_run?.head_branch,
+    payload.pull_request?.head?.ref,
+    payload.workflow_run?.pull_requests?.[0]?.head?.ref,
+    process.env.GITHUB_HEAD_REF,
+    process.env.GITHUB_REF_NAME,
+    typeof payload.ref === "string" ? payload.ref.replace(/^refs\/heads\//, "") : undefined,
+    typeof context.ref === "string" ? context.ref.replace(/^refs\/heads\//, "") : undefined,
+  ];
+  return candidates.find(branch => typeof branch === "string" && branch.length > 0) || getCurrentBranch();
+}
+
+/**
+ * @param {{modelCatalog: boolean} | undefined} diagnostic
+ * @param {string} runUrl
+ * @param {string} [failedStepUrl]
+ * @returns {ReportBlock[]}
+ */
+function buildCopilotAuthenticationErrorContext(diagnostic, runUrl, failedStepUrl) {
+  if (!diagnostic) return [];
+  return [
+    nodes.heading("Copilot authentication failed (HTTP 401)"),
+    nodes.paragraph([
+      nodes.text(
+        diagnostic.modelCatalog
+          ? "The Copilot provider rejected the inference credential while retrieving the model catalogue (/models), before agent execution. Missing safe outputs and catalogue/alias resolution errors are consequences of this rejection."
+          : "The Copilot provider rejected the inference credential with HTTP 401."
+      ),
+    ]),
+    nodes.paragraph([
+      nodes.text("Check the configured Copilot inference credential. The default secret is "),
+      nodes.code("COPILOT_GITHUB_TOKEN"),
+      nodes.text("; a custom credential override, OIDC, or organization billing configuration may use a different credential source. Confirm the configured source rather than replacing an unrelated token."),
+    ]),
+    nodes.paragraph([
+      nodes.text(
+        "The credential may have expired, been revoked, or otherwise become invalid; HTTP 401 does not prove expiry. Replace or reauthorize the rejected credential, verify Copilot access, and rerun after correcting authentication."
+      ),
+    ]),
+    nodes.paragraph([nodes.text("Changing "), nodes.code("model: auto"), nodes.text(", changing the prompt, or retrying unchanged will not fix the observed authentication rejection.")]),
+    nodes.paragraph([
+      nodes.link("Failed step", failedStepUrl || runUrl),
+      nodes.text(". Diagnostic artifacts: "),
+      nodes.link("sandbox/firewall/logs/api-proxy-logs/upstream-errors.jsonl", `${runUrl}#artifacts`),
+      nodes.text(" (or the firewall audit layout), "),
+      nodes.code("agent-stdio.log"),
+      nodes.text("; sanitized classification: "),
+      nodes.code("usage/aw_session.jsonl"),
+      nodes.text(". Inspect these artifacts in the failed run; response bodies, headers, and credential values are intentionally omitted here."),
+    ]),
+  ];
 }
 
 /** @param {import("./types/unified_session").ModelEndpointMismatchData | undefined} mismatch @returns {ReportBlock[]} */
@@ -442,6 +540,21 @@ function buildModelEndpointMismatchContext(mismatch, detectionJobResult = proces
     ].join("\n")
   );
   return [{ type: "alert", kind: "WARNING", children: [nodes.paragraph([nodes.strong([nodes.text("Model/Endpoint Mismatch")])]), nodes.codeBlock(text)], agentTainted: false }];
+}
+
+const [, ROUTING_ENVIRONMENT_ID] = ROUTING_JUDGE_IDS;
+const ROUTING_JUDGE_FAILURE_NOTES = Object.freeze({
+  YES: "The routing judge thinks this failure was outside the model's control, so the workflow itself probably needs a fix.",
+  NO: "The routing judge thinks this failure came from the model, not the workflow.",
+});
+
+/** @param {unknown[]} events @param {string} [agentConclusion] @returns {ReportBlock[]} */
+function buildAdaptiveRoutingContext(events, agentConclusion = "") {
+  if (agentConclusion !== "failure") return [];
+  const answer = routingJudgeAnswers(events).get(ROUTING_ENVIRONMENT_ID)?.answer;
+  const sentence = answer && Object.hasOwn(ROUTING_JUDGE_FAILURE_NOTES, answer) ? ROUTING_JUDGE_FAILURE_NOTES[answer] : "";
+  if (!sentence) return [];
+  return [{ type: "alert", kind: "NOTE", children: [{ type: "paragraph", children: [{ type: "text", value: sentence, agentTainted: false }], agentTainted: false }], agentTainted: false }];
 }
 
 /**
@@ -473,6 +586,7 @@ function buildModelEndpointMismatchContext(mismatch, detectionJobResult = proces
  * @param {boolean} [options.modelNotSupportedError]
  * @param {boolean} options.unknownModelAICredits
  * @param {boolean} [options.copilotOrgBillingError]
+ * @param {boolean} [options.copilotAuthenticationFailed]
  * @param {string} [options.copilotAgentNotFound] - Requested agent identifier if a "No such agent" failure was detected
  * @param {boolean} [options.missingModelPricingError]
  * @param {string} [options.missingModelPricingModelName]
@@ -491,6 +605,7 @@ function buildFailureIssueSummary(options) {
   if (typeof options.terminalOutputFailureCause === "string" && ["agent_startup_failure", "driver_crash", "secret_redaction_failure"].includes(options.terminalOutputFailureCause)) {
     return EMPTY_OUTPUT_FAILURE_CAUSES[options.terminalOutputFailureCause];
   }
+  if (options.copilotAuthenticationFailed) return "Copilot authentication failed (HTTP 401)";
   if (options.hasDailyAICExceeded) return "exceeded daily AI credits budget";
   if (options.hasDailyAICGuardrailError) return "could not verify daily AI credits";
   if (options.maxAICreditsExceeded) return "exceeded max AI credits";
@@ -553,7 +668,9 @@ function buildFailureMatchMetadata(options) {
   const parts = [
     { key: "workflow_id", value: workflowId },
     { key: "branch", value: branch || "" },
+    { key: "branch_key", value: encodeURIComponent((branch || "").replace(/^refs\/heads\//, "")) },
     { key: "failure_categories", value: failureCategories.join("|") },
+    { key: "initial_run", value: getFailureOccurrenceKey() },
   ];
 
   if (typeof options.failureCause === "string" && Object.hasOwn(EMPTY_OUTPUT_FAILURE_CAUSES, options.failureCause)) {
@@ -573,15 +690,11 @@ function buildFailureMatchMetadata(options) {
  * @param {string} options.workflowId - Workflow identifier
  * @param {string[]} options.failureCategories - Sorted failure categories
  * @param {string} [options.failureCause] - Classified terminal-output failure cause
- * @returns {boolean} True when the issue body matches and is not expired
+ * @param {string} [options.branch] - Triggering branch (case-sensitive)
+ * @returns {boolean} True when the open issue body matches
  */
 function isReusableFailureIssue(body, options) {
   if (!body) {
-    return false;
-  }
-
-  const expirationDate = extractExpirationDate(body);
-  if (expirationDate && expirationDate.getTime() <= Date.now()) {
     return false;
   }
 
@@ -599,13 +712,33 @@ function isReusableFailureIssue(body, options) {
     return false;
   }
 
-  if (typeof options.failureCause === "string") {
-    return failureMarker.failure_cause === options.failureCause;
+  const normalizeBranch = branch => (branch || "").replace(/^refs\/heads\//, "");
+  const branch = normalizeBranch(options.branch);
+  if (failureMarker.branch_key !== undefined) {
+    if (failureMarker.branch_key !== encodeURIComponent(branch)) return false;
+  } else {
+    // Older reports escaped marker delimiters but did not encode literal "%".
+    // Never decode stored values: doing so aliases distinct modern git refs.
+    const markerBranch = branch.replace(/</g, "%3C").replace(/>/g, "%3E").replace(/,/g, "%2C");
+    if (![branch, markerBranch].includes(normalizeBranch(failureMarker.branch))) return false;
   }
 
   // Supplemental diagnostics can vary between incomplete runs without changing
   // the completion failure. Preserve other categories so distinct causes stay separate.
   const matchCategories = categories => (categories.includes("report_incomplete") ? categories.filter(category => !["missing_data", "missing_tool"].includes(category)) : [...categories]).sort().join("|");
+  if (typeof options.failureCause === "string") {
+    if (failureMarker.failure_cause !== options.failureCause) return false;
+    // Generic empty-output wrappers vary with the availability of exit/startup
+    // evidence. Keep specific auth, model, policy and guardrail signals distinct.
+    const wrappers = new Set(["agent_failure", "report_incomplete", "engine_driver_failure", "agent_startup_failure", "missing_terminal_safe_output", "missing_safe_outputs"]);
+    const normalizeCategories = categories =>
+      matchCategories(categories)
+        .split("|")
+        .filter(category => !wrappers.has(category) && !(options.failureCause === "engine_outage" && category === "http_500_response_error"))
+        .join("|");
+    return normalizeCategories((failureMarker.failure_categories || "").split("|")) === normalizeCategories(options.failureCategories);
+  }
+  if (failureMarker.failure_cause) return false;
   return matchCategories((failureMarker.failure_categories || "").split("|")) === matchCategories(options.failureCategories);
 }
 
@@ -646,57 +779,134 @@ function escapeGitHubSearchPhrase(value) {
  * @param {string} options.workflowId - Workflow identifier
  * @param {string[]} options.failureCategories - Sorted failure categories
  * @param {string} [options.failureCause] - Classified terminal-output failure cause
- * @returns {Promise<{number: number, html_url: string} | null>} Matching issue or null
+ * @param {string} [options.branch] - Triggering branch
+ * @returns {Promise<{number: number, html_url: string, body: string} | null>} Matching issue or null
  */
 async function findExistingFailureIssue(options) {
-  const { owner, repo, workflowId, failureCategories, failureCause } = options;
-  const windowStartMs = Date.now() - FAILURE_ISSUE_WINDOW_MS;
-  const since = new Date(windowStartMs).toISOString().slice(0, 19) + "Z";
-  const escapedWorkflowId = escapeGitHubSearchPhrase(workflowId);
-  const failureCauseQuery = typeof failureCause === "string" ? ` "failure_cause: ${failureCause}"` : "";
-  const searchQuery = `repo:${owner}/${repo} is:issue is:open ${getIssueLabelQuery()} created:>=${since} ` + `"gh-aw-agentic-workflow:" "workflow_id: ${escapedWorkflowId}"${failureCauseQuery} in:body`;
+  const { owner, repo, workflowId, failureCategories, failureCause, branch } = options;
+  const label = getIssueLabel();
+  const matchOptions = { workflowId, failureCategories, failureCause, branch };
   const perPage = 100;
+  // Listing avoids both search-index lag and search's 1,000-result limit. API or
+  // pagination failures propagate: an incomplete read must never authorize creation.
   for (let page = 1; ; page += 1) {
-    const searchResult = await github.rest.search.issuesAndPullRequests({
-      q: searchQuery,
+    const result = await github.rest.issues.listForRepo({
+      owner,
+      repo,
+      state: "open",
+      ...(label.includes(",") ? {} : { labels: label }),
+      sort: "created",
+      direction: "asc",
       per_page: perPage,
       page,
     });
 
-    for (const item of searchResult.data.items) {
-      if (!isIssueWithinWindow(item.created_at, windowStartMs)) {
-        continue;
-      }
-      let body = typeof item.body === "string" ? item.body : "";
-      if (!body) {
-        const issueResult = await github.rest.issues.get({
-          owner,
-          repo,
-          issue_number: item.number,
-        });
-        body = issueResult.data.body || "";
-      }
+    if (!Array.isArray(result.data)) throw new Error("Incomplete open failure issue listing");
+    for (const item of result.data) {
+      if (item.pull_request || item.state === "closed") continue;
+      if (label.includes(",") && !item.labels?.some(value => (typeof value === "string" ? value : value.name) === label)) continue;
+      if (typeof item.body === "string" && item.body && !isReusableFailureIssue(item.body, matchOptions)) continue;
+      const issueResult = await github.rest.issues.get({ owner, repo, issue_number: item.number });
+      if (issueResult.data.state !== "open") continue;
+      const body = issueResult.data.body || "";
 
-      if (
-        isReusableFailureIssue(body, {
-          workflowId,
-          failureCategories,
-          failureCause,
-        })
-      ) {
+      if (isReusableFailureIssue(body, matchOptions)) {
         return {
           number: item.number,
           html_url: item.html_url,
+          body,
         };
       }
     }
 
-    if (searchResult.data.items.length < perPage) {
+    if (result.data.length < perPage) {
       break;
     }
   }
 
   return null;
+}
+
+/** Run identifiers are occurrence metadata, never part of the cause identity. */
+function getFailureOccurrenceKey() {
+  const runUrl = process.env.GH_AW_RUN_URL || context.payload?.workflow_run?.html_url || `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+  const attempt = process.env.GITHUB_RUN_ATTEMPT || context.payload?.workflow_run?.run_attempt || 1;
+  return createHash("sha256")
+    .update(encodeURIComponent(`${runUrl}#attempt=${attempt}`))
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/** @param {string} occurrence */
+function normalizeFailureOccurrenceKey(occurrence) {
+  if (/^[a-f0-9]{32}$/i.test(occurrence)) return occurrence.toLowerCase();
+  return createHash("sha256").update(occurrence).digest("hex").slice(0, 32);
+}
+
+/**
+ * Refresh only the framework expiration line, preserving the original evidence
+ * byte-for-byte. This is a metadata edit, not a reconstruction of the report.
+ * @param {string} body
+ * @param {number} expiresHours
+ */
+function refreshFailureIssueExpiration(body, expiresHours) {
+  if (!(expiresHours > 0)) return body;
+  const expiration = new Date(Date.now() + expiresHours * 60 * 60 * 1000);
+  if (!Number.isFinite(expiration.getTime())) return body;
+  const fencedRanges = getFencedCodeRanges(body);
+  const workflowMarker = body.lastIndexOf("<!-- gh-aw-agentic-workflow:");
+  const expirationPattern = /^((?:>[ \t]*)?)-[ \t]*\[x\][ \t]+expires[ \t]*<!--[ \t]*gh-aw-expires:[ \t]*[^>\r\n]+[ \t]*-->[^\r\n]*$/gm;
+  const line = [...body.matchAll(expirationPattern)].filter(match => match.index < workflowMarker && !fencedRanges.some(([start, end]) => match.index >= start && match.index < end)).at(-1);
+  const current = line && extractExpirationDate(line[0]);
+  if (!current || current >= expiration) return body;
+  return body.replace(expirationPattern, (source, prefix, offset) => (offset === line.index ? prefix + createExpirationLine(expiration) : source));
+}
+
+/**
+ * Keep one managed recurrence comment rather than an unbounded comment stream.
+ * The original issue report is never replaced with the latest diagnostics.
+ * @param {{owner: string, repo: string, issue: {number: number, body: string}, report: import("./report_ast.cjs").Report, expiresHours: number}} options
+ */
+async function updateFailureIncident(options) {
+  const { owner, repo, issue, report, expiresHours } = options;
+  const occurrence = getFailureOccurrenceKey();
+  const initial = parseHTMLCommentMetadata(issue.body, "gh-aw-failure-issue")?.initial_run;
+  const getAuthenticatedLogin = createAuthenticatedLoginResolver(github, core);
+  let managed;
+  for (let page = 1; ; page++) {
+    const result = await github.rest.issues.listComments({ owner, repo, issue_number: issue.number, per_page: 100, page });
+    if (!Array.isArray(result.data)) throw new Error("Incomplete failure recurrence comment listing");
+    const candidates = result.data.filter(comment => parseHTMLCommentMetadata(comment.body || "", "gh-aw-failure-recurrence"));
+    if (candidates.length) {
+      const login = await getAuthenticatedLogin();
+      managed = candidates.find(comment => comment.user?.login && (login ? comment.user.login === login : comment.user.type === "Bot"));
+    }
+    if (managed || result.data.length < 100) break;
+  }
+  const previous = parseHTMLCommentMetadata(managed?.body || "", "gh-aw-failure-recurrence");
+  const seen = (previous?.occurrences || "").split("|").filter(Boolean).map(normalizeFailureOccurrenceKey);
+  const duplicate = occurrence === (initial ? normalizeFailureOccurrenceKey(initial) : "") || seen.includes(occurrence);
+  if (!duplicate) {
+    const count = Math.max(1, Number(previous?.count) || 1) + 1;
+    // Retain a bounded retry ledger alongside the bounded latest report.
+    const occurrences = [...seen, occurrence].slice(-256);
+    report.children.unshift(nodes.paragraph([nodes.text(`Occurrences: ${count}. This comment tracks the latest recurrence; the original report is preserved above.`)]));
+    report.children.push({
+      type: "xml_marker",
+      name: "gh-aw-failure-recurrence",
+      value: "true",
+      fields: [
+        { key: "count", value: String(count) },
+        { key: "occurrences", value: occurrences.join("|") },
+      ],
+      agentTainted: false,
+    });
+    const body = renderSizedReport(report, 65000).body;
+    if (managed) await github.rest.issues.updateComment({ owner, repo, comment_id: managed.id, body });
+    else await github.rest.issues.createComment({ owner, repo, issue_number: issue.number, body });
+  }
+  const body = refreshFailureIssueExpiration(issue.body, expiresHours);
+  if (body !== issue.body) await github.rest.issues.update({ owner, repo, issue_number: issue.number, body });
 }
 
 /**
@@ -1909,12 +2119,22 @@ function loadReportIncompleteMessages(items) {
  * @param {{collectorEmptyOutputCause?: string, rootDir?: string, runId?: number}} [options]
  * @returns {ReportBlock[]}
  */
-function buildReportIncompleteContext(items, { collectorEmptyOutputCause, rootDir, runId } = {}) {
+function buildReportIncompleteContext(items, options = {}) {
+  const { signal, reasons, evidence } = buildReportIncompleteParts(items, options);
+  return [...signal, ...reasons, ...evidence];
+}
+
+/**
+ * @param {Array<any> | undefined} items
+ * @param {{collectorEmptyOutputCause?: string, rootDir?: string, runId?: number}} options
+ * @returns {{signal: ReportBlock[], reasons: ReportBlock[], evidence: ReportBlock[]}}
+ */
+function buildReportIncompleteParts(items, { collectorEmptyOutputCause, rootDir, runId }) {
   const trustedCollectorCause = typeof collectorEmptyOutputCause === "string" && Object.hasOwn(EMPTY_OUTPUT_CAUSES, collectorEmptyOutputCause) ? collectorEmptyOutputCause : undefined;
   const messages = loadReportIncompleteMessages(items).filter(message => message.reason !== trustedCollectorCause);
 
   if (messages.length === 0 && !trustedCollectorCause) {
-    return [];
+    return { signal: [], reasons: [], evidence: [] };
   }
 
   if (messages.length > 0) {
@@ -1922,51 +2142,57 @@ function buildReportIncompleteContext(items, { collectorEmptyOutputCause, rootDi
   }
 
   const missingTerminalSignal = trustedCollectorCause === "missing_terminal_safe_output" && messages.length === 0;
-  const context = missingTerminalSignal
+  const signal = missingTerminalSignal
     ? nodes.warning("Completion Signal Missing", [nodes.text("No terminal safe output was recorded, so completion is unconfirmed; whether the requested work finished is unknown.")])
     : nodes.warning("Task Could Not Be Completed", [nodes.text("The workflow recorded a "), nodes.code("report_incomplete"), nodes.text(" signal: the task was not completed or completion could not be confirmed.")]);
-  if (messages.length > 0) {
-    context.push(
-      nodes.list(messages.map(message => [nodes.paragraph([nodes.strong([nodes.text("Reported reason (agent-declared, unverified):")]), nodes.text(" "), nodes.code(redactAndBoundDiagnostics(message.reason, { maxLength: 1000 }))])]))
-    );
-  }
+  const reasons = messages.length
+    ? [nodes.list(messages.map(message => [nodes.paragraph([nodes.strong([nodes.text("Reported reason (agent-declared, unverified):")]), nodes.text(" "), nodes.code(redactAndBoundDiagnostics(message.reason, { maxLength: 1000 }))])]))]
+    : [];
+  /** @type {ReportBlock[]} */
+  const evidence = [];
   // Rebuild collector diagnostics from runtime evidence, never from message text.
   if (trustedCollectorCause) {
     const outcome = buildEmptyOutputOutcome(trustedCollectorCause === "invalid_safe_outputs" ? ["validation_failed"] : [], rootDir);
-    if (outcome.details) context.push(...renderErrorDetails(outcome.details));
+    if (outcome.details) evidence.push(...renderErrorDetails(outcome.details));
   } else {
-    context.push(...renderErrorDetails(["Completion signal: agent reported incomplete", ...buildCompletionEvidence(rootDir)].join("\n")));
+    evidence.push(...renderErrorDetails(["Completion signal: agent reported incomplete", ...buildCompletionEvidence(rootDir)].join("\n")));
   }
-  context.push(
+  evidence.push(
     nodes.paragraph([
       nodes.text(
-        "This run needs a follow-up: the agent reported that it could not finish. A successful agent job only confirms a clean process exit, not that the requested work was completed. Treat the agent-declared reason as a lead, not a confirmed root cause; agent diagnostic details are excluded, so compare the note with the runtime evidence below."
+        "A successful agent job only confirms a clean process exit, not that the requested work was completed. A successful memory save confirms persistence only, not task completion or data completeness. Treat any agent-declared reason as a lead, not a confirmed root cause; agent diagnostic details are excluded."
       ),
     ])
   );
   if (typeof runId === "number" && Number.isSafeInteger(runId) && runId > 0) {
-    context.push(nodes.paragraph([nodes.text("For a runtime-focused investigation, run "), nodes.code(`gh aw audit ${runId}`), nodes.text(".")]));
+    evidence.push(nodes.paragraph([nodes.text("For a runtime-focused investigation, run "), nodes.code(`gh aw audit ${runId}`), nodes.text(".")]));
   }
 
-  return context;
+  return { signal, reasons, evidence };
 }
 
 /**
- * Build safe next-step guidance for an agent-reported incomplete task.
+ * Build safe next-step guidance for a report_incomplete signal.
  * @param {Array<any>} items
- * @param {{runId?: number, secretRedactionFailed?: boolean}} [options]
+ * @param {{runId?: number, secretRedactionFailed?: boolean, detectionApproved?: boolean, collectorEmptyOutputCause?: string}} [options]
  * @returns {string}
  */
-function buildReportIncompleteFailureMessage(items, { runId, secretRedactionFailed = false } = {}) {
-  const hasUsableReason = loadReportIncompleteMessages(items).length > 0;
-  const diagnosticNextStep = !hasUsableReason
-    ? "The report_incomplete signal had no usable reason; inspect agent_output.json in the agent artifact."
-    : secretRedactionFailed
-      ? "The conclusion job summary was suppressed because secret redaction failed; inspect agent_output.json in the agent artifact."
-      : "If available, check the conclusion job summary for the reported reason and inspect agent_output.json in the agent artifact.";
+function buildReportIncompleteFailureMessage(items, { runId, secretRedactionFailed = false, detectionApproved = false, collectorEmptyOutputCause } = {}) {
+  const collectorCause = typeof collectorEmptyOutputCause === "string" && Object.hasOwn(EMPTY_OUTPUT_CAUSES, collectorEmptyOutputCause) ? collectorEmptyOutputCause : undefined;
+  const hasReportedReason = loadReportIncompleteMessages(items).some(message => message.reason !== collectorCause);
+  const opening = collectorCause && !hasReportedReason ? "The workflow recorded a report_incomplete signal; task completion was not confirmed." : "Agent reported that it could not complete the task (report_incomplete).";
+  const signalSource = collectorCause ? `Collector classification: ${collectorCause}.` : "Signal source: explicit agent report (not a collector fallback).";
+  let summaryGuidance = "The report_incomplete signal had no usable reason.";
+  if (secretRedactionFailed) {
+    summaryGuidance = "The conclusion job summary was suppressed because secret redaction failed.";
+  } else if (hasReportedReason) {
+    summaryGuidance = detectionApproved ? "Check the conclusion job summary for the agent-declared, unverified reason, if available." : "The conclusion job summary withholds the agent-declared reason because detection did not approve it.";
+  } else if (collectorCause) {
+    summaryGuidance = "Check the conclusion job summary for runtime evidence, if available.";
+  }
   const auditCommand = typeof runId === "number" && Number.isSafeInteger(runId) && runId > 0 ? `gh aw audit ${runId}` : "gh aw audit <run-id>";
 
-  return `Agent reported that it could not complete the task (report_incomplete). A successful agent job does not confirm task completion. ${diagnosticNextStep} Run ${auditCommand} for runtime evidence.`;
+  return `${opening} A successful agent job does not confirm task completion. ${signalSource} ${summaryGuidance} Inspect agent_output.json in the agent artifact or run ${auditCommand} for runtime evidence.`;
 }
 
 /**
@@ -2016,7 +2242,7 @@ async function getSecretRedactionError(jobId, step) {
 /**
  * Find the failed agent step using Actions metadata only, never agent-generated log text.
  * @param {{startupFailure?: boolean}} [options] - Select the first failed step only for a validated collector startup failure.
- * @returns {Promise<{failingStep: string, agentConclusion?: string, attributionUnavailable?: string, hasNoJobs?: boolean, secretRedactionFailed?: boolean, stepError?: string, cancelledWithoutTimeout?: boolean, isTimedOut?: boolean, preAgentFailure?: boolean, checkoutRef?: string}>}
+ * @returns {Promise<{failingStep: string, failedStepUrl?: string, agentConclusion?: string, attributionUnavailable?: string, hasNoJobs?: boolean, secretRedactionFailed?: boolean, stepError?: string, cancelledWithoutTimeout?: boolean, isTimedOut?: boolean, preAgentFailure?: boolean, checkoutRef?: string}>}
  */
 async function getFailedAgentDiagnostics({ startupFailure = false } = {}) {
   let jobs;
@@ -2105,6 +2331,9 @@ async function getFailedAgentDiagnostics({ startupFailure = false } = {}) {
   }
   return {
     failingStep,
+    ...(/^[1-9]\d*$/.test(String(agentJob.id)) && /^[1-9]\d*$/.test(String(failedStep.number))
+      ? { failedStepUrl: `${process.env.GITHUB_SERVER_URL || "https://github.com"}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}/job/${agentJob.id}#step:${failedStep.number}:1` }
+      : {}),
     agentConclusion,
     ...(failedStep === setupFailure ? { preAgentFailure: true } : {}),
     ...(failedStep === setupFailure && failedStep.name === "Checkout repository (gh-aw default)" && process.env.GH_AW_DEFAULT_CHECKOUT_USES_TRIGGER_REF === "true" && /^refs\/pull\/[1-9]\d*\/merge$/.test(context.ref || "")
@@ -3024,13 +3253,6 @@ const ENGINE_ID_TO_LABEL = /** @type {Record<string, string>} */ {
 
 // Hardcoded fallback provider hosts for when GH_AW_ENGINE_API_HOSTS is not set.
 // The host patterns are matched against the "host" field in audit.jsonl entries.
-const FIREWALL_AUTH_PROVIDER_HOSTS = /** @type {Array<{provider: string, pattern: RegExp, credential: string}>} */ [
-  { provider: "GitHub Copilot", pattern: /\.githubcopilot\.com/i, credential: "`COPILOT_GITHUB_TOKEN`" },
-  { provider: "OpenAI Codex", pattern: /^api\.openai\.com/i, credential: "`CODEX_API_KEY` / `OPENAI_API_KEY`" },
-  { provider: "Anthropic Claude", pattern: /^api\.anthropic\.com/i, credential: "`ANTHROPIC_API_KEY`" },
-  { provider: "Google Gemini", pattern: /^generativelanguage\.googleapis\.com/i, credential: "`GEMINI_API_KEY`" },
-];
-
 /**
  * Build the list of registered provider entries from the GH_AW_ENGINE_API_HOSTS and
  * GH_AW_ENGINE_ID environment variables. Falls back to the hardcoded
@@ -4219,7 +4441,7 @@ async function isInvalidatedPRMergeCheckout() {
   try {
     core.debug(`Checking PR #${prNumber} for merge-ref checkout invalidation`);
     const { owner, repo } = context.repo;
-    const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+    const { data: pr } = process.env.GH_AW_ISSUE_ONLY === "true" ? await github.rest.issues.get({ owner, repo, issue_number: prNumber }) : await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
     if (pr.state !== "closed" || !pr.closed_at) {
       core.debug("PR merge-ref invalidation not confirmed: PR is not closed with a closure timestamp");
       return false;
@@ -4271,6 +4493,68 @@ async function isInvalidatedPRMergeCheckout() {
   }
 }
 
+async function isDeletedPRHeadDuringRun() {
+  if (process.env.GH_AW_ISSUE_ONLY === "true") return false;
+  const eventPR = context.payload?.pull_request;
+  const number = eventPR?.number;
+  const head = eventPR?.head;
+  const headRepo = head?.repo;
+  if (!["pull_request", "pull_request_target"].includes(context.eventName) || typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0 || !head?.ref || !headRepo?.id || !headRepo.owner?.login || !headRepo.name) {
+    core.debug("PR head deletion not confirmed: missing or invalid pull request context");
+    return false;
+  }
+
+  try {
+    const { owner, repo } = context.repo;
+    core.debug(`Checking PR #${number} head deletion during workflow run ${context.runId}`);
+    const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+    const closedAt = Date.parse(pr.closed_at || "");
+    if (pr.state !== "closed" || !Number.isFinite(closedAt) || pr.head?.ref !== head.ref || pr.head?.repo?.id !== headRepo.id) {
+      core.debug("PR head deletion not confirmed: PR is not closed with a valid closure timestamp and matching head");
+      return false;
+    }
+    const { data: run } = await github.rest.actions.getWorkflowRun({ owner, repo, run_id: context.runId });
+    const startedAt = Date.parse(run.run_started_at || "");
+    if (!Number.isFinite(startedAt)) {
+      core.debug("PR head deletion not confirmed: invalid workflow run start timestamp");
+      return false;
+    }
+    const events = await github.paginate(github.rest.issues.listEvents, { owner, repo, issue_number: number, per_page: 100 });
+    if (!Array.isArray(events)) {
+      core.debug("PR head deletion not confirmed: unsupported issue event response");
+      return false;
+    }
+    const headEvents = events.filter(event => event.event === "head_ref_deleted" || event.event === "head_ref_restored");
+    if (headEvents.some(event => !Number.isFinite(Date.parse(event.created_at)))) {
+      core.debug("PR head deletion not confirmed: invalid head lifecycle event timestamp");
+      return false;
+    }
+    const latest = headEvents.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+    const deletedAt = Date.parse(latest?.created_at || "");
+    if (!Number.isFinite(deletedAt)) {
+      core.debug("PR head deletion not confirmed: no head lifecycle event available");
+      return false;
+    }
+    const observedAt = Date.now();
+    const closureWithinRun = Number.isFinite(closedAt) && closedAt >= startedAt && closedAt <= observedAt;
+    const deletionWithinRun = Number.isFinite(deletedAt) && deletedAt >= startedAt && deletedAt <= observedAt;
+    const confirmed =
+      closureWithinRun &&
+      latest?.event === "head_ref_deleted" &&
+      deletionWithinRun &&
+      !headEvents.some(event => {
+        if (event.event !== "head_ref_restored") return false;
+        const restoredAt = Date.parse(event.created_at);
+        return Number.isFinite(restoredAt) && restoredAt >= deletedAt;
+      });
+    core.debug(`PR head deletion ${confirmed ? "confirmed" : "not confirmed"}: ${JSON.stringify({ startedAt, observedAt, closedAt, latestHeadEvent: latest.event, latestHeadEventAt: deletedAt, closureWithinRun, deletionWithinRun })}`);
+    return confirmed;
+  } catch (error) {
+    core.warning(`Could not confirm deleted PR head branch during workflow run: ${getErrorMessage(error)}`);
+    return false;
+  }
+}
+
 async function main() {
   try {
     // Get workflow context
@@ -4300,7 +4584,8 @@ async function main() {
     const aiCreditsRateLimitError = agentConclusion === "failure" && detectedAICreditsRateLimitError;
     const inferenceAccessError = process.env.GH_AW_INFERENCE_ACCESS_ERROR === "true";
     const modelEndpointMismatchSignal = process.env.GH_AW_MODEL_ENDPOINT_MISMATCH_ERROR === "true";
-    const signaledModelEndpointMismatch = modelEndpointMismatchSignal ? readModelEndpointMismatch() : undefined;
+    let unifiedFailureEvents = modelEndpointMismatchSignal ? readUnifiedFailureEvents() : undefined;
+    const signaledModelEndpointMismatch = unifiedFailureEvents ? readModelEndpointMismatch(unifiedFailureEvents) : undefined;
     // A sub-agent that hit a mismatch and recovered does not fail a successful run;
     // only a failed agent job or startup mismatch evidence is reported.
     const modelEndpointMismatchError = modelEndpointMismatchSignal && (agentConclusion !== "success" || signaledModelEndpointMismatch?.phase === "startup");
@@ -4531,9 +4816,9 @@ async function main() {
         hasMissingSafeOutputs = true;
         core.info("Agent succeeded but produced no safe outputs");
       } else {
-        // Check if all outputs are noop types
-        const nonNoopItems = agentOutputResult.items.filter(item => item.type !== "noop");
-        if (nonNoopItems.length === 0) {
+        const hasNoopOutput = agentOutputResult.items.some(item => item.type === "noop");
+        const taskOutputItems = agentOutputResult.items.filter(item => item.type !== "noop" && item.type !== "request_continuation");
+        if (taskOutputItems.length === 0 && hasNoopOutput) {
           hasOnlyNoopOutputs = true;
           core.info("Agent succeeded with only noop outputs - this is not a failure");
         }
@@ -4544,11 +4829,12 @@ async function main() {
       // causing exit code 1. In that case we should not report a failure issue since the
       // agent completed its intended work.
       if (agentOutputResult.success && agentOutputResult.items && agentOutputResult.items.length > 0) {
-        const nonNoopItems = agentOutputResult.items.filter(item => item.type !== "noop");
-        if (nonNoopItems.length === 0) {
+        const hasNoopOutput = agentOutputResult.items.some(item => item.type === "noop");
+        const taskOutputItems = agentOutputResult.items.filter(item => item.type !== "noop" && item.type !== "request_continuation");
+        if (taskOutputItems.length === 0 && hasNoopOutput) {
           hasOnlyNoopOutputs = true;
           core.info("Agent failed with exit code 1 but produced only noop outputs - treating as successful no-action (transient AI model error)");
-        } else if (!nonNoopItems.some(item => item.type === "report_incomplete" && !isTaskCompleteRegistrationIssue(item))) {
+        } else if (taskOutputItems.length > 0 && !taskOutputItems.some(item => item.type === "report_incomplete" && !isTaskCompleteRegistrationIssue(item))) {
           // The agent produced valid non-noop safe outputs (e.g. create_discussion) but the
           // job exit code is non-zero. If terminal_reason: completed is present in the log,
           // the failure was a transient error after the agent finished its task — do not report
@@ -4631,6 +4917,27 @@ async function main() {
       core.info("Cache-memory is configured but no cache restore match was found; optional state can use the workflow's cold-start fallback, while reported missing required data still activates failure handling");
     }
 
+    let deletedPRHeadMissingCompletion = false;
+    if (
+      agentConclusion === "success" &&
+      collectorEmptyOutputCause === "missing_terminal_safe_output" &&
+      agentOutputResult.collectorFailureCause === "missing_terminal_safe_output" &&
+      agentOutputResult.items?.length === 1 &&
+      reportIncompleteItems.length === 1 &&
+      reportIncompleteItems[0].reason === collectorEmptyOutputCause &&
+      !modelEndpointMismatchError &&
+      !modelNotSupportedError &&
+      (await isDeletedPRHeadDuringRun())
+    ) {
+      failureDiagnostics ??= await getFailedAgentDiagnostics();
+      if (!failureDiagnostics.attributionUnavailable && failureDiagnostics.agentConclusion === "success" && !failureDiagnostics.secretRedactionFailed) {
+        deletedPRHeadMissingCompletion = true;
+        hasReportIncomplete = false;
+        reportIncompleteItems = [];
+        core.info("PR closed and its head branch was deleted during workflow run; skipping missing completion failure");
+      }
+    }
+
     // Only proceed if the agent job actually failed OR timed out OR there are assignment errors OR
     // create_discussion errors OR code-push failures OR push_repo_memory failed OR missing safe outputs
     // OR a GitHub App token minting step failed OR the lockdown check failed OR copilot assignment failed
@@ -4674,10 +4981,12 @@ async function main() {
     }
 
     failureDiagnostics ??= await getFailedAgentDiagnostics({ startupFailure: collectorEmptyOutputCause === "agent_startup_failure" });
+    const detectionApproved = process.env.GH_AW_DETECTION_ACCEPTED === "true" && process.env.GH_AW_DETECTION_CONCLUSION === "success";
     if (hasReportIncomplete) {
+      const message = buildReportIncompleteFailureMessage(reportIncompleteItems, { runId: context.runId, secretRedactionFailed: failureDiagnostics.secretRedactionFailed, detectionApproved, collectorEmptyOutputCause });
       // Continue after marking the step failed so optional issue reporting can still run.
       // eslint-disable-next-line gh-aw-custom/require-return-after-core-setfailed
-      core.setFailed(buildReportIncompleteFailureMessage(reportIncompleteItems, { runId: context.runId, secretRedactionFailed: failureDiagnostics.secretRedactionFailed }));
+      core.setFailed(message);
     }
     if (failureDiagnostics.hasNoJobs && !hasCheckoutFailure) {
       core.info("Skipping failure reporting: no workflow jobs started; the run may not have been approved.");
@@ -4711,29 +5020,52 @@ async function main() {
     }
 
     // Only the collector-written root metadata is trusted; report_incomplete.reason is agent-controlled.
-    const modelEndpointMismatchCandidate = modelEndpointMismatchSignal ? signaledModelEndpointMismatch : readModelEndpointMismatch();
+    unifiedFailureEvents ??= readUnifiedFailureEvents();
+    const modelEndpointMismatchCandidate = modelEndpointMismatchSignal ? signaledModelEndpointMismatch : readModelEndpointMismatch(unifiedFailureEvents);
     const modelEndpointMismatch = agentConclusion === "success" && modelEndpointMismatchCandidate?.phase !== "startup" ? undefined : modelEndpointMismatchCandidate;
     const hasModelEndpointMismatch = modelEndpointMismatchError || Boolean(modelEndpointMismatch);
     const modelEndpointMismatchContext = buildModelEndpointMismatchContext(modelEndpointMismatch);
     // A model mismatch explains generic empty output, but not a fatal final runtime signal.
     const hasModelConfigurationError = hasModelEndpointMismatch || modelNotSupportedError;
     const collectorFailureCause = agentOutputResult.success ? agentOutputResult.collectorFailureCause : undefined;
+    const authCandidate = agentConclusion === "failure" ? readCopilotAuthenticationFailure(unifiedFailureEvents) : undefined;
+    const copilotAuthenticationFailure = authCandidate && (authCandidate.modelCatalog || collectorFailureCause === "request_rejection") ? authCandidate : undefined;
+    const copilotAuthenticationFailed = Boolean(copilotAuthenticationFailure) && !failureDiagnostics.secretRedactionFailed;
     const modelConfigurationExplainsEmptyOutput = hasModelConfigurationError && !failureDiagnostics.secretRedactionFailed && !["agent_startup_failure", "driver_crash"].includes(collectorFailureCause);
-    const emptyOutputCause = modelConfigurationExplainsEmptyOutput || isCancelledEmptyOutput ? undefined : collectorEmptyOutputCause;
-    const terminalOutputFailureCause = failureDiagnostics.secretRedactionFailed ? "secret_redaction_failure" : modelConfigurationExplainsEmptyOutput || isCancelledEmptyOutput ? undefined : collectorFailureCause;
+    const emptyOutputCause = modelConfigurationExplainsEmptyOutput || isCancelledEmptyOutput || deletedPRHeadMissingCompletion ? undefined : collectorEmptyOutputCause;
+    const terminalOutputFailureCause = failureDiagnostics.secretRedactionFailed
+      ? "secret_redaction_failure"
+      : copilotAuthenticationFailed
+        ? "request_rejection"
+        : modelConfigurationExplainsEmptyOutput || isCancelledEmptyOutput || deletedPRHeadMissingCompletion
+          ? undefined
+          : collectorFailureCause;
     const reportItems = (Array.isArray(agentOutputResult.items) ? agentOutputResult.items : []).filter(
       item =>
         !(modelConfigurationExplainsEmptyOutput && collectorEmptyOutputCause && item?.type === "report_incomplete" && item.reason === collectorEmptyOutputCause && typeof item.failureCause === "string") &&
-        !(isCancelledEmptyOutput && item?.type === "report_incomplete" && item.reason === collectorEmptyOutputCause)
+        !((isCancelledEmptyOutput || deletedPRHeadMissingCompletion) && item?.type === "report_incomplete" && item.reason === collectorEmptyOutputCause)
     );
     const hasReportedIncomplete = hasReportIncomplete && reportItems.some(item => item?.type === "report_incomplete");
-    const reportIncompleteContext = buildReportIncompleteContext(reportItems, { collectorEmptyOutputCause: emptyOutputCause, rootDir: path.dirname(getAgentStdioLogPath()), runId: context.runId });
-    if (hasReportedIncomplete && reportIncompleteContext.length > 0 && !failureDiagnostics.secretRedactionFailed) {
-      try {
-        const summary = renderSizedReport({ type: "report", title: "Incomplete result", children: reportIncompleteContext, agentTainted: false }).body;
-        await core.summary.addRaw(redactStepSummaryContent(summary)).write();
-      } catch (error) {
-        core.warning(`Failed to write incomplete-result summary: ${getErrorMessage(error)}`);
+    const {
+      signal: incompleteSignal,
+      reasons: incompleteReasons,
+      evidence: incompleteEvidence,
+    } = buildReportIncompleteParts(reportItems, {
+      collectorEmptyOutputCause: emptyOutputCause,
+      rootDir: path.dirname(getAgentStdioLogPath()),
+      runId: context.runId,
+    });
+    const approvedIncompleteReasons = agentOutputResult.success && !failureDiagnostics.secretRedactionFailed && detectionApproved ? incompleteReasons : [];
+    const reportIncompleteContext = [...incompleteSignal, ...approvedIncompleteReasons, ...incompleteEvidence];
+    if (hasReportedIncomplete && !failureDiagnostics.secretRedactionFailed) {
+      const summaryContext = [...reportIncompleteContext, ...buildGatewayIntegritySummary(unifiedFailureEvents)];
+      if (summaryContext.length > 0) {
+        try {
+          const summary = renderSizedReport({ type: "report", title: "Incomplete result", children: summaryContext, agentTainted: false }).body;
+          await core.summary.addRaw(redactStepSummaryContent(summary)).write();
+        } catch (error) {
+          core.warning(`Failed to write incomplete-result summary: ${getErrorMessage(error)}`);
+        }
       }
     }
 
@@ -4770,7 +5102,7 @@ async function main() {
       repo = contextRepo;
     }
 
-    /** @type {{ number: number, labels: Array<string | { name?: string | null }> } | null} */
+    /** @type {{ number: number, html_url: string, labels: Array<string | { name?: string | null }> } | null} */
     let failureIssue = null;
     const failureIssueNumber = Number.parseInt(process.env.GH_AW_FAILURE_ISSUE_NUMBER || "", 10);
     if (Number.isFinite(failureIssueNumber) && failureIssueNumber > 0) {
@@ -4791,7 +5123,7 @@ async function main() {
 
     // Try to find a pull request for the current branch
     const pullRequest = await findPullRequestForCurrentBranch();
-    const currentBranch = getCurrentBranch();
+    const currentBranch = getFailureReportBranch();
 
     // Generate history URL for linking to all failure issues created by this workflow
     const historyUrl = generateHistoryUrl({
@@ -4818,6 +5150,7 @@ async function main() {
       transportWedge,
       emptyOutputCause,
       terminalOutputFailureCause,
+      copilotAuthenticationFailed,
       isTimedOut,
       hasMissingSafeOutputs,
       hasReportIncomplete: hasReportedIncomplete,
@@ -4867,6 +5200,7 @@ async function main() {
       secretRedactionFailed: failureDiagnostics.secretRedactionFailed,
       inferenceAccessError,
       copilotOrgBillingError,
+      copilotAuthenticationFailed,
       copilotAgentNotFound: Boolean(copilotAgentNotFound),
       mcpPolicyError,
       modelNotSupportedError,
@@ -4944,6 +5278,7 @@ async function main() {
     }
 
     const agentOutputItems = reportItems;
+    const adaptiveRoutingContext = buildAdaptiveRoutingContext(unifiedFailureEvents, agentConclusion);
     const needsFailureDiagnostics =
       failureCategories.includes("agent_failure") ||
       failureCategories.includes("engine_driver_failure") ||
@@ -4974,6 +5309,7 @@ async function main() {
             owner,
             repo,
             workflowId: workflowID,
+            branch: currentBranch,
             failureCategories,
             failureCause: terminalOutputFailureCause,
           });
@@ -5093,7 +5429,11 @@ async function main() {
         const skillInstallFailureContext = buildSkillInstallFailureContext(hasSkillInstallFailures, skillInstallErrors);
 
         // Build credential auth error context (firewall audit.jsonl 401/403 from provider endpoints)
-        const credentialAuthErrorContext = copilotOrgBillingErrorContext.length || maxAICreditsExceeded ? [] : buildCredentialAuthErrorContext();
+        const credentialAuthErrorContext = copilotAuthenticationFailed
+          ? buildCopilotAuthenticationErrorContext(copilotAuthenticationFailure, runUrl, failureDiagnostics.failedStepUrl)
+          : copilotOrgBillingErrorContext.length || maxAICreditsExceeded
+            ? []
+            : buildCredentialAuthErrorContext();
 
         // Create template context
         const templateContext = {
@@ -5132,6 +5472,7 @@ async function main() {
           mcp_policy_error_context: mcpPolicyErrorContext,
           model_not_supported_error_context: modelNotSupportedErrorContext,
           model_endpoint_mismatch_context: modelEndpointMismatchContext,
+          adaptive_routing_context: adaptiveRoutingContext,
           http_400_response_error_context: http400ResponseErrorContext,
           ai_credits_rate_limit_error_context: aiCreditsRateLimitErrorContext,
           unknown_model_ai_credits_context: unknownModelAICreditsContext,
@@ -5164,16 +5505,16 @@ async function main() {
         // Prepend detection caution alert (when present) so it appears first in the comment body
         commentReport.preamble = getDetectionCautionBlocks(workflowName, runUrl);
         commentReport.children.push(...footer);
-        const fullCommentBody = renderSizedReport(commentReport, 65000).body;
-
-        await github.rest.issues.createComment({
+        await updateFailureIncident({
           owner,
           repo,
-          issue_number: existingIssue.number,
-          body: fullCommentBody,
+          issue: existingIssue,
+          report: commentReport,
+          expiresHours: actionFailureIssueExpiresHours,
         });
 
-        core.info(`✓ Added comment to existing issue #${existingIssue.number}`);
+        setFailureIssueOutputs(existingIssue);
+        core.info(`✓ Updated recurring failure issue #${existingIssue.number}`);
 
         // Cascade detection: check for storm of failures within the window
         await detectAndHandleFailureCascade(owner, repo, existingIssue.number);
@@ -5331,7 +5672,11 @@ async function main() {
         const skillInstallFailureContext = buildSkillInstallFailureContext(hasSkillInstallFailures, skillInstallErrors);
 
         // Build credential auth error context (firewall audit.jsonl 401/403 from provider endpoints)
-        const credentialAuthErrorContext = copilotOrgBillingErrorContext.length || maxAICreditsExceeded ? [] : buildCredentialAuthErrorContext();
+        const credentialAuthErrorContext = copilotAuthenticationFailed
+          ? buildCopilotAuthenticationErrorContext(copilotAuthenticationFailure, runUrl, failureDiagnostics.failedStepUrl)
+          : copilotOrgBillingErrorContext.length || maxAICreditsExceeded
+            ? []
+            : buildCredentialAuthErrorContext();
 
         // Build optimize token consumption context (shown when a guardrail was the failure root cause)
         const optimizeTokenConsumptionContext = buildOptimizeTokenConsumptionContext({ maxAICreditsExceeded, hasDailyAICExceeded, hasToolDenialsExceeded, isTimedOut, runUrl });
@@ -5366,7 +5711,9 @@ async function main() {
               ? buildWarningAlertLine("Tool Denial Limit Exceeded", "The runtime recorded a tool-denial limit signal; agent text is excluded.")
               : ""
             : toolDenialsExceededContext,
-          report_incomplete_context: reportIncompleteContext,
+          report_incomplete_context: incompleteSignal,
+          agent_report_context: approvedIncompleteReasons,
+          completion_evidence_context: incompleteEvidence,
           failure_diagnostics_context: failureDiagnosticsContext,
           missing_safe_outputs_context: missingSafeOutputsContext,
           engine_failure_context: needsFailureDiagnostics ? "" : engineFailureContext,
@@ -5376,6 +5723,7 @@ async function main() {
           mcp_policy_error_context: mcpPolicyErrorContext,
           model_not_supported_error_context: modelNotSupportedErrorContext,
           model_endpoint_mismatch_context: modelEndpointMismatchContext,
+          adaptive_routing_context: adaptiveRoutingContext,
           http_400_response_error_context: http400ResponseErrorContext,
           ai_credits_rate_limit_error_context: aiCreditsRateLimitErrorContext,
           unknown_model_ai_credits_context: unknownModelAICreditsContext,
@@ -5419,14 +5767,26 @@ async function main() {
 
         let newIssue;
         if (failureIssue) {
-          const labels = [...new Set([...(failureIssue.labels || []).map(label => (typeof label === "string" ? label : label.name || "")).filter(Boolean), getIssueLabel()])];
+          try {
+            await github.rest.issues.addLabels({
+              owner,
+              repo,
+              issue_number: failureIssue.number,
+              labels: [getIssueLabel()],
+              headers: { "X-GitHub-Api-Version": GITHUB_API_VERSION },
+            });
+          } catch (error) {
+            setFailureIssueOutputs(failureIssue);
+            core.warning(`Could not add the identifying label to reused failure issue #${failureIssue.number}: ${getErrorMessage(error)}`);
+            return;
+          }
+          setFailureIssueOutputs(failureIssue);
           newIssue = await github.rest.issues.update({
             owner,
             repo,
             issue_number: failureIssue.number,
             title: reportTitle,
             body: issueBody,
-            labels,
             state: "open",
             headers: { "X-GitHub-Api-Version": GITHUB_API_VERSION },
           });
@@ -5434,9 +5794,8 @@ async function main() {
         } else {
           newIssue = await createReportIssue(github, request);
           core.info(`✓ Created new issue #${newIssue.data.number}: ${newIssue.data.html_url}`);
+          setFailureIssueOutputs(newIssue.data);
         }
-
-        setFailureIssueOutputs(newIssue.data);
 
         // Link as sub-issue to parent if parent issue was created
         if (parentIssue) {
@@ -5483,6 +5842,10 @@ module.exports = {
   buildTimeoutContext,
   shouldBuildEngineFailureContext,
   isReusableFailureIssue,
+  findExistingFailureIssue,
+  buildFailureMatchMetadata,
+  updateFailureIncident,
+  refreshFailureIssueExpiration,
   parseHTMLCommentMetadata,
   isIssueWritePermissionError,
   setFailureIssueOutputs,
@@ -5509,6 +5872,8 @@ module.exports = {
   loadToolDenialsExceededEvents,
   buildToolDenialsExceededContext,
   buildCredentialAuthErrorContext,
+  readCopilotAuthenticationFailure,
+  buildCopilotAuthenticationErrorContext,
   buildAssignmentErrorsContext,
   buildAICreditsRateLimitErrorContext,
   buildUnknownModelAICreditsContext,

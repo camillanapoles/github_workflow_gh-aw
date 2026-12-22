@@ -8,18 +8,18 @@ sidebar:
 
 # Model Alias Format Specification
 
-**Version**: 1.7.0\
-**Status**: Draft  
-**Publication Date**: 2026-11-20\
-**Editor**: GitHub Agentic Workflows Team  
-**This Version**: [model-alias-specification](/gh-aw/specs/model-alias-specification/)  
+**Version**: 1.20.0\
+**Status**: Draft\
+**Publication Date**: 2026-12-19\
+**Editor**: GitHub Agentic Workflows Team\
+**This Version**: [model-alias-specification](/gh-aw/specs/model-alias-specification/)\
 **Latest Published Version**: This document
 
 ---
 
 ## Abstract
 
-This specification defines the Model Alias Format (MAF) for GitHub Agentic Workflows (AWF). It establishes normative requirements for model identifier syntax, URL-style parameter encoding for model configuration (such as reasoning effort and temperature), and the multi-layer fallback resolution algorithm that AWF applies when selecting a concrete model at run time, before the engine starts (Section 8.8). The specification is intended for workflow authors, AWF implementors, and tool integrations that consume or produce model name strings.
+This specification defines the Model Alias Format (MAF) for GitHub Agentic Workflows (`gh-aw`). It establishes normative requirements for model identifier syntax, URL-style parameter encoding for model configuration (such as reasoning effort and temperature), alias maps, merge precedence, and explicit alias resolution at run time, before the engine starts (Section 8.8). Automatic model selection (both routed and non-routed `POST /select-model`, across main agents, threat detection, and sub-agents) is defined in the [Automatic Model Selection Specification](/gh-aw/specs/automatic-model-selection-specification/). The specification is intended for workflow authors, `gh-aw` implementors, and tool integrations that consume or produce model name strings.
 
 ## Status of This Document
 
@@ -75,10 +75,10 @@ This specification covers:
 
 This specification does NOT cover:
 
+- Automatic model selection, routed selection, `POST /select-model`, or engine capability tables (see [Automatic Model Selection Specification](/gh-aw/specs/automatic-model-selection-specification/))
 - Engine-specific API call construction (how parameters are forwarded to the provider REST API)
 - Token budgets, cost accounting, or AI Credits billing (see [AI Credits Specification](/gh-aw/specs/ai-credits-specification/))
 - Model capability detection at runtime
-- Model routing logic within the Copilot gateway
 
 ### 1.3 Design Goals
 
@@ -275,10 +275,12 @@ Controls the reasoning depth or thinking budget for models that support extended
 | `high` | Maximum reasoning tokens; highest quality, highest cost |
 
 **Type**: enumerated string  
-**Allowed values**: `low`, `medium`, `high`  
+**Allowed values**: `low`, `medium`, `high`\
 **Default**: provider-defined (typically `medium`)
 
 Implementations MUST map these values to the provider's native reasoning-control API parameter. For Anthropic models this is the `thinking.budget_tokens` field; for OpenAI `o`-series models this is the `reasoning_effort` field. The exact mapping is engine-specific and outside the scope of this specification.
+
+Automatic-selector requests use the wider AWF selector effort vocabulary (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) defined in the [Automatic Model Selection Specification](/gh-aw/specs/automatic-model-selection-specification/#4-built-in-engine-capability-table) without changing ordinary alias parsing or validation here.
 
 An implementation MUST emit a compile-time warning when `effort` is set on a model known not to support extended reasoning.
 
@@ -365,6 +367,20 @@ Each list entry is either:
 Any of the above MAY carry URL-style parameters.
 
 The keys `providers`, `default-ai-credits-pricing`, `allowed`, and `blocked` are reserved: they keep their own meaning under `models:` and are never alias names. Every other key is an alias name subject to V-MAF-005.
+
+#### 7.1.1 Model Policy Constraints
+
+The reserved `allowed` and `blocked` keys define model-policy constraints passed to AWF. Policy resolution MUST preserve the restrictions represented by both lists.
+
+When an environment policy supplies `models.allowed`, the effective allowed rules MUST NOT permit models outside either the workflow or environment allowed rules. The implementation MUST preserve a model family narrowed to an exact model, case-only differences, and equivalent Copilot and Gemini provider qualifiers. AWF matches `*` case-insensitively and evaluates unqualified rules against native model names. The implementation MAY conservatively omit intersections it cannot establish as safe, including partial globs and wildcard provider qualifiers. An intersection involving an empty provider qualifier MUST NOT be converted into an unqualified rule. When an environment policy supplies `models.blocked`, the effective blocked rules MUST be the union of the workflow and environment blocked rules. An omitted or empty environment override MUST NOT remove the corresponding workflow restriction.
+
+Implementations MUST retain overlapping allowed and blocked rules for AWF policy evaluation. They MAY remove an allowed rule that is an exact duplicate of a blocked rule only when at least one other allowed rule remains. Implementations MUST NOT remove the final allowed rule solely because it exactly duplicates a blocked rule; the resulting policy MUST remain restrictive.
+
+If an explicit non-empty allowed override produces an empty effective allowed intersection, the implementation MUST encode an explicit wildcard block (`*`) in the effective blocked rules. This prevents an empty AWF allowlist from being interpreted as unrestricted access.
+
+AWF supports `*` but not the compiler's `?`, character-class, or escape glob syntax. If a blocked rule uses unsupported syntax or a runtime expression whose value cannot be checked, the implementation MUST add a wildcard block (`*`), including for imported and environment rules. Routing validation MUST reject a default model family when this block excludes every candidate.
+
+These rules concern exact policy entries. Implementations MUST NOT treat glob overlap as exact duplication or remove an allowed rule merely because a blocked glob may overlap it. AWF remains responsible for evaluating overlapping patterns and applying block precedence.
 
 ### 7.2 Example
 
@@ -537,17 +553,17 @@ The runtime guard is an additional safety net and does NOT replace compile-time 
 
 ### 8.7 Empty-String Default Policy
 
-When `engine.model` is absent or empty, the implementation MUST use `""` (the empty string) as the target for resolution. If the `""` key is not present in the merged alias map, the implementation MUST pass through to the engine's own default model selection.
+When `engine.model` is absent or empty, alias resolution targets `""` (the empty string). An authored `models: { "": [...] }` entry (declared in either the main workflow frontmatter or an imported workflow) counts as an explicit model choice. How `models[""]` interacts with implicit default routing, omitted-model selection, threat detection, and sub-agent inheritance is specified in the [Automatic Model Selection Specification §5.1](/gh-aw/specs/automatic-model-selection-specification/#51-precedence-rules).
 
 ### 8.8 Runtime Resolution and Provider-Prefixed Aliases
 
 Resolution runs at runtime, in the engine harness, before the harness launches the engine CLI. The compiler validates the alias map (Section 11) and passes the merged map to the runtime; it does not choose a concrete model. Every engine harness that supports aliases (Copilot, Claude, Codex, Pi main and sub-agent models, and Agy) MUST run the same "resolve configured model" step (`resolveEngineModel` in `actions/setup/js/resolve_model_alias.cjs`) against the AWF `/reflect` catalogue, with these rules:
 
 1. A configured model MAY carry a provider prefix (`copilot/opus`). When it does, the part after the prefix is looked up as the alias key, and only catalogue entries for that provider are considered. The harness's configured provider scopes an unprefixed alias in the same way.
-2. An alias, and any glob inside its entries, resolves to the newest live match (Section 8.4), skipping models that are not automatically selectable (Section 8.4.4).
-3. An exact model id MUST NOT be rewritten. A configured value whose id, after removing its provider prefix, exactly matches a live model id in that provider's `/reflect` catalogue is an exact id, even when an alias has the same name (for example `gpt-5-mini` or `gemini-3.8-flash`); the alias map is used only when there is no exact live match. Harnesses that check exact ids before launch fail with `model_unavailable` when the id is not listed; others pass it to the engine unchanged.
+2. An alias, and any glob inside its entries, resolves to the newest live match (Section 8.4), skipping models that are not automatically selectable (Section 8.4.4). For Codex (main agent, threat detection, and sub-agents), when the active provider's `/reflect` endpoint publishes per-model `supported_endpoints`, alias expansion also excludes models whose complete metadata confirms they omit `/responses`, while models with missing or incomplete endpoint metadata remain eligible for main and threat-detection runs; an exact live model or alias whose matches have complete metadata without `/responses` fails before launch with cause `unsupported_endpoint`.
+3. An exact model id MUST NOT be rewritten. A configured value whose id, after removing its provider prefix, exactly matches a live model id in that provider's `/reflect` catalogue is an exact id, even when an alias has the same name (for example `gpt-5-mini` or `gemini-3.8-flash`); the alias map is used only when there is no exact live match. Harnesses that check exact ids before launch fail with `model_unavailable` when the id is not listed, unless the main-agent harness can bind the unlisted pin unambiguously to a configured provider and wire API and AWF has active runtime recovery or an explicit `apiProxy.fallbackModels` chain for that provider; other harnesses pass it to the engine unchanged.
 4. Parameters such as `?effort=` carry through as in Section 8.5.
-5. `auto` keeps each engine's own meaning (a Copilot gateway sentinel on Pi and Codex, Claude's own selection on Claude). When Claude uses the Copilot provider, the harness picks the newest advertised Sonnet, Opus, or Haiku model for `auto`, skipping models that are not automatically selectable (Section 8.4.4).
+5. Automatic selection for unshadowed `auto` spellings and omitted models, along with compatibility-path fallback when automatic selection does not apply, is governed by the [Automatic Model Selection Specification §§5.1–5.2](/gh-aw/specs/automatic-model-selection-specification/#5-triggering-and-precedence).
 6. When an alias does not resolve, the step fails before the engine starts with cause `model_unavailable`. When the catalogue is incomplete (`models_fetch_complete` is not true, or the provider has no model list), the step refetches `/reflect` once; exact ids still pass through, and aliases fail with `catalog_unavailable`. A value that is both an alias name and a model id counts as an alias here, because the incomplete catalogue cannot show that the id is live.
 7. When no catalogue can exist on the run (AWF is disabled with `sandbox.agent: false`, so `AWF_REFLECT_ENABLED` is not `1`), an id declared in an explicit workflow model overlay passes through unchanged. A version-shaped built-in alias key containing a hyphen followed by a digit also passes through when its unchanged built-in provider-scoped glob matches that key (for example `gpt-5-mini`, `gpt-5.5`, or `gpt-5`). This is native-engine pass-through, not proof of model availability. Pure aliases such as `small` or `opus`, and user-defined glob aliases, fail with `catalog_unavailable`; `auto` keeps rule 5. Rules 3 and 6 apply unchanged when AWF is enabled. No bundled pricing catalog is consulted.
 
@@ -600,7 +616,8 @@ AWF ships the following builtin aliases. Workflow frontmatter definitions (and i
 | `small` | `mini` |
 | `mini` | `haiku`, `gpt-5-mini`, `gpt-5-nano`, `gemini-flash-lite` |
 | `detection` | `small`, `copilot/gpt-*-luna`, `openai/gpt-*-luna`, `small-agent`, `agent` |
-| `large` | `sonnet`, `gpt-5`, `gemini-pro` |
+| `medium` | `sonnet`, `gpt-6`, `gpt-5-pro`, `gpt-5`, `gemini-pro` |
+| `large` | `sonnet`, `gpt-6`, `gpt-5-pro`, `gpt-5`, `gemini-pro` |
 | `auto` | `copilot/auto`, `large` |
 | `any` | `copilot/*`, `anthropic/*`, `openai/*`, `google/*`, `gemini/*` |
 | `agent` | `sonnet-6x`, `gpt-5.4`, `gpt-5`, `gemini-pro`, `haiku`, `any` |
@@ -611,11 +628,13 @@ AWF ships the following builtin aliases. Workflow frontmatter definitions (and i
 
 Meta-aliases reference other aliases and are resolved recursively. They allow workflow authors to express capability tiers (`mini`, `large`) without committing to a specific vendor.
 
-`detection` prefers small models, then Luna-tier models (`gpt-*-luna`), then `small-agent`, then `agent`, so threat detection selects an available model rather than failing when the catalog has no small model. The Luna patterns end at `luna`, so suffixed variants such as `gpt-5.6-luna-utility` do not match; when several Luna generations are available, the highest version wins (for example `gpt-6-luna` over `gpt-5.6-luna`). `mini` and `small` do not include Luna.
+For eligible main agents and inline sub-agents, a directly authored bare `small`, `medium`, or `large` MUST select `router/economy`, `router/balanced`, or `router/robust`, respectively. These names are not reserved. An imported or local definition of that name, a query parameter, or an indirect reference (including `detection` referencing `small`) MUST retain normal alias resolution. The table above gives the compatibility chains, not constraints on a routed pick.
+
+`detection` is the builtin lightweight threat-detection default. It prefers small models, then Luna-tier models (`gpt-*-luna`), then `small-agent`, then `agent`, so threat detection selects an available model rather than failing when the catalog has no small model. The Luna patterns end at `luna`, so suffixed variants such as `gpt-5.6-luna-utility` do not match; when several Luna generations are available, the highest version wins (for example `gpt-6-luna` over `gpt-5.6-luna`). `mini` and `small` do not include Luna. For detection-phase automatic selection triggers, see [Automatic Model Selection Specification §8.2](/gh-aw/specs/automatic-model-selection-specification/#82-threat-detection).
 
 ### 9.3 Absence of Default Policy
 
-The builtin alias set does NOT define a `""` entry. If a workflow does not define a `""` entry either, the engine's own default model is used.
+The builtin alias set does NOT define a `""` entry. When a workflow also omits `""`, omitted-model selection (implicit routing, non-routed `POST /select-model`, or compatibility pass-through to the engine's own default) is governed by the [Automatic Model Selection Specification](/gh-aw/specs/automatic-model-selection-specification/).
 
 ### 9.4 Reserved Router Values
 
@@ -628,21 +647,17 @@ The builtin alias set does NOT define a `""` entry. If a workflow does not defin
 | `router/balanced` | Model routing with `goal: cost` and `mode: balanced` |
 | `router/robust` | Model routing with `goal: cost` and `mode: robust` |
 
-A router value is accepted only as the main agent's model (top-level `model`, `engine.model`, or an imported workflow's model). The compiler MUST normalize it into the equivalent `engine.model-routing` configuration and MUST NOT pass it to the engine as a model identifier. Implementations MUST reject:
+A router value is accepted as the main agent's model (top-level `model`, `engine.model`, or an imported workflow's model) and in inline sub-agent frontmatter (`## agent:`) on eligible built-in engines (Copilot, Claude, Codex, and Pi; see [Automatic Model Selection Specification §8.3](/gh-aw/specs/automatic-model-selection-specification/#83-sub-agents)). For the main agent, the compiler MUST normalize it into the equivalent `engine.model-routing` configuration; for inline sub-agents, the compiler stages host-side startup classification and resolves each child through AWF's router-backed `POST /select-model` endpoint. In all cases, implementations MUST NOT pass a router value upstream as a literal model identifier. Implementations MUST reject:
 
 - any other identifier in the reserved namespace (for example `router/fast` or `router/Economy`), listing the valid router values;
 - router values with parameters, such as `router/economy?effort=high`;
 - a `models:` alias named `router`, and router values in alias entries, `models.allowed`, `models.blocked`, `engine.model-routing.allowed-models`, or `engine.fallback-models`;
-- router values for sub-agents, threat detection, evals, or other jobs;
-- a router value combined with `engine.model-routing` or `engine.fallback-models`.
+- router values for non-inline sub-agent files, threat detection, evals, enclaves, or other jobs;
+- a main-agent router value combined with `engine.model-routing` or `engine.fallback-models`.
 
-A literal router value MAY be combined with a single top-level `model-routing.allowed-models` shortlist in the workflow or a shared import. It MUST narrow only the main agent's router candidates, exactly as the equivalent nested shortlist does. It MUST NOT enable implicit routing, change a request policy, or be silently ignored when the effective model is fixed or expression-valued. The top-level block does not accept `goal` or `mode`.
+Routing behavior, shortlists (`model-routing.allowed-models`), top-level opt-out (`model-routing: false`), `cost-speed` rejection, and runtime expression resolution of router values are specified in the [Automatic Model Selection Specification §6](/gh-aw/specs/automatic-model-selection-specification/#6-routed-selection). See also [Model Routing](/gh-aw/reference/model-routing/).
 
-Top-level `model-routing: false` in a workflow or shared import MUST disable implicit routing without selecting a model or changing model override precedence. It MUST NOT be combined with a literal router selector or a shortlist. `true` is not a selector. Compilers SHOULD warn on authored `engine.model-routing` declarations, including imports. For `goal: cost-speed` they MUST NOT substitute a cost objective or advertise an equivalent router selector.
-
-AWF v0.29.17 and newer reject `cost-speed`. Compilers MUST diagnose this goal for those effective AWF versions while preserving support for older AWF pins.
-
-A main-agent model that is a single expression, reading only contexts the activation job resolves as later jobs do, on a workflow eligible for routing MAY resolve to a router value at run time. The activation job MUST resolve it once, route the run at that level, and give later jobs the resolved value; any other reserved identifier MUST stop the run before the agent starts. A variable, or an expression on an ineligible workflow, that resolves to a router value at run time MUST stop the run before the agent starts. See [Model Routing](/gh-aw/reference/model-routing/).
+The `cost-speed` migration window described in the version 1.6.0 changelog below has ended. The legacy `engine.model-routing` block still accepts `goal: cost`.
 
 ---
 
@@ -665,15 +680,17 @@ The following pseudocode defines the exact merge procedure that produces the uni
 ```
 MergeAliasMap(builtins, importedMaps[], frontmatterMap):
 
-  // Step 1: Start from builtins (layer 1 — always present)
+  // Step 1: Start from builtins (layer 1 — always present, lowest priority)
   merged = copy(builtins)
 
-  // Step 2: Apply imported maps in BFS order (layer 2 — first-wins among imports)
+  // Step 2: Apply imported maps in BFS order (layer 2 — overrides builtins; first-wins among imports)
+  seenFromImports = set()
   for importedMap in importedMaps:         // BFS traversal order
     for key, list in importedMap:
-      if key NOT IN merged:               // first import to define this key wins
-        merged[key] = list
-      // if key already present, ignore this import's definition
+      if key NOT IN seenFromImports:       // first import to define this key wins
+        seenFromImports.add(key)
+        merged[key] = copy(list)
+      // if an earlier import already defined this key, ignore later imports
 
   // Step 3: Apply frontmatter map (layer 3 — always wins)
   for key, list in frontmatterMap:
@@ -685,13 +702,13 @@ MergeAliasMap(builtins, importedMaps[], frontmatterMap):
 **Key properties of this algorithm:**
 
 - The merge is performed at the **key level** — the entire list for a key is replaced, never merged entry-by-entry.
-- Within the imported layer (step 2), the strategy is **first-wins** among peers: once a key is set by an earlier import, later imports defining the same key are silently ignored.
+- Within the imported layer (step 2), imported keys override built-in aliases (for example, an imported `models.auto` overrides built-in `"auto"`), while using **first-wins** among peer imports: once a key is set by an earlier import, later imports defining the same key are silently ignored.
 - The main workflow (step 3) uses **last-wins** relative to all other layers: it always overwrites.
 - The algorithm runs **once at compile time** after all imports are resolved. The result is a stable, frozen map used for all subsequent resolution calls.
 
 ### 10.3 Key-Level Override
 
-Override is performed at the **key level**: if the main workflow defines `sonnet`, the entire list from the main workflow replaces the entire builtin `sonnet` list. There is no list-level merge.
+Override is performed at the **key level**: if an imported workflow or the main workflow defines `sonnet` or `auto`, its list replaces the entire builtin list (and a main workflow entry replaces any imported entry). There is no list-level merge.
 
 ### 10.4 Import Priority
 
@@ -725,6 +742,8 @@ At compile time, an implementation MUST:
 - **V-MAF-010**: Detect and report all circular alias references using the DFS algorithm described in Section 8.6.1. Compilation MUST be aborted on any detected cycle.
 - **V-MAF-011**: Emit a warning for unrecognized parameter keys (after applying Section 6 known parameters).
 - **V-MAF-012**: Emit a warning when `effort` is attached to a model known not to support extended reasoning.
+- For `engine.fallback-models`, a primary size alias with an unchanged built-in chain resolves within the configured provider. Its other vendor patterns do not request additional providers. Overrides and retry entries remain subject to same-provider validation.
+- **V-MAF-014**: During `engine.fallback-models` validation, treat an unshadowed automatic primary (`auto`, `copilot/auto`, `github-copilot/auto`, with or without query parameters such as `?effort=...`) as belonging to the resolved backend without expanding it through built-in multi-provider chains (such as `large`), and reject any automatic retry entry (`auto` or `<provider>/auto`, with or without query parameters) independently of the built-in alias table.
 
 At runtime, an implementation MUST:
 
@@ -759,7 +778,7 @@ At compile time, an implementation SHOULD:
 #### 12.1.2 Resolution Tests
 
 - **T-MAF-020**: `sonnet` resolves to first catalog match for `copilot/*sonnet*` or `anthropic/*sonnet*`
-- **T-MAF-021**: `auto` resolves to `copilot/auto` for the Copilot API (passed as-is) and falls back through `large` → `sonnet` → concrete model for other providers
+- **T-MAF-021**: In compatibility alias resolution (without AWF `POST /select-model`), `auto` resolves to `copilot/auto` for the Copilot API (passed as-is) and falls back through `large` → `sonnet` → concrete model for other providers. When AWF `POST /select-model` or model routing applies, see the [Automatic Model Selection Specification](/gh-aw/specs/automatic-model-selection-specification/).
 - **T-MAF-022**: `opus?effort=high` propagates `effort=high` to resolved concrete model
 - **T-MAF-023**: Caller `opus?effort=high` + alias entry `opus?effort=medium` → resolved with `effort=high` (caller wins)
 - **T-MAF-024**: Custom alias `deep-think: [opus?effort=high]` resolves via `opus` builtin alias
@@ -777,13 +796,23 @@ At compile time, an implementation SHOULD:
 - **T-MAF-032**: Main workflow always wins over imported workflow for the same key
 - **T-MAF-033**: Key defined only in builtins and absent from all imports and frontmatter is preserved in merged map
 
-#### 12.1.4 Validation Tests
+#### 12.1.4 Model Policy Tests
+
+- **T-MAF-034**: Preserve overlapping allowed and blocked rules when their patterns overlap but are not exact duplicates; AWF receives both lists.
+- **T-MAF-035**: Remove an exact duplicate allowed rule when another allowed rule remains.
+- **T-MAF-036**: Preserve a fully blocked allowlist when removing an exact duplicate would leave no allowed rule.
+- **T-MAF-037**: When a non-empty environment allowlist intersects the workflow allowlist to produce no entries, emit `*` in the blocked rules and do not emit an unrestricted empty allowlist.
+
+#### 12.1.5 Validation Tests
 
 - **T-MAF-040**: Circular alias `a: [b]`, `b: [a]` is detected and reported as a compile-time error; compilation is aborted
 - **T-MAF-041**: Longer cycle `a: [b]`, `b: [c]`, `c: [a]` is detected; error message names all three aliases
 - **T-MAF-042**: Runtime cycle guard triggers when a dynamic alias expansion creates a cycle at engine startup; resolution falls back to next entry if available
 - **T-MAF-043**: Unrecognized parameter key `?foo=bar` produces a compile-time warning
 - **T-MAF-044**: Alias with no matching catalog entries produces a compile-time warning
+
+> [!NOTE]
+> Conformance tests **T-MAF-060** through **T-MAF-080** (automatic model selection for main agents and Claude, Codex, Copilot CLI, and Pi sub-agents) moved with their original IDs to the [Automatic Model Selection Specification §10](/gh-aw/specs/automatic-model-selection-specification/#10-compliance-testing).
 
 ### 12.2 Compliance Checklist
 
@@ -807,6 +836,10 @@ At compile time, an implementation SHOULD:
 | Date-suffix tiebreaker | T-MAF-027 | 2 | Required |
 | Wildcards skip models that are not automatically selectable | T-MAF-050 | 2 | Required |
 | Main workflow wins merge | T-MAF-030 | 2 | Required |
+| Overlapping policy rules preserve AWF block precedence | T-MAF-034 | 2 | Required |
+| Exact duplicate removal preserves another allowed rule | T-MAF-035 | 2 | Required |
+| Fully blocked allowlist remains restrictive | T-MAF-036 | 2 | Required |
+| Empty allowed intersection emits wildcard block | T-MAF-037 | 2 | Required |
 | Compile-time circular alias detection | T-MAF-040, 041 | 3 | Required |
 | Runtime circular alias guard | T-MAF-042 | 3 | Required |
 | Unrecognized param warning | T-MAF-043 | 3 | Recommended |
@@ -880,6 +913,7 @@ This section maps normative sections of this specification to the implementation
 | §8.6 Loop Detection | Compile-time DFS cycle detection (§8.6.1) and runtime visited-set guard (§8.6.2) | `pkg/workflow/model_alias_validation.go` (`detectCircularModelAliases`, `dfsCycleCheck`) |
 | §9 Builtin Aliases | Builtin alias map definition and embed | `pkg/workflow/model_aliases.go` (builtin alias initialization) |
 | §10 Merge Precedence | Three-layer merge algorithm (builtins → imports → main) | `pkg/workflow/model_aliases.go` (`mergeImportedModelAliases`), `pkg/workflow/model_aliases_import_test.go` |
+| §7.1.1 Model Policy Constraints | Allowed intersection, blocked union, overlap preservation, and restrictive empty-intersection handling | `pkg/workflow/feature/modelpolicy/modelpolicy.go`, `pkg/workflow/awf_config_policy.go`, `pkg/workflow/feature_model_policy_test.go`, `pkg/workflow/awf_config_test.go` |
 
 ### §11 Validation Rules
 
@@ -1058,6 +1092,7 @@ Model parameters are compile-time configuration values and are not derived from 
 
 ### Informative References
 
+- **[AWF-AMS-SPEC]** [Automatic Model Selection Specification](/gh-aw/specs/automatic-model-selection-specification/)
 - **[AWF-ENGINES]** GitHub Agentic Workflows — AI Engines reference. <https://gh-aw.pages.dev/reference/engines/>
 - **[AWF-AIC-SPEC]** GitHub Agentic Workflows — AI Credits Specification. <https://gh-aw.pages.dev/specs/ai-credits-specification/>
 - **[ANTHROPIC-THINKING]** Anthropic — Extended Thinking documentation. <https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking>
@@ -1066,6 +1101,30 @@ Model parameters are compile-time configuration values and are not derived from 
 ---
 
 ## Change Log
+
+### Version 1.20.0 (Draft)
+
+- **Added**: §7.1.1 defines AWF model-policy resolution for allowed intersections, blocked unions, overlapping rules, exact-duplicate handling, fully blocked allowlists, and wildcard blocking for empty allowed intersections.
+- **Added**: Conformance tests T-MAF-034 through T-MAF-037 cover restrictive policy preservation and AWF block precedence.
+
+### Version 1.19.0 (Draft)
+
+- **Added**: §8.8 defines `/responses` compatibility for non-routed Codex main and threat-detection aliases, preserving live exact-ID precedence, incomplete-metadata behavior, and the catalogue opt-out.
+
+### Version 1.18.0 (Draft)
+
+- **Added**: §9.4 documents acceptance of explicit `router`, `router/economy`, `router/balanced`, and `router/robust` values in inline sub-agent frontmatter on eligible built-in engines with AWF and `apiProxy` v0.29.25+, including router-backed `POST /select-model` resolution and rejection of unsupported router values or parameters.
+
+### Version 1.17.0 (Draft)
+
+- **Moved**: Automatic model selection rules (routed and non-routed `POST /select-model` selection across main agents, threat detection, and sub-agents), engine-specific selector rules from §6.1, §8.7, §8.8 rule 5, §9.4, and §14, conformance tests `T-MAF-060` through `T-MAF-080` (keeping their IDs), and the v1.9.0 through v1.16.0 automatic-selection history moved to the standalone [Automatic Model Selection Specification](/gh-aw/specs/automatic-model-selection-specification/).
+- **Kept**: §8.8 rule 3 preserves the handoff of unambiguous unlisted concrete main-agent pins to AWF recovery or `apiProxy.fallbackModels` (originally introduced in 1.9.0), and §8.7, §8.8 rule 5, §9.4, and §12 retain concise pointers to the new specification.
+
+### Version 1.8.0 (Draft)
+
+- **Fixed**: §10.2–§10.3 merge precedence pseudocode and prose now match §10.1: imported aliases override built-in aliases (including imported `models.auto`) while preserving first-import-wins among peer imports and main-workflow precedence.
+- **Added**: §8.7 specifies that an authored `models: { "": [...] }` default alias (in main frontmatter or imports) counts as an explicit model choice and suppresses implicit default model routing.
+- **Added**: §11.2 (V-MAF-014) specifies `engine.fallback-models` validation for unshadowed automatic primaries and explicit rejection of automatic retry entries (including provider-qualified `auto`) independently of the built-in alias table.
 
 ### Version 1.7.0 (Draft)
 

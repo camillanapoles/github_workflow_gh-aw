@@ -3,14 +3,17 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
 	"github.com/github/gh-aw/pkg/gitutil"
-	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -31,6 +34,7 @@ func TestPRReviewerLedgerAppendContract(t *testing.T) {
 		{"pr-specification-reviewer", "spec-review-history"},
 	} {
 		t.Run(tc.workflow, func(t *testing.T) {
+			t.Parallel()
 			content, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", tc.workflow+".md"))
 			require.NoError(t, err)
 			text := string(content)
@@ -115,19 +119,36 @@ func TestPRCodeQualityReviewerWorkflowSafeOutputConsistency(t *testing.T) {
 	lock, err := os.ReadFile(workflowPath + ".lock.yml")
 	require.NoError(t, err)
 
-	_, toolsBlock, ok := strings.Cut(string(lock), "<safe-output-tools>")
-	require.True(t, ok)
-	toolsBlock, _, ok = strings.Cut(toolsBlock, "</safe-output-tools>")
-	require.True(t, ok)
-	toolsLine := regexp.MustCompile(`(?m)^\s*Tools: ([^\n]+)`).FindStringSubmatch(toolsBlock)
-	require.Len(t, toolsLine, 2)
 	var promptTools []string
-	for tool := range strings.SplitSeq(toolsLine[1], ", ") {
-		name, _, _ := strings.Cut(tool, "(")
-		promptTools = append(promptTools, name)
+	if strings.Contains(string(lock), "GH_AW_SYSTEM_PROMPT_MODE: lazy") {
+		featureLine := regexp.MustCompile(`(?m)^\s*GH_AW_SYSTEM_PROMPT_FEATURES:\s+("(\\.|[^"\\])*")\s*$`).FindStringSubmatch(string(lock))
+		require.Len(t, featureLine, 3)
+		featureJSON, err := strconv.Unquote(featureLine[1])
+		require.NoError(t, err)
+		var features struct {
+			SafeOutputs struct {
+				Tools map[string]json.RawMessage `json:"tools"`
+			} `json:"safe-outputs"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(featureJSON), &features))
+		require.NotEmpty(t, features.SafeOutputs.Tools)
+		for name := range features.SafeOutputs.Tools {
+			promptTools = append(promptTools, name)
+		}
+	} else {
+		_, toolsBlock, ok := strings.Cut(string(lock), "<safe-output-tools>")
+		require.True(t, ok)
+		toolsBlock, _, ok = strings.Cut(toolsBlock, "</safe-output-tools>")
+		require.True(t, ok)
+		toolsLine := regexp.MustCompile(`(?m)^\s*Tools: ([^\n]+)`).FindStringSubmatch(toolsBlock)
+		require.Len(t, toolsLine, 2)
+		for tool := range strings.SplitSeq(toolsLine[1], ", ") {
+			name, _, _ := strings.Cut(tool, "(")
+			promptTools = append(promptTools, name)
+		}
 	}
 
-	manifest, err := workflow.ExtractGHAWManifestFromLockFile(string(lock))
+	manifest, err := lockmanifest.Extract(string(lock))
 	require.NoError(t, err)
 	require.NotNil(t, manifest)
 	var manifestTools []string
@@ -205,6 +226,6 @@ func TestPRCodeQualityReviewerWorkflowReviewSequencingContract(t *testing.T) {
 	assert.Contains(t, submission, "do not add corrective comments, submit another review")
 	assert.Contains(t, submission, "or emit `report_incomplete` because of late specialist output")
 
-	assert.Contains(t, main, "submit-pull-request-review:\n    max: 1\n    allowed-events: [COMMENT, REQUEST_CHANGES]")
+	assert.Contains(t, main, "submit-pull-request-review:\n    max: 1\n    require-fresh-snapshot: true\n    allowed-events: [COMMENT, REQUEST_CHANGES]")
 	assert.Contains(t, specialist, "do not publish comments, submit reviews, or invoke safe outputs")
 }

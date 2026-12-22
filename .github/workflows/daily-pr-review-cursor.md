@@ -22,6 +22,10 @@ network:
     - defaults
     - github
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   github:
     mode: local
     toolsets: [repos, pull_requests]
@@ -38,11 +42,11 @@ safe-outputs:
   create-issue:
     expires: 1d
     title-prefix: "[pr-review] "
-    labels: [automation, code-review]
+    labels: [automation, code-review, "backlog:reports"]
     max: 1
     close-older-issues: true
     close-older-key: daily-pr-review-cursor
-  missing-tool:
+  report-missing-tool:
 timeout-minutes: 20
 imports:
   - shared/otlp.md
@@ -51,7 +55,7 @@ imports:
     with:
       preset: feature_spec
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: accurate-review-coverage
     question: In a proposed report, does each selected PR's coverage status match its observed diff-read outcome, including Not attempted after the first integrity denial? Return UNKNOWN when no report is proposed.

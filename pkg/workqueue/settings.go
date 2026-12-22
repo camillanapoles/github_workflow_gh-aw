@@ -9,76 +9,119 @@ import (
 	"slices"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/github/gh-aw/pkg/workqueue/protocol"
 )
 
 // Settings contains scheduling and optional Issues projection preferences,
 // never queue authorization or routes.
 // ParseSettings accepts the raw work_queue property from .github/workflows/aw.json.
 type Settings struct {
-	Mode              string                  `json:"mode"`
-	ClassWeights      []int                   `json:"class_weights"`
-	AccountingWeights map[string]int          `json:"accounting_weights"`
-	Concurrency       int                     `json:"concurrency"`
-	PendingLimit      int                     `json:"pending_limit"`
-	Retry             SettingsRetry           `json:"retry"`
-	Pools             map[string]PoolSettings `json:"pools"`
-	Issues            *IssuesSettings         `json:"issues,omitempty"`
+	Concurrency  int                     `json:"concurrency"`
+	PendingLimit int                     `json:"pending_limit"`
+	Retry        SettingsRetry           `json:"retry"`
+	Pools        map[string]PoolSettings `json:"pools"`
+	Issues       *IssuesSettings         `json:"issues,omitempty"`
+	// Mode is the repository default tracker mode: ModeIssue or ModeProject.
+	Mode string `json:"mode,omitempty"`
+	// PruneClaimBranches opts in to maintenance cleanup after checkpoint publication.
+	PruneClaimBranches bool `json:"prune_claim_branches,omitempty"`
+	// Deadline is the repository default Work deadline in minutes (0 = none).
+	Deadline    int `json:"deadline,omitempty"`
+	deadlineSet bool
 }
+
+// Work queue tracker modes.
+const (
+	ModeIssue   = "issue"
+	ModeProject = "project"
+)
 
 type SettingsRetry struct {
-	MaxAttempts    int `json:"max_attempts"`
-	BackoffSeconds int `json:"backoff_seconds"`
+	MaxAttempts int `json:"max_attempts"`
 }
 
-// PoolSettings overrides scheduling while inheriting host-approved worker routes.
+// PoolSettings overrides scheduling for one pool.
+// Frequency is the schedule expression (fuzzy schedule or cron) of the pool's generated
+// wq-<pool>.yml dispatcher workflow. Dispatcher pool names start with an ASCII letter
+// or digit and contain 1..64 ASCII letters, digits, '_' or '-'.
 type PoolSettings struct {
-	Concurrency     int           `json:"concurrency"`
-	PerAccountLimit int           `json:"per_account_limit,omitempty"`
-	Retry           SettingsRetry `json:"retry"`
+	Concurrency int           `json:"concurrency"`
+	Retry       SettingsRetry `json:"retry"`
+	Frequency   string        `json:"frequency,omitempty"`
+	Mode        string        `json:"mode,omitempty"`
+	Deadline    int           `json:"deadline,omitempty"`
 }
 
+// DefaultFrequency schedules a pool's dispatcher when aw.json omits frequency.
+const DefaultFrequency = "every 1h"
+
+// dailyDeadlineMinutes is the implicit Work deadline for pools with a daily frequency.
+const dailyDeadlineMinutes = 4320
+
+// max_attempts includes the first try, so the default permits two retries.
 func defaultSettings() Settings {
 	return Settings{
-		Mode: "weighted-priority", ClassWeights: []int{8, 4, 2, 1, 1},
-		AccountingWeights: map[string]int{"": 1}, Concurrency: 16, PendingLimit: 4096,
-		Retry: SettingsRetry{MaxAttempts: 3, BackoffSeconds: 30},
-		Pools: map[string]PoolSettings{},
+		Concurrency: 16, PendingLimit: 4096,
+		Retry: SettingsRetry{MaxAttempts: 3},
+		Pools: map[string]PoolSettings{}, Mode: ModeIssue,
 	}
+}
+
+// ResolvedPools returns every scheduling pool, including the implicit "default" pool,
+// which inherits the global settings when aw.json does not declare it.
+func (s Settings) ResolvedPools() map[string]PoolSettings {
+	pools := maps.Clone(s.Pools)
+	if pools == nil {
+		pools = map[string]PoolSettings{}
+	}
+	if _, ok := pools["default"]; !ok {
+		pools["default"] = PoolSettings{
+			Concurrency: s.Concurrency, Retry: s.Retry, Frequency: DefaultFrequency, Mode: s.Mode,
+			Deadline: resolvePoolDeadline(s, DefaultFrequency, nil),
+		}
+	}
+	return pools
 }
 
 // ParseSettings resolves omitted preferences to the ordinary singleton queue defaults.
 // A missing section is nil/empty bytes; explicit null or malformed input is an error.
+// runs_on selects the runner of the generated dispatcher workflows; the compiler reads it,
+// and the aw.json schema validates it.
 func ParseSettings(data []byte) (Settings, error) {
 	settings := defaultSettings()
 	if len(data) == 0 {
 		return settings, nil
 	}
-	object, err := settingsObject(data, "work_queue", []string{
-		"mode", "class_weights", "accounting_weights", "concurrency", "pending_limit", "retry", "pools", "issues",
-	})
+	object, err := settingsObject(data, "work_queue", []string{"concurrency", "pending_limit", "retry", "pools", "issues", "mode", "runs_on", "prune_claim_branches", "deadline"})
 	if err != nil {
 		return Settings{}, err
 	}
 	if err := decodeSettingsScalars(object, &settings); err != nil {
 		return Settings{}, err
 	}
-	if value, ok := object["class_weights"]; ok {
-		settings.ClassWeights, err = parseSettingsClassWeights(value)
-		if err != nil {
-			return Settings{}, err
+	if value, ok := object["prune_claim_branches"]; ok {
+		if string(value) != "true" && string(value) != "false" {
+			return Settings{}, settingsError("work_queue.prune_claim_branches", "must be a boolean")
 		}
-	}
-	if value, ok := object["accounting_weights"]; ok {
-		settings.AccountingWeights, err = parseSettingsAccountingWeights(value)
-		if err != nil {
-			return Settings{}, err
-		}
+		settings.PruneClaimBranches = string(value) == "true"
 	}
 	if value, ok := object["retry"]; ok {
 		settings.Retry, err = parseSettingsRetry(value, "work_queue.retry", settings.Retry)
 		if err != nil {
 			return Settings{}, err
 		}
+	}
+	if value, ok := object["mode"]; ok {
+		if settings.Mode, err = parseSettingsMode(value, "work_queue.mode"); err != nil {
+			return Settings{}, err
+		}
+	}
+	if value, ok := object["deadline"]; ok {
+		if settings.Deadline, err = parseSettingsDeadline(value, "work_queue.deadline"); err != nil {
+			return Settings{}, err
+		}
+		settings.deadlineSet = true
 	}
 	if value, ok := object["pools"]; ok {
 		settings.Pools, err = parseSettingsPools(value, settings)
@@ -92,10 +135,40 @@ func ParseSettings(data []byte) (Settings, error) {
 			return Settings{}, err
 		}
 	}
-	if _, err := decodeStrict(data); err != nil {
+	_, issuesSet := object["issues"]
+	if err := resolveProjectMode(&settings, issuesSet); err != nil {
+		return Settings{}, err
+	}
+	if _, err := protocol.DecodeStrict(data); err != nil {
 		return Settings{}, settingsError("work_queue", fmt.Sprintf("must be valid scheduling JSON: %v", err))
 	}
 	return settings, nil
+}
+
+// maxLabelLength is GitHub's limit on label names, in characters.
+const maxLabelLength = 50
+
+// resolveProjectMode gives project-mode pools task Issues, with the default label and title
+// prefix when `issues` is omitted. Their cards also carry the pool label `<label>:<pool>`,
+// which must fit GitHub's label limit.
+func resolveProjectMode(settings *Settings, issuesSet bool) error {
+	pools := settings.ResolvedPools()
+	names := slices.Sorted(maps.Keys(pools))
+	for _, name := range names {
+		if pools[name].Mode != ModeProject {
+			continue
+		}
+		if settings.Issues == nil {
+			if issuesSet {
+				return settingsError("work_queue.issues", fmt.Sprintf("must not be false: project-mode pool %s tracks its Work with task Issues", name))
+			}
+			settings.Issues = defaultIssuesSettings()
+		}
+		if label := settings.Issues.Label + ":" + name; utf8.RuneCountInString(label) > maxLabelLength {
+			return settingsError("work_queue.pools."+name+".mode", fmt.Sprintf("project mode labels task Issues %q, which exceeds GitHub's %d-character label limit; shorten the pool name or work_queue.issues.label", label, maxLabelLength))
+		}
+	}
+	return nil
 }
 
 func settingsError(property, message string) error {
@@ -119,7 +192,7 @@ func settingsObject(data []byte, property string, allowed []string) (map[string]
 			return nil, settingsError(property+"."+key, "duplicate property is not allowed")
 		}
 		if allowed != nil && !slices.Contains(allowed, key) {
-			return nil, settingsError(property+"."+key, "unknown scheduling property; identities, routes, trust, credentials and producers are managed by AW")
+			return nil, settingsError(property+"."+key, "unknown scheduling property; worker routes and credentials are managed by AW")
 		}
 		var raw json.RawMessage
 		if err := decoder.Decode(&raw); err != nil {
@@ -145,111 +218,17 @@ func settingsInteger(data []byte, property string, maximum int) (int, error) {
 }
 
 func parseSettingsRetry(data []byte, property string, defaults SettingsRetry) (SettingsRetry, error) {
-	fields, err := settingsObject(data, property, []string{"max_attempts", "backoff_seconds"})
+	fields, err := settingsObject(data, property, []string{"max_attempts"})
 	if err != nil {
 		return SettingsRetry{}, err
 	}
-	for _, field := range []string{"max_attempts", "backoff_seconds"} {
-		if raw, ok := fields[field]; ok {
-			maximum := 16
-			target := &defaults.MaxAttempts
-			if field == "backoff_seconds" {
-				maximum, target = 3600, &defaults.BackoffSeconds
-			}
-			*target, err = settingsInteger(raw, property+"."+field, maximum)
-			if err != nil {
-				return SettingsRetry{}, err
-			}
+	if raw, ok := fields["max_attempts"]; ok {
+		defaults.MaxAttempts, err = settingsInteger(raw, property+".max_attempts", 16)
+		if err != nil {
+			return SettingsRetry{}, err
 		}
 	}
 	return defaults, nil
-}
-
-func sortedSettingsKeys[T any](value map[string]T) []string {
-	keys := slices.Collect(maps.Keys(value))
-	slices.Sort(keys)
-	return keys
-}
-
-// Apply copies only scheduling preferences onto host-approved policy routes.
-// Issues preferences remain available to the host and never enroll projectors.
-// Additional scheduling pools inherit the approved default pool; no profile
-// authority is authored.
-// Full policy validation remains the host's responsibility after binding templates.
-func (settings Settings) Apply(policy Policy) (Policy, error) {
-	data, err := json.Marshal(settings)
-	if err != nil {
-		return Policy{}, settingsError("work_queue", "settings cannot be encoded")
-	}
-	settings, err = ParseSettings(data)
-	if err != nil {
-		return Policy{}, err
-	}
-	if len(policy.Pools) == 0 {
-		return Policy{}, settingsError("work_queue.pools", "AW must approve at least one worker pool before scheduling settings can apply")
-	}
-	policy.Pools = maps.Clone(policy.Pools)
-	policy.Producers = maps.Clone(policy.Producers)
-	for principal, rule := range policy.Producers {
-		rule.Pools = slices.Clone(rule.Pools)
-		rule.Priorities = slices.Clone(rule.Priorities)
-		rule.FairnessKeys = slices.Clone(rule.FairnessKeys)
-		policy.Producers[principal] = rule
-	}
-	policy.Projectors = slices.Clone(policy.Projectors)
-	for index := range policy.Projectors {
-		policy.Projectors[index].Pools = slices.Clone(policy.Projectors[index].Pools)
-		policy.Projectors[index].Repositories = slices.Clone(policy.Projectors[index].Repositories)
-		policy.Projectors[index].BackingIssues = slices.Clone(policy.Projectors[index].BackingIssues)
-	}
-	policy.Mode = settings.Mode
-	policy.ClassWeights = slices.Clone(settings.ClassWeights)
-	policy.AccountingWeights = maps.Clone(settings.AccountingWeights)
-	policy.Limits.PendingNodes = settings.PendingLimit
-	for _, name := range sortedSettingsKeys(settings.Pools) {
-		if _, exists := policy.Pools[name]; exists {
-			continue
-		}
-		template, exists := policy.Pools["default"]
-		if !exists {
-			return Policy{}, settingsError("work_queue.pools."+name, "additional scheduling pools require an AW-approved default pool to inherit worker routes")
-		}
-		policy.Pools[name] = template
-	}
-	if len(policy.Pools) > 64 {
-		return Policy{}, settingsError("work_queue.pools", "resolved policy must contain at most 64 scheduling pools")
-	}
-	for _, name := range sortedSettingsKeys(policy.Pools) {
-		pool := policy.Pools[name]
-		preferences := PoolSettings{Concurrency: settings.Concurrency, Retry: settings.Retry}
-		if override, exists := settings.Pools[name]; exists {
-			preferences = override
-		}
-		pool.LogicalLimit, pool.NativeLimit = preferences.Concurrency, preferences.Concurrency
-		pool.PerAccountLimit = preferences.PerAccountLimit
-		pool.Retry = RetryPolicy{MaxAttempts: preferences.Retry.MaxAttempts, BackoffMS: int64(preferences.Retry.BackoffSeconds) * 1000}
-		pool.Profiles = maps.Clone(pool.Profiles)
-		pool.AllowedRepositories = slices.Clone(pool.AllowedRepositories)
-		for profileName, profile := range pool.Profiles {
-			profile.MaxClaims, profile.ShareKeys = 1, false
-			pool.Profiles[profileName] = profile
-		}
-		policy.Pools[name] = pool
-	}
-	return policy, nil
-}
-
-// ParseRepositorySettings extracts only work_queue; other aw.json properties are
-// owned by the repository configuration parser.
-func ParseRepositorySettings(data []byte) (Settings, error) {
-	if data == nil {
-		return ParseSettings(nil)
-	}
-	object, err := settingsObject(data, "aw.json", nil)
-	if err != nil {
-		return Settings{}, fmt.Errorf("work_queue: cannot read scheduling configuration: %w", err)
-	}
-	return ParseSettings(object["work_queue"])
 }
 
 func validIdentity(value string, allowEmpty bool, maximum int) bool {

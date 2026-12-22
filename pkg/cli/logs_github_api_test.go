@@ -16,11 +16,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestFetchRunEvidenceRejectsDotSegments(t *testing.T) {
+	argsLog := installExperimentFetchFakeGH(t, "", "")
+	for _, repo := range []string{"./repo", "owner/.", "ghe.example.com/../repo", "ghe.example.com/owner/.."} {
+		t.Run(repo, func(t *testing.T) {
+			_, err := fetchRunEvidence(t.Context(), repo, "fetching jobs", "actions/runs/42/jobs")
+			require.ErrorContains(t, err, "dot segments are not allowed")
+		})
+	}
+	_, err := os.Stat(argsLog)
+	require.ErrorIs(t, err, os.ErrNotExist, "invalid targets must not invoke gh")
+}
+
 // TestWorkflowRunUnmarshal verifies that a standard "gh run list --json" response
 // (without the unsupported "path" field) is correctly unmarshaled into a WorkflowRun.
 // The "path" field was previously requested but is not a valid gh run list --json
 // field and caused failures on strict gh CLI versions.
 func TestWorkflowRunUnmarshal(t *testing.T) {
+	t.Parallel()
 	rawJSON := `[
 {
 "databaseId": 42,
@@ -89,6 +102,7 @@ func TestLogsCachedWorkflowRunMetadataIsCurrent(t *testing.T) {
 }
 
 func TestFilterIgnoredWorkflowRuns(t *testing.T) {
+	t.Parallel()
 	runs := []WorkflowRun{{DatabaseID: 100}, {DatabaseID: 200}, {DatabaseID: 300}}
 
 	filtered := filterIgnoredWorkflowRuns(runs, []int64{100, 300})
@@ -99,6 +113,7 @@ func TestFilterIgnoredWorkflowRuns(t *testing.T) {
 }
 
 func TestApplyWorkflowRunListRepository(t *testing.T) {
+	t.Parallel()
 	runs := []WorkflowRun{
 		{DatabaseID: 1, Repository: ""},
 		{DatabaseID: 2, Repository: "cached/repo"},
@@ -137,6 +152,49 @@ func TestListWorkflowRunsPopulatesCacheIdentity(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(argsLog), "displayTitle,attempt")
 	assert.Contains(t, string(argsLog), "--repo github/gh-aw")
+}
+
+func TestListWorkflowRunsIgnoresStderrNoiseOnSuccess(t *testing.T) {
+	fakeBinDir := testutil.TempDir(t, "fake-gh-*")
+	fakeGH := filepath.Join(fakeBinDir, "gh")
+	fakeGHScript := "#!/bin/sh\n" +
+		"echo 'warning: a new release of gh is available' >&2\n" +
+		"cat <<'EOF'\n" +
+		`[{"databaseId":7,"workflowName":"Daily report","status":"completed","conclusion":"success"}]` + "\n" +
+		"EOF\n"
+	require.NoError(t, os.WriteFile(fakeGH, []byte(fakeGHScript), 0o755))
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	runs, _, err := listWorkflowRunsWithPagination(ListWorkflowRunsOptions{
+		Context:      context.Background(),
+		WorkflowName: "daily-report",
+		Limit:        1,
+	})
+
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, int64(7), runs[0].DatabaseID)
+}
+
+func TestListWorkflowRunsPreservesNonDispatchedRunsOnRequest(t *testing.T) {
+	dir := testutil.TempDir(t, "fake-gh-*")
+	fakeGH := filepath.Join(dir, "gh")
+	require.NoError(t, os.WriteFile(fakeGH, []byte(`#!/bin/sh
+cat <<'EOF'
+[{"databaseId":1,"workflowName":"daily","status":"completed","conclusion":"success"},{"databaseId":2,"workflowName":"daily","status":"completed","conclusion":"skipped"},{"databaseId":3,"workflowName":"daily","status":"completed","conclusion":"cancelled"}]
+EOF
+`), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	opts := ListWorkflowRunsOptions{Context: context.Background(), WorkflowName: "daily", Limit: 10}
+	filtered, _, err := listWorkflowRunsWithPagination(opts)
+	require.NoError(t, err)
+	require.Len(t, filtered, 1)
+
+	opts.IncludeNonDispatchedRuns = true
+	all, _, err := listWorkflowRunsWithPagination(opts)
+	require.NoError(t, err)
+	require.Len(t, all, 3)
+	assert.Equal(t, []int64{1, 2, 3}, []int64{all[0].DatabaseID, all[1].DatabaseID, all[2].DatabaseID})
 }
 
 func TestListWorkflowRunsCachesAndReusesCompletePayload(t *testing.T) {
@@ -188,6 +246,7 @@ func TestFetchAndCacheWorkflowRunMetadata(t *testing.T) {
 	argsLogPath := filepath.Join(fakeBinDir, "gh-args.log")
 	fakeGHScript := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> \"" + argsLogPath + "\"\n" +
+		"echo 'warning: this flag is deprecated' >&2\n" +
 		"cat <<'EOF'\n" +
 		`{"id":42,"run_number":7,"run_attempt":3,"html_url":"https://github.com/octo/repo/actions/runs/42","status":"completed","conclusion":"success","name":"Daily report","path":".github/workflows/daily-report.lock.yml","created_at":"2026-09-01T10:00:00Z","run_started_at":"2026-09-01T10:00:01Z","updated_at":"2026-09-01T10:02:00Z","event":"schedule","head_branch":"main","head_sha":"abc123","display_title":"Daily report","actor":{"login":"octocat"},"repository":{"full_name":"octo/repo"}}` + "\n" +
 		"EOF\n"
@@ -207,6 +266,7 @@ func TestFetchAndCacheWorkflowRunMetadata(t *testing.T) {
 	cached, err := os.ReadFile(cachePath)
 	require.NoError(t, err)
 	assert.Contains(t, string(cached), `"run_attempt":3`)
+	assert.NotContains(t, string(cached), "warning: this flag is deprecated")
 
 	require.NoError(t, os.Remove(fakeGH))
 	cachedRun, err := fetchAndCacheWorkflowRunMetadata(context.Background(), currentRun, outputDir, "octo", "repo", "", false)
@@ -246,6 +306,7 @@ func TestFetchAndCacheWorkflowRunMetadata(t *testing.T) {
 // outside the requested window were returned (multiple --created flags were used but gh
 // CLI only honours the last one).
 func TestBuildCreatedFilter(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		startDate  string
@@ -311,6 +372,7 @@ func TestBuildCreatedFilter(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			got := buildCreatedFilter(tt.startDate, tt.endDate, tt.beforeDate)
 			assert.Equal(t, tt.want, got)
 		})
@@ -321,6 +383,7 @@ func TestBuildCreatedFilter(t *testing.T) {
 // beforeDate are set, the returned filter contains the startDate so that the lower bound
 // is always honoured. This is the regression test for the original bug.
 func TestBuildCreatedFilterStartDateAlwaysEnforced(t *testing.T) {
+	t.Parallel()
 	startDate := "2026-04-17"
 	beforeDate := "2026-04-17T23:59:59Z"
 
@@ -338,6 +401,7 @@ func TestBuildCreatedFilterStartDateAlwaysEnforced(t *testing.T) {
 //   - Exit code 1 alone does NOT trigger the auth-failure path because gh exits
 //     with code 1 for many non-auth errors (e.g. unsupported JSON fields).
 func TestListWorkflowRunsErrorHandling(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name             string
 		errMsg           string
@@ -394,6 +458,7 @@ func TestListWorkflowRunsErrorHandling(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			combinedMsg := tt.errMsg + " " + tt.outputMsg
 			combinedMsgLower := strings.ToLower(combinedMsg)
 
@@ -442,7 +507,7 @@ func TestFetchJobDetailsWithCountsIncludesSteps(t *testing.T) {
 	cachePath := filepath.Join(outputDir, jobsAPIResponseFileName)
 	require.NoError(t, os.WriteFile(cachePath, []byte("old cache"), 0o644))
 
-	jobs, failedJobs, err := fetchJobDetailsWithCounts(context.Background(), 28307653871, outputDir, false, 2)
+	jobs, failedJobs, err := fetchJobDetailsWithCounts(context.Background(), jobDetailsTarget{runID: 28307653871, attempt: 2}, outputDir, false)
 	require.NoError(t, err)
 	require.Len(t, jobs, 1)
 	assert.Equal(t, 1, failedJobs, "failed job count should include failed jobs")
@@ -482,7 +547,7 @@ func TestFetchJobDetailsWithCountsReturnsJobsWhenCacheWriteFails(t *testing.T) {
 	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	missingOutputDir := filepath.Join(t.TempDir(), "missing", "run")
-	jobs, failedJobs, err := fetchJobDetailsWithCounts(context.Background(), 28307653871, missingOutputDir, false)
+	jobs, failedJobs, err := fetchJobDetailsWithCounts(context.Background(), jobDetailsTarget{runID: 28307653871}, missingOutputDir, false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to cache jobs API response")
@@ -502,7 +567,7 @@ func TestFetchJobDetailsWithCountsSkipsMalformedJobs(t *testing.T) {
 
 	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	jobs, failedJobs, err := fetchJobDetailsWithCounts(context.Background(), 28307653871, "", false)
+	jobs, failedJobs, err := fetchJobDetailsWithCounts(context.Background(), jobDetailsTarget{runID: 28307653871}, "", false)
 
 	require.NoError(t, err)
 	require.Len(t, jobs, 2)
@@ -522,7 +587,7 @@ func TestFetchJobDetailsWithCountsSkipsMalformedPages(t *testing.T) {
 
 	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	jobs, failedJobs, err := fetchJobDetailsWithCounts(context.Background(), 28307653871, "", false)
+	jobs, failedJobs, err := fetchJobDetailsWithCounts(context.Background(), jobDetailsTarget{runID: 28307653871}, "", false)
 
 	require.NoError(t, err)
 	require.Len(t, jobs, 2)
@@ -547,7 +612,7 @@ func TestFetchJobDetailsWithCountsNullConclusion(t *testing.T) {
 
 	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	jobs, failedJobs, err := fetchJobDetailsWithCounts(context.Background(), 28307653871, "", false)
+	jobs, failedJobs, err := fetchJobDetailsWithCounts(context.Background(), jobDetailsTarget{runID: 28307653871}, "", false)
 	require.NoError(t, err)
 	require.Len(t, jobs, 1, "in-progress jobs with null conclusion should not be dropped")
 	assert.Equal(t, 0, failedJobs, "in-progress job should not count as failed")
@@ -558,6 +623,7 @@ func TestFetchJobDetailsWithCountsNullConclusion(t *testing.T) {
 }
 
 func TestWorkflowRunsSpinnerMessage(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		opts ListWorkflowRunsOptions
@@ -603,6 +669,7 @@ func TestWorkflowRunsSpinnerMessage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			msg := workflowRunsSpinnerMessage(tt.opts)
 			assert.Equal(t, tt.want, msg)
 		})

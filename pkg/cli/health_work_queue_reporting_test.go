@@ -16,6 +16,7 @@ import (
 	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/github/gh-aw/pkg/workqueue"
+	"github.com/github/gh-aw/pkg/workqueue/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -78,9 +79,9 @@ func TestHealthWorkQueueSanitizesQuotaCheckWarning(t *testing.T) {
 
 func TestHealthWorkQueueDetectionWarningDoesNotChangeLedgerStatus(t *testing.T) {
 	collection := healthWorkQueueFixture(t, "jobs: [", "env:\n  GH_AW_WORK_QUEUE_ENABLED: true")
-	_, commits, _ := workOperatorFixture(t, false)
-	healthReadWorkQueue = func(context.Context, workqueue.Branch) ([]workqueue.QueueCommit, error) {
-		return commits, nil
+	snapshot := healthWQSnapshot(func() *workQueueTestLog { log, _ := workQueueMixedFixture(t); return log }())
+	healthReadWorkQueue = func(context.Context, workqueue.Branch) (workqueue.Snapshot, error) {
+		return snapshot, nil
 	}
 	collectHealthWorkQueue(collection)
 	require.NotNil(t, collection.WorkQueue)
@@ -102,13 +103,13 @@ func TestHealthWorkQueueReadFailureGuidance(t *testing.T) {
 		{"permission", &api.HTTPError{StatusCode: http.StatusForbidden, Message: "SENTINEL"}, "access_unavailable: verify GitHub authentication"},
 		{"missing or inaccessible", &api.HTTPError{StatusCode: http.StatusNotFound, Message: "SENTINEL"}, "access_unavailable: verify GitHub authentication"},
 		{"transport", errors.New("SENTINEL"), "read_unavailable: verify GitHub authentication, repository read access, and host connectivity"},
-		{"protocol", fmt.Errorf("wrapped: %w", &workqueue.ProtocolError{Code: "checkpoint_invalid", Message: "SENTINEL"}), "rejected (checkpoint_invalid)"},
-		{"untrusted code", &workqueue.ProtocolError{Code: "SENTINEL\ninvalid", Message: "SENTINEL"}, "rejected (invalid_protocol)"},
+		{"protocol", fmt.Errorf("wrapped: %w", &protocol.ProtocolError{Code: "checkpoint_invalid", Message: "SENTINEL"}), "rejected (checkpoint_invalid)"},
+		{"untrusted code", &protocol.ProtocolError{Code: "SENTINEL\ninvalid", Message: "SENTINEL"}, "rejected (invalid_protocol)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			collection := healthWorkQueueFixture(t, "env:\n  GH_AW_WORK_QUEUE_ENABLED: true")
-			healthReadWorkQueue = func(context.Context, workqueue.Branch) ([]workqueue.QueueCommit, error) {
-				return nil, tc.err
+			healthReadWorkQueue = func(context.Context, workqueue.Branch) (workqueue.Snapshot, error) {
+				return workqueue.Snapshot{}, tc.err
 			}
 			collectHealthWorkQueue(collection)
 			require.NotNil(t, collection.WorkQueue)
@@ -133,8 +134,7 @@ func TestHealthWorkQueueDetectsCompiledEnvironmentMarker(t *testing.T) {
 					tool = "\n    worker: true"
 				}
 				require.NoError(t, os.WriteFile(source, []byte("---\non: workflow_dispatch\nengine: "+engine+"\ntools:\n  work-queue: "+tool+"\n---\nProcess queue work.\n"), 0o600))
-				compiler := workflow.NewCompiler()
-				compiler.SetApprove(true)
+				compiler := workflow.NewFileCompiler(workflow.CompilerOptions{Approve: true})
 				require.NoError(t, compiler.CompileWorkflow(source))
 				content, err := os.ReadFile(filepath.Join(dir, "worker.lock.yml"))
 				require.NoError(t, err)

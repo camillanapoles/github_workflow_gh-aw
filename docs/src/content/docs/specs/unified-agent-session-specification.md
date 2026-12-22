@@ -4,9 +4,9 @@ spec: true
 description: Draft contract for canonical traces, full unified artifacts, and bounded compact unified sessions.
 sidebar:
   order: 1365
-version: "2.12.0"
+version: "2.23.0"
 status: Draft
-publication_date: "2026-11-19"
+publication_date: "2026-12-21"
 editors:
   - name: GitHub Agentic Workflows Team
     organization: GitHub
@@ -14,9 +14,9 @@ editors:
 
 # Unified Agent Session Specification
 
-**Version**: 2.12.0<br>
+**Version**: 2.23.0<br>
 **Status**: Draft<br>
-**Publication Date**: 2026-11-19<br>
+**Publication Date**: 2026-12-21<br>
 **Editors**: GitHub Agentic Workflows Team (GitHub)<br>
 **This Version**: [unified-agent-session-specification](/gh-aw/specs/unified-agent-session-specification/)<br>
 **Latest Version**: This document
@@ -25,13 +25,13 @@ editors:
 
 ## Abstract
 
-This specification defines the session traces used by GitHub Agentic Workflows: ordered arrays of Copilot-compatible event objects containing `type`, `data`, and optional native metadata. It establishes a loss-preserving parser contract for Claude, Copilot, Codex, Gemini, Pi, and custom engines, including OpenCode and Goose sample integrations, and a conclusion-job projection of essential agent, MCP gateway (MCPG), agent workflow firewall (AWF), safe-output, experiment, grader, and eval payloads. The serialized `usage/aw_session.jsonl` begins with a numeric file-format version header, followed by timestamp-ordered evidence with source provenance; untimed observations remain available without invented timestamps. Native evidence, canonical parser traces, and existing accounting artifacts remain available separately. TypeScript declarations generate machine-readable schemas for both representations.
+This specification defines the session traces used by GitHub Agentic Workflows: ordered arrays of Copilot-compatible event objects containing `type`, `data`, and optional native metadata. It establishes a loss-preserving parser contract for Claude, Copilot, Codex, Gemini, LangGraph, Pi, and custom engines, including OpenCode and Goose sample integrations, and a conclusion-job projection of essential agent, MCP gateway (MCPG), agent workflow firewall (AWF), safe-output, experiment, grader, and eval payloads. The serialized `usage/aw_session.jsonl` begins with a numeric file-format version header, followed by timestamp-ordered evidence with source provenance; untimed observations remain available without invented timestamps. Native evidence, canonical parser traces, and existing accounting artifacts remain available separately. TypeScript declarations generate machine-readable schemas for both representations.
 
 ## Status of This Document
 
 This is a **GitHub Agentic Workflows project specification**, written using W3C-inspired document conventions. It is **not an official W3C standard**, W3C publication, or W3C-endorsed recommendation.
 
-Version 2.12.0 is a draft governed by the project's normal review process. It may be updated, replaced, or superseded. The accompanying implementation and regression suites exercise this contract, including the sampled CI sessions identified in Section 9.4. This is not a blanket declaration of conformance for every engine version or source format. Section 10 records historical pre-implementation gaps, not current defects. Approval and ongoing compliance testing remain project responsibilities.
+Version 2.23.0 is a draft governed by the project's normal review process. It may be updated, replaced, or superseded. The accompanying implementation and regression suites exercise this contract, including the sampled CI sessions identified in Section 9.4. This is not a blanket declaration of conformance for every engine version or source format. Section 10 records historical pre-implementation gaps, not current defects. Approval and ongoing compliance testing remain project responsibilities.
 
 The specification version belongs to this document. The unified file's leading
 `session.format` record carries an independent numeric serialization-format
@@ -117,6 +117,39 @@ JSONL accounting, activity summary, and result files remain available.
 | Snapshot | An accounting observation covering work already reported, rather than additional work. |
 | Projection | A derived compatibility or presentation view, not a replacement for the canonical trace. |
 
+### 1.4 Producing sessions outside gh-aw
+
+A recorder outside the gh-aw conclusion job can write a UAS v1 JSONL file for
+built-in graders. Start with the `session.format` header defined in
+[Section 3.5](#35-conclusion-session-artifact). For each main-agent observation,
+set `provenance.component` and `provenance.phase` to `"agent"`. Use a non-empty
+relative `provenance.path` for the producer's own source and a dense, zero-based
+`provenance.index` within each source's normalized event sequence. The graders
+scope main-agent statistics by `phase`, use `component` as well for the
+trajectory event sequence, and need a source `path` for `tool-result-coverage`.
+The format header retains its own collector provenance.
+
+- For usage-based grades, write `usage.report` with observed `data.usage.inputTokens`,
+  `data.usage.outputTokens`, and `data.durationMs`. Set `usage.inputTokensIncludeCache`
+  to `true` when `inputTokens` is complete, including cached input. When
+  `inputTokens` excludes cached input, set it to `false` and supply both
+  `cacheReadInputTokens` and `cacheCreationInputTokens` in `usage`, using zero only
+  when observed. See [Section 6.1](#61-canonical-token-fields).
+- For tool-based grades, write `tool.execution_start` and the observed
+  `tool.execution_complete` with the same source path and `data.toolCallId`. Keep the same
+  `data.agentId` and `data.sessionId` on both records if known, or omit unknown
+  IDs consistently. Include an observed result or error on the completion when
+  available; a success flag alone does not establish tool-result coverage.
+
+Omit gh-aw-specific records such as `firewall.*`, `harness.*`,
+`routing.observation`, and `session.collection` rather than inferring them from
+a local transcript. Emit `context.coverage` claims only when the producer has
+evidence to support them. A valid file can leave grades unavailable when it
+lacks the required observations.
+
+The [external-producer JSONL fixture](https://github.com/github/gh-aw/blob/main/actions/setup/js/fixtures/uas-external-producer.jsonl)
+shows these records and is checked with the unified validator and default graders.
+
 ## 2. Conformance (Normative)
 
 ### 2.1 Requirement levels
@@ -146,6 +179,44 @@ A parser supporting fewer engines can conform for its declared engines. Omitting
 
 T-UAS-084 through T-UAS-086 apply only when a declarative definition enables `engine.behaviors.execution.protected-session-capture`. Other engines are not required to implement that optional profile.
 
+### 2.4 Context research evidence
+
+These optional agent-phase events describe measurements, not inferred activity.
+Historical traces remain valid without them. Only a trusted adapter or collector
+may attest coverage; agent text and arbitrary tool output are not attestations.
+
+| Canonical record | Evidence |
+|---|---|
+| `context.coverage` | Independent whole-run attestations: `inference` (all purposes), `taskInference` (task inference only), `compaction`, `history`, and `actions` (completed task-action population). `true` affirms complete capture across root, nested and concurrent agents, retries, and conversations. Missing or false is not a measured zero. Lossy projections MUST NOT carry these attestations. |
+| `context.inference` | One terminal record per `(agentId, conversationId, callId)`. `purpose` is `task`, `compaction`, or `auxiliary`; `status` is `completed` or `failed`. Record actual input and generated output counts in `usage`, with `inputTokensIncludeCache` and cache-read/creation counters as available. `segmentId`, `provider`, `model`, `contextWindowTokens`, and `durationMs` are optional when unobserved. |
+| `session.compaction_start` | When the start is observed, record `compactionId`, `agentId`, and `conversationId`. Optional fields are `beforeSegmentId`, `strategy`, `trigger`, and measured `preContextTokens`. A start without an end does not establish an outcome. |
+| `session.compaction_end` | A terminal attempt has `compactionId`, `agentId`, `conversationId`, and explicit `status` (`success` means applied, or `failed`). Reuse the start's identity when both are observed. Optional fields are `beforeSegmentId`, `afterSegmentId`, `strategy`, `trigger`, `preContextTokens`, `postContextTokens`, `summaryTokens`, `inferenceCallIds`, and `durationMs`. A successful boundary starts a new task segment. Legacy compaction lifecycle records without canonical IDs remain valid but do not establish measured attempts. |
+| `history.retrieval` | An explicitly instrumented historical search attempt: `retrievalId`, `agentId`, `conversationId`, `mechanism`, and `status` (`success` or `failed`). Optional evidence includes `toolCallId`, `matchCount`, `returnedTokens`, `truncated`, `durationMs`, `sourceId`, `sourceSequence`, and an `evidence` list of `{id, sourceId, sequence}`. Empty and failed results differ from missing receipts; truncation does not imply failure. |
+| `tool.execution_start` / `tool.execution_complete` | Correlate scoped `toolCallId` values using `agentId`, `conversationId`, and the existing canonical tool identity and arguments. Where known, `contextActionKind` distinguishes `task`, `polling`, `retry`, and `history`. Do not infer historical retrieval from a tool name, path, query, or result text. |
+
+Call, segment, and operation IDs must not be reused within an agent
+conversation, including across resumes. A retry of the same request does not
+reuse the original call's accounting ID. A compact session's omissions are
+never evidence that a family had zero operations.
+Compaction coverage requires a terminal receipt for every observed start.
+
+An adapter MUST NOT emit streaming snapshots or duplicate accounting receipts
+as distinct inference calls. Distinct provider attempts, even retries, use
+distinct call IDs when observed. Never add inclusive child totals or aggregate
+usage to per-call measurements. When input excludes cache, both cache counts
+must be known before computing actual context length; if input includes cache,
+do not add the cache counters again. Record context sizes, output, effective
+capacity and durations only when authoritative. Estimates and aggregate
+summarizer usage MUST NOT be substituted for actual per-call measurements.
+
+Retrieval `attributions`, when observed, is an explicit (possibly empty) list
+of `{callId, tokens}` for subsequent inference in the same agent conversation.
+Include at most one row per retrieval/call pair and assign disjoint input
+positions across retrievals on each call. An absent list means attribution was
+not measured. History depth compares positions from the same source; no cross-source
+ordering is inferred. Persist only identifiers, counts, classifications and
+timing, not additional prompts, summaries, tool arguments or evidence content.
+
 ## 3. Trace Model (Normative)
 
 ### 3.1 Representation
@@ -167,6 +238,19 @@ T-UAS-084 through T-UAS-086 apply only when a declarative definition enables `en
 **T-UAS-004 — Core support and partiality.** Parsers and readers MUST support all core types in Section 4. A parser MUST emit the applicable core event for each supported source observation, but MUST accept traces without initialization, messages, completions, or a session result. An empty array is a valid representation of no supported observations.
 
 **T-UAS-005 — Absence is not zero.** A normalizer MUST preserve supplied valid values, including `false`, `0`, `""`, `null`, empty objects, and empty arrays. It MUST NOT fabricate source identifiers, timestamps, model names, tool outcomes, duration, cost, token counts, or turn counts to fill missing fields. Unavailable mapped fields MUST be omitted; supplied native optional fields remain supported. An in-memory `undefined` mapped property that is omitted by JSON serialization is equivalent to an absent property.
+
+**T-UAS-098 — Canonical JSON serialization.** Producers serializing new session
+artifacts (`agent-session.jsonl`, `aw_session.jsonl`, and compact unified sessions)
+MUST serialize each event, including the terminal checkpoint when present, using
+the [RFC 8785 JSON Canonicalization Scheme (JCS)](https://www.rfc-editor.org/rfc/rfc8785).
+Emit UTF-8 without a BOM and exactly one LF after each canonical JSON object.
+Sort decoded object keys recursively by UTF-16 code units, preserve event and
+array order, and use ECMAScript number and string serialization without Unicode
+normalization. Non-finite numbers and unpaired surrogates in keys or values
+MUST NOT be serialized; emitted objects MUST NOT contain duplicate member names.
+Apply payload projection and applicable redaction before serialization. This is
+a writer requirement, not a condition for reading older artifacts, preserving
+original downloaded bytes, or verifying their checkpoints.
 
 ### 3.2 Native extensions and metadata
 
@@ -234,6 +318,14 @@ usage files MUST remain compatible.
 Collection MUST follow available downstream result downloads and conclusion
 handlers; setup cleanup MUST follow publication.
 
+In the compiled `.lock.yml`, the conclusion job's `Upload usage artifact` step
+includes `aw_session.jsonl` in the `usage` ZIP. On GitHub.com, the `Upload unified
+agentic session artifact` step also publishes a copy as `uas.jsonl`, an
+unarchived download from the workflow run's **Artifacts** section. Reusable
+workflow calls prefix both artifact names with `call-<activation-check-run-id>-`;
+the filename inside the ZIP remains `aw_session.jsonl`. GitHub Enterprise Server
+publishes only the ZIP.
+
 The loss-preserving parser requirements apply to `logEntries` and
 `agent-session.jsonl`. The unified artifact is an essential-payload projection:
 it MUST retain the event type, supplied `id` and `parentId`, observed timestamp,
@@ -258,8 +350,9 @@ opaque because its essential fields are not defined by this specification.
 | Graders and evals | Grader IDs/names, sources, enabled flags, bounds, values, units, statuses, decisions, thresholds, errors, severity, and diagnostic messages. Manifest/result versions, run ID/attempt and counts, implementation ID/version/digest, and metric ID/value pairs are retained when supplied. Eval ID, answer, model, error, run ID, and experiment assignments are retained. No grader scripts, opaque diagnostics, or eval questions. |
 | Runtime accounting | Provider, model, request ID, status, AIC, cumulative/checkpoint AIC, premium requests, duration, and normalized `usage`; overlapping reports stay separate. Detection and eval usage reports resolve per-observation AIC from known model pricing only when explicit AIC is unavailable; unknown pricing leaves AIC absent, while explicit zero and checkpoints remain authoritative. |
 | Execution, detection, workflow | Observed outcomes, exit code, duration/start/end, detection job result/conclusion/categorical reason and verdict flags, engine ID, requested model, trigger type, workflow/repository/run ID, and available gh-aw, AWF, MCPG, and agent versions. No detector transcript or free-form reasons. |
-| Model routing | `firewall.model_routing` retains its stage, purpose, provider, labels, selection, endpoint, router, request, outcome, and deviation fields, plus AWF's ranked choices, pool counts, request endpoints, telemetry availability, HTTP status, and failure phase when supplied. `workflow.info` includes the observed `model`, `requestedModel`, and a compact `modelRouting` object. `model_routing.outcome` records the harness's status, wire model, effective and selected endpoints, effort, applied effort, and failure code. |
-| Caller context and episode lineage | `workflow.info.awContext` retains the supplied `aw_context` object from runner-owned `aw_info.json.context`, including original keys and nested work-queue data. For webhook batches, it retains unique affected items and delivery IDs but omits each delivery's raw `payload`; those bodies remain in runner-owned context files. Text and Markdown summaries display the log-safe context as compact JSON alongside the workflow metadata, subject to existing output-size limits. Registered secrets are redacted during artifact serialization and summary rendering. `workflow.info.episode` additionally projects supplied canonical lineage and parent repository, run, attempt, workflow, call identity, and event type. |
+| Model routing | `firewall.model_routing` retains its stage, purpose, provider, labels, selection, selection provenance (`selectionSource`, `fallbackReason`, `fallbackTier`), endpoint, router, request, outcome, deviation, and per-request `modelFallback` fields, plus AWF's ranked choices, pool counts, request endpoints, telemetry availability, HTTP status, and failure phase when supplied. `firewall.adaptive_routing` retains the AWF host's adaptive routing selection receipt (`adaptive-selection.jsonl`, event `adaptive_selection`): version, workflow, run identity, generation, mode, scope, role, `exploreAllowed`, selected/ordinary/would pairs, incumbent before/after, measured or estimated decision costs, concurrency turn/in-flight/capacity fields, and reason. Readers MUST apply the same receipt schema and sanitization rules to the legacy `firewall.routing_learning` type. `workflow.info` includes the observed `model`, `requestedModel`, and a compact `modelRouting` object with the same optional selection provenance fields. `model_routing.outcome` records the harness's status, wire model, effective and selected endpoints, effort, applied effort, and failure code. |
+| Triggering GitHub event | `workflow.info.githubEvent` projects the activation event from runner-owned `aw_info.json.github_event`, an allowlisted identifier view computed while the event payload is available: `name`, `action`, `sender`, `schedule`, `before`/`after` SHAs, and numbers, IDs, URLs, SHAs, and refs for `issue`, `pullRequest`, `discussion`, `comment`, `review`, `workflowRun`, and `release`. `dispatch` records the `repository_dispatch` event type, sorted `workflow_dispatch` input or `client_payload` key names (never values, excluding `aw_context`), and whether `aw_context` was supplied. `callerMetadata` projects caller-supplied claims (event types, repository, run, workflow, item, comment, actor) from shape-validated `aw_context`; these values are not authenticated or verified identity. `webhook` records the webhook-gateway event, unique delivery IDs, and resolved affected items, never delivery payloads. Titles, bodies, and input values are never retained. Strings are bounded and control-free, URLs must be credential- and query-free HTTP(S), SHAs must be hexadecimal, and invalid or unknown fields are dropped. |
+| Caller context and episode lineage | `workflow.info.awContext` retains the supplied `aw_context` object from runner-owned `aw_info.json.context`, including original keys and nested work-queue data. For webhook batches, it retains unique affected items and delivery IDs but omits each delivery's raw `payload`; those bodies remain in runner-owned context files. Text and Markdown summaries display the log-safe context as compact JSON alongside the workflow metadata, subject to existing output-size limits. Registered secrets are redacted during artifact serialization and summary rendering. `workflow.info.episode` additionally projects supplied canonical lineage and parent repository, run, attempt, workflow, call identity, and event type; `episode.parentRunId` and `githubEvent.callerMetadata.runId` both reflect the caller-supplied `aw_context.run_id` claim, which is not independently verified against the current runner event. |
 | Skills | Activation inventory records installed skill name, relative source, scope, and SHA-256 content digest, without skill descriptions or content. Exact-name and cross-scope collisions retain names, kinds, and source identifiers: current sources are workspace-relative paths, while overwritten frontmatter installations use ordinal identifiers such as `frontmatter-1`. Observed engine invocations retain the selected skill name, path, source, trigger, model, and turn when supplied; a declared or installed skill is not proof of invocation. |
 
 OpenTelemetry observations use `otel.span`, `otel.span_event`, and `otel.log`.
@@ -308,6 +401,30 @@ for legacy lineage matching. Both references are captured when the runner writes
 reference remains empty; the caller reference is not substituted for it.
 `workflow.info.workflowRef` (runner-written `aw_info.json.workflow_ref`) repeats
 the executing reference held by `workflowId`; it is never `GITHUB_WORKFLOW_REF`.
+`workflowSha` (`workflow_sha`) retains a lowercase 40- or 64-hex executing
+workflow commit from compiler-wired `job.workflow_sha`, never the top-level
+caller's `GITHUB_WORKFLOW_SHA` or the checkout `sha`. Invalid or absent values
+are omitted. This is runner-reported metadata, not an independently authenticated
+or cryptographic attestation. Optional `executionEnvironment` (`execution_environment`) retains
+only available activation-runner `RUNNER_OS`, `RUNNER_ARCH`, `ImageOS`, and
+`ImageVersion` as `os`, `architecture`, `imageOS`, and `imageVersion`. It excludes
+runner names and arbitrary environment variables; absence means unknown, not
+an inferred host or an engine-host attestation. These fields survive compact
+session projection. Workflow `agentVersion` remains the configured engine
+version from `agent_version`, not an observed installation; native
+`session.init`/`session.start` version evidence remains separate.
+Optional `runtime.container` reports the gateway image after actual readiness:
+`component: "mcp-gateway"`, `imageId` (Docker image **configuration** SHA-256),
+`repoDigests` (recorded registry repository **manifest** digest references, empty
+when unavailable), `runId`, `runAttempt`, and `evidenceIntegrity: "unverified"`.
+Only the known running gateway is inspected; shared runners require a matching
+invocation owner label. Docker environment and diagnostics are never published.
+The collector reads `mcp-logs/runtime-container.json` only for matching run and
+attempt, with provenance component `runtime` and phase `agent`. This mutable
+runner-reported telemetry is **not** an authenticated or cryptographic attestation
+and authorizes no operations. BOM consumers retain
+`gh-aw:evidence-integrity=unverified`. Absent, invalid, or mismatched evidence is
+unknown; an image configuration digest never substitutes for a manifest digest.
 `serverUrl` (`server_url`) is the origin of the runner's GitHub server URL, such
 as `https://github.com`. `engineHarness` (`engine_harness`) is `copilot-cli` or
 `copilot-sdk`, compiled from the workflow's Copilot harness configuration
@@ -412,6 +529,14 @@ supported raw logs. It MUST NOT combine these equivalent agent representations
 and count them as separate observations. Replicated firewall paths MUST select
 `sandbox/firewall/logs` before `sandbox/firewall/audit`, then supported legacy
 layouts; an existing empty authoritative file MUST suppress its older copy.
+Within each phase, dedicated proxy logs remain authoritative over
+`proxy-events.jsonl`: metadata-only `token_usage` and `model_routing` records in
+`proxy-events.jsonl` MUST NOT be promoted into `firewall.token_usage` or
+`firewall.model_routing`, and `firewall.upstream_error` records from
+`proxy-events.jsonl` MUST be suppressed whenever `upstream-errors.jsonl` is
+present in the same phase across supported firewall layouts. Unique events in
+`proxy-events.jsonl`, such as `firewall.steering` and lifecycle `firewall.event`
+records, MUST be retained.
 Distinct gateway streams and events MUST remain separate observations.
 
 For agent-phase OTel evidence, `otel.jsonl` takes precedence over
@@ -438,7 +563,7 @@ For `detection.result`, the sanitized conclusion result at
 `usage/detection/detection_result.json` MUST take precedence over the raw
 `threat-detection/detection_result.json` verdict. The conclusion result combines
 trusted job outputs with verdict flags extracted from structured results or
-inline detector logs. These files MUST NOT produce duplicate detection results.
+custom-only scanner logs or historical inline detector logs. These files MUST NOT produce duplicate detection results.
 The raw structured verdict MAY be used when the conclusion result is absent.
 Provenance MUST identify the selected file; detection-log timestamps MUST NOT be
 invented for an extracted verdict.
@@ -487,6 +612,17 @@ indices; evals without attempt metadata are selected by run ID. Warning line
 numbers refer to original JSONL lines, including skipped blank or malformed
 lines; JSON result arrays do not supply file line numbers.
 
+An `eval.result` for `routing_quality` or `routing_environment` MAY carry
+`data.observations` only from the `eval` component in the `evals` phase
+with a matching run ID and attempt. The map MUST contain exactly `access`,
+`prereq`, `policy`, `delivery`, `recovered`, `gap`, `progress`, `limit` and
+`noop`. Each value is `YES` (shown), `NO` (not shown in this run's evidence),
+`UNKNOWN` (unreadable or contradictory) or `UNAVAILABLE` (refused).
+Collectors MUST omit incomplete or invalid maps and MUST NOT include
+question text, explanations or trace excerpts. Absence is not a negative
+answer. Only `data.answer` is graded; these [diagnostics](/gh-aw/reference/adaptive-routing/#reading-the-observations)
+MUST NOT create additional events, affect counts or guide model selection.
+
 **T-UAS-060 — Publication boundary.** Both persisted canonical agent events and
 the unified session MUST apply the artifact secret/add-mask policy before JSON
 serialization. Redaction MUST process decoded string values, including native
@@ -510,6 +646,146 @@ outputs. It is execution evidence with the workflow artifact's access and
 retention policy, not a default summary or a public log preview. Its size can
 exceed the former telemetry-only usage artifact; summary display budgets do not
 truncate this file.
+
+#### 3.5.1 Cryptographic checkpoint (Normative)
+
+**T-UAS-095 — Checkpoint message.** Newly assembled full unified JSONL artifacts
+MUST end with exactly one `session.checkpoint` message. It uses the existing
+`type`/`data`/`provenance` envelope. Version 1 has exactly the fields shown below;
+it has no timestamp, native metadata, or extra fields:
+
+```json
+{"data":{"algorithm":"sha256","digest":"cbb35da31a8a8406a9eef5fb071e776a76e0a9326ec68ecb25919ce8c377c2f9","eventCount":1,"version":1},"provenance":{"component":"collector","index":1,"path":"usage/aw_session.jsonl","phase":"conclusion"},"type":"session.checkpoint"}
+```
+
+| Field | Required value |
+| --- | --- |
+| `data.algorithm` | The string `sha256`. |
+| `data.digest` | Exactly 64 lowercase hexadecimal characters (`0`–`9`, `a`–`f`). |
+| `data.eventCount` | Number of preceding UAS messages, including `session.format`, collection metadata, and grader results; excludes the checkpoint. An integer from 0 through 9007199254740991. The conceptual event count uses camelCase to match UAS payload conventions, not `event_count`. |
+| `data.version` | The integer `1`, independent of the specification and `session.format` versions. |
+| `provenance` | Collector-owned file metadata: `component: "collector"`, `phase: "conclusion"`, `path: "usage/aw_session.jsonl"`, and `index` equal to `data.eventCount`. No native provenance or source clock. |
+
+The checkpoint is file metadata, not an agent observation. It MUST NOT be
+timestamp-sorted, imported from source logs, included in collection source
+inventories, or passed to built-in, custom, or operational-value graders.
+Activity metrics, conversation renderers, and lossy compact projections MUST
+exclude it. A compact projection MUST NOT carry the full file's checkpoint
+or imply byte integrity for the projection.
+
+**T-UAS-096 — Exact-byte hashing.** Producers MUST finish payload projection,
+source ordering, redaction, grader-result insertion, and RFC 8785 serialization
+of the preceding messages before computing the checkpoint.
+Compute SHA-256 over the exact UTF-8 serialized bytes from offset zero up to,
+but excluding, the first byte of the checkpoint's physical line. Include every
+preceding newline delimiter and all whitespace. Exclude the entire checkpoint
+message, including its terminating newline. Encode the digest as a 64-character
+lowercase hexadecimal string. Producers MUST hash the bytes they actually write,
+not a separate canonicalized or reserialized copy.
+
+Appending the checkpoint and its final LF (`0a`) MUST be the final transformation
+of the uncompressed UAS contents. No bytes, blank lines, messages, or trailing
+whitespace may follow that LF. Compute the digest over uncompressed contents,
+independently of artifact compression, archive metadata, or compression level.
+Incremental hashing during serialization is equivalent if it consumes exactly
+these bytes.
+
+New producers emit canonical JSON and LF delimiters. Integrity verification
+nevertheless hashes the original bytes, including CR
+(`0d`) in CRLF or spaces in noncompact input; byte integrity and serialization
+conformance are separate assessments. Literal newlines inside strings remain
+JSON escapes. UTF-8 multibyte characters and literal `\u` escape bytes are
+different byte sequences even when they decode to the same string.
+
+**T-UAS-097 — Independent verification and compatibility.** A consumer assessing
+integrity MUST use the original uncompressed byte stream, not an event array or
+a text stream with newline conversion. It MUST:
+
+1. Scan physical LF-delimited JSONL records, preserving byte offsets. Locate
+   the sole checkpoint, validate its envelope, required fields, algorithm,
+   digest syntax, count range, provenance, and supported version, and require
+   its terminating LF to be the final byte. Invalid UTF-8, malformed records,
+   duplicate checkpoint member names (including equivalent JSON escapes),
+   duplicate checkpoints, and any subsequent content are invalid.
+2. Compute SHA-256 over all bytes preceding the checkpoint's physical line,
+   without decoding and re-encoding those bytes.
+3. Compare the lowercase hexadecimal result with `data.digest`.
+4. Count preceding messages and compare with `data.eventCount`. Each preceding
+   nonblank physical line is exactly one JSON object with a string `type` and
+   object `data`; blank lines are not messages and invalidate checkpointed files.
+
+Consumers MUST distinguish **valid**, **invalid**, and **absent** checkpoints.
+They MUST reject malformed checkpoints, unsupported checkpoint versions,
+digest or event-count mismatches, and unexpected following content rather than
+treating these as absent or falling back to unverified success. Historical
+artifacts without checkpoints MUST remain readable; absent means unverified,
+not corrupt and not verified. Removing the entire checkpoint is indistinguishable
+from a historical artifact without an independently trusted expectation.
+An already parsed JSON array can validate structure but cannot establish the
+digest of the original JSONL serialization. Any transformation of a checkpointed
+file MUST first validate its original bytes, remove the old checkpoint, and
+generate a new one over the final replacement bytes; an unchanged file can
+retain its original checkpoint.
+
+After validating framing and the final checkpoint, this illustrative command
+computes the digest independently:
+
+```bash
+head -n -1 session.jsonl | sha256sum
+```
+
+This assumes GNU coreutils `head` (negative `-n` means all but the last physical
+line) and `sha256sum`, an LF-terminated file, and no shell/text-mode newline
+conversion. It is not a complete verifier: it neither validates the checkpoint
+nor checks the event count. Decompress first when necessary; for a gzip stream,
+`gzip -dc session.jsonl.gz | head -n -1 | sha256sum` hashes the same prefix.
+Use pipeline failure checking (for example Bash `set -o pipefail`) in automation.
+Other languages can use their standard SHA-256 library over the same byte slice;
+no GH-AW import, SDK, or dedicated verification command is required.
+
+#### 3.5.2 Fixed checkpoint test vectors
+
+The [machine-readable fixed vectors](/gh-aw/schemas/session-checkpoint-vectors.json)
+are published with this specification. Decode each JSON `prefix` string once,
+then encode it as UTF-8 without a BOM or extra newline. Those bytes, and only
+those bytes, are the hash input. Append a checkpoint with the recorded digest
+and count using the envelope above, then one LF; `provenance.index` equals the
+count. The checkpoint starts at `byteLength` and is excluded in its entirety.
+
+| Vector | Prefix bytes | Messages | SHA-256 |
+| --- | --- | --- | --- |
+| `empty` | 0 | 0 | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `header-only` | 149 | 1 | `cbb35da31a8a8406a9eef5fb071e776a76e0a9326ec68ecb25919ce8c377c2f9` |
+| `unicode` | 63 | 1 | `979b08a932220e18595a1723aaa95a656ebae775e60a7b64412a5ef0d5270d4f` |
+| `whitespace-crlf` | 58 | 1 | `d4eb4207f2e66b543e32a77e663c64bb5e64ae95f9ab03a49e030b03d4de32a0` |
+
+`header-only` is the exact compact `session.format` line in the vector file
+followed by LF; it pairs with the illustrative checkpoint above. `unicode`
+contains literal UTF-8 `雪 ☃ 😀` and a final LF. `whitespace-crlf` begins with
+one space, contains a space after the first comma and literal backslash-`n`
+inside the string, and ends with CRLF. The last two vectors isolate hashing
+boundaries; they are not complete unified files because they lack the leading
+header. The whitespace vector also deliberately violates compact-writer
+framing. An empty canonical sequence is permitted by T-UAS-004, so its hash is
+defined; a full unified artifact still requires `session.format`, making
+`header-only` the minimum full-file prefix.
+
+#### 3.5.3 Security considerations (Informative)
+
+An embedded checkpoint enables self-contained integrity verification and
+corruption detection. It does not authenticate the producer or independently
+protect against an attacker who can rewrite the artifact and recompute the
+checkpoint. Checkpoint-only changes are not protected by the digest; consumers
+must validate checkpoint fields and counts separately.
+
+This independent GH-AW feature is inspired by the tamper-evident audit mechanisms
+of the OWASP Agent Control Standard (ACS), not an implementation of its Guardian
+audit protocol. It does not claim full ACS Audit or ACS Crypto conformance.
+Future work could independently publish checkpoints through OpenTelemetry to
+a trusted external system such as CAO, providing a stronger tamper-evident
+guarantee. That publication, CAO/Guardian integration, per-message hash chains,
+digital signatures, and external storage are out of scope.
+The runtime uses its standard cryptographic library without new dependencies.
 
 ### 3.6 Generated schemas and local tools (Informative)
 
@@ -562,6 +838,8 @@ execution evidence and cannot recover missing downstream artifacts.
 Ambiguous called-workflow artifact matches and invalid published files fail
 explicitly; invalid published data does not silently fall back to reconstruction.
 
+To fetch the unarchived `uas.jsonl` itself instead of using `gh aw sessions download`, use the REST API artifact download endpoint as shown in [Download from the command line](/gh-aw/reference/artifacts/#download-from-the-command-line).
+
 ### 3.8 Compact unified session (Normative)
 
 A **compact unified session**, compact profile version `1`, is a deterministic,
@@ -579,7 +857,8 @@ preserve encounter order and retain only these event kinds and `data` keys:
 | Event kind | Scalar `data` fields |
 | --- | --- |
 | `session.format` | `version` |
-| `workflow.info` | `engineId`, `agentVersion`, `cliVersion`, `awfVersion`, `mcpgVersion`, `model`, `requestedModel`, `triggerType`, `dryRun`, `workflowId`, `workflowCallId`, `repository`, `runId`, `runAttempt`, `ref`, `sha` |
+| `runtime.container` | `component`, `imageId`, `runId`, `runAttempt`, `evidenceIntegrity`; bounded valid `repoDigests` manifest references |
+| `workflow.info` | `engineId`, `agentVersion`, `cliVersion`, `awfVersion`, `mcpgVersion`, `model`, `requestedModel`, `triggerType`, `dryRun`, `workflowId`, `workflowRef`, `workflowSha`, `workflowCallId`, `repository`, `runId`, `runAttempt`, `ref`, `sha` |
 | `session.result` | `sourceEngine`, `numTurns`, `durationMs`, `totalCostUsd`, `status`, `sourceType`, `sessionId`, `agentId` |
 | `usage.report`, `firewall.token_usage` | `stepIndex`, `provider`, `model`, `purpose`, `status`, `aic`, `totalAic`, `premiumRequests`, `durationMs`, `sessionId`, `agentId` |
 | `guardrail.admission` | `status`, `maxAiCredits`, `threatDetectionMaxAiCredits`, `evalsMaxAiCredits` |
@@ -593,6 +872,8 @@ preserve encounter order and retain only these event kinds and `data` keys:
 | `engine.retry` | `sourceEngine`, `sourceType`, `sessionId`, `agentId`, and validated `attempt`, `maxRetries`, `backoffMs` from Section 6.4 |
 | `grader.result` | `id`, `status`, `value`, `score`, `unit`, `passed`, `direction`, `threshold`, `enabled`, `min`, `max`, `version` |
 
+`workflow.info` MAY additionally retain `data.executionEnvironment`, restricted
+to string `os`, `architecture`, `imageOS`, and `imageVersion` fields.
 `session.result`, `usage.report` and `firewall.token_usage` MAY additionally retain `data.usage`, but only
 its scalar `totalTokens`, `inputTokens`, `outputTokens`, `reasoningOutputTokens`,
 `cacheReadInputTokens`, `cacheCreationInputTokens`, and `inputTokensIncludeCache`
@@ -625,8 +906,9 @@ Retry diagnostics and arbitrary provider payloads MUST NOT enter compact output.
 
 **T-UAS-077 — Hard output limits.** The serialized compact JSONL MUST contain at
 most **128 records** and **16,384 UTF-8 bytes**, including JSON escaping and one LF
-after each retained record. Each candidate is projected and serialized before
-budget admission. A record that would exceed either limit MUST be omitted whole;
+after each retained record. Each candidate is projected and serialized per
+T-UAS-098 before budget admission. A record that would exceed either limit MUST
+be omitted whole;
 the producer MAY retain a later, smaller record that fits, without reordering.
 When the byte/event limits are reached, the serializer MUST preferentially
 discard low-priority records rather than silently retain only an initial prefix.
@@ -660,9 +942,12 @@ exportable event clock, after transport-budget admission.
 MUST snapshot the nonempty regular file's size, reject a symlink at the file
 path, and inspect no more than the first **67,108,864 bytes** of that snapshot.
 It MUST frame records incrementally without retaining more than **16,384 source
-bytes per line**. An oversized line MUST be discarded through its next LF
-without decoding or parsing its unbounded content; subsequent complete records
-remain eligible. A final unterminated record MAY be decoded only when it reaches
+bytes per line**. An oversized line MUST be skipped through its next LF without
+decoding or parsing its unbounded content. A producer MAY recover bounded
+`workflow.info` metadata by skipping the oversized `githubEvent` object and
+retaining only bounded event identity fields from it. The oversized line still
+counts as truncated, and subsequent complete records remain eligible.
+A final unterminated record MAY be decoded only when it reaches
 the snapshotted file end, not when a scan limit cuts it off. Source growth MUST
 NOT extend the scan. Retained-size records with invalid UTF-8 or JSON, I/O errors,
 missing files, empty files and non-regular files MUST fail explicitly rather than
@@ -842,20 +1127,24 @@ source for opaque fields.
 | `prompt.system`, `prompt.user` | Split activation prompt file contents with source provenance, when available; omitted from default summaries. |
 | `skill.inventory`, `skill.conflict` | Activation inventory of available skills and deterministic exact-name/scope conflicts from `skill_inventory.json`. Similar names are not automatically conflicts; conflict reports are advisory and do not assert which skill an engine selected. Absent inventory means unavailable evidence, not an empty installation. |
 | `skill.invoked`, `skill.context_delivered_ref` | Native agent observations of selected skill and delivered context reference, respectively. Only explicit engine observations establish usage; skill contents and unrecognized payload fields are excluded from the unified projection. Engines without such events have unknown usage, not zero usage. |
-| `mcp.rpc.request`, `mcp.rpc.response` | MCPG `REQUEST`/`RESPONSE` or `rpc_request`/`rpc_response`, with flat RPC metadata and error code/message. |
+| `mcp.rpc.request`, `mcp.rpc.response` | MCPG `REQUEST`/`RESPONSE` or `rpc_request`/`rpc_response`, with flat RPC metadata and error code/message. An agent-phase `mcp-logs/rpc-messages.jsonl` response with direction `IN`, a nonempty server ID, and structured error code `-32006` records `integrityBelowMinimum: true` and retains only the error code, not its message or details. The observation does not establish why a task was incomplete; missing observations do not prove that no denial occurred. |
 | `mcp.difc.filtered`, `mcp.guard.blocked` | DIFC and guard-policy diagnostics; no inferred successful tool outcome. |
 | `mcp.tool_call`, `mcp.event` | Structured gateway calls or other gateway log messages. |
 | `mcp.configuration` | Sanitized pre-startup inventory from `mcp-logs/configuration.jsonl`, including detection-phase gateways when present. `servers` retains only `serverName`, recognized `transport`, explicit boolean `required`, and string `tools` filters. An empty inventory or tool filter is preserved; absent settings are not inferred. URLs, container images, commands, arguments, environment, headers, credentials, gateway settings, policies, and unknown fields are omitted before persistence. Registered secrets are additionally redacted by the session artifact writer. This records configuration, not successful connections or available tools. |
+| `mcp.inventory` | Post-initialization gateway discovery for the matching run and attempt. Retains server names, reported versions and logical gateway references, availability, and listed tool names only. An unavailable or potentially paginated list does not imply tools are absent. Native agent starts may also carry bounded `availableTools`; repeated native lists can expose changes without relying on tool invocations. |
+| `connector.azure_token_broker` | Timestamped, allowlisted broker lifecycle, cache, renewal, assertion, and exchange observations from `azure_token_broker.jsonl`, with `connector` provenance and `agent` or `safe-output` phase. Payloads contain only the fixed event name; tokens, assertions, identities, scopes, endpoints, error details, and other fields are excluded. `broker.audit.truncated` indicates a per-broker event limit or aggregate size limit. Evidence is best-effort; missing evidence does not establish that no exchange occurred. |
 | `firewall.http_access` | AWF network audit observations, including operational entries without a host. |
-| `firewall.token_usage`, `firewall.model_routing`, `firewall.upstream_error`, `firewall.steering`, `firewall.event` | API proxy accounting, essential AWF model-routing selection/request records, identifier-only upstream error responses (T-UAS-082), token/time steering, tracker and other firewall messages. |
+| `firewall.token_usage`, `firewall.model_routing`, `firewall.agent_runtime_outcome`, `firewall.upstream_error`, `firewall.steering`, `firewall.event` | API proxy accounting, essential AWF model-routing selection/request records, protected host-owned agent runtime termination outcomes (`api-proxy-logs/agent-runtime/host-outcome.json`), identifier-only upstream error responses (T-UAS-082), token/time steering, tracker and other firewall messages. |
 | `model.config`, `model.baseline_estimate` | Runner-written configured routing/model policy, budget, and baseline model (T-UAS-080), and the collector's counterfactual baseline repricing for routed runs (T-UAS-081). |
-| `safe_output.request`, `safe_output.result`, `safe_output.error` | Requested operation identities, executed item identities, and structured error codes. Requests are not execution results. Bodies, titles, raw errors, messages, and arbitrary metadata are excluded. |
+| `routing.observation` | The collector's verdict on a routed run: whether its result counts as evidence about the pair AWF selected, or why not (T-UAS-094). |
+| `safe_output.request`, `safe_output.result`, `safe_output.error` | Requested operation identities, executed item identities, and structured error codes. Code-publication results may include `repo` (the target PR repository), `headRepo` (the repository containing the published commits and branch head), `commitSha` (the produced code commit), `headSha` (the final remote branch head after all safe-output pushes), and `revisionStatus` (`confirmed` or `unavailable`). The head repository can differ from both the target and workflow repositories; when unavailable, it is not inferred. If `create-pull-request` skips the CI-trigger push, the PR creation response confirms the head only when it matches the published code commit. An unavailable revision is explicit and is never inferred from local state. Requests are not execution results. Bodies, titles, raw errors, messages, and arbitrary metadata are excluded. |
 | `safe_output.execution` | Handler application outcomes from `safe-output-executions.jsonl`, transported in `safe-outputs-items`: operation `type`, zero-based `messageIndex`, `status`, and `staged`. Status is `success`, `failed`, `skipped`, `warning`, `cancelled`, `deferred`, `delegated`, or `staged`. This is the handler's run-time snapshot, not later human adoption, object survival, or longitudinal repository Value. Buffered reviews remain deferred until final submission; submission failures and skips replace provisional success. Delegation to a standalone step, custom action, or custom job is not evidence of application. Exporting a custom action payload records delegation, not application; available `workflow.job_result` observations preserve actual job success or failure separately. An optional canonical HTTPS GitHub resource `url` preserves numeric resource IDs, commit hashes, and recognized comment/review anchors, without credentials, query parameters, or free-form fragments. GitHub Enterprise uses the configured server origin; unrecognized URLs are omitted. Claim-scoped outcome files retain their source path in provenance. |
+| `sdiff.coverage`, `sdiff.observation`, `sdiff.group` | Optional best-effort evidence from `structural-diffs.json`, collected after isolated structural analysis. Coverage records the version, status, unverified snapshot/analysis provenance, and per-feature availability counts. Observations keep opaque `pathId`, change kind (`op`), evidence `mode`, fingerprint (`fp`), bounded `edits` (`op`, `fp`, `ev` for evidence features), and the `omitted` edit count. Groups correlate repeated `fp` and `op` across `pathIds` and report the occurrence count (`n`). These aliases apply only to UAS, not the analysis artifact. The events have `sdiff` component and `conclusion` phase provenance, with no invented timestamps. Raw paths, source, identifiers, and arbitrary artifact fields are excluded. Missing, rejected, or redacted evidence is unavailable, not proof that no edits occurred. |
 | `lifecycle.adoption` | A post-run supplement from `gh aw logs --adoption --adoption-dir`, written as `adoption-session-<runID>.jsonl`. The supplement carries distinct delivery, adoption, and survival fields plus source run correlation. It is a separate observation stream: consumers MAY join it to the original session by `sourceRunId`, but MUST NOT append it to or rewrite the original run's immutable `usage/aw_session.jsonl`. |
 | `experiment.state`, `experiment.assignment` | Downloaded state and assignment observations, including historical state retained in the supplied snapshot. |
-| `grader.manifest`, `grader.result` | Essential deterministic grader definitions/results, without scripts; grading does not invent event time. Conclusion publishes built-in results and registers custom IDs. Later custom results remain in the separate `graders` artifact and MUST NOT rewrite the published session. The [grader specification](/gh-aw/specs/graders-specification/#read-only-operational-value-reporting) defines read-only primary-grade reporting; compact notifications are not a complete grader-result transport. |
+| `grader.manifest`, `grader.result` | Essential deterministic grader definitions/results, without scripts; grading does not invent event time. Full result projections retain observed measurement `evidence` (`mode`, `interpretation`, `sampleSize`). Conclusion publishes built-in results and registers custom IDs. Later custom results remain in the separate `graders` artifact and MUST NOT rewrite the published session. The [grader specification](/gh-aw/specs/graders-specification/#read-only-operational-value-reporting) defines read-only primary-grade reporting; compact notifications are not a complete grader-result transport. |
 | `eval.result` | Evals JSONL observations, preserving answers, IDs, and observed timestamps. |
-| `usage.report`, `execution.result`, `detection.result`, `workflow.info` | Existing accounting, execution evidence, detection verdicts, and run metadata. `workflow.info` retains available `cliVersion` (gh-aw), `awfVersion`, `mcpgVersion`, `engineId`, `agentVersion`, observed `model`, `requestedModel`, compact `modelRouting`, and `triggerType` from `aw_info.json`. `requestedModel` prefers `requested_model` and falls back to `model` for earlier metadata. Unavailable values are not inferred. |
+| `usage.report`, `execution.result`, `detection.result`, `workflow.info` | Existing accounting, execution evidence, detection verdicts, and run metadata. `workflow.info` retains available `cliVersion` (gh-aw), `awfVersion`, `mcpgVersion`, `engineId`, `agentVersion`, observed `model`, `requestedModel`, compact `modelRouting`, `triggerType`, and the allowlisted `githubEvent` projection from `aw_info.json`. `requestedModel` prefers `requested_model` and falls back to `model` for earlier metadata. Unavailable values are not inferred. |
 | `workflow.job_result` | Conclusion's GitHub Actions dependency snapshot from `needs`, passed through `GH_AW_JOB_RESULTS`. Each record contains the stable `jobId` and its observed `result`: `success`, `failure`, `cancelled`, or `skipped`. Optional `durationMs` is the completed Actions job's `completed_at - started_at` in milliseconds, excluding queue time. Outputs and other dependency fields are excluded. Records have workflow component, conclusion phase, and `usage/aw_session.jsonl` provenance, with deterministic job-ID order and no invented timestamp. |
 | `memory.push` | Compiler-projected repo-memory job outputs from `GH_AW_MEMORY_SAVE_RESULTS`. Records contain only the memory ID, trusted job and step outcomes, and persistence status; branch and remote commit are present only for a confirmed saved push. Memory contents and error text are excluded. Records have memory component, conclusion phase, and `usage/aw_session.jsonl` provenance. |
 | `model_routing.outcome` | The harness's observed routing status, wire model, effective endpoint, selected endpoint, effort, applied effort, and failure code from `agent/awf-routing-outcome.json`; free-form detail is excluded. |
@@ -868,6 +1157,8 @@ source for opaque fields.
 | `plugin.installation` | Successful plugin installations retain the pinned `plugin` reference, `repository`, `ref`, local checkout `path`, and `status: "installed"`, with the installation timestamp. CLI and directory-based engines record success after installation or staging; Claude records the checked-out directory made available through `--plugin-dir`, and Codex records success after marketplace registration and plugin installation. The collector prefers `plugin-installations.jsonl` over its `usage/` copy. Credentials and unrecognized fields are excluded; absent evidence does not imply an installation. |
 | `session.collection_warning`, `session.collection` | Explicit collection diagnostics and coverage. |
 | `session.format` | Leading collector-owned file-format metadata, distinct from source-native events with the same type. |
+
+Structural analysis computes a cross-run digest for each retained, feature-backed edit with a known language. The Unified Agent Session MUST omit it unless the workflow explicitly opts in with `tools.lsp.structural-diff.cross-run-fingerprints: true`. With opt-in, an eligible edit in `sdiff.observation` can carry `xfp: {version: 1, sha256: "<64 lowercase hex characters>"}`. This additive field is absent from legacy reports and textual edits; the event types, existing fields, and per-analysis `fp` and `pathId` semantics do not change. Consumers that do not need cross-run correlation can ignore `xfp`. Consumers that reject unknown properties must update their schema before reading opted-in sessions. Digest comparisons must use the same algorithm version. Unlike `fp`, `xfp` is unkeyed and can link records across runs and repositories and confirm guesses about changed source. See the [LSP integration specification](/gh-aw/specs/lsp-integration-specification/#52-trust-bounds-and-uas) for the canonical input.
 
 Pull-request creation and branch-push outcomes also retain `data.execution_trace`,
 an ordered sequence of self-describing four-letter branch mnemonics joined by
@@ -927,10 +1218,22 @@ imply that an engine selected the wrong skill.
 
 `firewall.token_usage` and its `usage.report` alias expose the following
 source-dependent fields: `provider`, `model`, `purpose` (for example `agent`,
-`subagent`, or `routing_classification`), `agentName`, `callerSource`, `path`,
-`xInitiator`, `requestId`,
+`subagent`, `routing_classification`, `evals`, or `routing_judge`), `agentName`,
+`callerSource`, `path`, `xInitiator`, `requestId`,
 `status`, `durationMs`, `aic`, `totalAic`, `premiumRequests`, `steering`,
-`steeringDelivery`, and `usage`. `steering` is the AWF notice delivered on that
+`steeringDelivery`, and `usage`. `firewall.token_usage` additionally exposes
+`modelFallback`, an identifier-only projection of AWF's per-request
+`model_fallback` object containing only `model`, `fromModel`, `requestedModel`,
+`provider`, and `reason`; malformed or redacted subfields are dropped while retaining `{}`
+whenever AWF supplied an object so fallback presence is never erased. This
+projection applies only to `firewall.token_usage` and `firewall.model_routing`.
+Only protected agent-phase `firewall.token_usage` records can carry the
+optional pair `baselineModel` and `baselineAic`, projected from AWF's
+`baseline_model` and `baseline_ai_credits`. These are a comparison model and
+its estimated credits for this response, not a charge. They never contribute
+to `aic`, `totalAic`, or budget enforcement. A verified zero is a price.
+`steering` is the AWF
+notice delivered on that
 request, retaining only its `type` (`ai_credit`, `timeout`, or `token`) and
 `threshold` (80, 90, 95, or 99); unrecognized values are dropped. AWF writes it
 at most once per threshold per run. `steeringDelivery` is AWF's
@@ -1014,7 +1317,8 @@ and emit its workflow metadata as `workflow.info` with agent-phase provenance.
 The event MUST retain observed `model`, prefer `requested_model` for
 `requestedModel`, and project only status, source, provider, wire model, model,
 effort, applied effort, effective endpoint, selected endpoint, mode, selected
-ID, router version, and failure code into `modelRouting`. The collector MUST
+ID, router version, selection source, fallback reason, fallback tier, and
+failure code into `modelRouting`. The collector MUST
 also emit `agent/awf-routing-outcome.json` as `model_routing.outcome` in the
 agent phase, retaining status, wire model, effective endpoint, selected
 endpoint, effort, applied effort, and failure code. Free-form detail MUST NOT
@@ -1032,7 +1336,12 @@ accepting each snake_case source spelling and its camelCase equivalent:
 
 | Field | AWF source | Meaning |
 | --- | --- | --- |
-| `rankedChoices` | `ranked_choices` | Route choices in AWF order. Each entry has a one-based `rank` equal to its array position, `model`, and `effort` as supplied, including an explicit `null`. `id` appears only when supplied. |
+| `role` | `role` | Host-staged sub-agent role name on protected `stage: "subagent_selection"` records (never `main`); invalid values are dropped. |
+| `effort` | `effort` | Selected reasoning effort (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, or `null`) on protected `stage: "subagent_selection"` records; invalid values are dropped. |
+| `selectionSource` | `selection_source` | Whether AWF selected the model via `"router"` or `"fallback"` on main-agent selection records, or `"router"` or `"tier_fallback"` on protected `stage: "subagent_selection"` records; absent on older AWF releases. Invalid values are dropped. |
+| `fallbackReason` | `fallback_reason` | Identifier-only routing failure code (such as `no_route` or `router_unavailable`) that triggered fallback, or `null` on a router pick; absent on older AWF releases. Non-identifier values are dropped. |
+| `fallbackTier` | `fallback_tier` | Coding tier (`"standard"`, `"premium"`, `"unclassified"`, `"lightweight"`, or `"none"`) chosen by the fallback walk, or `null` on a router pick; absent on older AWF releases. Invalid values are dropped. |
+| `rankedChoices` | `ranked_choices` | Route choices in AWF order. Each entry has a one-based `rank` equal to its array position, `model`, and `effort` as supplied, including an explicit `null`. `id` appears only when supplied. Omitted when the source record supplies `null` (such as on a fallback selection). |
 | `eligibleChoices` | `eligible_choices` | Count of choices remaining after inventory and policy filtering. |
 | `catalogueOverlap` | `catalogue_overlap` | Count of routing-table choices present in the live catalogue. |
 | `selectedEndpoint` | `selected_endpoint` | Selected endpoint, including on request records. The existing `endpoint` field is unchanged. |
@@ -1041,6 +1350,7 @@ accepting each snake_case source spelling and its camelCase equivalent:
 | `unavailable` | `unavailable` | Request-telemetry dimensions AWF did not observe, such as `model` and `effort`. It is not a list of unavailable models. |
 | `status` | `status` | Observed HTTP status, independent of `outcome`. |
 | `phase` | `phase` | AWF failure phase, such as `primary` or `bootstrap`; distinct from the provenance phase. |
+| `modelFallback` | `model_fallback` | Identifier-only projection (`model`, `fromModel`, `requestedModel`, `provider`, `reason`) of AWF's per-request model-recovery object; retains `{}` whenever AWF supplied an object even if all subfields are malformed. |
 
 The collector MUST NOT sort, deduplicate, truncate, or otherwise reorder ranked
 choices, and MUST NOT infer counts from their length. Absent fields MUST remain
@@ -1087,15 +1397,24 @@ malformed JSON, and arrays with any record that violates the following contract
 MUST produce a collection warning rather than model-resolution events.
 
 Each payload has required non-empty strings `engine` and `role` (`main` or the
-sub-agent name) and `configured_model`; `resolved_model` and `provider` are
-strings or `null`; `status` is `resolved` (an alias resolved against the live
-catalogue), `exact` (an exact id passed through unchanged), or `failed`; and
-`cause` is `null` unless `status` is `failed`, when it is `model_unavailable`,
-`catalog_unavailable`, or `unsupported_endpoint` and `resolved_model` is `null`.
+sub-agent name), and required string `configured_model` (which may be empty `""`
+for omitted-model defaults); `resolved_model` and `provider` are strings or
+`null`; `status` is `resolved` (an alias or tier-fallback selection resolved
+against the live catalogue), `exact` (an exact id passed through unchanged), or
+`failed`; and `cause` is `null` unless `status` is `failed`, when it is
+`model_unavailable`, `catalog_unavailable`, `unsupported_endpoint`, or
+`no_eligible_candidate` and `resolved_model` is `null`. Optional provenance
+fields `effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or
+`null`), `tier` (`standard`, `premium`, `unclassified`, `lightweight`, `none`,
+or `null`), and `selection_source` (`tier_fallback`, `router`, or `null`) record
+automatic model selections when present and are omitted on legacy records; on
+`failed` records `effort` and `tier` MUST be omitted or `null`.
 `unsupported_endpoint` means the model is live, but its `/reflect`
 `supported_endpoints` on the configured provider do not include the endpoint the
-engine calls (for example `/responses` for Codex sub-agents), or the alias
-resolves only to such models. Unknown source fields are
+engine calls (for example `/responses` for Codex), or the alias
+resolves only to such models. `no_eligible_candidate` means the provider's model
+catalogue is ready, but no available model satisfies the engine, policy,
+endpoint, effort, and preflight constraints (see [Automatic Model Selection Specification](/gh-aw/specs/automatic-model-selection-specification/)). Unknown source fields are
 excluded; an absent record does not imply that a model was or was not resolved.
 
 #### Routing analytics
@@ -1122,7 +1441,16 @@ selected `aw_info.json` copy) as exactly one `model.config` event per run, with
 | `models.allowed`, `models.blocked` | Compiler → runner | Configured model allow/block policy sent to AWF, kept separate from the runtime inventory and routing candidate pool. Empty lists mean no restriction; the object is absent without the firewall or when a rule is expression-valued. |
 | `maxAiCredits` | Runner | Effective per-run budget: the evaluated compiled literal or repository-default expression (`vars.GH_AW_DEFAULT_MAX_AI_CREDITS`, falling back to `1000`), or the admitted allowance. |
 | `maxAiCreditsSource` | Compiler → runner; collector | `frontmatter` (explicit `max-ai-credits`), `default` (the repository-default expression), or `admission` when an admitted `guardrail.admission` allowance replaced the configured budget. Recorded from configuration provenance, never inferred from the value. |
-| `baselineModel` | Runner (agent phase) | Concrete main model the run would use without routing, after alias resolution: the recorded `main` model resolution; for unrouted runs, `model_selection.resolved_model`; for routed Copilot runs, the configured model resolved against the run's alias map and AWF reflection. Never `auto` and never the routed selection. |
+| `baselineModel` | Runner (agent phase) | Concrete main model the run would use without routing. Unrouted runs use the recorded `main` resolution or `model_selection.resolved_model`. Routed runs use the independent startup choice below, never the routed selection, `auto`, or a router value. |
+
+For routed Copilot, Claude, Codex and Pi runs the harness resolves a configured
+pin or alias against the live provider catalogue. For a router value or omitted
+model it uses an effective override, then the authored `models[""]` default,
+then the [non-routed selector if eligible](/gh-aw/specs/automatic-model-selection-specification/#63-no-routing-baseline).
+The runner checks the startup evidence against the engine, compiled provider
+and reflected inventory after the agent exits. This lookup does not produce a
+`model.resolution`. Without a concrete result, including on declarative
+passthrough and selector-less automatic paths, the field is absent.
 
 All values are identifier-shaped metadata; prompts, transcripts, secrets, and
 free-form diagnostics MUST NOT be recorded. Every field other than
@@ -1135,24 +1463,42 @@ absence MUST NOT be read as routing being disabled.
 `routing.enabled: true`, the collector emits one `model.baseline_estimate` event
 with `collector` provenance, phase `conclusion`. Explicitly unrouted runs and runs
 without `model.config` have no estimate; readers MUST treat a missing estimate as
-unknown, not zero. The estimate reprices each agent-phase main-agent proxy request
-(`firewall.token_usage`) at `baselineModel` with `computeInferenceAIC`, using the
-request's recorded input, output, cache-read, cache-write, and reasoning tokens and
-its `input_tokens_include_cache` semantics (provider default when absent). Each
-`request_id` is counted once. Native session accounting copies and detection- or
-evals-phase requests are never included.
+unknown, not zero. AWF prices the observed usage at the registered baseline
+model while the request's effective prices are available. The collector sums
+these estimates once per main-agent `request_id`. It never repeats the startup
+lookup, reads a local tariff to fill gaps, or reprices historical sessions.
+
+Use only agent-phase `token-usage.jsonl` and `model-routing.jsonl` from
+`sandbox/firewall/logs/api-proxy-logs/` or `sandbox/firewall/audit/api-proxy-logs/`.
+The request ID and canonical provider must agree, and the quote must match
+`model.config.baselineModel` and the configured routing provider (Copilot if
+omitted). A known main request with invalid usage or a missing, conflicting,
+mismatched, negative or non-finite estimate is unpriced. Missing evidence on
+older AWF versions never means zero. Native accounting copies, `usage.report`,
+and detection- or evals-phase requests are never included.
 
 Attribution uses only proxy-written and runner-written evidence: requests with
 `purpose: routing_classification` are the classifier and are excluded; requests
 AWF recorded as `routed: deviated` whose requested model matches a runner-declared
 `aw_info.json.sub_agent_models` entry are sub-agent requests and are excluded;
 requests AWF recorded as `routed: as_selected` that do not match a declared
-sub-agent are main requests. Any other request — no request record, conflicting
-records, a missing request ID, or an `as_selected` request matching a declared
-sub-agent — is counted in `unattributedRequests`. `model_routing.outcome`,
-agent-authored reports, differing models or endpoints, and `xInitiator` alone are
-never attribution evidence. An undeclared sub-agent that inherits the selected
-model is indistinguishable from the main agent in this evidence.
+sub-agent are main requests. When a dynamically bound declared sub-agent role has an unambiguous
+protected proxy-written `firewall.model_routing` record with
+`stage: "subagent_selection"` and valid `selection_source` (`"router"` or
+`"tier_fallback"`) from `sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl`
+or `sandbox/firewall/audit/api-proxy-logs/model-routing.jsonl`, that child's
+resolved provider and concrete wire model replace (do not append to) its
+compile-time model and glob patterns in both baseline attribution and routing
+observation. Statically pinned sub-agents, uncorroborated agent-writable records
+(such as `agent/model-resolution.json` or legacy `sandbox/firewall-audit-logs/`),
+undeclared roles, `main`, and conflicting or malformed selections never rewrite
+compile-time declarations. Any
+other request — no request record, conflicting records, a missing request ID, or
+an `as_selected` request matching a declared sub-agent — is counted in
+`unattributedRequests`. `model_routing.outcome`, agent-authored reports,
+differing models or endpoints, and `xInitiator` alone are never attribution
+evidence. An undeclared sub-agent that inherits the selected model is
+indistinguishable from the main agent in this evidence.
 
 | Field | Meaning |
 | --- | --- |
@@ -1162,7 +1508,144 @@ model is indistinguishable from the main agent in this evidence.
 | `mainRequests` | Main-agent requests attributed by the rules above. |
 | `pricedRequests`, `unpricedRequests` | Main requests with and without baseline pricing and complete token counts. Unknown pricing is unpriced, never zero cost. |
 | `unattributedRequests` | Agent-phase requests that could not be attributed. |
-| `complete` | `true` only when `baselineModel` is known, at least one main request was observed, and no request is unpriced or unattributed. A priced subtotal with unpriced or unattributed requests is incomplete. |
+| `complete` | `true` only when `baselineModel` is known, the protected logs are complete, at least one main request was observed, and no request is unpriced or unattributed. A priced subtotal with unpriced or unattributed requests is incomplete. |
+
+**T-UAS-094 — Routing observation.** The conclusion job's collector emits one
+`routing.observation` event, with `collector` provenance and phase `conclusion`,
+for a run in which AWF recorded a selection (`firewall.model_routing` with
+`stage: selection`) and the agent made at least one agent-phase proxy request
+other than the classifier's. A run that was not routed, or whose agent made no
+request, has no observation, and neither does a session collected outside the
+conclusion job, which lacks the final job results. Readers MUST treat a missing
+observation as no verdict, never as a failure. Events of this type from any other
+source are dropped.
+
+The event records only the verdict: whether the run's result counts as evidence
+about the selected pair, and if not, why. The selected pair, the requests that ran
+it, and their priced usage stay in the run's `firewall.model_routing` and
+`firewall.token_usage` events. Unlike baseline repricing (T-UAS-081), this verdict
+does not need to distinguish the main agent from a sub-agent that used the same
+pair. At least one agent request must be recorded as `routed: as_selected`.
+The verdict excludes classifier requests but also considers request records
+without usage. Missing, un-ID'd, or conflicting request evidence is unattributed.
+A collection warning affecting agent-phase routing or token-usage logs also
+prevents the remaining records from confirming a selected-pair match.
+A request marked `as_selected` is also unattributed when AWF records per-request
+model fallback (`model_fallback` / `modelFallback`) on either its
+`firewall.model_routing` or `firewall.token_usage` record, or when those records
+disagree on `provider`; requested and echoed response model names are not
+string-compared because upstream providers may normalize equivalent identifiers
+differently, including dot-versus-hyphen forms.
+Such a conflict also prevents the routing receipt summary from identifying the
+selected pair as served, even if another request has clean selected-pair evidence.
+A `routed: deviated` request matching no declared sub-agent is a pair mismatch.
+A deviation matching a declaration that also matches the selected model is
+unattributed: it could be effort drift on the same model or model drift within
+a broad pattern. Other declared sub-agent deviations are ignored.
+
+| Field | Meaning |
+| --- | --- |
+| `outcome` | `success`, `failure`, or `skip`. |
+| `reason` | Present only with `skip`: `cancelled`, `infrastructure`, `rate_limited`, `pair_mismatch`, or `unknown_evidence`. |
+
+The agent phase succeeded when the agent job succeeded and its validated safe outputs include at
+least one terminal output (a valid `noop` counts; a continuation request does not)
+with no validation errors and no incomplete report. Rules apply in order:
+
+1. `skip` with `cancelled` when the agent job, its final harness attempt, or the
+   `safe_outputs` job was cancelled, when AWF's protected host-owned runtime
+   outcome (`firewall.agent_runtime_outcome` from
+   `sandbox/firewall/logs/api-proxy-logs/agent-runtime/host-outcome.json` or
+   `sandbox/firewall/audit/api-proxy-logs/agent-runtime/host-outcome.json`, with
+   no protected-path collection warnings) records `outcome: "cancelled"`, or when
+   the final harness attempt was classed as `cancelled`, or as
+   `cancelled_or_timed_out` without confirmed time-budget expiry
+   (`agent_time_limit_exceeded` in the final harness attempt's `failureClasses`
+   or protected `firewall.agent_runtime_outcome` with `outcome: "timed_out"`).
+   Explicit cancellations (including host-confirmed `cancelled`) remain
+   authoritative even when confirmed timeout evidence is also present.
+2. For a run whose agent phase did not succeed, `skip` with `infrastructure` for platform
+   failures: startup failures, interrupted harness attempts, crash signals, engine
+   outages and timeouts, a safe-output gateway that registered no tools,
+   authentication and policy rejections (including `model_policy_violation`),
+   model/endpoint incompatibilities (including `model_endpoint_mismatch_error`),
+   provider 5xx responses that the engine or AWF recorded for an agent request
+   (on either upstream-error records or non-AWF-guard `firewall.model_routing`
+   request records),
+   and harness infrastructure failure classes.
+   Then `skip` with `rate_limited` for such 429 responses and quota or rate-limit
+   categories and classes. When a markerless run has no in-container harness
+   attempt record and the final startup attempt has no explicit `startup_error`
+   class, a trusted protected `firewall.agent_runtime_outcome` of `timed_out` or
+   `cancelled` treats the run as post-launch runtime termination rather than a
+   startup failure; genuine startup failures without a trusted host runtime
+   outcome continue to trigger the startup-failure veto and skip as
+   `infrastructure`. When the final harness attempt records structured
+   `agent_time_limit_exceeded` or AWF's protected `firewall.agent_runtime_outcome`
+   records `timed_out` confirming that the agent time budget expired, generic
+   `agentic_engine_timeout` and the collector's derived empty-output
+   `engine_outage` cause do not by themselves force `skip: infrastructure`; all
+   other platform signals (including `capi_server_error`, HTTP 5xx,
+   `sdk_session_idle_timeout`, `watchdog`, `authentication_failed`,
+   `api_proxy_guard_rejected`, `model_policy_violation`, `transient_error`,
+   startup failures, crash signals, and rate limits) still take precedence and
+   skip as `infrastructure` or `rate_limited` (even if another behavioral limit
+   is also present). Runs with only generic `agentic_engine_timeout` and no
+   structured harness or host-confirmed timeout remain `skip: infrastructure`,
+   and copies of `host-outcome.json` in agent-writable legacy paths or spoofed
+   event streams are ignored. A generic authentication or proxy-guard rejection
+   (including `model_policy_violation`), or a transient API error such as an HTML
+   challenge, beside a confirmed non-timeout limit (and without confirmed
+   time-budget expiry) belongs to the limit, not the platform.
+   Likewise, a generic `rate_limit_error` or HTTP 429 response beside confirmed
+   `invocation_cap_exceeded` belongs to the invocation cap (which AWF rejects
+   with HTTP 429), whereas explicit provider or quota rate-limit signals
+   (`ai_credits_rate_limit_error`, `capi_quota_exceeded_error`,
+   `capi_quota_exceeded`, `rate_limit_wait_exceeded`,
+   `token_per_minute_rate_limit`), or HTTP 429 and `rate_limit_error` without
+   `invocation_cap_exceeded`, still skip as `rate_limited`. An incomplete report
+   whose reason claims an infrastructure error is neither the agent's own report
+   nor platform evidence, because runtimes use that reason for budgets and
+   rate-limit waits too and the agent can file it. A successful agent phase is not
+   re-examined for transient errors it recovered from, even if applying outputs later failed.
+3. `skip` with `pair_mismatch` when an agent request ran another model or effort,
+   and `skip` with `unknown_evidence` when the requests cannot be attributed.
+4. `failure` when threat detection confirmed a threat (`reason: "threat_detected"`
+   from the conclusion's sanitized detection result, or any confirmed threat
+   flag), even if `safe_outputs` was skipped or failed or a passing agent phase
+   recovered from earlier upstream 5xx or 429 errors. As in the published
+   `detection.result`, only the conclusion's own result supplies a trusted reason.
+5. If the agent phase succeeded, `success` when `safe_outputs` was absent, skipped, or
+   succeeded, including when threat detection was inconclusive (a warning or
+   failure conclusion, a detector failure, or a failed or cancelled detection
+   job). If `safe_outputs` failed, `failure` only when a normal fatal completion
+   report and matching per-item execution evidence establish that every job-fatal
+   failure was a deterministic local contract rejection, such as modifying files
+   outside `allowed-files`. Otherwise `skip` with `infrastructure`, including
+   platform or mixed failures, a manager or setup crash, and missing or partial
+   evidence. Report-only item failures do not affect the verdict.
+6. `failure` when the agent reported that it could not finish or exhausted its
+   prompt, the main conversation recorded a refusal or content filter and the run
+   left no terminal output, the selected pair reached a step, token, credit,
+   tool-denial, or confirmed agent time-budget limit (`agent_time_limit_exceeded`
+   or protected `firewall.agent_runtime_outcome` with `outcome: "timed_out"`,
+   with or without output), or the validator rejected its outputs or found no
+   terminal output.
+7. Otherwise `skip` with `unknown_evidence`, including an agent job that failed
+   after valid terminal output or an unclassifiable agent failure.
+
+The verdict is evidence of validated terminal completion, not of answer quality.
+It uses only engine-neutral evidence (AWF's records, the job results, harness and
+execution records, normalized refusal events, validated safe outputs, and threat
+detection), so the same evidence gives the same verdict for every engine. When
+the full `agent` artifact is unavailable and `conclusion` recovers from
+`agent-output-fallback` alone, the collector reads the minimal main-agent
+refusal indicator (`agent/routing-refusal.json`, containing only a boolean
+`refused` flag and no conversation content) only when no agent conversation
+source is present, preserving the same refusal verdict without copying
+conversation text or altering full-artifact runs. It does not decide whether a
+run may update routing history: re-runs, pull request runs, and experiment
+workflows are excluded by the consumer that keeps that history.
 
 #### Upstream errors
 
@@ -1171,7 +1654,19 @@ model is indistinguishable from the main agent in this evidence.
 proxy) to `firewall.upstream_error`, retaining only `requestId`, `provider`,
 `model`, `httpStatus` (from `status`), and the identifier-only `errorCode`,
 `errorType`, and `errorParam` that AWF extracted from the provider's error
-envelope. `firewall.model_routing` request records likewise retain `errorCode`,
+envelope. When no `upstream-errors.jsonl` exists across the agent firewall
+layouts (for example during `agent-output-fallback` recovery), the collector
+retains `firewall.upstream_error` events from `proxy-events.jsonl` and (outside
+protected session capture) falls back to `agent/upstream-errors-fallback.jsonl`,
+accepting only allowlisted `UPSTREAM_ERROR_RESPONSE` records carrying a
+non-empty `request_id` and integer HTTP `status` (100-599). Unmatched upstream
+errors from eligible sources are preserved, while overlapping `(request_id,
+status)` errors across `proxy-events.jsonl` and
+`agent/upstream-errors-fallback.jsonl` are emitted once from
+`proxy-events.jsonl`. When `upstream-errors.jsonl` is present in the same phase,
+both `proxy-events.jsonl` upstream errors and the fallback file are suppressed
+so merged downloads neither overwrite nor duplicate the full diagnostic.
+`firewall.model_routing` request records likewise retain `errorCode`,
 `errorType`, and `errorSource` (`upstream` or `awf`) from `error_code`,
 `error_type`, and `error_source`. Identifiers MUST match
 `^[A-Za-z0-9_.:-]{1,64}$`; other values are dropped, never truncated or recovered
@@ -1499,13 +1994,18 @@ bounded attempt fields but remain subject to their existing loss budgets.
 **T-UAS-090 — Copilot terminal rate-limit waits.** When the Copilot harness
 observes terminal HTTP 429 evidence, it MUST inspect `Retry-After` only from
 `error`, `session.error`, or `turn.failed` events and from stderr. Assistant and
-tool events MUST NOT be used as `Retry-After` evidence. A valid numeric-seconds
-value or a valid non-expired HTTP-date value MUST determine the requested wait
-duration. The harness MUST wait for that duration unless it exceeds the
-configured `max-delay-ms` limit or the remaining soft-timeout budget, including
-the shutdown buffer. In either exceeded case, the attempt MUST terminate with
-the allowlisted failure identifier `rate_limit_wait_exceeded`. Missing, invalid,
-or expired `Retry-After` values MUST preserve the existing retry behavior.
+tool events MUST NOT be used as `Retry-After` evidence. The Azure signature `429
+Token limit is exceeded` MUST be recognized as terminal HTTP 429 evidence without
+expanding those evidence sources. A valid numeric-seconds value or a valid
+non-expired HTTP-date value MUST determine the requested wait duration. The
+harness MUST wait for that duration regardless of the configured exponential
+backoff `max-delay-ms` limit, unless the wait reaches the remaining soft-timeout
+budget, including the shutdown buffer, exceeds the maximum timer delay of
+2147483647 milliseconds, or exceeds 60000 milliseconds when no valid soft timeout
+is available. In these cases, the attempt MUST terminate with the
+allowlisted failure identifier `rate_limit_wait_exceeded` and report the requested
+retry delay in seconds. Missing, invalid, or expired `Retry-After` values MUST
+preserve the existing retry behavior.
 
 The deterministic conformance suite is
 `actions/setup/js/harness_retry_session.test.cjs`, together with the harness,
@@ -1544,7 +2044,8 @@ All mappings inherit Sections 3–6. The tables identify supported signatures an
 | Agent launch tool result with `agentId` and `resolvedModel` | Retain the tool completion and emit `subagent.configured` for the observed target model. |
 | `system/task_notification` for an observed local agent | `subagent.completed` or `subagent.failed`; retain observed token/tool/duration counters, and mark stopped tasks as cancelled. Other local-agent statuses remain native observations rather than dynamic-workflow events. |
 | Recognized non-init system status with textual message/content | Retain status metadata; use the established assistant-text compatibility view only for actual status text, not user prompts, permission-denial notices, or provider errors. |
-| `system/thinking_tokens`, VCS state, compaction boundary, or status notices | `session.info`; reasoning estimates remain `estimatedTokens`/`estimatedTokensDelta`, never measured usage. VCS kind, branch, and working directory remain available. |
+| `system/compact_boundary` with a native UUID and session ID | `session.compaction_end` for the observed successful boundary, without compaction-attempt coverage. Unidentified boundaries remain `session.info`. |
+| `system/thinking_tokens`, VCS state, or status notices | `session.info`; reasoning estimates remain `estimatedTokens`/`estimatedTokensDelta`, never measured usage. VCS kind, branch, and working directory remain available. |
 | `tool_progress` | Partial `tool.execution_update` with supplied tool identity and elapsed duration; not an inferred completion. |
 | Tool summaries, authentication status, and rate-limit notices | `session.info` with source subtype and observed content/status payloads. Authentication errors retain the error mapping above. |
 
@@ -1601,6 +2102,8 @@ display copies without removing tool inputs from stored traces.
 | --- | --- |
 | Dot-namespaced `type` with object `data` and optional native envelope | Core events retained; other native types retained as extensions. |
 | `session.task_complete` with textual `data.summary` | Retain the native completion event and expose its source-proven final summary as assistant content without duplicating an already observed answer. |
+| `session.compaction_start` and `session.compaction_complete` with `compactionAttemptId` | Use the native attempt ID within the observed conversation and agent scope. Keep starts even when interrupted. Only an explicit terminal result establishes application or failure; pending summaries, replay checkpoints, and unknown outcomes do not establish a compaction boundary. Use `attemptMetrics.durationMs` when supplied; local token estimates and aggregate model-call usage are not measured context sizes or operation latency. |
+| Live `assistant.usage` and durable `session.usage_record.data.usage` with an identified call, classified interaction, and reported input and output totals | Emit `context.inference` with cache-inclusive input; deduplicate matching observations by their shared accounting identity and scope. Do not add cache or reasoning tokens to the reported totals, use a prompt limit as a context window, or infer all-call coverage from the observed receipts. |
 | Recognized Claude-compatible legacy entries | Per-record legacy mappings, with `sourceEngine: "copilot"` on mapped initialization. |
 | Framed `[DEBUG] data:` JSON response with `choices[].message` | `content` → assistant message, `reasoning_text` → reasoning, `tool_calls[].id/function` → starts; preserve argument text when it is not valid structured JSON. |
 | Distinct debug response `usage.prompt_tokens` / `completion_tokens` | Map to input/output tokens and aggregate distinct response contributions. |
@@ -1919,6 +2422,7 @@ assistant messages. The custom adapter also recognizes this signature.
 | `tool_use` with `part.callID`, `part.tool`, and `part.state.input` | `tool.execution_start` with native call ID, name, and input. |
 | Tool state `completed` / `error` | Correlated `tool.execution_complete` with explicit outcome, output/error, and duration only when valid native start/end times exist. |
 | Distinct `step_finish` parts | Accumulate observed turns, cost, native `tokens.total`, `tokens.input`, `tokens.output`, `tokens.reasoning`, and `tokens.cache.read`/`write` into `session.result`. |
+| Settled compaction export with a native message ID and explicit `completed` or `failed` status | `session.compaction_end` scoped to the native session, without compaction-attempt coverage. Retain the separate OpenCode accounting observation; do not treat it as an inference call. |
 | Structured `error` | Preserve `session.error` and terminal errors without inventing a turn count or successful outcome. |
 | Harness `opencode.max_turns` | Retain the explicit budget event and report `maxTurnsHit`. |
 | Native logfmt `message="server unavailable"` with a failed MCP server, or harness `opencode.mcp_failure` | Report the observed server name in `mcpFailures`; preserve harness events without interpreting arbitrary prose as failure evidence. |
@@ -1997,6 +2501,38 @@ not establish tools, turn counts, outcomes, or token accounting. The sampled
 historical runs verify this text path, whereas stream-json mappings are
 documentation-derived synthetic coverage, not evidence that the new invocation
 succeeded in a deployed run.
+
+### 7.10 LangGraph
+
+**T-UAS-093 — LangGraph adapter.** An implementation declaring LangGraph
+support MUST normalize the declared LangGraph trajectory envelope into canonical
+events while preserving observed message order, supported values, native
+identities, and diagnostic records. It MUST prefer the canonical
+`agent-session.jsonl` capture when collecting a unified session, and MUST use
+`agent/langgraph.traj.json` only as the declared native trajectory fallback. It
+MUST NOT duplicate equivalent stdout observations.
+
+| Source observation | Canonical mapping |
+| --- | --- |
+| `messages[]` record with `type: "human"` and `data.content` | `user.message`, preserving the content value exactly. |
+| `messages[]` record with `type: "ai"` and `data.content` | `assistant.message`, preserving the content value exactly; `response_metadata.model_name` maps to the observed model when supplied. |
+| `messages[]` record with `type: "system"` and `data.content` | `session.info`, preserving the content value and supplied model metadata. |
+| AI `data.tool_calls[]` with `id`, `name`, and optional `args` | `tool.execution_start`, mapping the native ID to `toolCallId`, the name to `toolName`, and `args` to `input` without truthiness-based omission. |
+| AI `data.invalid_tool_calls[]` | `langgraph.invalid_tool_call`, retaining the invalid call record as an opaque diagnostic record. |
+| `type: "tool"` with `data.tool_call_id` | `tool.execution_complete`, correlating the observed tool name when its start was observed and retaining content, artifact, status, and explicit error outcome. A status of `"error"` maps to unsuccessful execution; other statuses MUST NOT imply success beyond the supplied observation. |
+| AI `data.usage_metadata` | `usage.report`, mapping supplied token and cache fields, including reasoning tokens. Cache inclusion MUST remain unknown unless matching raw provider counters establish the relationship. These are source-reported observations. |
+| Any other valid message type | `langgraph.message`, retaining the complete native message as an opaque diagnostic record. |
+| Trajectory `exit_status` | `session.result.data.status`; the number of AI messages maps to `numTurns`. |
+| Invalid trajectory envelope, message, tool call, or token count | Reject the malformed trajectory and report a payload-free collection warning, marking the source incomplete while retaining independent evidence and artifacts. Do not fabricate canonical events or accounting values. |
+
+The LangGraph trajectory format is retained as untrusted diagnostic evidence after
+redaction and recovery validation. A trajectory-derived `usage.report` records
+what the trajectory reported; it is not verified accounting evidence, regardless
+of whether it is read from the native trajectory or the canonical capture derived
+from it. Verified accounting claims MUST use an authoritative accounting source
+declared by this specification. Collection MUST not treat LangGraph stdout or the
+diagnostic trajectory as an additional source when the canonical
+`agent-session.jsonl` is present.
 
 ## 8. Renderers and Bootstrap Telemetry (Normative)
 
@@ -2219,13 +2755,15 @@ evidence; compilation alone is not a conformance claim.
 | T-UAS-028, T-UAS-029 | Legacy result; canonical JSON round trip; claimed reversible legacy conversion | Canonical result only; supported content, values, metadata, errors, and extensions survive promised round trips. |
 | T-UAS-030, T-UAS-031 | All token names/aliases, canonical zero versus nonzero alias, overlapping cache/input, invalid numbers | Canonical names emitted; zero wins by presence; no invalid/default counts or cache double counting. |
 | T-UAS-032, T-UAS-033, T-UAS-034 | Two per-turn reports, duplicate report, terminal snapshot, missing duration/cost/turns | Cumulative distinct contributions once; snapshots not added; missing totals omitted. |
-| T-UAS-036–T-UAS-041 | Engine fixtures in 9.3 | Every declared engine signature maps according to Section 7. |
+| T-UAS-036–T-UAS-041, T-UAS-093 | Engine fixtures in 9.3 | Every declared engine signature maps according to Section 7. |
 | T-UAS-042, T-UAS-043 | Canonical-only trace through all renderer variants, trailing extension after result | Initialization/statistics found; command/MCP display correct; originals unchanged. |
 | T-UAS-044, T-UAS-045 | Dangling/orphan calls and a uniquely identifiable sensitive user prompt | Unknown calls not successful; prompt absent from all default summaries and previews. |
 | T-UAS-046, T-UAS-047, T-UAS-048 | Canonical snapshots, alias usage, zero/missing metrics, existing telemetry, no trailing newline, failed append | Correct single projection; no double counting/defaults; safe line boundary; best-effort failure; activity not success. |
 | T-UAS-049, T-UAS-050 | Hostile HTML/fences, mask values, oversized display, partial parse boundary | Safe/redacted publication, explicit truncation, canonical source remains unchanged. |
 | T-UAS-051, T-UAS-052, T-UAS-053 | Conformance report and isolated test harness | Applicable IDs covered; structural/round-trip/purity assertions; no real production I/O. |
 | T-UAS-054–T-UAS-064 | Six engine adapters; interleaved agent/MCPG/AWF/GitHub API/OTel sources; downstream snapshots/results; leading numeric format version; timestamp units, ties, regressions, and nanoseconds; malformed/missing logs; read/write failure; escaped secrets and symlinks | Complete compact `aw_session.jsonl`, pinned format header, provenance and payload preservation, deterministic source-preserving interleaving, unanchored tail, explicit coverage, safe atomic persistence, existing accounting unchanged. |
+| T-UAS-095–T-UAS-097 | Fixed byte vectors; deterministic serialization and independent GNU digests; modified, removed, inserted, and reordered records; whitespace, LF/CRLF, Unicode and UTF-8 errors; empty sequences; malformed checkpoints, wrong counts and versions; trailing content; gzip round trips; historical files; declared engine assembly | One final checkpoint after redaction and grading; exact uncompressed prefix digest and message count; valid/invalid/absent states; malformed or mismatched files rejected; historical files readable; checkpoint excluded from activity, compact telemetry, and all graders. |
+| T-UAS-098 | Nested objects, integer-like keys, supplementary Unicode keys, arrays, escapes, finite and non-finite numbers, and lone surrogates | RFC 8785 bytes for newly written session records; stable digest regardless of insertion order; invalid JSON values are rejected. |
 | T-UAS-065–T-UAS-066 | Unified file through both publication sinks and the conversation renderer; colliding source IDs; overlapping accounting; hostile/secret text; exhausted summary budget | Known runtime types remain visible, scopes and accounting remain independent, private prompts/payloads stay omitted, output is bounded and safely redacted, source artifact remains intact. |
 | T-UAS-067 | Repeated native/canonical/detector error observations, live timeout evidence, final-zero and missing exits, malformed or duplicate aggregate records, quoted errors and tool failures | One deterministic `agent.execution` record with distinct native codes/types, stable categories, observed exit precedence, unchanged error evidence, and matching JS/Go reader validation. |
 | T-UAS-068 | Goose stream messages/deltas, tool requests/results, cumulative completion usage, source-second timestamps, malformed records, error-only and partial sessions | Exact supported content and IDs, observed outcomes only, no duplicated snapshots or invented partial results, explicit diagnostics. |
@@ -2236,7 +2774,7 @@ evidence; compilation alone is not a conformance claim.
 | T-UAS-075 | Recorded AWF reflection from run 38995410124 with four unconfigured null endpoints; pending-fetch, legacy, and malformed-ID or capability-metadata variants | One inventory event per valid source with endpoint order, `configured`, model IDs, routing endpoints, reasoning efforts, and known context windows; null lists absent rather than empty; malformed sources warn and publish no inventory; projection is idempotent. |
 | T-UAS-076–T-UAS-079 | Conversation/tool events, nested agent payloads, finite and nonfinite scalars, exact 128-record/16 KiB boundaries, Unicode and JSON escaping, giant lines with later accounting, scan-limit fragments, append races, malformed files, and initial/retry artifact IDs | Only bounded allowlisted metadata survives; explicit loss statistics; unchanged full artifact; deterministic output; exact UTF-8 size caps; bounded framing without whole-file reads; invalid sources fail explicitly; full-session retrieval uses verified artifact identity. |
 | T-UAS-080 | Real compiled inputs and agent artifacts of routed SDK, unrouted CLI, and failed routed SDK runs; older sessions without the new metadata | One `model.config` per run with configured (not selected) routing, policy, budget/source, and resolved baseline; `workflow.info` harness, executing reference, and server; older sessions keep the fields absent. |
-| T-UAS-081 | Routed run with main, sub-agent, classifier, and detection requests; replicated proxy copies; unknown pricing, malformed tokens, missing request records, unrouted runs | Only main requests repriced once with `computeInferenceAIC`; unpriced and unattributed coverage explicit; never a complete zero; unrouted runs omit the estimate. |
+| T-UAS-081 | Copilot, native OpenAI and Anthropic main requests with and without AWF quotes; excluded traffic, duplicate and conflicting evidence, malformed tokens and missing attribution | Sum matching protected AWF estimates once per main request. Preserve verified zero, omit `aic` when none are priced, report partial coverage as incomplete and omit the estimate for unrouted runs. |
 | T-UAS-083 | AWF v0.28.70 token records for `main`, `subagent/<name>`, absent, invalid, duplicate, empty-name, illegal-character, over-length, and exact-boundary headers, and AWF-owned classifier purposes; labeled and unlabeled main/sub-agent records sharing model, tokens, and time | Valid caller fields survive projection, rejected or absent fields stay absent, AWF purposes keep `callerSource: awf`; explicit callers determine attribution, unlabeled records keep the correlation fallback, and totals are unchanged. |
 | T-UAS-082 | AWF upstream-error and failed request records from gh-aw-firewall#10211 writers with and without code/type/param/source | Supplied identifiers, status, provider, model, and request ID retained; bodies, headers, and messages excluded; invalid identifiers dropped. |
 | T-UAS-084 | Forged stdout/shared logs, multiple native attempts, inconsistent metadata/files, undrained or truncated collection, and complete nonzero exit | Only final-attempt stderr reaches the parser; invalid collection fails closed; native exit status is retained. |
@@ -2255,6 +2793,7 @@ evidence; compilation alone is not a conformance claim.
 | Custom | Actual native/Claude/Codex signatures; deterministic delegate ties; mixed legacy/events; unrelated JSON, unknown-only dotted record, plain prose, delegate fallback markdown | Correct supported detection and delegation; no false format recognition from parseability or nonempty markdown. |
 | OpenCode | Recognized session/part envelopes; tool lifecycle; distinct step finishes; structured errors; budget/server diagnostics | Source IDs and millisecond timestamps, accounting once, independent failures and absent metrics. |
 | Goose | Message/channel deltas; source-second timestamps; repeated tool observations; structured-only results; zero/invalid cumulative metrics; startup and maximum-turn errors | Exact content, retained identities, snapshot accounting, observed turn counts, explicit malformed-record warnings and no fabricated outcomes. |
+| LangGraph | Native `messages_to_dict` trajectory with human, AI, system, and tool messages; tool calls/results; `usage_metadata`; cache and reasoning fields; invalid tool calls; unknown message types; `Completed` and `LimitsExceeded` exit statuses; malformed envelopes; canonical-session precedence; duplicate stdout | Exact message and structured-value preservation; native tool correlation and observed failure handling; per-response usage retained without invented totals; unknown records retained diagnostically; canonical capture preferred; trajectory and stdout are not duplicated; diagnostic trajectory is not treated as verified accounting evidence. |
 | Shared helpers | Per-record mixed conversion; JSON round trip; reversible supported-field interchange; missing IDs; structured/falsy values; source extras; frozen nested fixtures | Open vocabulary, exact values/metadata/order, deterministic/idempotent normalization, no mutation or fabricated results. |
 | Renderers | All three summary functions and information/statistics paths; canonical-only and normalized mixed fixtures; command/MCP forms; structured outputs; trailing extension; partial execution; private prompt | Compatible display, known-zero versus unknown accounting, truthful success counts, no new prompt exposure, unchanged canonical trace. |
 | Bootstrap | Canonical `session.result` only; token aliases; multiple snapshots; zero/absent/invalid values; preexisting legacy telemetry; line separation; redaction; I/O failure | Legacy metric projection derives from canonical data, remains idempotent/best-effort, and never appends legacy result to `logEntries`. |
@@ -2485,7 +3024,7 @@ separately from the historical parser gap inventory above.
 | Missing evidence | No unified coverage record distinguished missing, empty, untimed, or malformed sources. | Append explicit collection coverage and warnings; preserve untimed observations and fail visibly on I/O errors. |
 
 Remaining boundaries are intentional: unobserved execution times are not
-reconstructed, clocks are not corrected, and binary threat-detection runs do not
+reconstructed, clocks are not corrected, and threat-detection runs do not
 become fabricated agent conversations. Go audit readers consume selected
 detection and execution evidence; `gh aw sessions download` exports published
 or reconstructed unified files, rather than independently reimplementing every
@@ -2523,6 +3062,8 @@ These links identify inspected implementation surfaces. They are not external en
 - **[Bootstrap]** [`actions/setup/js/log_parser_bootstrap.cjs`](https://github.com/github/gh-aw/blob/main/actions/setup/js/log_parser_bootstrap.cjs).
 - **[Merger]** [`actions/setup/js/unified_session.cjs`](https://github.com/github/gh-aw/blob/main/actions/setup/js/unified_session.cjs), [`session_artifact.cjs`](https://github.com/github/gh-aw/blob/main/actions/setup/js/session_artifact.cjs), and [`collect_usage_artifact_files.sh`](https://github.com/github/gh-aw/blob/main/actions/setup/sh/collect_usage_artifact_files.sh).
 - **[Driver]** [Copilot SDK Driver Specification](/gh-aw/specs/copilot-sdk-driver-specification/), related runtime logging context.
+- **[Automatic Model Selection]** [Automatic Model Selection Specification](/gh-aw/specs/automatic-model-selection-specification/), normative contract for routed and non-routed automatic selection (`model.resolution`, `model.config`, and `firewall.model_routing` producers).
+- **[Model Alias Format]** [Model Alias Format Specification](/gh-aw/specs/model-alias-specification/), model identifier syntax and explicit alias resolution.
 - **[SemVer]** [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html), document-version change classification.
 - **[Tests]** Colocated `log_parser_shared.test.cjs`, `log_parser_bootstrap.test.cjs`, and the six `parse_*_log.test.cjs` files provide existing fixture/test integration points.
 
@@ -2765,6 +3306,150 @@ Malformed logs and very large records can exhaust memory or produce misleading s
 Native IDs can collide, timestamps can be out of order, and a trace can contain ambiguous concurrent calls. Exact-ID pairing avoids attributing a failure or output to the wrong tool. Cross-session concatenation requires an external boundary policy; this specification does not invent a wrapper or fabricated session IDs to resolve such ambiguity.
 
 ## 13. Change Log (Informative)
+
+### Version 2.23.0 - Draft (2026-12-21)
+
+- **Added**: Optional diagnostic observations on the adaptive routing judge's `eval.result` without changing grading or serialization-format version 1.
+
+### Version 2.22.0 - Draft (2026-12-16)
+
+- **Changed**: Clarified `T-UAS-080` `baselineModel` as the independently verified concrete main model a routed run would have used without routing, excluding router and `auto` values and omitting the field when evidence is unavailable.
+- **Changed**: `T-UAS-081` totals AWF's optional `baselineModel` and `baselineAic` evidence from `firewall.token_usage` separately from actual spend. Unavailable prices produce an incomplete estimate rather than zero cost.
+- **Retained**: Serialization-format version 1 and all existing event, provenance, redaction, attribution, and accounting requirements.
+
+### Version 2.21.1 - Draft (2026-12-16)
+
+- **Changed**: Added an informative cross-reference from Section 3.7 to the command-line instructions for retrieving unarchived `uas.jsonl`.
+- Retained serialization-format version 1.
+
+### Version 2.21.0 - Draft (2026-12-15)
+
+- **Added**: Documented `evals` and `routing_judge` as usage purposes, preserving purpose on `usage.report` events, including compact unified sessions, while keeping untagged historical records separate and unattributed.
+- **Retained**: Serialization-format version 1.
+
+### Version 2.20.4 - Draft (2026-12-14)
+
+- Updated T-UAS-094 so attributed confirmed threat-detection findings record `failure` (even if `safe_outputs` was skipped or failed or a passing agent phase recovered from earlier upstream 5xx or 429 errors, while preserving cancellations, failed-agent platform and rate-limit skips, and pair attribution), and inconclusive threat detection does not block an otherwise passing agent phase with valid terminal safe outputs.
+- Retained serialization-format version 1.
+
+### Version 2.20.3 - Draft (2026-12-12)
+
+- Clarified that `unsupported_endpoint` also covers Codex main and threat-detection aliases when complete catalogue metadata rules out the required endpoint.
+- Retained serialization-format version 1.
+
+### Version 2.20.2 - Draft (2026-12-10)
+
+- Emit `firewall.adaptive_routing` for protected AWF adaptive selection receipts. Collection accepts neither receipt type from agent-writable sources, and readers continue to support historical `firewall.routing_learning` events with the same bounded payload.
+- When reading routing history, both receipt types keep identifier-style reasons such as `selection_rejected` but omit free-text reasons.
+- Retained serialization-format version 1.
+
+### Version 2.20.1 - Draft (2026-12-09)
+
+- Added `firewall.agent_runtime_outcome` to project AWF's protected host-owned termination outcome (`api-proxy-logs/agent-runtime/host-outcome.json` from `sandbox/firewall/logs/` or `sandbox/firewall/audit/`, bound to the agent job's verified `AWF_AGENT_RUNTIME_INVOCATION_ID` in live runs and ignoring stale records, agent-writable legacy paths, spoofed streams, and paths with integrity warnings) into the unified session.
+- Updated T-UAS-094 so protected host-confirmed `timed_out` outcomes follow the same confirmed-timeout failure rules as harness `agent_time_limit_exceeded` (including markerless host timeouts without a harness attempt record), while host-confirmed `cancelled` outcomes skip as `cancelled` and all existing cancellation, startup-failure, platform, and rate-limit vetoes retain precedence.
+- Retained serialization-format version 1.
+
+### Version 2.20.0 - Draft (2026-12-09)
+
+- **Added**: Protected AWF `subagent_selection` provenance for dynamically bound sub-agent attribution, including resolved provider/model substitution and selection effort.
+- **Added**: Router and tier-fallback selection provenance support for model-resolution records.
+- Retained serialization-format version 1.
+
+### Version 2.19.5 - Draft (2026-12-09)
+
+- Added the `agent_time_limit_exceeded` harness failure class (`harness.retry` / `harness.attempt`) for structured harness soft-timeout budget expiry and updated T-UAS-094 so confirmed harness time-budget expiry disambiguates `cancelled_or_timed_out` and records `failure` (with or without output) while keeping explicit cancellations, genuine platform/outage/rate-limit vetoes (including `YIELD_TO_LIMIT` signals even beside another behavioral limit, and provider 5xx statuses on attributed `firewall.model_routing` requests), and legacy or uncorroborated `agentic_engine_timeout` runs skipped.
+- Retained serialization-format version 1.
+
+### Version 2.19.4 - Draft (2026-12-09)
+
+- Projected AWF's per-request `model_fallback` object to identifier-only `modelFallback` on `firewall.model_routing` and `firewall.token_usage` events, and updated T-UAS-094 so usage conflict checks rely on AWF's structured fallback and `provider` fields instead of comparing raw requested and echoed response model names.
+- Retained serialization-format version 1.
+
+### Version 2.19.3 - Draft (2026-12-09)
+
+- **Changed**: Clarified under T-UAS-054 that `aw_session.jsonl` is retained inside the `usage` ZIP, GitHub.com additionally publishes unarchived `uas.jsonl`, reusable workflow artifact names use the `call-<activation-check-run-id>-` prefix while the ZIP member remains `aw_session.jsonl`, and GitHub Enterprise Server publishes only the ZIP.
+- Retained serialization-format version 1.
+
+### Version 2.19.2 - Draft (2026-12-08)
+
+- Updated T-UAS-094 to skip cancelled safe-output jobs and count failed safe-output jobs as model failures only when the agent phase succeeded, the selected pair is verified, and all fatal items have matching contract-rejection evidence.
+- Retained serialization-format version 1.
+
+### Version 2.19.1 - Draft (2026-12-07)
+
+- Clarified per-phase firewall log source precedence over `proxy-events.jsonl` in T-UAS-058 and T-UAS-082: never promote stripped `token_usage` or `model_routing` entries from `proxy-events.jsonl`, suppress duplicate `firewall.upstream_error` entries when `upstream-errors.jsonl` is present in the same phase, preserve unique `proxy-events.jsonl` records such as `firewall.steering`, and deduplicate overlapping `(request_id, status)` entries across `proxy-events.jsonl` and `agent/upstream-errors-fallback.jsonl` when `upstream-errors.jsonl` is absent outside protected session capture.
+- Retained serialization-format version 1.
+
+### Version 2.19.0 - Draft (2026-12-05)
+
+- Define the final `session.checkpoint` message, exact uncompressed byte hashing,
+  independent verification, compatibility states, and fixed UTF-8 test vectors.
+- Generate checkpoints after redaction and grader results for newly assembled
+  full artifacts; exclude them from activity, graders, and compact projections.
+- State corruption-detection limits without claiming ACS conformance.
+
+### Version 2.18.0 - Draft (2026-11-30)
+
+- Added `workflow.info.githubEvent`, an allowlisted, bounded projection of the triggering GitHub event with `dispatch` shape, explicitly caller-supplied `callerMetadata` from `aw_context`, and webhook-gateway `webhook` deliveries and items, never retaining payload bodies, titles, or input values.
+- Retained serialization-format version 1.
+
+### Version 2.17.0 - Draft (2026-11-29)
+
+- Extended `model.resolution` (`ModelResolutionData` discriminated success/failure contract, T-UAS-074) with optional `effort`, `tier`, and `selection_source` provenance fields, empty `configured_model` for omitted-model defaults, and the `no_eligible_candidate` failure cause, requiring `effort` and `tier` to be absent or `null` on `failed` records and `resolved_model` to be non-empty on `resolved` and `exact` records.
+- Projected runner `fallback_model` onto `workflow.info.fallbackModel` and suppressed the `model` fallback for `workflow.info.requestedModel` when `modelSelection.configuredModel` is explicitly empty (`""`) and no `requested_model` was supplied.
+- Retained serialization-format version 1.
+
+### Version 2.16.3 - Draft (2026-11-28)
+
+- Clarified that `routing.observation` treats generic `rate_limit_error` and HTTP 429 responses beside confirmed `invocation_cap_exceeded` as belonging to the invocation cap rather than a provider rate limit, while preserving `skip: rate_limited` for explicit provider/quota rate-limit signals and for HTTP 429 or `rate_limit_error` without `invocation_cap_exceeded` (T-UAS-094).
+- Retained serialization-format version 1.
+
+### Version 2.16.2 - Draft (2026-11-27)
+
+- Added `firewall.routing_learning` to project the AWF host's routing-learning selection receipt (`adaptive-selection.jsonl`, event `adaptive_selection`) into the unified session for `push_routing_history` and OTLP telemetry.
+- Retained serialization-format version 1.
+
+### Version 2.16.1 - Draft (2026-11-27)
+
+- Clarified `agent-output-fallback` recovery for T-UAS-082 and T-UAS-094: when `upstream-errors.jsonl` or agent conversation sources are absent, the collector reads allowlisted upstream HTTP status records from `agent/upstream-errors-fallback.jsonl` and the content-free top-level refusal indicator from `agent/routing-refusal.json` (alongside `agent-errors.jsonl` execution categories), ignoring fallback-only substitutes whenever the full `agent` artifact supplies the primary sources.
+- Retained serialization-format version 1.
+
+### Version 2.16.0 - Draft (2026-11-27)
+
+- Added AWF selection-provenance fields `selectionSource`, `fallbackReason`, and `fallbackTier` to `firewall.model_routing` selection events and `workflow.info.modelRouting`, dropping malformed values while preserving explicit `null` fallback reasons and tiers on router picks (T-UAS-070).
+- Clarified that `rankedChoices` is omitted when the source selection record supplies `ranked_choices: null` (such as on a fallback selection).
+- Retained serialization-format version 1.
+
+### Version 2.15.1 - Draft (2026-11-24)
+
+- Clarified that `routing.observation` treats `model_endpoint_mismatch_error` and `model_policy_violation` execution categories as infrastructure, with `model_policy_violation` yielding to a confirmed behavioral limit like a generic authentication or proxy-guard rejection (T-UAS-094).
+- Retained serialization-format version 1.
+
+### Version 2.15.0 - Draft (2026-11-23)
+
+- Clarified T-UAS-090 to recognize the Azure `429 Token limit is exceeded` terminal signature.
+- Retained evidence-source restrictions and missing, invalid, or expired `Retry-After` behavior.
+- Clarified that valid provider waits are not capped by exponential backoff `max-delay-ms`, subject to the soft-timeout/shutdown-buffer budget and the 2147483647-millisecond timer bound.
+- Retained `rate_limit_wait_exceeded` reporting with the requested delay in seconds.
+- Bounded provider waits to 60000 milliseconds when no valid soft timeout is available.
+- Retained serialization-format version 1.
+
+### Version 2.14.1 - Draft (2026-11-23)
+
+- Clarified that `routing.observation` treats a transient API error the harness retried, such as an HTML challenge, as infrastructure, except beside a confirmed limit, where it belongs to the limit like a generic authentication rejection (T-UAS-094).
+- Retained serialization-format version 1.
+
+### Version 2.14.0 - Draft (2026-11-23)
+
+- Added `routing.observation`, the conclusion collector's verdict on a routed run: `success`, `failure`, or `skip` with a reason, decided from AWF's request records, the job results, and the validated safe outputs (T-UAS-094).
+- Retained serialization-format version 1.
+
+### Version 2.13.0 - Draft (2026-11-23)
+
+- Added the LangGraph native-session mapping for `messages_to_dict` trajectories, including human, AI, system, tool, invalid-tool-call, unknown-message, usage, and exit-status observations (T-UAS-093).
+- Defined canonical `agent-session.jsonl` precedence over `agent/langgraph.traj.json` and equivalent stdout, without duplicate observations.
+- Distinguished the retained LangGraph trajectory's diagnostic purpose from verified accounting evidence.
+- Retained serialization-format version 1.
 
 ### Version 2.11.0 - Draft (2026-11-17)
 

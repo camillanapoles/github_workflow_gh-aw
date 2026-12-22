@@ -12,7 +12,7 @@ Use these instructions when a workflow needs bounded, auditable access to a priv
 - Each entry is either a **script enclave** (`script:` + `repos:`) registering `enclave_run_script`, or an **agent enclave** (`agent:` + static `repos:` or dynamic `dynamic:`) registering `enclave_run_agent`.
 - Omit `enclaves:` entirely to disable the feature — this is the default.
 - This is a preview feature gated on `github/gh-aw-firewall#6992`; an older pinned AWF version will not provide the enclave server.
-- Before using `dynamic:`, the deprecated `agent.github.cli: issues-read-v1` profile, or string fields in `enclave_run_agent` response schemas, read the matching sections after the prefix marker below.
+- Before using `dynamic:`, `agent.tools.github`, the deprecated `agent.github.cli: issues-read-v1` profile, or string fields in `enclave_run_agent` response schemas, read the matching sections after the prefix marker below.
 
 ## Prerequisites
 
@@ -46,21 +46,33 @@ enclaves:
 - If the same repository appears in both entries, its `sensitivity` must match — the information budget is shared across executor types.
 - AWF fixes the script enclave's network and interpreter, and the agent enclave's network, internally; do not attempt to override these in workflow frontmatter.
 - A fresh masked capability is generated per workflow run and passed only to the MCP gateway and AWF, never to the primary agent environment.
-- `timeout:` per enclave entry is capped at 4,740 seconds (AWF reserves the final 60 seconds of its 4,800-second finite-disclosure bucket for cleanup). The gateway itself enforces a 4,860-second tool timeout (4,800s AWF bucket + 60s transport allowance) — treat this as an enforcement bound, not a wall-clock guarantee.
+- `timeout:` is capped at 4,740 seconds per enclave; AWF reserves 60 seconds of its 4,800-second bucket for cleanup. The gateway enforces a 4,860-second tool timeout (including 60 seconds transport allowance), not a wall-clock guarantee.
 
 ## Docker enclave credential staging and diagnostics
 
-- The default AWF release is `v0.29.7`. Compilation generates authenticated installation and probing of a same-release, runner-UID-scoped storage helper for Docker enclaves. Only helper provisioning is privileged; AWF itself stays rootless with network isolation and `noexec` writable invocation storage.
+- The default AWF release is `v0.30.0`. Compilation installs and probes an authenticated, same-release, runner-UID-scoped Docker enclave storage helper. Only helper provisioning is privileged; AWF stays rootless with network isolation and `noexec` writable invocation storage.
 - Set `sandbox.agent.host-github-token` to stage private host-side repository content for Docker enclaves, e.g. `host-github-token: ${{ secrets.GH_AW_GITHUB_TOKEN }}`. Requires `enclaves` and AWF `v0.29.5` or newer. Compilation rejects a missing staging credential and binds it only as host `GH_TOKEN`, excluded from the primary agent environment. This is separate from the enclave's own GitHub-tool credential and is never persisted through `GITHUB_ENV`. Grant only the repository read access needed for staging.
-- Set `sandbox.agent.enclave-debug-public: true` only for static, public-only Docker enclaves using official release images; default is `false`. Confidential, private, mixed, dynamic, custom-image, and unsupported-runtime configurations cannot opt in, and AWF independently verifies repository visibility before capture. Public diagnostic artifacts have a fixed one-day retention ceiling and redaction does not cover private repository content — never enable this for confidential targets.
+- Set `sandbox.agent.enclave-debug-public: true` only for static, public-only Docker enclaves using official release images; default is `false`. Confidential, private, mixed, dynamic, custom-image, and unsupported-runtime configurations cannot opt in; AWF verifies visibility before capture. Public artifacts have a one-day retention ceiling; redaction does not cover private content.
 
 ## Experimental Cloud Hypervisor runtime
 
-`enclaves[].runtime: cloud-hypervisor` is an experimental preview for static script and agent enclaves on GitHub-hosted Ubuntu x86_64 KVM runners. Set `sandbox.agent.version: v0.28.47` or newer; the older default AWF version does not support this executor. Configuration and behavior may change without deprecation. Unsupported hosts, artifacts, or configurations fail closed without fallback to Docker or another runtime.
+`enclaves[].runtime: cloud-hypervisor` is an experimental preview. Unsupported hosts, artifacts, or configurations fail closed without Docker fallback.
 
-Set the entry-level `runtime: cloud-hypervisor` on every enclave entry; omitted `runtime` and `docker` retain Docker execution and cannot be mixed with VM entries. The compiler enables the AWF preview and stages release-attested enclave artifacts without selecting a VM runtime for the primary agent or changing its mounts or TTY.
+GitHub-hosted Ubuntu x86_64 KVM runners are supported. Self-hosted enclaves require a dedicated host and a verified AWF release newer than `v0.29.30` that accepts the self-hosted profile; pin `sandbox.agent.version`, not `latest`, and omit `sandbox.agent.command`. The `v0.29.26` minimum applies only to self-hosted primary agents. For host provisioning and capacity, see [enclave prerequisites](../../docs/src/content/docs/experimental/enclaves.md).
+
+For a two-VM HTTP server on AWF `v0.29.29` or newer, set `sandbox.agent.runtime` and `server.runtime` to `cloud-hypervisor`; use a digest-pinned Linux/amd64 image, MCPG `v0.5.20` or newer, and `enclave_http_request`. Static agent enclaves with a VM primary remain restricted to the experimental acceptance fixture.
+
+To add a headless browser, set `enclaves[].server.browser` (needs a pinned AWF `v0.29.33` or newer and MCPG `v0.5.20` or newer). It registers `enclave_browser_run`, `enclave_browser_open`, `enclave_browser_action` and `enclave_browser_close`. See [browser enclave guidance](../../docs/src/content/docs/experimental/enclaves.md#pair-a-browser-with-the-server).
+
+### Legacy GitHub-hosted Docker primary with VM repository enclaves (AWF `v0.28.47`–`v0.29.28`)
+
+Set entry-level `runtime: cloud-hypervisor` on every enclave; omitted or `docker` runtimes cannot mix with VM entries. The compiler stages release-attested artifacts without changing the Docker primary's mounts or TTY.
 
 Do not combine this preview with `dynamic`, enclave `image` overrides, Docker host path prefixes, `runner.topology: arc-dind`, or primary `sandbox.agent.runtime` values `sbx`, `nvx`, or `cloud-hypervisor`. Agent entries also require `agent.model`, the API proxy with a configured route for their fixed engine/profile, and no Docker-in-Docker. Only the default `agent.engine: copilot` is implemented; the emitted `COPILOT_GITHUB_TOKEN` or `COPILOT_PROVIDER_API_KEY` configures its route, not a target hostname or pricing overlay alone. Static `agent.github` and `agent.tools.github` access is unsupported in the VM preview until a scoped executor bearer handoff is available. Existing disclosure limits and MCP tools remain unchanged.
+
+See also: [agent-runtime-instructions.md](agent-runtime-instructions.md) for `sandbox.agent` fields, and [network.md](network.md) for network isolation defaults.
+
+<!-- instruction-prefix-end -->
 
 ## Agent GitHub tool configuration
 
@@ -89,10 +101,6 @@ enclaves:
 - Unsupported tools and out-of-scope repositories fail closed at compile time.
 - GraphQL, search, writes, and all other GitHub tools remain denied.
 - Minimum versions are AWF `v0.28.9` and mcpg `v0.4.15`; trusted repositories additionally require AWF `v0.28.14`.
-
-See also: [agent-runtime-instructions.md](agent-runtime-instructions.md) for `sandbox.agent` fields, and [network.md](network.md) for network isolation defaults.
-
-<!-- instruction-prefix-end -->
 
 ## Dynamic agent repository policies
 

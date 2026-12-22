@@ -12,7 +12,7 @@ import (
 func TestExcludeLockYmlConfig(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(map[bool]string{false: "disabled", true: "enabled"}[enabled], func(t *testing.T) {
-			compiler := NewCompiler()
+
 			outputs := map[string]any{
 				"create-pull-request": map[string]any{
 					"exclude-lock-yml": enabled,
@@ -23,15 +23,16 @@ func TestExcludeLockYmlConfig(t *testing.T) {
 					"excluded-files":   []any{"dist/**"},
 				},
 			}
-			create := compiler.parseCreatePullRequestsConfig(outputs)
-			push := compiler.parsePushToPullRequestBranchConfig(outputs)
+			decoded := decodedConfig(outputs)
+			create := decoded.CreatePullRequests
+			push := decoded.PushToPullRequestBranch
 			require.NotNil(t, create)
 			require.NotNil(t, push)
 			assert.Equal(t, enabled, create.ExcludeLockYml)
 			assert.Equal(t, enabled, push.ExcludeLockYml)
 			config := &SafeOutputsConfig{CreatePullRequests: create, PushToPullRequestBranch: push}
 			for _, handler := range []string{"create_pull_request", "push_to_pull_request_branch"} {
-				built := pullRequestHandlerRegistry[handler](config)
+				built := runtimeSafeOutputBuilder(handler)(config)
 				assert.Equal(t, []string{"dist/**"}, built["excluded_files"])
 				if enabled {
 					assert.Equal(t, true, built["exclude_lock_yml"])

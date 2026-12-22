@@ -8,9 +8,10 @@ permissions:
 strict: true
 inlined-imports: true
 timeout-minutes: 10
+network:
+  allowed:
+    - kiro-vendor
 max-ai-credits: 5
-features:
-  gh-aw-detection: false
 model: kiro/auto
 engine:
   id: kiro

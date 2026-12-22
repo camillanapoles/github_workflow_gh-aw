@@ -8,9 +8,13 @@ import (
 	"encoding/base64"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
 )
 
 func TestJobManager_AddJob(t *testing.T) {
@@ -189,6 +193,27 @@ func TestJobManager_ValidateDependencies(t *testing.T) {
 	}
 }
 
+func TestJobManager_ValidateDependencies_ReportsDefinedJobsDeterministically(t *testing.T) {
+	jm := NewJobManager()
+	for _, job := range []*Job{
+		{Name: "z-job", RunsOn: "ubuntu-latest", Needs: []string{"missing-z"}},
+		{Name: "a-job", RunsOn: "ubuntu-latest", Needs: []string{"missing-a"}},
+	} {
+		if err := jm.AddJob(job); err != nil {
+			t.Fatalf("Failed to add job %s: %v", job.Name, err)
+		}
+	}
+
+	err := jm.ValidateDependencies()
+	if err == nil {
+		t.Fatal("ValidateDependencies() expected an error but got nil")
+	}
+	want := "job 'a-job' depends on non-existent job 'missing-a'; defined job IDs: [a-job, z-job]"
+	if err.Error() != want {
+		t.Errorf("ValidateDependencies() error = %q, want %q", err.Error(), want)
+	}
+}
+
 // TestJobManager_WriteJobsYAML verifies that WriteJobsYAML correctly appends
 // the jobs section to an already-populated builder (mimicking generateWorkflowBody).
 func TestJobManager_WriteJobsYAML(t *testing.T) {
@@ -211,7 +236,7 @@ func TestJobManager_WriteJobsYAML(t *testing.T) {
 				{
 					Name:    "build",
 					RunsOn:  "runs-on: ubuntu-latest",
-					Steps:   []string{"      - name: Build\n        run: make build\n"},
+					steps:   jobsteps.New([]string{"      - name: Build\n        run: make build\n"}),
 					Outputs: map[string]string{"sha": "${{ steps.build.outputs.sha }}"},
 				},
 			},
@@ -234,13 +259,13 @@ func TestJobManager_WriteJobsYAML(t *testing.T) {
 				{
 					Name:   "test",
 					RunsOn: "runs-on: ubuntu-latest",
-					Steps:  []string{"      - name: Test\n        run: echo test\n"},
+					steps:  jobsteps.New([]string{"      - name: Test\n        run: echo test\n"}),
 				},
 				{
 					Name:   "deploy",
 					RunsOn: "runs-on: ubuntu-latest",
 					Needs:  []string{"test"},
-					Steps:  []string{"      - name: Deploy\n        run: echo deploy\n"},
+					steps:  jobsteps.New([]string{"      - name: Deploy\n        run: echo deploy\n"}),
 				},
 			},
 			expected: []string{
@@ -282,7 +307,7 @@ func TestReportExperimentsJobRendering(t *testing.T) {
 		job := &Job{
 			Name:                      "report_experiments",
 			RunsOn:                    "runs-on: windows-latest",
-			Steps:                     []string{"      - run: echo \"${RUNNER_TEMP}/gh-aw/actions/setup.sh\"\n"},
+			steps:                     jobsteps.New([]string{"      - run: echo \"${RUNNER_TEMP}/gh-aw/actions/setup.sh\"\n"}),
 			experimentsBrokerReporter: reporter,
 		}
 		manager := NewJobManager()
@@ -431,6 +456,153 @@ func TestRenderStepForRunnerPreservesWorkingDirectoryAndExplicitEnvironment(t *t
 	}
 }
 
+func TestTypeScriptLSPInstallPath(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is required to run the generated installer")
+	}
+	fields, ok := parseWindowsStep(strings.Join(generateTypeScriptLSPInstallStep(nil), "\n") + "\n")
+	if !ok {
+		t.Fatal("could not parse the TypeScript LSP install step")
+	}
+	for _, tc := range []struct{ name, runnerOS, converter string }{
+		{"Linux", "Linux", ""},
+		{"WSL", "Windows", "wslpath"},
+		{"Git Bash", "Windows", "cygpath"},
+		{"Mismatched lock", "Linux", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			temp := t.TempDir()
+			binDir := filepath.Join(temp, "gh-aw", "engine-cli", "typescript-lsp", "node_modules", ".bin")
+			bin := filepath.Join(temp, "mock-bin")
+			actionDir := filepath.Join(temp, "gh-aw", "actions")
+			if err := os.MkdirAll(filepath.Join(actionDir, "typescript-lsp"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(bin, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range []string{"sh/install_typescript_lsp.sh", "sh/release_integrity.sh", "typescript-lsp/package.json", "typescript-lsp/package-lock.json"} {
+				contents, err := os.ReadFile(filepath.Join("..", "..", "actions", "setup", file))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "Mismatched lock" && strings.HasSuffix(file, "package-lock.json") {
+					contents = append(contents, ' ')
+				}
+				if err := os.WriteFile(filepath.Join(actionDir, strings.TrimPrefix(file, "sh/")), contents, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pathFile := filepath.Join(temp, "github-path")
+			npmCall := filepath.Join(temp, "npm-called")
+			const mockNpm = `#!/bin/bash
+[[ "$#" == 4 && "$1" == ci && "$PWD/node_modules/.bin" == "$EXPECTED_BIN_DIR" &&
+   "$2" == --replace-registry-host=npmjs && "$3" == --no-audit && "$4" == --no-fund ]] || exit 1
+printf 'called\n' > "$NPM_CALL"
+`
+			if err := os.WriteFile(filepath.Join(bin, "npm"), []byte(mockNpm), 0700); err != nil {
+				t.Fatal(err)
+			}
+			want := binDir
+			if tc.converter != "" {
+				want = `C:\runner temp\gh-aw\engine-cli\typescript-lsp\node_modules\.bin`
+				const mockConverter = "#!/bin/bash\n" + `[[ "$1" == -w && "$2" == "$EXPECTED_BIN_DIR" ]] || exit 1; printf '%s\n' "$WINDOWS_BIN_DIR"` + "\n"
+				if err := os.WriteFile(filepath.Join(bin, tc.converter), []byte(mockConverter), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.CommandContext(t.Context(), bash, "--noprofile", "--norc", "-c", fields["run"].(string))
+			cmd.Env = []string{"RUNNER_OS=" + tc.runnerOS, "RUNNER_TEMP=" + temp, "GITHUB_PATH=" + pathFile,
+				"EXPECTED_BIN_DIR=" + binDir, "WINDOWS_BIN_DIR=" + want, "NPM_CALL=" + npmCall,
+				"PATH=" + bin + ":/usr/bin:/bin"}
+			output, err := cmd.CombinedOutput()
+			if tc.name == "Mismatched lock" {
+				if err == nil || !strings.Contains(string(output), "SHA256 verification failed for package-lock.json") {
+					t.Fatalf("installer did not reject the mismatched lock: %v\n%s", err, output)
+				}
+				if _, err := os.Stat(npmCall); !os.IsNotExist(err) {
+					t.Fatalf("mismatched lock should fail before npm, stat err = %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("run installer: %v\n%s", err, output)
+			}
+			if got, err := os.ReadFile(pathFile); err != nil || string(got) != want+"\n" {
+				t.Fatalf("GITHUB_PATH = %q, err = %v; want %q", got, err, want+"\n")
+			}
+		})
+	}
+}
+
+func TestCompileWindowsTypeScriptLSPForwardsEarlierNpmSettingsOnlyToInstaller(t *testing.T) {
+	dir := t.TempDir()
+	workflowFile := filepath.Join(dir, "windows-typescript.md")
+	const workflow = `---
+on: workflow_dispatch
+permissions:
+  contents: read
+runs-on: windows-latest
+engine: copilot
+strict: false
+steps:
+  - name: Configure npm mirror
+    shell: pwsh
+    run: |
+      Add-Content -Path $env:GITHUB_ENV -Value 'NPM_CONFIG_REGISTRY=https://mirror.example.com/'
+      Add-Content -Path $env:GITHUB_ENV -Value "NPM_CONFIG_USERCONFIG=$env:RUNNER_TEMP\mirror.npmrc"
+lsp:
+  typescript:
+    command: typescript-language-server
+    args: ["--stdio"]
+    fileExtensions:
+      ".ts": typescript
+---
+Inspect the TypeScript code.
+`
+	if err := os.WriteFile(workflowFile, []byte(workflow), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewCompiler().CompileWorkflow(workflowFile); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.ReadFile(filepath.Join(dir, "windows-typescript.lock.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const installerHeader = "      - name: Install TypeScript LSP dependencies\n"
+	before, remainder, ok := strings.Cut(string(lock), installerHeader)
+	if !ok || !strings.Contains(before, "'NPM_CONFIG_REGISTRY=https://mirror.example.com/'") ||
+		!strings.Contains(before, "- name: Setup Scripts") {
+		t.Fatal("expected setup action assets and the npm mirror step before the installer")
+	}
+	installer, after, _ := strings.Cut(remainder, "\n      - ")
+	if !strings.Contains(installer, "shell: pwsh") ||
+		!strings.Contains(decodeWindowsWSLRunScript(t, installer), `/install_typescript_lsp.sh" `+typescriptLSPManifestSHA256+` `+typescriptLSPLockSHA256) {
+		t.Fatal("expected the locked TypeScript installer to run inside WSL")
+	}
+	lookalike := renderWindowsPOSIXRunStep(strings.Join(generateTypeScriptLSPInstallStep(nil), "\n")+"\n", nil)
+	wslArray := func(step, name string) string {
+		_, value, _ := strings.Cut(step, "$"+name+" = @(")
+		value, _, _ = strings.Cut(value, "\n")
+		return value
+	}
+	if !strings.Contains(wslArray(installer, "pathVariables"), "'NPM_CONFIG_USERCONFIG'") {
+		t.Error("expected the WSL wrapper to mark the npm user config as a path")
+	}
+	for _, name := range []string{"'NPM_CONFIG_REGISTRY'", "'NPM_CONFIG_USERCONFIG'", "'NODE_AUTH_TOKEN'"} {
+		if !strings.Contains(wslArray(installer, "allowedEnvironmentVariables"), name) {
+			t.Errorf("installer does not forward %s from earlier steps", name)
+		}
+		for line := range strings.SplitSeq(before+lookalike+after, "\n") {
+			if strings.Contains(wslArray(line, "allowedEnvironmentVariables"), name) {
+				t.Errorf("found %s in another step's WSL allowlist", name)
+			}
+		}
+	}
+}
+
 func decodeWindowsWSLRunScript(t *testing.T, rendered string) string {
 	t.Helper()
 	const start = "FromBase64String('"
@@ -541,6 +713,57 @@ func TestRewriteWindowsPathOutputs(t *testing.T) {
 	)
 	if !strings.Contains(configCopy, `if [ "${RUNNER_TEMP}/gh-aw/awf-config.json" -ef "/tmp/gh-aw/awf-config.json" ]; then :; else cp "${RUNNER_TEMP}/gh-aw/awf-config.json" /tmp/gh-aw/awf-config.json; fi`) {
 		t.Fatalf("AWF config copy was not guarded against the WSL alias resolving to the same file:\n%s", configCopy)
+	}
+}
+
+func TestRenderStepForRunnerGivesSafeCopyRunnerTempPaths(t *testing.T) {
+	geminiStep := strings.Join((&GeminiEngine{}).GetPreBundleSteps(nil)[0], "\n") + "\n"
+	detectionSteps := (&Compiler{}).buildCopyDetectionFirewallLogsStep(NewMainEngineRun(&WorkflowData{
+		Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+	}))
+	if len(detectionSteps) == 0 {
+		t.Fatal("detection firewall copy step was not generated")
+	}
+
+	tests := []struct {
+		name string
+		step string
+		want []string
+	}{
+		{
+			name: "gemini error files",
+			step: geminiStep,
+			want: []string{`file "$file" "${RUNNER_TEMP}/gh-aw/${file##*/}"`},
+		},
+		{
+			name: "detection firewall logs",
+			step: strings.Join(detectionSteps, ""),
+			want: []string{
+				`tree "${RUNNER_TEMP}/gh-aw/sandbox/firewall/logs" "${RUNNER_TEMP}/gh-aw/threat-detection/sandbox/firewall/logs"`,
+				`tree "${RUNNER_TEMP}/gh-aw/sandbox/firewall/audit" "${RUNNER_TEMP}/gh-aw/threat-detection/sandbox/firewall/audit"`,
+			},
+		},
+		{
+			name: "work queue finish intent",
+			step: "      - name: Copy work queue claim finish intent\n        run: |\n          if [ -f \"$dir/work-queue.finish.jsonl\" ] && bash \"" + safeCopyScriptPath + "\" file \"$dir/work-queue.finish.jsonl\" " + constants.WorkQueueFinishIntentPath + "; then\n            echo copied\n          fi\n",
+			want: []string{`"${RUNNER_TEMP}/gh-aw/work-queue.finish.jsonl"; then`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := renderStepForRunner("    steps:\n"+tt.step, "runs-on: windows-latest", "agent")
+			script := decodeWindowsWSLRunScript(t, got)
+			for _, want := range tt.want {
+				if !strings.Contains(script, want) {
+					t.Errorf("WSL safe_copy arguments do not use %q:\n%s", want, script)
+				}
+			}
+			for line := range strings.Lines(script) {
+				if strings.Contains(line, "safe_copy.sh") && strings.Contains(line, constants.TmpGhAwDir) {
+					t.Errorf("WSL safe_copy call still passes the symlinked /tmp/gh-aw alias:\n%s", line)
+				}
+			}
+		})
 	}
 }
 
@@ -757,9 +980,7 @@ func TestBuildCustomJobsActivationDependency(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := &Compiler{
-				jobManager: NewJobManager(),
-			}
+			c := newJobBuilderCompiler()
 
 			data := &WorkflowData{
 				Jobs: tt.jobs,

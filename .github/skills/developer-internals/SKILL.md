@@ -1,21 +1,30 @@
 ---
 name: developer-internals
-description: "Internal gh-aw architecture: validation, pure session graders, safe output messages, schema validation, YAML compatibility, and MCP logs guardrail."
+description: "Internal gh-aw architecture: typed settings, feature slices, validation, pure session graders, safe output messages, schema validation, YAML compatibility, MCP logs guardrail, and Go-to-JavaScript calls (pkg/nodejs)."
 ---
 
 
 # gh-aw Internal Architecture
 
-Use this reference when working on the gh-aw compiler internals, validation system, session graders, safe output processing, or MCP server features.
+Use this reference when working on the gh-aw compiler internals, typed settings decoding, feature slices, validation system, session graders, safe output processing, or MCP server features.
 
 ## Table of Contents
 
 - [Validation Architecture](#validation-architecture)
+- [Typed Settings Boundary](#typed-settings-boundary)
+- [Feature Slices](#feature-slices)
 - [Session Graders](#session-graders)
 - [Safe Output Messages](#safe-output-messages)
 - [Schema Validation](#schema-validation)
+- [Calling JavaScript from Go](#calling-javascript-from-go)
 - [YAML Compatibility](#yaml-compatibility)
 - [MCP Logs Guardrail](#mcp-logs-guardrail)
+
+For new built-in graders or grading-semantic changes, follow
+[grader-integration](../grader-integration/SKILL.md) for JavaScript/Go wiring,
+parity tests, packaging, specification, and reference updates.
+
+To run JavaScript from Go, use `pkg/nodejs`; never execute or look up `node` elsewhere. See [Calling JavaScript from Go](#calling-javascript-from-go).
 
 ## Validation Architecture
 
@@ -25,21 +34,24 @@ The validation system ensures workflow configurations are correct, secure, and c
 
 ```mermaid
 graph LR
-    WF[Workflow] --> CV[Centralized Validation]
-    WF --> DV[Domain-Specific Validation]
-    CV --> validation.go
-    DV --> strict_mode_validation.go
-    DV --> strict_mode_permissions_validation.go
-    DV --> pip.go
-    DV --> npm.go
-    DV --> expression_safety_validation.go
-    DV --> engine.go
-    DV --> mcp-config.go
+    WF[Authored workflow] --> SC[Source scans and lint]
+    WF --> N[Normalize a copy]
+    N --> S[Schema and source checks]
+    S --> C[Core decoders]
+    S --> F[Feature decoders and resolution]
+    C --> V[Cross-feature and workflow checks]
+    F --> V
+    V --> Y[Generated YAML checks]
 ```
 
 ### Centralized Validation
 
 **Location:** `pkg/workflow/validation.go` (core compile-time checks)
+
+After imports and job hooks merge, use `WorkflowData.AgentJobSteps()` for
+agent-job checks, including nested parallel steps. Use `AgentStepSections()`
+for declaration checks or section-specific policies. Explain any exclusions
+at the caller rather than adding policy to the reader.
 
 **Purpose:** General-purpose validation that applies across the entire workflow system
 
@@ -63,7 +75,8 @@ graph LR
 
 ### Domain-Specific Validation
 
-Domain-specific validation is organized into separate files in `pkg/workflow/`:
+Keep feature-local checks in the slice. Compiler-wide and core subsystem
+checks live in `pkg/workflow/`:
 
 #### Strict Mode Validation
 
@@ -89,15 +102,19 @@ Validates NPX package availability on npm registry.
 
 #### Expression Safety
 
-**File:** `pkg/workflow/expression_safety_validation.go`
+**File:** `pkg/workflow/conditions/expression_safety_validation.go`
 
-Validates GitHub Actions expression security with allowlist-based validation. The matching test coverage lives in `pkg/workflow/expression_safety_test.go`.
+This file enforces the workflow-specific expression allowlist and suggests corrections for unsupported references. See `pkg/workflow/conditions/expression_safety_test.go` for examples.
+
+For scanning only, `IsExpression` in `pkg/workflow/conditions/expression_patterns.go` calls `IsWholeExpression` in `pkg/workflow/actionslanguageservice/template.go`. It checks whether one interpolation spans the entire value without validating the expression inside.
 
 ### Validation Decision Tree
 
 ```mermaid
 graph TD
-    A[New Validation Requirement] --> B{Security or strict mode?}
+    A[New Validation Requirement] --> K{Only one optional feature?}
+    K -->|Yes| L[Validate in its slice]
+    K -->|No| B{Security or strict mode?}
     B -->|Yes| C[strict_mode_validation.go]
     B -->|No| D{Only applies to one domain?}
     D -->|Yes| E{Domain-specific file exists?}
@@ -106,7 +123,7 @@ graph TD
     D -->|No| H{Cross-cutting concern?}
     H -->|Yes| I[validation.go]
     H -->|No| J{Validates external resources?}
-    J -->|Yes| K[Domain-specific file]
+    J -->|Yes| M[Domain-specific file]
     J -->|No| I
 ```
 
@@ -176,31 +193,150 @@ func (c *Compiler) validateGitHubActionsSchema(yamlContent string) error {
 
 #### Progressive Validation
 
-Used for applying multiple validation checks in sequence:
-
-```go
-func (c *Compiler) validateStrictMode(frontmatter map[string]any, networkPermissions *NetworkPermissions) error {
-    if !c.strictMode {
-        return nil
-    }
-
-    if err := c.validateStrictPermissions(frontmatter); err != nil {
-        return err
-    }
-
-    if err := c.validateStrictNetwork(networkPermissions); err != nil {
-        return err
-    }
-
-    return nil
-}
-```
+Apply checks to decoded settings in sequence, returning the first error.
+Decode each section once in its owning decoder, return errors on undecodable
+shapes, and never read or patch a raw frontmatter map in compiler logic; see
+[Typed Settings Boundary](#typed-settings-boundary) and
+[Feature Slices](#feature-slices).
 
 For session graders, load
 [operational-value-designer](../operational-value-designer/SKILL.md) before
 editing compiler, runtime, replay, schema, artifact, or consumer contracts.
 
 <!-- instruction-prefix-end -->
+
+
+## Typed Settings Boundary
+
+Decode each section once in its owner. Normalize shorthand and propagate
+errors. Read authored core fields directly from `WorkflowData` (for example,
+`WorkflowData.FrontmatterName`), trigger facts from `WorkflowData.Triggers` and resolved
+add-ons at their authored paths (for example, `WorkflowData.Checkout`).
+Engine, tools/MCP, safe outputs, connectors,
+triggers and Actions settings stay in typed compiler subsystems, not slices.
+Normalize connectors on a copy before schema validation; expand them afterward.
+Never use the immutable `SourceDocument` as a fallback for effective settings.
+
+### Typed maps vs. redundant untyped copies
+
+Typed maps (`map[string]string` or `map[string]MyConfig`) are valid for
+open-ended user keys such as environment variables, custom metadata, or named
+experiments. Reading or patching an untyped `map[string]any` copy of the whole
+frontmatter alongside typed structs is forbidden.
+
+### Valid read-only raw-map uses (at the edges only)
+
+- **Before decoding**: reading YAML, normalizing shorthand forms, JSON schema
+  validation, and discovering imports.
+- **Inside a decoder**: parsing the decoder's own section only.
+- **Verbatim pass-through**: copying GitHub Actions blocks without interpreting
+  them (custom steps, jobs, services, and the authored trigger block).
+- **Source hashing**: hashing the immutable authored source.
+- **Whole-document scans and rewrites**: security scans, lint rules, and
+  codemods over the immutable authored source.
+
+### Invalid reasons to read a raw map
+
+- "The typed value might be missing": fix the decoder or propagate its error.
+- "This field is not typed yet": add the typed field in the section's owner.
+- "It can be a string or an object": normalize both forms in the decoder.
+- "Pass data along by patching the raw map": pass typed values downstream.
+
+See `scratchpad/go-type-patterns.md` for a Go decoder example normalizing a
+shorthand form into one typed struct.
+
+
+## Feature Slices
+
+Name the rule, when its inputs are valid, which callers stop deciding it
+and what old path disappears. Pass facts from another feature without
+importing it. Explain which host service or job ordering constraint keeps
+a new rule in the compiler root.
+
+Give each optional compiler feature one standalone owner package under
+`pkg/workflow/feature/<name>/`. Follow `pkg/workflow/feature/excludedenv` for
+a minimal slice with no adapter file, and `pkg/workflow/feature/skipconditions`
+plus `pkg/workflow/feature_skip_conditions.go` when YAML rendering or
+cross-feature checks need an adapter.
+
+- **Outputs:** In `pkg/workflow`, give an adapter its own settings and named
+  facts, not the whole workflow. Return concrete values such as `PromptSection`
+  or `postAgentOutputs`. Decide related outputs together (MCP scripts logs and
+  summary); keep cross-feature policy and explicit placement in the builder.
+  Return `firewallDomains` for agent egress, not gateway-only link targets.
+  Pair setup and cleanup in `agentStepSlots`; emit them in the agent fragment
+  before redaction scans it, not as late-bound job metadata.
+  A `conclusionReport` pairs a script and its environment with job outputs and
+  status-comment inputs. The conclusion builder places each report by step ID
+  and owns work-queue restrictions and shared notification gates.
+  Test the producer directly and preserve lock-file bytes.
+- **Package boundary**: Go rejects import cycles back to the compiler.
+  A feature slice never imports `pkg/workflow` or `pkg/parser`, performs no file
+  or network I/O, and never reads another feature's settings. Its unit tests
+  run directly without constructing a `Compiler`.
+- **Granularity**: Prefer one slice per top-level feature key. Group related
+  `on.*` options and companion settings by responsibility. Examples:
+
+| Family slice | Settings owned |
+|---|---|
+| `skipconditions` | `on.skip-if-match`, `on.skip-if-no-match`, `on.skip-if-check-failing`, `on.skip-roles`, `on.skip-bots`, `on.skip-author-associations` |
+| `activationfeedback` | `on.reaction`, `on.status-comment`, `on.issues.lock-for-agent`, `on.issue_comment.lock-for-agent` |
+| `activationchecks` | `check-for-updates` (top-level), `on.report-blocked-version`, `on.stale-check`, `on.activation-context` |
+| `activationcredentials` | `on.github-token`, `on.github-app` |
+| `activationhooks` | `on.steps`, `on.permissions`, `on.restore-memory`, `on.needs` |
+| `triggeraccess` | `on.roles`, `on.bots`, `on.allow-bot-authored-trigger-comment`, `user-rate-limit` (top-level) |
+| `rungating` | `on.stop-after`, `on.cooldown`, `on.manual-approval`, `on.admission` |
+| `commands` | `on.slash_command`, deprecated `on.command`, `on.label_command` |
+| `workflowpolicy` | Authored `strict`, `features` |
+| `sandbox` | `sandbox`, top-level `docker-image-pull-policy` |
+| `memory` | `tools.cache-memory`, `tools.drive-memory`, `tools.comment-memory`, `tools.repo-memory`, `tools.ledger` |
+| `budgets` | `max-turns`, `max-runs`, `max-ai-credits`, `max-turn-cache-misses`, `max-tool-denials`, `max-tool-calls` |
+| `modelpolicy` | `models`, `model-routing`, top-level `model` |
+
+- **Core settings**: Read `metadata.docs` from `WorkflowData.Metadata.Docs`,
+  `inlined-imports` from `WorkflowData.Prompt.InlinedImports`, and the top-level
+  `github-app` fallback from `WorkflowData.GitHubApp`.
+- **Types and functions**: Use one `Config` type by default (zero value means
+  not configured), and add a separate `Resolved` type only when resolution
+  genuinely changes the shape. Provide plain package functions: `Decode(section)`
+  receiving only that feature's frontmatter section, `Resolve(...)` when the
+  feature merges imports, applies defaults, or validates, and an optional
+  `DryRun()` method when it has dry-run rules. Do not introduce a shared plugin
+  interface or registration table.
+- **Shared decode helpers**: Reuse `pkg/workflow/slicedecode` (`StringList`,
+  `StringOrList`, `Int`, `OnMap`), `actionslanguageservice.IsWholeExpression`,
+  and `githubapp.Decode` / `(*githubapp.Config).Clone` instead of repeating YAML
+  type switches, single-expression span checks, or GitHub App object validation
+  and cloning inside slice packages.
+- **Lean adapters**: Reuse the generic helpers in
+  `pkg/workflow/feature_slices.go` (`decodeSection`, `decodeImportedSections`,
+  `decodeImportedOnMappings`, `resolveImportedSection`,
+  `resolveImportedSectionValue`) instead of repeating decode/import loops or
+  non-mapping `on:` guards. Put query and immutable-update methods (such as
+  `Append`/`Prepend`) on `Config` instead of thin nil-check wrapper functions
+  or direct slice mutation in adapters. Skip creating a `feature_*.go` adapter
+  file when a slice has no YAML rendering or cross-feature logic. Avoid
+  deprecated alias re-exports unless external packages import them, and share
+  one pattern ADR (`docs/adr/87097-introduce-feature-slices-with-pre-activation-skip-conditions.md`).
+- **Storage and resolve phases**: Add one field on `WorkflowData` by authored
+  path (root, `Triggers` for `on.*`, `Tools` for `tools.*`), update the ownership
+  manifest and add one plain sequential resolve call in the appropriate
+  phase function (`resolveSettingsFeatures` before environment merging, or a
+  later fact-dependent phase when triggers or commands are needed), passing
+  cross-feature facts as plain parameters.
+- **Ordered imports**: The import resolver exposes ordered substituted
+  frontmatters once via `ImportsResult.Frontmatters` (breadth-first extraction
+  order after `import-schema` defaults and `with:` substitution). Callers decode
+  each import's section through the slice's `Decode` via `decodeImportedSections`
+  or `resolveImportedSection*` (wrapping errors with the import path) and hand
+  typed values to `Resolve`. For jobs and services, interleave Markdown with
+  `YAMLWorkflowImports` by `Sequence`. Keep Markdown `pre-steps` breadth-first;
+  use `FrontmattersInDependencyOrder()` for `steps`, `pre-agent-steps` and
+  `post-steps`. See [compiler architecture](../../../DEVGUIDE.md#3-compiler-architecture)
+  for state ownership and the field-count limits.
+- **Do not add**: Never add flattened feature fields to `WorkflowData`, new
+  per-feature merge results to `parser.ImportsResult`, or raw frontmatter map
+  reads or patches in compiler logic.
 
 
 ## Session Graders
@@ -210,7 +346,10 @@ in-memory unified-session array. Reuse `createSessionLookups(session)` from
 `actions/setup/js/grader_session.cjs` for statistics, typed event lookups,
 correlated tool calls, scoped call indexes, and trajectory projections.
 Keep file I/O at the collection/replay boundary, never inside graders.
-Ten fast built-ins are enabled by default; expensive analyses require opt-in.
+The compiler and runtime share `actions/setup/js/default_graders.json`.
+Graders requiring reference data or workflow-specific configuration remain
+opt-in. Keep trajectory work bounded and benchmark the combined grading cost
+before enabling more expensive defaults.
 
 Custom syntax is `graders.<distinct-id>.script`, a synchronous JavaScript body
 receiving immutable `session`, `config`, and `helpers` snapshots. Ordinary IDs
@@ -418,9 +557,10 @@ $ gh aw compile workflow-with-typo.md
 ```mermaid
 graph LR
     A[Read workflow frontmatter] --> B[Parse YAML]
-    B --> C[Validate against JSON schema]
+    B --> N[Normalize connectors on a copy]
+    N --> C[Validate against JSON schema]
     C --> D{Valid?}
-    D -->|Yes| E[Continue compilation]
+    D -->|Yes| E[Expand connectors and resolve settings]
     D -->|No| F[Provide detailed error]
     F --> G[Show invalid fields]
     F --> H[Show valid field names]
@@ -449,7 +589,71 @@ When adding new fields to schemas:
 3. Add test cases to verify the new field works
 4. Update documentation if the field is user-facing
 
+### Schema Ownership
 
+Define each data contract once. Generate what the other language needs.
+
+| Contract | Definition | Generated artifact | Freshness check |
+|----------|------------|--------------------|-----------------|
+| User config (frontmatter, `aw.json`, engine config) | Hand-written JSON Schema in `pkg/parser/schemas/` or `pkg/workflow/schemas/`, validated with `santhosh-tekuri/jsonschema/v6` | None | `make check-stale-schema-binary` |
+| Closed record that Go encodes or decodes and JavaScript validates by key | Go struct json tags, registered in the package's `WireTypes()` | `actions/setup/js/wire_shapes.schema.json` (`make sync-wire-shapes`), read through `actions/setup/js/wire_shapes.cjs` | `TestWireShapesSchemaIsCurrent` in `pkg/cli` |
+| CLI JSON output for external tools | Go structs, inferred with `google/jsonschema-go` | `schemas/*.schema.json` (`make schemas`) | `TestGeneratedOutputSchemasAreCurrent` in `pkg/cli` |
+| Session records written by JavaScript | `.d.ts` in `actions/setup/js/types/` | `docs/public/schemas/*.schema.json` (`make session-schemas`) | `make check-session-schemas` |
+| Data catalog that Go and JavaScript both load (safe-output tools, built-in graders, notification webhooks) | One JSON file in `actions/setup/js/`, embedded for Go as a variable in `actions/setup/session_parsers.go` | None | None: both sides read the same file |
+| Published schema of configuration the compiler emits (MCP gateway) | One hand-written JSON Schema in `docs/public/schemas/`, with patterns Go's regex engine accepts (no lookahead) | None | The `pkg/workflow` tests compile and validate against that file |
+
+For a closed record shared by Go and JavaScript:
+
+- Never hand-copy its field names into JavaScript or into a Go string slice. Register the struct in `WireTypes()` and read `fields(name)` or `keys(name)` from `actions/setup/js/wire_shapes.cjs`.
+- Register a struct only when its tags give exactly the sets JavaScript must enforce: no `omitempty` means required. When JavaScript must accept a different set (older compiled configs, alternative forms, compile-time-only fields), keep the list by hand and say why in a comment beside it.
+- Keep rules a field list cannot express (byte limits, error codes, cross-field rules) in code, with shared fixtures for parity.
+- Generate nothing for JSON one side only reads leniently: no code would read the field names.
+- Add no third-party dependency for schema generation or validation.
+
+## Calling JavaScript from Go
+
+- `pkg/nodejs` is the only package that executes or looks up `node`; never call `exec.Command("node", ...)` or `exec.LookPath("node")` elsewhere.
+- Load JavaScript only from files (embedded libraries via `nodejs.Embedded` or on-disk directories via `nodejs.Dir`), never from inline source strings.
+- Use `nodejs.Default()` for trusted modules; it shares one singleton Node.js process across the Go process.
+- Create a dedicated runtime with `nodejs.New(nodejs.Options{...})` and `defer rt.Close()` only for code that needs a private environment or executable.
+- Describe an exported `async function (request, host)` once with `nodejs.Bind[Req, Res](module, "export")`.
+- Invoke tasks with `nodejs.Call(ctx, rt, fn, request)`, or start them without waiting via `nodejs.Dispatch(ctx, rt, fn, request)` and collect results with `task.Wait()` / `task.Done()`.
+- Define `Req` and `Res` as closed structs whose `json` tags are the shared schema: a field without `omitempty`/`omitzero` is required, and missing or unknown top-level fields are rejected in both directions.
+- Every task runs in a fresh `worker_threads` isolate, in parallel, with absolute paths and the caller's environment (stripped of `NODE_OPTIONS` and `NODE_PATH`).
+- Use `fn.Env(...)`, `fn.Output(w)`, and `fn.Handle(name, h)` to set a task's environment, capture stdout/stderr diagnostics, and expose Go handlers that JavaScript awaits with `await host.call(name, args)`.
+- Throw an `Error` with a string `code` in JavaScript and inspect it in Go with `errors.As(err, &jsErr)` (`*nodejs.Error`).
+- Use `nodejs.Program` / `nodejs.Command` only for standalone program files (argv/stdin/stdout/exit code), long-lived servers, or code relying on the Node.js permission model (worker threads are outside `--permission`).
+- In Go tests, use `pkg/nodejs/nodejstest` (`nodejstest.Command`, `nodejstest.Program`, `nodejstest.Fixture`, `nodejstest.Inline`) with static fixtures under `<pkg>/testdata/nodejs/`.
+
+**Example (firewall summary bridge):**
+
+```go
+type firewallSummaryRequest struct {
+	LogsDir string `json:"logs_dir"`
+}
+
+type firewallSummaryReply struct {
+	Markdown string `json:"markdown"`
+}
+
+var summarizeFirewallLogs = nodejs.Bind[firewallSummaryRequest, firewallSummaryReply](
+	setup.JavaScript.Module("parse_firewall_logs.cjs"),
+	"summarize",
+)
+
+reply, err := nodejs.Call(ctx, nodejs.Default(), summarizeFirewallLogs, firewallSummaryRequest{LogsDir: absoluteLogsDir})
+```
+
+```js
+/**
+ * Go bridge entry point.
+ * @param {{logs_dir: string}} request
+ * @returns {{markdown: string}}
+ */
+function summarize(request) {
+  return { markdown: summarizeFirewallLogsDir(request.logs_dir) ?? "" };
+}
+```
 
 ## YAML Compatibility
 

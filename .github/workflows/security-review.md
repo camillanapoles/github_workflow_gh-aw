@@ -5,7 +5,7 @@ description: Security-focused AI agent that reviews pull requests to identify ch
 on:
   slash_command:
     strategy: centralized
-    name: security-review
+    name: [security-review, review]
     events: [pull_request_comment, pull_request_review_comment]
 permissions:
   contents: read
@@ -49,6 +49,8 @@ engine:
   id: codex
   model-provider: openai
 model: openai/gpt-6-sol
+features:
+  system-prompt: lazy
 ---
 
 # Security Review Agent 🔒

@@ -14,6 +14,10 @@ permissions:
   issues: read
   copilot-requests: write
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   github:
     mode: gh-proxy
     toolsets: [default]
@@ -31,8 +35,6 @@ evals:
 imports:
   - shared/opencode.md
   - shared/reporting.md
-features:
-  gh-aw-detection: true
 engine:
   id: opencode
   model-provider: openai

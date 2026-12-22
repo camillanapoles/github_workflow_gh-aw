@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/checkout"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 // SampleEntry is the per-call payload consumed by apply_samples.cjs.
@@ -70,55 +71,9 @@ func collectSampleRuntimeBindings(entries []SampleEntry) ([]sampleRuntimeBinding
 // stable compiled lock file under a plain `gh aw compile`.
 const samplesFeatureName = "samples"
 
-// samplesFeatureEnabled reports whether the workflow frontmatter declares
-// `features: { samples: true }`.
-func samplesFeatureEnabled(frontmatter map[string]any) bool {
-	if frontmatter == nil {
-		return false
-	}
-	features, ok := frontmatter["features"].(map[string]any)
-	if !ok {
-		return false
-	}
-	return samplesFeatureEnabledInMap(features)
-}
-
-// samplesFeatureEnabledInMap reports whether an already-extracted `features`
-// map (as opposed to a raw frontmatter document) enables samples replay.
-func samplesFeatureEnabledInMap(features map[string]any) bool {
-	if features == nil {
-		return false
-	}
-	enabled, ok := features[samplesFeatureName].(bool)
-	return ok && enabled
-}
-
-// samplesEnabled reports whether samples replay is active for the workflow
-// being compiled, either through the hidden `--use-samples` CLI flag or
-// through the per-workflow `features.samples: true` opt-in declared directly
-// in the main frontmatter. It does not see `features.samples: true` declared
-// only in an imported workflow; use samplesEnabledFromImports for that, once
-// imported features have been merged into WorkflowData.Features.
-func (c *Compiler) samplesEnabled(frontmatter map[string]any) bool {
-	return c.useSamples || samplesFeatureEnabled(frontmatter)
-}
-
-// samplesEnabledFromImports reports whether samples replay is active once
-// imported `features` maps have been folded into the main frontmatter's
-// features. It mirrors samplesEnabled, but also honours `features.samples:
-// true` declared only in an imported shared workflow, which the merge in
-// mergeImportedWorkflowConfiguration performs after the main frontmatter is
-// first extracted.
-func (c *Compiler) samplesEnabledFromImports(frontmatter map[string]any, importedFeatures []map[string]any) bool {
-	if c.samplesEnabled(frontmatter) {
-		return true
-	}
-	return slices.ContainsFunc(importedFeatures, samplesFeatureEnabledInMap)
-}
-
 // runtimeVisibleFeatures returns a copy of features with internal
 // compiler-only flags (currently just `samples`) removed. It is used
-// whenever WorkflowData.Features is serialized into runtime-visible
+// whenever resolved workflow features are serialized into runtime-visible
 // metadata (e.g. GH_AW_INFO_FEATURES), so that `features.samples: true`
 // stays a compiler knob rather than becoming part of the observable
 // runtime API.
@@ -148,17 +103,10 @@ func collectSampleEntries(config *SafeOutputsConfig) []SampleEntry {
 		return nil
 	}
 
-	fieldNames := getSortedSafeOutputFieldNames()
-
 	var entries []SampleEntry
-	for _, fieldName := range fieldNames {
-		toolName := safeOutputFieldMapping[fieldName]
-		base := extractBaseSafeOutputConfig(config, fieldName)
-		if base == nil || len(base.Samples) == 0 {
-			continue
-		}
+	for toolName, samples := range safeoutputs.SampleTools(config) {
 		sidecarKeys := sampleSidecarFields[toolName]
-		for _, sample := range base.Samples {
+		for _, sample := range samples {
 			if dynamicEntry, ok := buildDynamicWorkflowSampleEntry(toolName, sample); ok {
 				entries = append(entries, dynamicEntry)
 				continue
@@ -185,10 +133,10 @@ func collectSampleEntries(config *SafeOutputsConfig) []SampleEntry {
 	}
 	for _, name := range sliceutil.SortedKeys(config.Scripts) {
 		script := config.Scripts[name]
-		if script == nil || script.connectorOptions == nil {
+		if script == nil || script.ConnectorOptions == nil {
 			continue
 		}
-		for _, sample := range script.connectorOptions.Samples {
+		for _, sample := range script.ConnectorOptions.Samples {
 			entries = append(entries, SampleEntry{
 				Tool:      stringutil.NormalizeSafeOutputIdentifier(name),
 				Arguments: maps.Clone(sample),
@@ -252,10 +200,9 @@ func collectSampleRepoTokens(configs []*CheckoutConfig) map[string]string {
 	if len(configs) == 0 {
 		return nil
 	}
-	cm := NewCheckoutManager(configs)
 	tokens := make(map[string]string)
-	for i, entry := range cm.ordered {
-		repo := entry.key.repository
+	for i, entry := range checkout.Merge(configs).Ordered {
+		repo := entry.Repository
 		if repo == "" {
 			// The repo slug is unknown at compile time; emit a GitHub Actions
 			// expression. The Actions runner expands ${{ github.repository }} to
@@ -265,11 +212,11 @@ func collectSampleRepoTokens(configs []*CheckoutConfig) map[string]string {
 		}
 		var token string
 		switch {
-		case entry.githubApp != nil:
+		case entry.GitHubApp != nil:
 			//nolint:gosec // G101: GitHub Actions expression template, not a hardcoded credential
 			token = fmt.Sprintf("${{ steps.checkout-app-token-%d.outputs.token }}", i)
-		case entry.token != "":
-			token = entry.token
+		case entry.Token != "":
+			token = entry.Token
 		default:
 			continue
 		}
@@ -312,7 +259,7 @@ func writeSampleReplayInputEnvVars(yaml *strings.Builder, inputEnvVars map[strin
 	for name := range inputEnvVars {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	for _, name := range names {
 		fmt.Fprintf(yaml, "          %s: %s\n", name, inputEnvVars[name])
 	}
@@ -341,7 +288,7 @@ func writeSampleReplayPayloadEnv(yaml *strings.Builder, entries []SampleEntry, p
 // flag is used. It spawns the safe-outputs MCP server over stdio and feeds it
 // a `tools/call` for every collected sample, after pre-staging branches/patches
 // for samples that carry them.
-func (c *Compiler) generateSamplesReplayStep(yaml *strings.Builder, data *WorkflowData, logFile string) {
+func generateSamplesReplayStep(yaml *strings.Builder, data *WorkflowData, logFile string, safeOutputInputs map[string]string) {
 	entries := collectSampleEntries(data.SafeOutputs)
 	compilerYamlLog.Printf("Generating samples replay step: entries=%d", len(entries))
 
@@ -367,7 +314,7 @@ func (c *Compiler) generateSamplesReplayStep(yaml *strings.Builder, data *Workfl
 	// Build the per-repo token map so apply_samples.cjs can reach repos that
 	// require a non-default token (cross-repo `checkout:` entries with their
 	// own `github-token:` or `github-app:`).
-	repoTokens := collectSampleRepoTokens(data.CheckoutConfigs)
+	repoTokens := collectSampleRepoTokens(data.Checkout.Entries)
 	repoTokensPayload := marshalRepoTokens(repoTokens)
 
 	yaml.WriteString("      - name: Replay safe-outputs samples (deterministic)\n")
@@ -377,7 +324,7 @@ func (c *Compiler) generateSamplesReplayStep(yaml *strings.Builder, data *Workfl
 	fmt.Fprintf(yaml, "          GH_AW_AGENT_STDIO_LOG: %s\n", logFile)
 	yaml.WriteString("          GH_AW_SAFE_OUTPUTS_CONFIG_PATH: ${{ runner.temp }}/gh-aw/safeoutputs/config.json\n")
 	yaml.WriteString("          GH_AW_SAFE_OUTPUTS: ${{ runner.temp }}/gh-aw/safeoutputs/outputs.jsonl\n")
-	writeSampleReplayInputEnvVars(yaml, data.SafeOutputsInputEnvVars)
+	writeSampleReplayInputEnvVars(yaml, safeOutputInputs)
 	// GITHUB_TOKEN is the fallback used by apply_samples.cjs when resolving a
 	// pull-request head ref via the REST API for issue_comment / slash_command
 	// events. For cross-repo samples whose target repository has its own
@@ -394,33 +341,4 @@ func (c *Compiler) generateSamplesReplayStep(yaml *strings.Builder, data *Workfl
 	yaml.WriteString("          set -euo pipefail\n")
 	yaml.WriteString("          mkdir -p \"$(dirname \"$GH_AW_AGENT_STDIO_LOG\")\"\n")
 	yaml.WriteString("          node \"${RUNNER_TEMP}/gh-aw/actions/apply_samples.cjs\"\n")
-}
-
-// safeOutputsMissingSamples returns the frontmatter keys of enabled,
-// non-builtin safe outputs that declare no `samples:` entries. Under samples
-// replay these handlers are never exercised: the agent is replaced by the
-// deterministic driver, so a handler without samples silently produces no
-// output at all. The keys are returned in a deterministic (sorted) order.
-func safeOutputsMissingSamples(config *SafeOutputsConfig) []string {
-	if config == nil {
-		return nil
-	}
-	var keys []string
-	for _, handler := range safeOutputHandlers {
-		if handler.Builtin || handler.Key == "" || handler.StructField == "" || handler.ToolName == "" {
-			continue
-		}
-		base := extractBaseSafeOutputConfig(config, handler.StructField)
-		if base == nil || len(base.Samples) > 0 {
-			continue
-		}
-		keys = append(keys, toolDisplayKey(handler.Key))
-	}
-	for name, script := range config.Scripts {
-		if script != nil && script.connectorOptions != nil && len(script.connectorOptions.Samples) == 0 {
-			keys = append(keys, name)
-		}
-	}
-	sort.Strings(keys)
-	return keys
 }

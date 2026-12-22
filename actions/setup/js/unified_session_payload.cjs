@@ -5,18 +5,82 @@
 const { computeInferenceAIC, findModelPricing } = require("./model_costs.cjs");
 const { COPILOT_WORKFLOW_EVENT_FIELDS } = require("./copilot_workflow_events.cjs");
 const { DYNAMIC_WORKFLOW_EVENT_TYPES } = require("./dynamic_workflow_session.cjs");
-const { isTokenCount, sessionContext } = require("./agent_session.cjs");
+const { isTokenCount, sessionContext, redactArtifactToolCalls } = require("./agent_session.cjs");
 const { normalizeMcpConfigurationData } = require("./mcp_configuration.cjs");
+
+/** @param {unknown} value @returns {value is string} */
+function isInventoryIdentifier(value) {
+  return typeof value === "string" && value.length <= 200 && /^[a-zA-Z0-9][a-zA-Z0-9_.:+/@-]*$(?![\s\S])/.test(value);
+}
+
+/** @param {unknown} value @returns {import("./types/unified_session").McpInventoryData | undefined} */
+function normalizeMCPInventory(value) {
+  if (!value || typeof value !== "object" || !("runId" in value) || !("runAttempt" in value) || !("servers" in value)) return undefined;
+  const { runId, runAttempt, servers } = value;
+  if (typeof runId !== "string" || !/^[1-9]\d{0,19}$(?![\s\S])/.test(runId) || typeof runAttempt !== "string" || !/^[1-9]\d{0,19}$(?![\s\S])/.test(runAttempt) || !Array.isArray(servers)) return undefined;
+  /** @type {import("./types/unified_session").McpInventoryData["servers"]} */
+  const projected = [];
+  for (const server of servers.slice(0, 1000)) {
+    if (!server || typeof server.name !== "string" || !/^[A-Za-z0-9_-]{1,100}$(?![\s\S])/.test(server.name)) continue;
+    if (server.availability === "unavailable") {
+      projected.push({ name: server.name, availability: "unavailable" });
+    } else if (server.availability === "available" && Array.isArray(server.tools)) {
+      const tools = [...new Set(server.tools.slice(0, 10000).filter(isInventoryIdentifier))].sort();
+      projected.push({
+        name: server.name,
+        availability: "available",
+        ...(isInventoryIdentifier(server.version) ? { version: server.version } : {}),
+        ...(server.endpoint === `urn:gh-aw:mcp-gateway:${server.name}` ? { endpoint: server.endpoint } : {}),
+        toolListComplete: server.toolListComplete === true && tools.length === server.tools.length,
+        tools,
+      });
+    }
+  }
+  return { runId, runAttempt, servers: projected };
+}
 const { ERR_VALIDATION } = require("./error_codes.cjs");
 const { getMcpRateLimitHint, getRpcRateLimitHint } = require("./mcp_rate_limit.cjs");
 const { redactWebhookPayloads } = require("./webhook_context.cjs");
-const { isErrorIdentifier, normalizeEngineHarness } = require("./routing_analytics.cjs");
-const { projectSafeOutputData } = require("./safe_output_execution.cjs");
+const { sanitizeGithubEventInfo } = require("./github_event_info.cjs");
+const { isErrorIdentifier, isModelIdentifier, isValidSubAgentRole, normalizeEngineHarness } = require("./routing_analytics.cjs");
+const { normalizeAgentRuntimeOutcome } = require("./routing_firewall_paths.cjs");
+const { routingJudgeObservations } = require("./routing_judge_observations.cjs");
+const { projectSafeOutputData, projectPullRequestArtifact } = require("./safe_output_execution.cjs");
 const { normalizeHarnessRetryRecord, normalizeHarnessAttemptEvent, normalizeHarnessDecisionData } = require("./harness_retry_record.cjs");
 const { sessionMessageTimestamp } = require("./unified_session_order.cjs");
+const { isStructuralDiffEventType, projectStructuralDiffEvent } = require("./structural_diff_session.cjs");
 
 /** AWF failed-request origins: provider response versus AWF-originated rejection. */
 const ERROR_SOURCES = new Set(["upstream", "awf"]);
+const SELECTION_SOURCES = new Set(["router", "fallback"]);
+const SUBAGENT_SELECTION_SOURCES = new Set(["router", "tier_fallback"]);
+const MODEL_ROUTING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const FALLBACK_TIERS = new Set(["standard", "premium", "unclassified", "lightweight", "none"]);
+const ADAPTIVE_ROUTING_ROLES = new Set(["observe", "serve", "test", "probe", "ordinary"]);
+const ADAPTIVE_ROUTING_MODES = new Set(["observe", "live"]);
+const AZURE_BROKER_EVENTS = [
+  "broker.ready",
+  "broker.request",
+  "broker.request.failed",
+  "broker.audit.truncated",
+  "token.cache.hit",
+  "token.renew.start",
+  "token.renew.join",
+  "token.renew.success",
+  "token.renew.failed",
+  "azure.assertion.start",
+  "azure.assertion.success",
+  "azure.agent.exchange.start",
+  "azure.agent.exchange.success",
+  "azure.exchange.start",
+  "azure.exchange.success",
+  "azure.exchange.failed",
+];
+
+/** @param {unknown} event @returns {string | undefined} */
+function azureBrokerEvent(event) {
+  return AZURE_BROKER_EVENTS.find(allowed => allowed === event);
+}
 
 const SCOPED_AGENT_TYPES = new Set([
   "session.init",
@@ -62,6 +126,14 @@ const TOOL_FIELDS = {
   parentToolCallId: ["parentToolCallId"],
   stepIndex: ["stepIndex", "step_index"],
 };
+const CONTEXT_ACTION_FIELDS = { conversationId: ["conversationId"], contextActionKind: ["contextActionKind"] };
+const CONTEXT_ACTION_KINDS = new Set(["task", "polling", "retry", "history"]);
+const CONTEXT_USAGE_FIELDS = ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "inputTokensIncludeCache"];
+const CONTEXT_COMPACTION_START_FIELDS = ["compactionId", "agentId", "conversationId", "beforeSegmentId", "strategy", "trigger", "preContextTokens"];
+const CONTEXT_COMPACTION_END_FIELDS = [...CONTEXT_COMPACTION_START_FIELDS, "afterSegmentId", "postContextTokens", "summaryTokens", "inferenceCallIds", "status", "durationMs"];
+
+/** @param {string[]} keys @returns {Fields} */
+const exactFields = keys => Object.fromEntries(keys.map(key => [key, [key]]));
 /** @type {Fields} */
 const RUNTIME_FIELDS = {
   event: ["event", "type", "event_name", "eventName"],
@@ -99,6 +171,7 @@ function normalizeSteeringDelivery(value) {
 /** @type {Fields} */
 const MCP_FIELDS = {
   serverName: ["serverName", "server_name", "server_id"],
+  sessionId: ["sessionId", "session_id"],
   direction: ["direction"],
   rpcId: ["rpcId"],
   method: ["method"],
@@ -111,6 +184,7 @@ const MCP_FIELDS = {
   status: ["status"],
   httpStatus: ["httpStatus"],
   retryHint: ["retryHint"],
+  integrityBelowMinimum: ["integrityBelowMinimum"],
   reason: ["reason"],
   error: ["error"],
 };
@@ -147,6 +221,9 @@ const MODEL_ROUTING_FIELDS = {
   mode: ["mode"],
   selectedId: ["selected_id", "selectedId"],
   routerVersion: ["router_version", "routerVersion"],
+  selectionSource: ["selection_source", "selectionSource"],
+  fallbackReason: ["fallback_reason", "fallbackReason"],
+  fallbackTier: ["fallback_tier", "fallbackTier"],
   failureCode: ["failure_code", "failureCode"],
 };
 const MODEL_SELECTION_FIELDS = {
@@ -184,7 +261,6 @@ const SAFE_OUTPUT_FIELDS = {
   messageIndex: ["messageIndex"],
   staged: ["staged"],
 };
-
 /** @type {Fields} */
 const MESSAGE_FIELDS = {
   sourceEngine: ["sourceEngine"],
@@ -217,9 +293,11 @@ const TASK_FIELDS = {
 
 /** @type {Record<string, Fields>} */
 const EVENT_FIELDS = {
+  "runtime.container": {},
   "durable.restore": { engine: ["engine"], storage: ["storage"], runId: ["runId"], runAttempt: ["runAttempt"], status: ["status"], parentRunId: ["parentRunId"], artifactId: ["artifactId"] },
   "durable.session": { engine: ["engine"], storage: ["storage"], runId: ["runId"], runAttempt: ["runAttempt"], status: ["status"], parentRunId: ["parentRunId"], sessionId: ["sessionId"] },
   "model.inventory": {},
+  "mcp.inventory": {},
   "plugin.installation": {
     plugin: ["plugin"],
     repository: ["repository"],
@@ -236,9 +314,14 @@ const EVENT_FIELDS = {
   "harness.attempt": {},
   "harness.decision": {},
   "engine.retry": { sourceEngine: ["sourceEngine"], sourceType: ["sourceType"], errors: ["errors"] },
+  "session.compaction_start": exactFields(["compactionAttemptId", "trigger"]),
+  "session.compaction_summarized": exactFields(["compactionAttemptId", "applyPending", "outcome"]),
+  "session.compaction_complete": exactFields(["compactionAttemptId", "success", "outcome", "outcomeReason", "trigger", "tokenAccountingBasis"]),
+  "session.usage_record": {},
   "skill.invoked": { name: ["name"], path: ["path"], source: ["source"], trigger: ["trigger"], model: ["model"], invokedAtTurn: ["invokedAtTurn"] },
   "skill.context_delivered_ref": { interactionId: ["interactionId"], source: ["source"], contentId: ["contentId"] },
   "skill.inventory": { skills: ["skills"] },
+  "agbom.skills": { skills: ["skills"] },
   "skill.conflict": { name: ["name"], kind: ["kind"], sources: ["sources"] },
   "session.init": {
     sourceEngine: ["sourceEngine"],
@@ -266,7 +349,7 @@ const EVENT_FIELDS = {
   "assistant.refusal": { ...MESSAGE_FIELDS, reason: ["reason"], policyCategory: ["policyCategory"], explanation: ["explanation"] },
   "assistant.reasoning": MESSAGE_FIELDS,
   "assistant.message_update": { ...MESSAGE_FIELDS, sourceType: ["sourceType"], type: ["type"], usageSnapshot: ["usageSnapshot", "usage"] },
-  "tool.execution_start": { ...TOOL_FIELDS, input: ["input", "parameters", "arguments", "argumentText"], inputTruncated: ["inputTruncated"], command: ["command"] },
+  "tool.execution_start": { ...TOOL_FIELDS, ...CONTEXT_ACTION_FIELDS, input: ["input", "parameters", "arguments", "argumentText"], inputTruncated: ["inputTruncated"], command: ["command"] },
   "tool.execution_update": {
     ...TOOL_FIELDS,
     input: ["input", "parameters", "arguments"],
@@ -285,6 +368,7 @@ const EVENT_FIELDS = {
   },
   "tool.execution_complete": {
     ...TOOL_FIELDS,
+    ...CONTEXT_ACTION_FIELDS,
     success: ["success"],
     output: ["output"],
     outputTruncated: ["outputTruncated"],
@@ -382,6 +466,7 @@ const EVENT_FIELDS = {
     schema: ["_schema", "schema"],
     stage: ["stage"],
     purpose: ["purpose"],
+    role: ["role"],
     attempt: ["attempt"],
     classifierModel: ["classifier_model", "classifierModel"],
     classifierEffort: ["classifier_effort", "classifierEffort"],
@@ -396,6 +481,7 @@ const EVENT_FIELDS = {
     selectedProvider: ["selected_provider", "selectedProvider"],
     selectedModel: ["selected_model", "selectedModel"],
     selectedEffort: ["selected_effort", "selectedEffort"],
+    effort: ["effort"],
     wireModel: ["wire_model", "wireModel"],
     endpoint: ["endpoint"],
     router: ["router"],
@@ -419,7 +505,29 @@ const EVENT_FIELDS = {
     errorCode: ["error_code", "errorCode"],
     errorType: ["error_type", "errorType"],
     errorSource: ["error_source", "errorSource"],
+    selectionSource: ["selection_source", "selectionSource"],
+    fallbackReason: ["fallback_reason", "fallbackReason"],
+    fallbackTier: ["fallback_tier", "fallbackTier"],
   },
+  // Selection receipt written by the AWF host before the primary starts (AWF event "adaptive_selection").
+  "firewall.adaptive_routing": {
+    v: ["v"],
+    workflow: ["workflow"],
+    run: ["run"],
+    generation: ["generation"],
+    mode: ["mode"],
+    scope: ["scope"],
+    role: ["role"],
+    exploreAllowed: ["explore_allowed", "exploreAllowed"],
+    selected: ["selected"],
+    ordinary: ["ordinary"],
+    would: ["would"],
+    incumbent: ["incumbent"],
+    costs: ["costs"],
+    concurrency: ["concurrency"],
+    reason: ["reason"],
+  },
+  "firewall.agent_runtime_outcome": {},
   // Identifier-only projection; response bodies, headers and messages are never copied.
   "firewall.upstream_error": {
     requestId: ["request_id", "requestId"],
@@ -499,6 +607,7 @@ const EVENT_FIELDS = {
   },
   "workflow.info": {
     dryRun: ["dryRun", "dry_run"],
+    systemPromptMode: ["systemPromptMode", "system_prompt_mode"],
     engineId: ["engineId", "engine_id", "engine"],
     engineHarness: ["engineHarness", "engine_harness"],
     agentVersion: ["agentVersion", "agent_version"],
@@ -507,14 +616,19 @@ const EVENT_FIELDS = {
     mcpgVersion: ["mcpgVersion", "mcpg_version", "awmg_version"],
     model: ["model"],
     requestedModel: ["requested_model", "requestedModel", "model"],
+    fallbackModel: ["fallback_model", "fallbackModel"],
     modelRouting: ["modelRouting", "model_routing"],
     modelSelection: ["modelSelection", "model_selection"],
     triggerType: ["triggerType", "event_name"],
     workflow: ["workflow", "workflow_name"],
     workflowId: ["workflowId", "workflow_id"],
     workflowRef: ["workflowRef", "workflow_ref"],
+    workflowSha: ["workflowSha", "workflow_sha"],
     workflowCallId: ["workflowCallId", "workflow_call_id"],
     callerWorkflowRef: ["callerWorkflowRef", "caller_workflow_ref"],
+    splitSignature: ["splitSignature", "split_signature"],
+    splitFormatVersion: ["splitFormatVersion", "split_format_version"],
+    splitCalleeVersion: ["splitCalleeVersion", "split_callee_version"],
     repository: ["repository"],
     runId: ["runId", "run_id"],
     runAttempt: ["runAttempt", "run_attempt"],
@@ -538,9 +652,18 @@ const EVENT_FIELDS = {
   },
 };
 EVENT_FIELDS["session.start"] = EVENT_FIELDS["session.init"];
+EVENT_FIELDS["firewall.routing_learning"] = EVENT_FIELDS["firewall.adaptive_routing"];
 EVENT_FIELDS["usage.report"] = { ...EVENT_FIELDS["firewall.token_usage"], stepIndex: ["stepIndex", "step_index"] };
+EVENT_FIELDS["context.coverage"] = exactFields(["inference", "taskInference", "compaction", "history", "actions"]);
+EVENT_FIELDS["context.inference"] = exactFields(["callId", "agentId", "conversationId", "segmentId", "model", "provider", "contextWindowTokens", "purpose", "status", "durationMs"]);
+EVENT_FIELDS["history.retrieval"] = exactFields(["retrievalId", "agentId", "conversationId", "toolCallId", "mechanism", "status", "matchCount", "returnedTokens", "truncated", "durationMs", "sourceId", "sourceSequence"]);
 for (const type of Object.values(DYNAMIC_WORKFLOW_EVENT_TYPES)) {
   EVENT_FIELDS[type] = TASK_FIELDS;
+}
+
+/** @param {string} type */
+function hasUnifiedSessionPayload(type) {
+  return Object.hasOwn(EVENT_FIELDS, type);
 }
 
 /**
@@ -696,6 +819,101 @@ function normalizeRankedChoices(choices) {
 }
 
 /**
+ * Drop malformed AWF selection-provenance fields while keeping valid strings and explicit nulls.
+ * @param {Record<string, any>} target
+ * @param {ReadonlySet<string>} [allowedSources]
+ */
+function sanitizeModelRoutingFallbackFields(target, allowedSources = SELECTION_SOURCES) {
+  if (Object.hasOwn(target, "selectionSource") && !allowedSources.has(target.selectionSource)) delete target.selectionSource;
+  if (Object.hasOwn(target, "fallbackReason") && target.fallbackReason !== null && !isErrorIdentifier(target.fallbackReason)) delete target.fallbackReason;
+  if (Object.hasOwn(target, "fallbackTier") && target.fallbackTier !== null && !FALLBACK_TIERS.has(target.fallbackTier)) delete target.fallbackTier;
+}
+
+const REQUEST_MODEL_FALLBACK_FIELDS = {
+  model: ["model"],
+  fromModel: ["fromModel", "from_model"],
+  requestedModel: ["requestedModel", "requested_model"],
+  provider: ["provider"],
+  reason: ["reason"],
+};
+
+/**
+ * Project AWF's per-request `model_fallback` object to safe identifier-only metadata.
+ * Preserves an empty object when any non-array object is supplied so malformed subfields
+ * never erase the structured fallback signal for downstream conflict checks.
+ * @param {unknown} value
+ * @returns {import("./types/unified_session").RequestModelFallback | undefined}
+ */
+function normalizeRequestModelFallback(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = selectFields(value, REQUEST_MODEL_FALLBACK_FIELDS);
+  /** @type {import("./types/unified_session").RequestModelFallback} */
+  const projected = {};
+  for (const key of /** @type {const} */ ["model", "fromModel", "requestedModel"]) {
+    if (isModelIdentifier(raw[key])) projected[key] = raw[key];
+  }
+  for (const key of /** @type {const} */ ["provider", "reason"]) {
+    if (isErrorIdentifier(raw[key])) projected[key] = raw[key];
+  }
+  return projected;
+}
+
+/**
+ * @param {unknown} type
+ * @returns {type is "firewall.adaptive_routing" | "firewall.routing_learning"}
+ */
+function isAdaptiveRoutingReceiptType(type) {
+  return type === "firewall.adaptive_routing" || type === "firewall.routing_learning";
+}
+
+/**
+ * Sanitize adaptive routing receipt fields in place to match unified-session.schema.json.
+ * @param {Record<string, any>} data
+ */
+function sanitizeAdaptiveRoutingFields(data) {
+  const isObj = (/** @type {unknown} */ v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  if (Object.hasOwn(data, "v") && !(Number.isInteger(data.v) && data.v > 0)) delete data.v;
+  if (Object.hasOwn(data, "role") && !ADAPTIVE_ROUTING_ROLES.has(data.role)) delete data.role;
+  if (Object.hasOwn(data, "mode") && data.mode !== null && !ADAPTIVE_ROUTING_MODES.has(data.mode)) delete data.mode;
+  if (Object.hasOwn(data, "exploreAllowed") && typeof data.exploreAllowed !== "boolean") delete data.exploreAllowed;
+  if (Object.hasOwn(data, "reason") && !isErrorIdentifier(data.reason)) delete data.reason;
+  for (const k of ["workflow", "selected", "ordinary"]) if (Object.hasOwn(data, k) && typeof data[k] !== "string") delete data[k];
+  for (const k of ["generation", "scope", "would"]) if (Object.hasOwn(data, k) && data[k] !== null && typeof data[k] !== "string") delete data[k];
+  if (Object.hasOwn(data, "run")) {
+    const r = data.run;
+    if (!isObj(r) || typeof r.id !== "string" || !Number.isInteger(r.attempt) || r.attempt < 1) delete data.run;
+    else data.run = { id: r.id, attempt: r.attempt };
+  }
+  if (Object.hasOwn(data, "incumbent") && data.incumbent !== null) {
+    const inc = data.incumbent;
+    if (!isObj(inc) || (inc.before !== null && typeof inc.before !== "string") || (inc.after !== null && typeof inc.after !== "string")) delete data.incumbent;
+    else data.incumbent = { before: inc.before, after: inc.after };
+  }
+  if (Object.hasOwn(data, "concurrency") && data.concurrency !== null) {
+    const c = data.concurrency;
+    const inFlight = isObj(c) ? (c.in_flight ?? c.inFlight) : undefined;
+    if (!isObj(c) || typeof c.turn !== "boolean" || !Number.isInteger(inFlight) || inFlight < 0 || (c.capacity !== null && (!Number.isInteger(c.capacity) || c.capacity < 0))) {
+      delete data.concurrency;
+    } else {
+      data.concurrency = { turn: c.turn, in_flight: inFlight, capacity: c.capacity };
+    }
+  }
+  if (Object.hasOwn(data, "costs")) {
+    if (!isObj(data.costs)) delete data.costs;
+    else {
+      /** @type {Record<string, { credits: number, basis: "measured" | "estimated" }>} */
+      const clean = {};
+      for (const [pair, e] of Object.entries(data.costs)) {
+        if (pair && isObj(e) && typeof e.credits === "number" && Number.isFinite(e.credits) && e.credits >= 0 && (e.basis === "measured" || e.basis === "estimated")) {
+          clean[pair] = { credits: e.credits, basis: e.basis };
+        }
+      }
+      data.costs = clean;
+    }
+  }
+}
+
+/**
  * Compact known payloads without truncating text or changing native parser traces.
  * Unknown extension data remains opaque for forward compatibility.
  * @param {SessionEvent} event
@@ -705,7 +923,17 @@ function normalizeRankedChoices(choices) {
  */
 function normalizeUnifiedSessionEvent(event, phase, copilotSource) {
   /** @type {any} */
-  const source = event.data;
+  const source = event.type.startsWith("tool.") ? redactArtifactToolCalls([event.data])[0] : event.data;
+  if (isStructuralDiffEventType(event.type)) {
+    const data = projectStructuralDiffEvent(event.type, source);
+    if (!data) throw new Error(`${ERR_VALIDATION}: Invalid structural diff event`);
+    return { type: event.type, data: { ...data } };
+  }
+  if (event.type === "connector.azure_token_broker") {
+    const name = azureBrokerEvent(source?.event);
+    if (!name) throw new Error(`${ERR_VALIDATION}: Invalid Azure token broker event`);
+    return { type: "connector.azure_token_broker", timestamp: event.timestamp, data: { event: name } };
+  }
   if (event.type === "session.result") {
     const retry =
       source.engineRetry && typeof source.engineRetry === "object" && !Array.isArray(source.engineRetry)
@@ -730,8 +958,30 @@ function normalizeUnifiedSessionEvent(event, phase, copilotSource) {
       );
     }
   }
-  const known = Object.hasOwn(EVENT_FIELDS, event.type);
-  const data = event.type === "mcp.configuration" ? normalizeMcpConfigurationData(source) : known ? selectFields(source, EVENT_FIELDS[event.type]) : structuredClone(source);
+  const known = hasUnifiedSessionPayload(event.type);
+  const compactionFields = event.type === "session.compaction_start" ? CONTEXT_COMPACTION_START_FIELDS : event.type === "session.compaction_end" ? CONTEXT_COMPACTION_END_FIELDS : undefined;
+  const data =
+    event.type === "mcp.configuration"
+      ? normalizeMcpConfigurationData(source)
+      : compactionFields && typeof source.compactionId === "string"
+        ? selectFields(source, exactFields(compactionFields))
+        : known
+          ? selectFields(source, EVENT_FIELDS[event.type])
+          : structuredClone(source);
+  if (event.type === "eval.result") {
+    const observations = routingJudgeObservations(data.id, source.observations);
+    if (observations) data.observations = observations;
+  }
+  if (event.type === "context.inference") data.usage = selectFields(source.usage, exactFields(CONTEXT_USAGE_FIELDS));
+  if (event.type === "history.retrieval") {
+    for (const [field, keys] of Object.entries({ attributions: ["callId", "tokens"], evidence: ["id", "sourceId", "sequence"] })) {
+      if (Array.isArray(source[field])) data[field] = source[field].map(entry => selectFields(entry, exactFields(keys)));
+    }
+  }
+  if (event.type === "tool.execution_start" || event.type === "tool.execution_complete") {
+    if (!CONTEXT_ACTION_KINDS.has(data.contextActionKind)) delete data.contextActionKind;
+    if (typeof data.conversationId !== "string") delete data.conversationId;
+  }
   if (event.type === "session.shutdown" && (copilotSource === true || (copilotSource === undefined && Object.hasOwn(source, "aiCreditsStatus")))) {
     const snapshot = copilotSource ? source.accountingSnapshot : source;
     const status = snapshot?.aiCreditsStatus;
@@ -748,6 +998,16 @@ function normalizeUnifiedSessionEvent(event, phase, copilotSource) {
     for (const field of ["agentVersion", "provider"]) {
       if (typeof data[field] !== "string") delete data[field];
     }
+    if (Array.isArray(source.tools)) {
+      data.availableTools = [...new Set(source.tools.slice(0, 10000).filter(isInventoryIdentifier))].sort();
+    } else if (Array.isArray(source.availableTools)) {
+      data.availableTools = [...new Set(source.availableTools.slice(0, 10000).filter(isInventoryIdentifier))].sort();
+    }
+  }
+  if (event.type === "mcp.inventory") {
+    const inventory = normalizeMCPInventory(source);
+    if (!inventory) throw new Error(`${ERR_VALIDATION}: Invalid MCP inventory snapshot`);
+    Object.assign(data, inventory);
   }
   if (event.type === "harness.decision") {
     const decision = normalizeHarnessDecisionData(source);
@@ -786,6 +1046,21 @@ function normalizeUnifiedSessionEvent(event, phase, copilotSource) {
       if (Object.hasOwn(data, key) && !isErrorIdentifier(data[key])) delete data[key];
     }
     if (Object.hasOwn(data, "errorSource") && !ERROR_SOURCES.has(data.errorSource)) delete data.errorSource;
+    if (Object.hasOwn(data, "role") && !isValidSubAgentRole(data.role)) delete data.role;
+    if (Object.hasOwn(data, "effort") && data.effort !== null && !MODEL_ROUTING_EFFORTS.has(data.effort)) delete data.effort;
+    sanitizeModelRoutingFallbackFields(data, data.stage === "subagent_selection" ? SUBAGENT_SELECTION_SOURCES : SELECTION_SOURCES);
+  }
+  if (event.type === "firewall.model_routing" || event.type === "firewall.token_usage") {
+    // Prefer whichever alias carries an object so a malformed sibling (e.g. model_fallback: null) cannot hide fallback evidence.
+    const rawFallback = source.modelFallback && typeof source.modelFallback === "object" && !Array.isArray(source.modelFallback) ? source.modelFallback : source.model_fallback;
+    const fallback = normalizeRequestModelFallback(rawFallback);
+    if (fallback !== undefined) data.modelFallback = fallback;
+  }
+  if (isAdaptiveRoutingReceiptType(event.type)) sanitizeAdaptiveRoutingFields(data);
+  if (event.type === "firewall.agent_runtime_outcome") {
+    const outcome = normalizeAgentRuntimeOutcome(source);
+    if (!outcome) throw new Error(`${ERR_VALIDATION}: Invalid firewall agent runtime outcome record`);
+    Object.assign(data, outcome);
   }
   if (event.type === "firewall.upstream_error") {
     for (const key of ["errorCode", "errorType", "errorParam"]) {
@@ -796,8 +1071,42 @@ function normalizeUnifiedSessionEvent(event, phase, copilotSource) {
     }
     if (Object.hasOwn(data, "httpStatus") && !(Number.isInteger(data.httpStatus) && data.httpStatus >= 100 && data.httpStatus <= 599)) delete data.httpStatus;
   }
+  if (event.type === "runtime.container") {
+    if (source.component === "mcp-gateway" && typeof source.imageId === "string" && source.imageId.length === 71 && /^sha256:[0-9a-f]{64}$/.test(source.imageId)) {
+      data.component = source.component;
+      data.imageId = source.imageId;
+      data.evidenceIntegrity = "unverified";
+      data.repoDigests = Array.isArray(source.repoDigests) ? [...new Set(source.repoDigests.filter(value => typeof value === "string" && value.trim() === value && /^[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}$/.test(value)))].sort() : [];
+      for (const field of ["runId", "runAttempt"]) {
+        if (typeof source[field] === "string" && /^[1-9]\d*$/.test(source[field]) && source[field].trim() === source[field]) data[field] = source[field];
+      }
+    }
+  }
   if (event.type === "workflow.info") {
+    if (data.systemPromptMode !== "eager" && data.systemPromptMode !== "lazy") delete data.systemPromptMode;
+    if (source.cache_memory === true || source.cacheMemory === true) data.cacheMemory = true;
+    const peers = source.sub_agent_models ?? source.subagentModels;
+    if (Array.isArray(peers)) {
+      data.subagentModels = peers.slice(0, 1000).flatMap(peer => {
+        if (!peer || !isInventoryIdentifier(peer.name)) return [];
+        return [{ name: peer.name, ...(isInventoryIdentifier(peer.model) ? { model: peer.model } : {}) }];
+      });
+    }
     if (Object.hasOwn(data, "engineHarness") && !normalizeEngineHarness(data.engineHarness)) delete data.engineHarness;
+    if (typeof data.splitSignature !== "string" || !/^sha256:[0-9a-f]{64}$/.test(data.splitSignature)) delete data.splitSignature;
+    if (!data.splitSignature || !isInventoryIdentifier(data.splitCalleeVersion)) delete data.splitCalleeVersion;
+    if (!data.splitSignature || !Number.isSafeInteger(data.splitFormatVersion) || data.splitFormatVersion < 1 || data.splitFormatVersion > 999999999) delete data.splitFormatVersion;
+    if (Object.hasOwn(data, "workflowSha") && !(typeof data.workflowSha === "string" && [40, 64].includes(data.workflowSha.length) && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(data.workflowSha))) delete data.workflowSha;
+    const environment = source.executionEnvironment ?? source.execution_environment;
+    if (environment && typeof environment === "object" && !Array.isArray(environment)) {
+      const projected = {};
+      for (const field of ["os", "architecture", "imageOS", "imageVersion"]) {
+        if (typeof environment[field] === "string" && environment[field]) projected[field] = environment[field];
+      }
+      if (Object.keys(projected).length) data.executionEnvironment = projected;
+    }
+    const githubEvent = sanitizeGithubEventInfo(source.githubEvent ?? source.github_event);
+    if (githubEvent) data.githubEvent = githubEvent;
     const awContext = Object.hasOwn(source, "awContext") ? source.awContext : source.context;
     if (awContext && typeof awContext === "object" && !Array.isArray(awContext)) {
       data.awContext = structuredClone(redactWebhookPayloads(awContext));
@@ -805,10 +1114,16 @@ function normalizeUnifiedSessionEvent(event, phase, copilotSource) {
     const modelRouting = source.modelRouting ?? source.model_routing;
     if (modelRouting && typeof modelRouting === "object" && !Array.isArray(modelRouting)) {
       data.modelRouting = selectFields(modelRouting, MODEL_ROUTING_FIELDS);
+      sanitizeModelRoutingFallbackFields(data.modelRouting);
     }
     const modelSelection = source.modelSelection ?? source.model_selection;
     if (modelSelection && typeof modelSelection === "object" && !Array.isArray(modelSelection)) {
       data.modelSelection = selectFields(modelSelection, MODEL_SELECTION_FIELDS);
+      // When configured_model is explicitly empty (omitted-model default) and no requested_model
+      // was recorded, do not fall back to copying the effective model as an authored pin.
+      if (data.modelSelection.configuredModel === "" && source.requested_model === undefined && source.requestedModel === undefined) {
+        delete data.requestedModel;
+      }
     }
     const episode = Object.hasOwn(source, "episode") ? source.episode : awContext;
     if (episode && typeof episode === "object" && !Array.isArray(episode)) {
@@ -869,6 +1184,7 @@ function normalizeUnifiedSessionEvent(event, phase, copilotSource) {
     if (event.copilotProjection === "assistant.message_delta") data.delta = true;
   }
   if (known && event.type.startsWith("mcp.") && event.type !== "mcp.event") {
+    if (event.type !== "mcp.rpc.response" || data.integrityBelowMinimum !== true) delete data.integrityBelowMinimum;
     const rpc = source.payload;
     for (const [key, value] of Object.entries({ rpcId: rpc?.id, method: rpc?.method, toolName: rpc?.params?.name, error: rpc?.error })) {
       if (!Object.hasOwn(data, key) && value !== undefined) data[key] = structuredClone(value);
@@ -924,12 +1240,20 @@ function normalizeUnifiedSessionEvent(event, phase, copilotSource) {
     // Only non-array objects identify the normalized wrapper; otherwise preserve the raw assignment map.
     data.assignments = structuredClone(assignments && typeof assignments === "object" && !Array.isArray(assignments) ? assignments : source);
   }
-  if (event.type === "grader.manifest" && Array.isArray(source.graders)) data.graders = source.graders.map(grader => selectFields(grader, GRADER_FIELDS));
+  if (event.type === "grader.manifest" && Array.isArray(source.graders)) {
+    data.graders = source.graders.map(grader => {
+      const entry = selectFields(grader, GRADER_FIELDS);
+      const { reference, section, relationship } = grader?.research ?? {};
+      if ([reference, section, relationship].every(value => typeof value === "string" && value.trim() !== "")) entry.research = { reference, section, relationship };
+      return entry;
+    });
+  }
   if (event.type === "grader.result") {
     if (source.version !== undefined) data.version = structuredClone(source.version);
     if (source.run !== undefined) data.run = source.run === null ? null : selectFields(source.run, { id: ["id"], attempt: ["attempt"], graderCount: ["graderCount"], passed: ["passed"], failed: ["failed"], errors: ["errors"] });
     const projectResult = result => ({
       ...selectFields(result, GRADER_FIELDS),
+      ...(result?.evidence?.mode === "observed" ? { evidence: selectFields(result.evidence, exactFields(["mode", "interpretation", "sampleSize"])) } : {}),
       ...(result?.implementation !== undefined ? { implementation: result.implementation === null ? null : selectFields(result.implementation, { id: ["id"], version: ["version"], digest: ["digest"] }) } : {}),
       ...(Array.isArray(result?.metrics) ? { metrics: result.metrics.map(metric => selectFields(metric, { id: ["id"], value: ["value"] })) } : {}),
     });
@@ -938,11 +1262,17 @@ function normalizeUnifiedSessionEvent(event, phase, copilotSource) {
   }
   if (event.type.startsWith("safe_output.")) {
     for (const key of Object.keys(data)) delete data[key];
-    Object.assign(data, projectSafeOutputData(source));
+    const request = event.type === "safe_output.request" && source.type === "create_pull_request_artifact";
+    const executionResult = event.type === "safe_output.result" || event.type === "safe_output.execution";
+    Object.assign(data, projectSafeOutputData(request ? { type: source.type, output_id: source.output_id } : source, event.type === "safe_output.result", executionResult));
+    if ((event.type === "safe_output.result" || event.type === "safe_output.execution") && source.type === "create_pull_request_artifact") {
+      const artifact = projectPullRequestArtifact(source.artifact);
+      if (artifact) data.artifact = artifact;
+    }
   }
   if (event.type === "safe_output.error") {
     const errors = source.errors ?? source.failures;
-    if (Array.isArray(errors)) data.errors = errors.filter(error => error && typeof error === "object" && !Array.isArray(error)).map(projectSafeOutputData);
+    if (Array.isArray(errors)) data.errors = errors.filter(error => error && typeof error === "object" && !Array.isArray(error)).map(error => projectSafeOutputData(error));
   }
   const metadata = selectFields(event, { id: ["id"], parentId: ["parentId"], timestamp: ["timestamp", "ts", "time", "created_at"], agentId: ["agentId"], ephemeral: ["ephemeral"] });
   const nativeTimestamp = sessionMessageTimestamp(event);
@@ -954,4 +1284,4 @@ function normalizeUnifiedSessionEvent(event, phase, copilotSource) {
   };
 }
 
-module.exports = { normalizeUnifiedSessionEvent, normalizeModelInventoryData, evalResultRunId };
+module.exports = { normalizeUnifiedSessionEvent, normalizeModelInventoryData, normalizeMCPInventory, evalResultRunId, azureBrokerEvent, hasUnifiedSessionPayload, isAdaptiveRoutingReceiptType };

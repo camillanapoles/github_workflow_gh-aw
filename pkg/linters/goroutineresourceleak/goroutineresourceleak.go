@@ -14,6 +14,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/internal/astutil"
 	"github.com/github/gh-aw/pkg/linters/internal/filecheck"
 	"github.com/github/gh-aw/pkg/linters/internal/nolint"
+	"github.com/github/gh-aw/pkg/linters/internal/parentmap"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
@@ -24,6 +25,7 @@ var Analyzer = analyzerutil.New(
 	"goroutineresourceleak",
 	"reports goroutine resource leaks, unmatched channel operations, and loop-launched goroutines without WaitGroup synchronization",
 	run,
+	parentmap.Analyzer,
 )
 
 func run(pass *analysis.Pass) (any, error) {
@@ -34,13 +36,17 @@ func run(pass *analysis.Pass) (any, error) {
 		return nil, err
 	}
 
-	parents := buildParentMap(pass.Files)
+	fileParents, err := parentmap.Of(pass)
+	if err != nil {
+		return nil, err
+	}
 	nodeFilter := []ast.Node{(*ast.GoStmt)(nil)}
 	return analyzerutil.Preorder(pass, nodeFilter, func(n ast.Node) {
 		goStmt, ok := n.(*ast.GoStmt)
 		if !ok {
 			return
 		}
+		parents := fileParents[astutil.FileForPos(pass.Files, goStmt.Pos())]
 		checkGoroutineResourceLeak(pass, goStmt, parents, noLintIndex, generatedFiles)
 	})
 }
@@ -60,11 +66,7 @@ func checkGoroutineResourceLeak(
 	}
 
 	position := pass.Fset.PositionFor(goStmt.Pos(), false)
-	if filecheck.ShouldSkipFilename(position.Filename, generatedFiles) {
-		return
-	}
-
-	if nolint.HasDirectiveForLinter(position, noLintIndex, "goroutineresourceleak") {
+	if analyzerutil.IsSuppressed(position, generatedFiles, noLintIndex, "goroutineresourceleak") {
 		return
 	}
 
@@ -355,24 +357,6 @@ type channelUsage struct {
 	escaped  bool
 }
 
-// isContextWithCancelCall reports whether call is context.WithCancel,
-// context.WithTimeout, or context.WithDeadline.
-func isContextWithCancelCall(pass *analysis.Pass, call *ast.CallExpr) bool {
-	sel, ok := astutil.UnwrapParenExpr(call.Fun).(*ast.SelectorExpr)
-	if !ok {
-		return false
-	}
-	if !astutil.IsPkgSelector(pass, sel, "context") {
-		return false
-	}
-	switch sel.Sel.Name {
-	case "WithCancel", "WithTimeout", "WithDeadline":
-		return true
-	default:
-		return false
-	}
-}
-
 // isMutexType reports whether expr is a sync.Mutex or sync.RWMutex.
 func isMutexType(pass *analysis.Pass, expr ast.Expr) bool {
 	t := pass.TypesInfo.TypeOf(expr)
@@ -433,7 +417,7 @@ func contextCancelAcquisition(pass *analysis.Pass, stmt ast.Stmt) (types.Object,
 		break
 	}
 	call, ok := astutil.UnwrapParenExpr(rhs).(*ast.CallExpr)
-	if !ok || !isContextWithCancelCall(pass, call) {
+	if !ok || !astutil.IsContextWithCancelCall(pass, call) {
 		return nil, false
 	}
 	var cancelExpr ast.Expr

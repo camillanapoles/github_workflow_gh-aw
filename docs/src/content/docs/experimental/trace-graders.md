@@ -15,26 +15,41 @@ Graders and their result format are experimental.
 
 ## Default graders
 
-No configuration is required. Omitting `graders` or setting `graders: {}` enables
-these ten fast, linear-time built-ins:
+No configuration is required. Omitting `graders` or setting `graders: {}`
+enables 70 built-ins, including recorded-session diagnostics, context and
+memory metrics, and bounded trajectory metrics. The original execution
+metrics are:
 
 | ID | Measurement |
 |---|---|
 | `tool-success-rate` | Fraction of tool calls that succeeded |
-| `tool-failure-count` | Failed or unfinished tool calls |
+| `tool-failure-count` | Failed or unfinished tool calls, including nonzero structured exits even when the tool reports success or a later call succeeds |
 | `retries` | Retry observations in main-agent MCP events |
 | `loops` | Consecutive identical tool names and arguments |
 | `trajectory-efficiency` | Unique tool names / total calls |
 | `execution-step-count` | Observed model request count |
 | `execution-duration` | Observed duration in milliseconds |
-| `working-set-rebuild-factor` | Cumulative input tokens / peak invocation input tokens |
-| `context-growth` | Total tokens / first-request tokens |
+| `working-set-rebuild-factor` | Cumulative cache-inclusive input tokens / peak cache-inclusive input tokens |
+| `context-growth` | Total input (including cache) and output tokens / first-request tokens on the same basis |
 | `artifact-production` | Number of safe-output results |
 
 Detection and eval usage do not count toward main-agent execution statistics.
 Native tool calls take precedence over duplicate gateway records, and proxy
 token telemetry takes precedence over aggregate usage. Missing required
 evidence yields `unavailable` rather than an invented score.
+Without recorded tool calls, the two tool ratios are `unavailable`; failure
+and loop counts are still zero. The two token ratios are `unavailable` if
+any selected request lacks evidence needed to determine its inclusive input.
+
+The [grader evidence catalog](/gh-aw/experimental/grader-catalog/) gives the formulas,
+populations and evidence requirements for recorded-session diagnostics. It
+also identifies research proposals that are **not** registered workflow IDs.
+
+The [context research graders](/gh-aw/experimental/context-research-graders/)
+measure context efficiency, compaction, and historical retrieval without
+additional inference. The Actions step summary shows built-in grader values
+and statuses in a table. Results without the required evidence are grouped in
+a collapsed **Unavailable grader results** table and preserved in the artifacts.
 
 ## Configuration
 
@@ -138,16 +153,11 @@ substitute for CAO longitudinal Value.
 
 ## Opt-in trajectory graders
 
-These built-ins are not enabled by default:
+These built-ins require configuration or reference data. Enable them explicitly:
 
 | Family | IDs |
 |---|---|
-| Policy and constraints | `policy-near-miss`, `skill-constraint-coverage` |
-| Exploration | `exploration-error`, `exploitation-error` |
-| Recurrence | `state-revisit-probability-rep`, `recurrence-rate`, `recurrence-determinism`, `recurrence-laminarity`, `recurrence-trapping-time` |
-| Sequence complexity | `event-entropy-rate`, `lempel-ziv-trajectory-complexity` |
-| Provenance | `tool-output-consumption-rate`, `end-to-end-lineage-completeness`, `action-provenance-coverage` |
-| Objectives | `premature-termination-gap`, `evidence-saturation-stopping-lag`, `dependency-order-violation-rate`, `objective-coverage`, `grounding-accuracy` |
+| Configured constraints | `skill-constraint-coverage` |
 | Reference comparison | `tool-wise-score`, `trajectory-ndtw`, `code-search-recall`, `code-read-precision`, `code-edit-precision` |
 | Process model | `process-alignment-fitness` |
 
@@ -155,10 +165,19 @@ All use the same in-memory session interface. Internal projections cannot add
 evidence absent from that session: analyses needing objectives, state,
 references, or lineage report `unavailable` when those observations are missing.
 Trajectory collections are bounded to 5,000 items for expensive analyses.
+In conclusion, the three recurrence line graders and Lempel-Ziv complexity
+also have a deterministic comparison budget: 10 million per grader and
+20 million shared across the run. A grader that would exceed either limit
+reports `unavailable`, even if explicitly declared. Recurrence rate does not
+use this budget.
 Importable fragments under `.github/workflows/shared/graders/` configure these
 built-ins; they do not contain executable custom code.
 
 ## Output and replay
+
+To detect changes across runs instead of regrading individual sessions, use
+`gh aw logs` or `gh aw audit` with `--detector`. See the
+[cross-session detector contract and grader profiles](/gh-aw/specs/graders-specification/#9-cross-session-detectors).
 
 The `usage` artifact contains:
 
@@ -180,12 +199,26 @@ manifest registers custom IDs, including for `--artifacts usage` and cached
 reports. If it is not available, audit retains built-in results. Download
 failures are reported rather than hidden.
 
-Replay one enabled built-in or custom grader using the same implementation,
-including reserved operational-value JavaScript:
+Replay one enabled built-in or custom grader, including reserved
+operational-value JavaScript:
 
 ```bash
 gh aw graders run weekly-research loops 123456789
 cat aw_session.jsonl | gh aw graders run weekly-research loops
 ```
+
+`gh aw graders run` and [collection regrading](/gh-aw/reference/harbor/#offline-regrading)
+run graders individually. With no `config` or with `config: {}`, the CLI replays the ten
+execution metrics listed above and six firewall-evidence graders in Go without
+requiring Node.js: `token-accounting-coverage`, `peak-context-input-tokens`,
+`subagent-token-ratio`, `model-routing-call-count`, `model-routing-input-token-ratio`,
+and `network-denial-count`. For example, `graders: {network-denial-count: {}}`
+explicitly declares that built-in. Other built-ins and unsupported configurations
+use JavaScript. Runtime selection does not change default activation, conclusion
+grading, or saved results.
+
+For trajectory graders they retain the 5,000-item collection limit but do not
+apply conclusion's comparison budget. They can therefore measure a grader
+that conclusion marked `unavailable` without changing the recorded result.
 
 For normative requirements, see the [Graders Specification](/gh-aw/specs/graders-specification/).

@@ -795,7 +795,9 @@ func TestAddCustomStepsAsIsBasic(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var builder strings.Builder
-			compiler.addCustomStepsAsIs(&builder, tt.customSteps)
+			if err := compiler.writeCustomSteps(&builder, testSteps(t, tt.customSteps), customStepLayout{}); err != nil {
+				t.Fatal(err)
+			}
 			result := builder.String()
 
 			for _, expected := range tt.expectedIn {
@@ -1023,7 +1025,7 @@ Test content.`
 
 	compiler := NewCompiler()
 	for _, dryRun := range []bool{false, true} {
-		compiler.SetDryRun(dryRun)
+		compiler.dryRun = dryRun
 		if err := compiler.CompileWorkflow(testFile); err != nil {
 			t.Fatalf("CompileWorkflow() error (dry-run=%t): %v", dryRun, err)
 		}
@@ -1230,11 +1232,11 @@ Test content.`
 	}
 
 	// Add ANSI codes to imported/included files
-	workflowData.ImportedFiles = []string{
+	workflowData.Document.ImportedFiles = []string{
 		"path/to/\x1b[32mfile1.md\x1b[0m",
 		"path/to/\x1b[31mfile2.md\x1b[m",
 	}
-	workflowData.IncludedFiles = []string{
+	workflowData.Document.IncludedFiles = []string{
 		"path/to/\x1b[1minclude1.md\x1b[0m",
 	}
 
@@ -1299,16 +1301,19 @@ Test content.`
 		t.Fatalf("ParseWorkflowFile() error: %v", err)
 	}
 
-	// Add ANSI codes to stop-time and manual-approval
-	workflowData.StopTime = "2026-12-31\x1b[31mT23:59:59Z\x1b[0m"
-	workflowData.ManualApproval = "production-\x1b[1menv\x1b[0m"
+	// The binder preserves the effective stop time from a prior lock.
+	workflowData.Triggers.RunGating.StopAfter = "+1d"
+	workflowData.Triggers.RunGating.ManualApproval = "production-\x1b[1menv\x1b[0m"
+	lockFile := filepath.Join(tmpDir, "test.lock.yml")
+	if err := os.WriteFile(lockFile, []byte("GH_AW_STOP_TIME: 2026-12-31\x1b[31mT23:59:59Z\x1b[0m\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
 
 	// Compile with the modified data
 	if err := compiler.CompileWorkflowData(workflowData, testFile); err != nil {
 		t.Fatalf("CompileWorkflowData() error: %v", err)
 	}
 
-	lockFile := filepath.Join(tmpDir, "test.lock.yml")
 	content, err := os.ReadFile(lockFile)
 	if err != nil {
 		t.Fatalf("Failed to read lock file: %v", err)
@@ -1652,8 +1657,7 @@ Test prompt.
 			}
 
 			// Compile the workflow
-			compiler := NewCompiler()
-			compiler.SetActionTag(tt.actionTag)
+			compiler := NewFileCompiler(CompilerOptions{ActionTag: tt.actionTag})
 			err := compiler.CompileWorkflow(workflowPath)
 			if err != nil {
 				t.Fatalf("Failed to compile workflow: %v", err)
@@ -2202,8 +2206,7 @@ func TestWriteStepsSection(t *testing.T) {
 	}
 }
 
-// TestAddCustomStepsAsIsTrimsStructuralTrailingSpaces verifies that addCustomStepsAsIs
-// trims trailing whitespace from structural YAML lines but preserves block-scalar payload.
+// Check shell content after decoding: the writer can quote multiline strings.
 func TestAddCustomStepsAsIsTrimsStructuralTrailingSpaces(t *testing.T) {
 	compiler := NewCompiler()
 
@@ -2225,15 +2228,23 @@ func TestAddCustomStepsAsIsTrimsStructuralTrailingSpaces(t *testing.T) {
 			// two trailing spaces. Trimming would change `\  ` → `\`, flipping the shell
 			// backslash-newline continuation semantics — so payload must be kept verbatim.
 			customSteps: "steps:\n- name: Script\n  run: |\n    echo trailing   \n    echo bs\\  \n",
-			wantLines:   []string{"echo trailing   ", "echo bs\\  "},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var b strings.Builder
-			compiler.addCustomStepsAsIs(&b, tt.customSteps)
+			if err := compiler.writeCustomSteps(&b, testSteps(t, tt.customSteps), customStepLayout{}); err != nil {
+				t.Fatal(err)
+			}
 			got := b.String()
+			var written stepList
+			if err := yaml.Unmarshal([]byte(got), &written); err != nil {
+				t.Fatal(err)
+			}
+			if len(written) != 1 || written[0]["run"] != testSteps(t, tt.customSteps)[0]["run"] {
+				t.Fatalf("writer changed script content: %q", got)
+			}
 
 			for _, want := range tt.wantLines {
 				if !strings.Contains(got, want) {

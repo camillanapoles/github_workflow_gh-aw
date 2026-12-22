@@ -1,327 +1,337 @@
 // @ts-check
 "use strict";
-const log = require("./work_queue_logging.cjs").createWorkQueueLogger("mcp");
 
-const fs = require("fs");
-const path = require("path");
-const { randomUUID } = require("crypto");
-const { TextDecoder } = require("util");
-const { createServer, registerTool, start } = require("./mcp_server_core.cjs");
-const queue = require("./work_queue_replay.cjs");
-const { MAX_PARSE_BYTES, MAX_SNAPSHOT_PARSE_BYTES, closed, identity, integer, parseStrictJSON, utf8Compare } = require("./work_queue_codec.cjs");
-const { normalizeAssignment, normalizeClaimScope } = require("./work_queue_claim_scope.cjs");
-const { readStagedIntents, stageIntent } = require("./work_queue_intents.cjs");
-const { resolveWorkQueueRuntime } = require("./aw_context.cjs");
+// The agent-facing work queue MCP server: a bounded read view of the immutable
+// activation snapshot and staging of control and finish intents, by role.
+// Run as `node work_queue_mcp_server.cjs`; no network, no git.
 
-const DEFAULT_SNAPSHOT_PATH = "/tmp/gh-aw/work-queue.snapshot.json";
-const DEFAULT_FINISH_INTENT_PATH = path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw", "safeoutputs", "work-queue", "work-queue.finish.jsonl");
-const DEFAULT_INTENT_PATH = path.join(process.env.RUNNER_TEMP || "/tmp", "gh-aw", "safeoutputs", "work-queue", "work-queue.intents.jsonl");
-const MAX_READ = 128;
-function parseSnapshotEnvelope(text) {
-  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_SNAPSHOT_PARSE_BYTES) throw new TypeError("work queue snapshot exceeds its bounded input limit");
-  const snapshot = parseStrictJSON(text, { maxBytes: MAX_SNAPSHOT_PARSE_BYTES });
-  if (typeof snapshot?.transactionLog === "string" && Buffer.byteLength(snapshot.transactionLog, "utf8") > MAX_PARSE_BYTES) throw new TypeError("work queue ledger exceeds its bounded input limit");
-  return snapshot;
-}
+const path = require("node:path");
+const { decodeStrict, marshalJSON, plainError, utf8Compare } = require("./work_queue_codec.cjs");
+const { closed, has, identity, integer } = require("./work_queue_validate.cjs");
+const { ENUMS, LIMITS, fields } = require("./work_queue_runtime_schema.cjs");
+const { LIMITS: PROTOCOL_LIMITS } = require("./work_queue_schema.cjs");
+const { eligibleWork, fifoCompare } = require("./work_queue_selection.cjs");
+const { dependencyStatus } = require("./work_queue_graph.cjs");
 
-function loadWorkQueueSnapshot(snapshotPath = process.env.GH_AW_WORK_QUEUE_SNAPSHOT || DEFAULT_SNAPSHOT_PATH) {
-  log.debug("snapshot.load.start");
-  const stat = fs.statSync(snapshotPath);
-  if (!stat.isFile() || stat.size > MAX_SNAPSHOT_PARSE_BYTES) throw new TypeError("work queue snapshot exceeds its bounded input limit");
-  const snapshot = parseSnapshotEnvelope(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(snapshotPath)));
-  closed(snapshot, ["version", "sha", "transactionLog", "worker", "captured_at", "origin"], ["visible_work_ids", "role"], "work queue snapshot");
-  if (snapshot.version !== 3 || (snapshot.sha !== null && typeof snapshot.sha !== "string") || typeof snapshot.transactionLog !== "string") throw new TypeError("work queue snapshot has an invalid current-only shape");
-  integer(snapshot.captured_at, 0, Number.MAX_SAFE_INTEGER, "snapshot timestamp");
-  const worker = snapshot.worker === null ? null : normalizeAssignment(snapshot.worker);
-  const role = snapshotRuntimeRole({ ...snapshot, worker });
-  const absent = role !== "worker" && snapshot.sha === null && snapshot.transactionLog === "";
-  if (snapshot.transactionLog === "" && !absent) throw new Error("work_queue_policy_missing");
-  const projection = absent ? queue.newState() : queue.replayTransactions(queue.parseTransactionLog(snapshot.transactionLog), snapshot.captured_at);
-  if (!projection.policy && !absent) throw new Error("work_queue_policy_missing");
-  if (snapshot.visible_work_ids !== undefined && (!Array.isArray(snapshot.visible_work_ids) || snapshot.visible_work_ids.some(id => typeof id !== "string"))) throw new TypeError("work queue snapshot visibility is invalid");
-  log.debug("snapshot.load.complete", { bytes: stat.size, works: projection.works.size, worker: !!worker, absent });
-  return Object.freeze({ sha: snapshot.sha, worker, role, captured_at: snapshot.captured_at, origin: snapshot.origin, visible_work_ids: snapshot.visible_work_ids, projection });
-}
+/** @typedef {Record<string, any>} WireRecord */
+/** @typedef {{envelope: WireRecord, projection: import("./work_queue_projection.cjs").Projection}} ActivationSnapshot */
+/** @typedef {{env: Record<string, string | undefined>, intentPath?: string, finishIntentPath?: string, newIntentID: () => string}} ToolOptions */
 
-function snapshotRuntimeRole(snapshot) {
-  const declared = process.env.GH_AW_WORK_QUEUE_ROLE;
-  if (declared !== undefined && snapshot.role !== undefined && declared !== snapshot.role) throw new Error("work_queue_runtime_role_conflict");
-  const payload = snapshot.worker ? { inputs: { work_queue_assignment: snapshot.worker } } : {};
-  return resolveWorkQueueRuntime(payload, { role: declared ?? snapshot.role }).role;
-}
+const STARTUP_FAILURE = "Error starting work queue MCP server: current activation snapshot is unavailable or invalid";
 
-function validateSort(sort) {
-  if (sort === undefined) return;
-  if (!Array.isArray(sort) || sort.length < 1 || sort.length > 4) throw new TypeError("sort must contain one to four presentation operators");
-  for (const term of sort) {
-    closed(term, ["key", "direction"], [], "sort operator");
-    if (!["id", "enqueued", "id_length"].includes(term.key) || !["asc", "desc"].includes(term.direction)) throw new TypeError("sort must use supported presentation keys and directions");
+// Input schemas are copied from mcp.go so the tool listing stays byte-stable.
+const IDENTITY_SCHEMA = `{"type":"string","minLength":1,"maxLength":256}`;
+const SORT_SCHEMA = `{"type":"array","minItems":1,"maxItems":4,"description":"Presentation only; sorting never changes the scheduler's priority-then-FIFO order.","items":{"type":"object","properties":{"key":{"enum":["id","position","priority"]},"direction":{"enum":["asc","desc"]}},"required":["key","direction"],"additionalProperties":false}}`;
+const STAGED_NODE_SCHEMA =
+  `{"type":"object","required":["payload"],"additionalProperties":false,"properties":{` +
+  `"payload":{"type":"object"},` +
+  `"graph_id":${IDENTITY_SCHEMA},"node_key":${IDENTITY_SCHEMA},"work_id":${IDENTITY_SCHEMA},` +
+  `"pool":${IDENTITY_SCHEMA},"priority":{"type":"integer","minimum":1,"maximum":5},"worker_profile":${IDENTITY_SCHEMA},` +
+  `"depends_on":{"type":"array","maxItems":${PROTOCOL_LIMITS.predecessors},"items":{"type":"object"}},` +
+  `"blocked_by":{"type":"array","maxItems":${PROTOCOL_LIMITS.predecessors},"items":${IDENTITY_SCHEMA}},` +
+  `"subject":{"type":"object"},"tracker":{"type":"object"},"replacement_of":{"type":"object"}}}`;
+
+const intents = () => require("./work_queue_intents.cjs");
+
+/** Presentation sort terms of a read, or [] when absent. @param {unknown} value @param {boolean} present @returns {WireRecord[]} */
+function validateReadSort(value, present) {
+  if (!present) {
+    return [];
   }
+  if (!Array.isArray(value) || value.length < 1 || value.length > LIMITS.mcpSortTerms) {
+    throw plainError("sort must contain one to four presentation operators");
+  }
+  return value.map(term => {
+    const record = closed(term, ["key", "direction"], [], "sort operator", "ledger_invalid");
+    if (!ENUMS.ReadSortKey.includes(record.key) || !ENUMS.ReadSortDirection.includes(record.direction)) {
+      throw plainError("sort must use supported presentation keys and directions");
+    }
+    return record;
+  });
 }
 
-function readWorkQueueState(snapshot, args = {}) {
-  log.debug("snapshot.read.start");
-  closed(args, [], ["work", "pool", "limit", "offset", "sort"], "work_queue_read");
-  if (args.work !== undefined) identity(args.work, "Work ID");
-  const limit = args.limit ?? 32;
-  const offset = args.offset ?? 0;
-  integer(limit, 1, MAX_READ, "read limit");
-  integer(offset, 0, 1000000, "read offset");
-  validateSort(args.sort);
-  const state = snapshot.projection;
-  const pool = args.pool ?? "default";
-  identity(pool, "pool");
-  const visibility = snapshot.visible_work_ids === undefined ? null : new Set(snapshot.visible_work_ids);
-  const works = [...state.works.values()].filter(work => work.pool === pool && (!visibility || visibility.has(work.work_id)) && (args.work === undefined || args.work === work.work_id));
-  works.sort((left, right) => {
-    for (const term of args.sort || []) {
-      const a = term.key === "id" ? left.work_id : term.key === "id_length" ? [...left.work_id].length : left.enqueued;
-      const b = term.key === "id" ? right.work_id : term.key === "id_length" ? [...right.work_id].length : right.enqueued;
-      const difference = typeof a === "string" ? utf8Compare(a, b) : a - b;
-      if (difference) return term.direction === "asc" ? difference : -difference;
+/** @param {WireRecord} left @param {WireRecord} right @param {string} key */
+function compareReadKey(left, right, key) {
+  if (key === "id") {
+    return utf8Compare(left.work_id, right.work_id);
+  }
+  if (key === "priority") {
+    return left.priority - right.priority;
+  }
+  return left.position.commit * 1024 + left.position.operation - (right.position.commit * 1024 + right.position.operation);
+}
+
+/** The worker's assignment as read shows it, continuation and steering text sanitized again. @param {WireRecord | null} worker @returns {WireRecord | null} */
+function assignmentView(worker) {
+  if (!worker) {
+    return null;
+  }
+  const { sanitizeContinuationMessage } = require("./request_continuation_routes.cjs");
+  const claims = (Array.isArray(worker.claims) ? worker.claims : []).map((/** @type {WireRecord} */ member) => {
+    /** @type {WireRecord} */
+    const claim = { claim_handle: member.handle, claim_id: member.claim_id, work_id: member.work_id, work: member.work, result_refs: member.result_refs };
+    if (member.continuation && typeof member.continuation === "object" && !Array.isArray(member.continuation)) {
+      claim.continuation = { ...member.continuation, message: sanitizeContinuationMessage(String(member.continuation.message)) };
     }
-    return left.position.commit - right.position.commit || left.position.operation - right.position.operation;
+    if (Array.isArray(member.steering)) {
+      claim.steering = member.steering.map((/** @type {WireRecord} */ entry) => `steer: ${sanitizeContinuationMessage(String(entry?.message))}`);
+    }
+    return claim;
   });
-  const next = state.policy ? queue.planNext(state, pool, snapshot.captured_at) : { work_id: null, reason: "queue_uninitialized" };
-  const nextWork = next.work_id && (!visibility || visibility.has(next.work_id)) ? next.work_id : null;
-  const counts = Object.create(null);
-  for (const work of works) counts[work.state] = (counts[work.state] || 0) + 1;
-  const selectedWorks = new Set(works.map(work => work.work_id));
-  const claimCounts = Object.create(null);
-  for (const claim of state.claims.values()) if (selectedWorks.has(claim.work_id)) claimCounts[claim.state] = (claimCounts[claim.state] || 0) + 1;
-  const barriers = Object.create(null);
-  for (const work of works) barriers[work.barrier] = (barriers[work.barrier] || 0) + 1;
-  const reservations = [...state.dispatches.values()].filter(dispatch => dispatch.pool === pool && !dispatch.released && dispatch.claims.some(member => selectedWorks.has(member.work_id)));
-  log.debug("snapshot.read.complete", { total: works.length, offset, limit, reservations: reservations.length });
-  return {
+  return { dispatch_id: worker.dispatch_id, claims };
+}
+
+/** The assignment's first Claim member. @param {WireRecord} assignment */
+function firstMember(assignment) {
+  return require("./work_queue_claim.cjs").assignmentMember(assignment);
+}
+
+/** The bounded read-only view of one pool; a worker's pool defaults to its assigned Work's. @param {ActivationSnapshot} snapshot @param {WireRecord} args */
+function readWorkQueueState(snapshot, args) {
+  const shape = fields("ReadInput");
+  closed(args, shape.required, shape.optional, "work_queue_read", "ledger_invalid");
+  const hasWork = has(args, "work");
+  if (hasWork) {
+    identity(args.work, "Work ID");
+  }
+  const limit = integer(args.limit ?? LIMITS.mcpReadDefault, 1, LIMITS.mcpRead, "read limit");
+  const offset = integer(args.offset ?? 0, 0, LIMITS.mcpReadOffset, "read offset");
+  const sortTerms = validateReadSort(args.sort, has(args, "sort"));
+  const state = snapshot.projection;
+  const { envelope } = snapshot;
+  const assignment = assignmentView(envelope.worker);
+  let pool = args.pool;
+  if (pool == null) {
+    pool = (assignment && state.works[String(firstMember(assignment)?.work_id)]?.pool) || "default";
+  }
+  const poolName = identity(pool, "pool");
+  const visibleIDs = envelope.visible_work_ids;
+  /** @param {WireRecord} work */
+  const visible = work => visibleIDs === undefined || visibleIDs.includes(work.work_id);
+  const works = Object.values(state.works)
+    .filter(work => work.pool === poolName && visible(work) && (!hasWork || args.work === work.work_id))
+    .sort((left, right) => {
+      for (const term of sortTerms) {
+        const difference = compareReadKey(left, right, term.key);
+        if (difference !== 0) {
+          return term.direction === "asc" ? difference : -difference;
+        }
+      }
+      return fifoCompare(left.position, right.position);
+    });
+  const next = eligibleWork(state, poolName).find(visible);
+  /** @type {Record<string, number>} */
+  const counts = {};
+  const selected = new Set();
+  for (const work of works) {
+    counts[work.state] = (counts[work.state] ?? 0) + 1;
+    selected.add(work.work_id);
+  }
+  /** @type {Record<string, number>} */
+  const claimCounts = {};
+  for (const claim of Object.values(state.claims)) {
+    if (selected.has(claim.work_id)) {
+      claimCounts[claim.state] = (claimCounts[claim.state] ?? 0) + 1;
+    }
+  }
+  const open = Object.values(state.dispatches).filter(dispatch => dispatch.pool === poolName && dispatch.state !== "closed");
+  /** @type {WireRecord} */
+  const view = {
     view: "activation_snapshot",
-    snapshot_sha: snapshot.sha,
+    snapshot_sha: envelope.sha ?? null,
     queue_tip: state.tip,
-    captured_at: snapshot.captured_at,
-    prediction: { work_id: nextWork, reason: next.reason, authoritative: false },
-    queue_state: state.policy ? "initialized" : "uninitialized",
-    policy_mode: state.policy?.mode ?? null,
-    fairness_units: "durable_claims",
+    pool: poolName,
+    prediction: { work_id: next ? next.work_id : null, authoritative: false },
     counts,
     claim_counts: claimCounts,
-    barrier_counts: barriers,
-    native_reservations: { outstanding: reservations.length, unbound: reservations.filter(dispatch => !dispatch.run).length },
-    ...(args.work === undefined ? {} : { work: { id: args.work, state: works[0]?.state ?? "absent" } }),
+    open_dispatches: { total: open.length, unbound: open.filter(dispatch => dispatch.state !== "bound").length },
     total: works.length,
     offset,
-    next_offset: offset + limit < works.length ? offset + limit : null,
-    works: works.slice(offset, offset + limit).map(work => ({
-      id: work.work_id,
-      state: work.state,
-      barrier: work.barrier,
-      pool: work.pool,
-      worker_profile: work.worker_profile,
-      ...(work.logical_contract ? { logical_contract: work.logical_contract } : {}),
-      ...(work.admission_contract ? { admission_contract: work.admission_contract } : {}),
-      ...(work.execution_ref ? { execution_ref: work.execution_ref } : {}),
-      ...(state.deployments?.get(work.pool)?.get(work.worker_profile)
-        ? {
-            deployment: (() => {
-              const deployment = state.deployments.get(work.pool).get(work.worker_profile);
-              return { current_ref: deployment.current_ref, current_contract: deployment.current_contract, available: deployment.revisions[deployment.current_ref].available };
-            })(),
-          }
-        : {}),
-      enqueued: work.enqueued,
-      ...(work.expires_at === undefined ? {} : { expires_at: work.expires_at }),
-      ...(work.cancellation_reason === undefined ? {} : { cancellation_reason: work.cancellation_reason }),
-      claim_id: work.claim_id ?? null,
-      retry_not_before: work.retry_not_before,
-    })),
   };
-}
-
-const sortSchema = {
-  type: "array",
-  minItems: 1,
-  maxItems: 4,
-  description: "Presentation only; sorting never changes the scheduler's prediction or selection.",
-  items: { type: "object", properties: { key: { enum: ["id", "enqueued", "id_length"] }, direction: { enum: ["asc", "desc"] } }, required: ["key", "direction"], additionalProperties: false },
-};
-const text = value => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
-
-function createWorkQueueStateTool(snapshot) {
-  return {
-    name: "work_queue_read",
-    description: "Read a bounded immutable activation snapshot. Predictions may be stale and are never grants. Presentation sorting cannot influence trusted selection.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        work: { type: "string", minLength: 1, maxLength: 256 },
-        pool: { type: "string", minLength: 1, maxLength: 256 },
-        limit: { type: "integer", minimum: 1, maximum: MAX_READ },
-        offset: { type: "integer", minimum: 0, maximum: 1000000 },
-        sort: sortSchema,
-      },
-      additionalProperties: false,
-    },
-    handler: args => text(readWorkQueueState(snapshot, args)),
-  };
-}
-
-function createWorkQueueExplainTool(snapshot) {
-  return {
-    name: "work_queue_explain",
-    description: "Explain readiness, dependencies, capacity and fairness using the same activation-snapshot engine. This does not reserve or dispatch Work.",
-    inputSchema: { type: "object", properties: { work: { type: "string", minLength: 1, maxLength: 256 }, pool: { type: "string", minLength: 1, maxLength: 256 } }, required: ["work"], additionalProperties: false },
-    handler: args => {
-      log.debug("snapshot.explain.start");
-      closed(args, ["work"], ["pool"], "work_queue_explain");
-      identity(args.work, "Work ID");
-      if (snapshot.visible_work_ids && !snapshot.visible_work_ids.includes(args.work)) throw new Error("work_queue_read_scope_denied");
-      const work = snapshot.projection.works.get(args.work);
-      if (work && args.pool !== undefined && work.pool !== args.pool) throw new Error("work_queue_read_scope_denied");
-      const explanation = work
-        ? queue.explainWork(snapshot.projection, args.work, snapshot.captured_at)
-        : { work_id: args.work, state: "absent", ready: false, reason: snapshot.projection.policy ? "work_absent" : "queue_uninitialized", authoritative: false };
-      log.debug("snapshot.explain.complete", { present: !!work });
-      return text({ view: "activation_snapshot", snapshot_sha: snapshot.sha, captured_at: snapshot.captured_at, explanation });
-    },
-  };
-}
-
-function stageToolIntent(snapshot, kind, parameters, options) {
-  log.debug("tool.intent.stage.start", { finish: kind === "finish", submit: kind === "submit", dispatch: kind === "dispatch_next" });
-  if (snapshotRuntimeRole(snapshot) === "observer") throw new Error("work_queue_observer_read_only");
-  const scope = snapshot.worker ? normalizeClaimScope(parameters, snapshot.worker) : parameters;
-  const { claim_handle, ...body } = scope;
-  const outputPath = kind === "finish" ? options.finishIntentPath || process.env.GH_AW_WORK_QUEUE_FINISH_INTENT || DEFAULT_FINISH_INTENT_PATH : options.intentPath || process.env.GH_AW_WORK_QUEUE_INTENTS || DEFAULT_INTENT_PATH;
-  if (kind === "finish") {
-    const previous = readStagedIntents(outputPath).find(intent => intent.kind === "finish" && intent.claim_handle === claim_handle);
-    if (previous) {
-      if (previous.parameters.outcome !== body.outcome || (previous.parameters.keep_open === true) !== (body.keep_open === true)) throw new Error("work_queue_finish_conflict");
-      log.debug("tool.intent.stage.reused");
-      return text({ intent_id: previous.intent_id, status: "staged", claim_handle });
-    }
+  if (assignment) {
+    view.assignment = assignment;
   }
-  const intent = { version: 3, intent_id: (options.createIntentId || (() => `intent:${randomUUID()}`))(), kind, parameters: body, ...(claim_handle === undefined ? {} : { claim_handle }) };
-  stageIntent(outputPath, intent);
-  log.debug("tool.intent.stage.complete");
-  return text({ intent_id: intent.intent_id, status: "staged", ...(claim_handle === undefined ? {} : { claim_handle }) });
+  if (hasWork) {
+    view.work = { id: args.work, state: works.length > 0 ? works[0].state : "absent" };
+  }
+  view.next_offset = offset + limit < works.length ? offset + limit : null;
+  view.works = works.slice(offset, offset + limit).map(work => {
+    /** @type {WireRecord} */
+    const entry = {
+      id: work.work_id,
+      graph_id: work.graph_id,
+      node_key: work.node_key,
+      state: work.state,
+      pool: work.pool,
+      priority: work.priority,
+      worker_profile: work.worker_profile,
+      attempts: work.attempts,
+      position: work.position,
+      claim_id: work.claim_id || null,
+    };
+    if (work.state === "available") {
+      entry.readiness = dependencyStatus(state, work).reason;
+    }
+    if (work.cancellation_reason) {
+      entry.cancellation_reason = work.cancellation_reason;
+    }
+    return entry;
+  });
+  return view;
 }
 
-function createWorkQueueFinishTool(options = {}) {
-  const snapshot = options.snapshot;
-  return {
-    name: "work_queue_claim_finish",
+/** The worker's own Claim handle; a supplied handle must equal it. @param {ActivationSnapshot} snapshot @param {WireRecord} args @returns {{handle: string, hasHandle: boolean}} */
+function assignedHandle(snapshot, args) {
+  const supplied = has(args, "claim_handle");
+  const worker = snapshot.envelope.worker;
+  if (!worker) {
+    if (supplied) {
+      throw plainError("work_queue_claim_scope_invalid");
+    }
+    return { handle: "", hasHandle: false };
+  }
+  const assigned = firstMember(worker)?.handle;
+  const handle = typeof assigned === "string" ? assigned : "";
+  if (supplied && args.claim_handle !== handle) {
+    throw plainError("work_queue_claim_scope_invalid");
+  }
+  return { handle, hasHandle: true };
+}
+
+/** Stages one control intent; returns its identity. @param {ToolOptions} options @param {string} kind @param {WireRecord} parameters @param {{handle: string, hasHandle: boolean}} [claim] */
+function stageControlIntent(options, kind, parameters, { handle, hasHandle } = { handle: "", hasHandle: false }) {
+  const intentID = options.newIntentID();
+  /** @type {WireRecord} */
+  const intent = { version: 6, intent_id: intentID, kind, parameters };
+  if (hasHandle) {
+    intent.claim_handle = handle;
+  }
+  intents().stageIntent(options.intentPath || intents().controlIntentPath(options.env), intent);
+  /** @type {WireRecord} */
+  const result = { intent_id: intentID, status: "staged" };
+  if (hasHandle) {
+    result.claim_handle = handle;
+  }
+  return result;
+}
+
+/** @param {string} model @param {WireRecord} args */
+function closedInput(model, args) {
+  const shape = fields(model);
+  return closed(args, shape.required, shape.optional, model, "ledger_invalid");
+}
+
+/**
+ * One tool: name, description, input schema JSON, offering roles, handler.
+ * @typedef {{name: string, description: string, schema: string, offered(role: string, env: ToolOptions["env"]): boolean, handler(snapshot: ActivationSnapshot, options: ToolOptions, args: WireRecord): unknown}} Tool
+ */
+
+/** @type {readonly Tool[]} */
+const TOOLS = Object.freeze([
+  {
+    name: "work_queue_read",
     description:
-      "Stage an independent completed/cancelled intent for one immutable assigned Claim. keep_open defaults to false; true requires completed and retains Work and its open backing Issue after delivery. Only an originally one-Claim assignment may omit claim_handle. Staging is not durable completion.",
-    inputSchema: { type: "object", properties: { claim_handle: { type: "string", minLength: 1, maxLength: 256 }, outcome: { enum: ["completed", "cancelled"] }, keep_open: { type: "boolean", default: false } }, additionalProperties: false },
-    handler: args => {
-      closed(args, [], ["claim_handle", "outcome", "keep_open"], "work_queue_claim_finish");
-      if (!snapshot?.worker) throw new Error("work_queue_assignment_required");
-      const outcome = args.outcome === undefined ? "completed" : args.outcome;
-      if (!["completed", "cancelled"].includes(outcome)) throw new TypeError("outcome must be completed or cancelled");
-      if (Object.hasOwn(args, "keep_open") && typeof args.keep_open !== "boolean") throw new TypeError("keep_open must be boolean");
-      if (args.keep_open === true && outcome !== "completed") throw new TypeError("keep_open requires outcome completed");
-      return stageToolIntent(snapshot, "finish", { ...args, outcome }, options);
-    },
-  };
-}
-
-function createWorkQueueDispatchTool(snapshot, options = {}) {
-  return {
-    name: "work_queue_dispatch_next",
-    description: "Stage a bounded request for the trusted scheduler's fair prefix. Accepts no Work selector, worker, ref, trace or actor override; returns staged intent identity, not Claims.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        pool: { type: "string", minLength: 1, maxLength: 256 },
-        max_claims: { type: "integer", minimum: 1, maximum: 256 },
-        max_dispatches: { type: "integer", minimum: 1, maximum: 256 },
-        claim_handle: { type: "string", minLength: 1, maxLength: 256 },
-      },
-      required: ["pool", "max_claims", "max_dispatches"],
-      additionalProperties: false,
-    },
-    handler: args => {
-      closed(args, ["pool", "max_claims", "max_dispatches"], ["claim_handle"], "work_queue_dispatch_next");
-      identity(args.pool, "pool");
-      integer(args.max_claims, 1, 256, "max_claims");
-      integer(args.max_dispatches, 1, 256, "max_dispatches");
-      if (!snapshot.worker && Object.hasOwn(args, "claim_handle")) throw new Error("work_queue_claim_scope_invalid");
-      return stageToolIntent(snapshot, "dispatch_next", args, options);
-    },
-  };
-}
-
-function createWorkQueueSubmitTool(snapshot, options = {}) {
-  return {
+      "Read a bounded immutable activation snapshot of one pool. The prediction is the next eligible Work by priority then FIFO, where an available blocker takes its blocked Work's turn; it may be stale and is never a grant. A Claim's `steering` lists maintainer instructions recorded on its Issue; follow them within the Claim's task and effect scope.",
+    schema: `{"type":"object","properties":{"work":{"type":"string","minLength":1,"maxLength":256},"pool":{"type":"string","minLength":1,"maxLength":256},"limit":{"type":"integer","minimum":1,"maximum":128},"offset":{"type":"integer","minimum":0,"maximum":1000000},"sort":${SORT_SCHEMA}},"additionalProperties":false}`,
+    offered: () => true,
+    handler: (snapshot, _options, args) => readWorkQueueState(snapshot, args),
+  },
+  {
     name: "work_queue_submit",
     description:
-      "Stage a bounded graph of immutable Work payloads and approved worker-profile requests. Optional expires_at is an absolute Unix-millisecond deadline for unclaimed Work; it never revokes running Claims. Optional execution_ref pins a registered immutable worker SHA; otherwise future compatible implementations may execute it. Omitted graph/node IDs default to the canonical payload hash and root; use explicit IDs for distinct nodes. Trusted ingestion resolves metadata, dependencies and policy; staging grants no authority.",
-    inputSchema: {
-      type: "object",
-      properties: { nodes: { type: "array", minItems: 1, maxItems: 256, items: { type: "object" } }, claim_handle: { type: "string", minLength: 1, maxLength: 256 } },
-      required: ["nodes"],
-      additionalProperties: false,
-    },
-    handler: args => {
-      closed(args, ["nodes"], ["claim_handle"], "work_queue_submit");
-      if (!Array.isArray(args.nodes) || args.nodes.length < 1 || args.nodes.length > 256) throw new TypeError("submission must contain 1 to 256 nodes");
-      for (const node of args.nodes) {
-        closed(
-          node,
-          ["payload"],
-          ["graph_id", "node_key", "work_id", "pool", "priority", "fairness_key", "worker_profile", "logical_contract", "execution_ref", "expires_at", "depends_on", "subject", "backing_issue", "replacement_of"],
-          "submitted Work"
-        );
-        if (Object.hasOwn(node, "expires_at")) integer(node.expires_at, 0, Number.MAX_SAFE_INTEGER, "Work expiration timestamp");
-        if (Object.hasOwn(node, "graph_id")) identity(node.graph_id, "graph ID");
-        if (Object.hasOwn(node, "node_key")) identity(node.node_key, "node key");
-        if (Object.hasOwn(node, "logical_contract") && !/^[a-f0-9]{64}$/.test(node.logical_contract)) throw new TypeError("logical_contract must be a compiler-derived SHA256 digest");
-        if (Object.hasOwn(node, "execution_ref") && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(node.execution_ref)) throw new TypeError("execution_ref must be an immutable registered worker SHA");
+      "Stage a bounded graph of immutable Work payloads. Omitted graph/node IDs default to the canonical payload hash and root; use explicit IDs for distinct nodes. Workers' children default to their own Work's graph, pool and priority. Trusted ingestion resolves dependencies and pool limits; staging grants no authority. `blocked_by` lists Work IDs a node waits for; a node that omits `graph_id` joins the graph and pool of its first listed blocker already in the queue.",
+    schema: `{"type":"object","properties":{"nodes":{"type":"array","minItems":1,"maxItems":256,"items":${STAGED_NODE_SCHEMA}},"claim_handle":{"type":"string","minLength":1,"maxLength":256}},"required":["nodes"],"additionalProperties":false}`,
+    offered: (role, env) => role === "dispatcher" || (role === "worker" && intents().workerSubmitAllowed(env)),
+    handler(snapshot, options, args) {
+      if (snapshot.envelope.role === "worker" && !intents().workerSubmitAllowed(options.env)) {
+        throw plainError("work_queue_worker_submit_disabled");
       }
-      if (!snapshot.worker && Object.hasOwn(args, "claim_handle")) throw new Error("work_queue_claim_scope_invalid");
-      return stageToolIntent(snapshot, "submit", args, options);
+      closedInput("SubmitInput", args);
+      const nodes = args.nodes;
+      if (!Array.isArray(nodes) || nodes.length < 1 || nodes.length > LIMITS.intents) {
+        throw plainError("submission must contain 1 to 256 nodes");
+      }
+      nodes.forEach(node => intents().validateStagedNode(node));
+      return stageControlIntent(options, "submit", { nodes }, assignedHandle(snapshot, args));
     },
-  };
+  },
+  {
+    name: "work_queue_dispatch_next",
+    description:
+      "Stage a bounded request for the trusted scheduler to claim the pool's next eligible Work (priority, then FIFO; available blockers first) and launch workers. Accepts no Work selector; returns the staged intent identity, not Claims.",
+    schema: `{"type":"object","properties":{"pool":{"type":"string","minLength":1,"maxLength":256},"max_claims":{"type":"integer","minimum":1,"maximum":256},"max_dispatches":{"type":"integer","minimum":1,"maximum":256}},"required":["pool","max_claims","max_dispatches"],"additionalProperties":false}`,
+    offered: role => role === "dispatcher",
+    handler(_snapshot, options, args) {
+      const { pool, max_claims, max_dispatches } = intents().normalizeDispatchParameters(args);
+      return stageControlIntent(options, "dispatch_next", { pool, max_claims, max_dispatches });
+    },
+  },
+  {
+    name: "work_queue_idle",
+    description: "End an idle or terminal dispatcher tick without submitting or dispatching Work. Call once, only when no other queue controls were staged.",
+    schema: `{"type":"object","properties":{},"additionalProperties":false}`,
+    offered: role => role === "dispatcher",
+    handler(_snapshot, options, args) {
+      closed(args, [], [], "work_queue_idle", "ledger_invalid");
+      return stageControlIntent(options, "idle", {});
+    },
+  },
+  {
+    name: "work_queue_claim_finish",
+    description:
+      "Stage the outcome of the assigned Claim: completed (default) authorizes its safe-output effects; failed returns the Work to the queue. A missing outcome counts as failed. claim_handle may be omitted; if supplied it must be the assigned handle. Staging is not completion.",
+    schema: `{"type":"object","properties":{"claim_handle":{"type":"string","minLength":1,"maxLength":256},"outcome":{"enum":["completed","failed"]}},"additionalProperties":false}`,
+    offered: role => role === "worker",
+    handler(snapshot, options, args) {
+      closedInput("ClaimFinishInput", args);
+      if (!snapshot.envelope.worker) {
+        throw plainError("work_queue_assignment_required");
+      }
+      const { handle } = assignedHandle(snapshot, args);
+      const outcome = args.outcome ?? "completed";
+      if (typeof outcome !== "string") {
+        throw plainError("outcome must be completed or failed");
+      }
+      intents().stageFinishIntent(options.finishIntentPath || intents().finishIntentPath(options.env), handle, outcome);
+      return { claim_handle: handle, outcome, status: "staged" };
+    },
+  },
+]);
+
+/** The tools the snapshot's role is offered, in TOOLS order. @param {ActivationSnapshot} snapshot @param {ToolOptions} options @returns {Array<{name: string, description: string, schema: string, handler(args: WireRecord): unknown}>} */
+function workQueueTools(snapshot, options) {
+  return TOOLS.filter(tool => tool.offered(snapshot.envelope.role, options.env)).map(tool => ({ ...tool, handler: (/** @type {WireRecord} */ args) => tool.handler(snapshot, options, args) }));
 }
 
-function createWorkQueueTools(snapshot, options = {}) {
-  /** @type {import("./mcp_server_core.cjs").Tool[]} */
-  const tools = [createWorkQueueStateTool(snapshot), createWorkQueueExplainTool(snapshot)];
-  if (snapshotRuntimeRole(snapshot) !== "observer") tools.push(createWorkQueueSubmitTool(snapshot, options), createWorkQueueDispatchTool(snapshot, options), createWorkQueueFinishTool({ ...options, snapshot }));
-  return tools;
-}
-
-function startWorkQueueServer(options = {}) {
-  log.debug("server.start");
-  const snapshot = loadWorkQueueSnapshot(options.snapshotPath);
-  const server = createServer({ name: "work-queue", version: "3.0.0" }, { logDir: options.logDir || process.env.GH_AW_MCP_LOG_DIR });
-  const tools = createWorkQueueTools(snapshot, options);
-  for (const tool of tools) registerTool(server, tool);
-  log.debug("server.tools.registered", { tools: tools.length });
+/** Serves the role's tools over stdio; an unloadable snapshot prints the startup failure and exits 1. @param {{env?: Record<string, string | undefined>, newUUID?: () => string}} [options] */
+function serveWorkQueueMCP({ env = process.env, newUUID = require("node:crypto").randomUUID } = {}) {
+  /** @type {ActivationSnapshot} */
+  let snapshot;
+  try {
+    snapshot = require("./work_queue_snapshot.cjs").loadActivationSnapshot(env, "");
+  } catch {
+    process.stderr.write(`${STARTUP_FAILURE}\n`);
+    process.exitCode = 1;
+    return null;
+  }
+  const { createServer, registerTool, start } = require("./mcp_server_core.cjs");
+  const logDir = env.GH_AW_MCP_LOG_DIR;
+  const server = createServer({ name: "work-queue", version: "6.0.0" }, { logDir: logDir ? path.resolve(logDir) : undefined });
+  for (const tool of workQueueTools(snapshot, { env, newIntentID: () => `intent:${newUUID()}` })) {
+    registerTool(server, {
+      name: tool.name,
+      description: tool.description,
+      inputSchema: JSON.parse(tool.schema),
+      // Go's strict profile: integers only, no duplicate keys after re-encoding.
+      handler: (/** @type {unknown} */ args) => ({ content: [{ type: "text", text: marshalJSON(tool.handler(args == null ? {} : decodeStrict(JSON.stringify(args)))) }] }),
+    });
+  }
   start(server);
+  return server;
 }
 
 if (require.main === module) {
-  try {
-    startWorkQueueServer();
-  } catch (error) {
-    log.failure("server.start.failed", error);
-    console.error("Error starting work queue MCP server: current activation snapshot is unavailable or invalid");
-    process.exit(1);
-  }
+  serveWorkQueueMCP();
 }
 
-module.exports = {
-  DEFAULT_SNAPSHOT_PATH,
-  DEFAULT_FINISH_INTENT_PATH,
-  DEFAULT_INTENT_PATH,
-  createWorkQueueStateTool,
-  createWorkQueueExplainTool,
-  createWorkQueueSubmitTool,
-  createWorkQueueDispatchTool,
-  createWorkQueueFinishTool,
-  createWorkQueueTools,
-  parseSnapshotEnvelope,
-  loadWorkQueueSnapshot,
-  readWorkQueueState,
-  startWorkQueueServer,
-};
+module.exports = { STARTUP_FAILURE, TOOLS, readWorkQueueState, workQueueTools, serveWorkQueueMCP };

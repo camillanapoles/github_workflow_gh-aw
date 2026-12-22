@@ -6,6 +6,10 @@ describe("replace_label", () => {
   let mockCore;
   let mockGithub;
   let mockContext;
+  let mockLabelNames;
+  let mockRepositoryLabelNames;
+  let mockGraphqlCalls;
+  let lastIssueNumber;
 
   beforeEach(() => {
     mockCore = {
@@ -32,23 +36,55 @@ describe("replace_label", () => {
       mockCore.messages.push({ level: "error", message: msg });
     };
 
+    mockLabelNames = ["in-progress", "bug"];
+    mockRepositoryLabelNames = ["in-progress", "bug", "done", "needs-review", "wontfix", "rejected", "prefix-any-suffix"];
+    mockGraphqlCalls = [];
+    lastIssueNumber = 42;
     mockGithub = {
       rest: {
         issues: {
-          get: async () => ({
-            data: {
-              title: "Test issue title",
-              labels: [
-                { name: "in-progress", node_id: "LA_in_progress_123" },
-                { name: "bug", node_id: "LA_bug_456" },
-              ],
-              node_id: "I_issue_789",
-            },
-          }),
+          get: async params => {
+            lastIssueNumber = params.issue_number;
+            return {
+              data: {
+                title: "Test issue title",
+                labels: mockLabelNames.map(name => ({ name, node_id: `LA_${name}_id` })),
+                node_id: "I_issue_789",
+              },
+            };
+          },
           setLabels: async ({ labels }) => ({
             data: labels.map(name => ({ name, node_id: `LA_${name}_id` })),
           }),
         },
+      },
+      graphql: async (query, variables) => {
+        mockGraphqlCalls.push({ query, variables });
+        if (query.includes("query($owner")) {
+          return {
+            repository: {
+              labels: {
+                nodes: mockRepositoryLabelNames.map(name => ({ id: `label-${name}`, name })),
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          };
+        }
+
+        const labelsById = new Map(mockRepositoryLabelNames.map(name => [`label-${name}`, name]));
+        const removedNames = (variables.removeLabelIds || []).map(id => labelsById.get(id));
+        const addedNames = (variables.addLabelIds || variables.labels?.map(label => label.labelId) || []).map(id => labelsById.get(id));
+        const nextNames = [...new Set([...mockLabelNames.filter(name => !removedNames.includes(name)), ...addedNames])];
+        const response = await mockGithub.rest.issues.setLabels({
+          issue_number: lastIssueNumber,
+          labels: nextNames,
+        });
+        mockLabelNames = response.data.map(label => label.name);
+        const result = { labelable: { labels: { nodes: response.data } } };
+        return {
+          ...(query.includes("removeLabelsFromLabelable") ? { removeLabelsFromLabelable: result } : {}),
+          ...(query.includes("addLabelsToLabelable") ? { addLabelsToLabelable: result } : {}),
+        };
       },
     };
 
@@ -206,11 +242,52 @@ describe("replace_label", () => {
     expect(result.success).toBe(false);
   });
 
-  it("T-RL-045 uses the current REST label state when label_to_remove is absent", async () => {
+  it("T-RL-045 uses the immediate pre-write REST reread instead of the earlier gate-check state", async () => {
+    mockLabelNames = ["bug"];
+    mockRepositoryLabelNames = ["bug", "done"];
+    let getCalls = 0;
+    mockGithub.rest.issues.get = async params => {
+      getCalls++;
+      lastIssueNumber = params.issue_number;
+      return {
+        data: {
+          title: "Test issue title",
+          labels:
+            getCalls === 1
+              ? [
+                  { name: "in-progress", node_id: "LA_in_progress_123" },
+                  { name: "bug", node_id: "LA_bug_456" },
+                ]
+              : [{ name: "bug", node_id: "LA_bug_456" }],
+          node_id: "I_issue_789",
+        },
+      };
+    };
+
+    const handler = await main({});
+    const result = await handler({ label_to_remove: "in-progress", label_to_add: "done" }, {});
+
+    expect(result.success).toBe(true);
+    expect(getCalls).toBe(2);
+    expect(result.labelRemoved).toBeNull();
+    expect(result.labelAdded).toBe("done");
+    expect(mockCore.infos).toContain('Label "in-progress" is not present on issue #42 in test-owner/test-repo — will only add "done"');
+    expect(mockCore.infos).toContain('Successfully replaced label "in-progress" → "done" on issue #42 in test-owner/test-repo');
+    expect(mockCore.infos).toContain('Updated labels: ["bug","done"]');
+    const mutation = mockGraphqlCalls.find(call => call.query.includes("mutation("));
+    expect(mutation.query).not.toContain("removeLabelsFromLabelable");
+    expect(mutation.variables).toMatchObject({ addLabelIds: ["label-done"] });
+  });
+
+  it("sends an idempotent destination add when it was present in the REST snapshot", async () => {
     mockGithub.rest.issues.get = async () => ({
       data: {
         title: "Test issue",
-        labels: [{ name: "bug", node_id: "LA_bug_456" }], // "in-progress" not present
+        labels: [
+          { name: "in-progress", node_id: "LA_in_progress_id" },
+          { name: "done", node_id: "LA_done_id" },
+          { name: "bug", node_id: "LA_bug_id" },
+        ],
         node_id: "I_issue_789",
       },
     });
@@ -219,11 +296,13 @@ describe("replace_label", () => {
     const result = await handler({ label_to_remove: "in-progress", label_to_add: "done" }, {});
 
     expect(result.success).toBe(true);
-    expect(result.labelRemoved).toBeNull();
     expect(result.labelAdded).toBe("done");
-    expect(mockCore.infos).toContain('Label "in-progress" is not present on issue #42 in test-owner/test-repo — will only add "done"');
-    expect(mockCore.infos).toContain('Successfully replaced label "in-progress" → "done" on issue #42 in test-owner/test-repo');
-    expect(mockCore.infos).toContain('Updated labels: ["bug","done"]');
+    expect(mockLabelNames).toEqual(["bug", "done"]);
+    const mutation = mockGraphqlCalls.find(call => call.query.includes("mutation("));
+    expect(mutation.variables).toMatchObject({
+      removeLabelIds: ["label-in-progress"],
+      addLabelIds: ["label-done"],
+    });
   });
 
   it("should return error when label_to_remove is missing", async () => {
@@ -418,9 +497,11 @@ describe("replace_label", () => {
   });
 
   it("asserts success logs, complete result fields, and execution-state metadata", async () => {
+    const getIssue = vi.spyOn(mockGithub.rest.issues, "get");
     const handler = await main({});
     const result = await handler({ label_to_remove: "in-progress", label_to_add: "done" }, {});
 
+    expect(getIssue).toHaveBeenCalledTimes(2);
     expect(mockCore.infos).toContain('Successfully replaced label "in-progress" → "done" on issue #42 in test-owner/test-repo');
     expect(mockCore.infos).toContain('Updated labels: ["bug","done"]');
     expect(Object.keys(result).sort()).toEqual(["after_state", "before_state", "contextType", "labelAdded", "labelRemoved", "number", "repo", "success"]);
@@ -557,6 +638,35 @@ describe("replace_label", () => {
     expect(mockCore.errors).toContain(`Failed to replace label: ${result.error}`);
   });
 
+  it("T-RL-046c fails hard without mutation when the pre-write REST reread fails", async () => {
+    let readCalls = 0;
+    let setLabelsCalls = 0;
+    const getIssue = mockGithub.rest.issues.get;
+    mockGithub.rest.issues.get = async params => {
+      readCalls++;
+      if (readCalls === 2) {
+        const error = new Error("REST permission denied");
+        error.status = 404;
+        throw error;
+      }
+      return getIssue(params);
+    };
+    mockGithub.rest.issues.setLabels = async ({ labels }) => {
+      setLabelsCalls++;
+      return { data: labels.map(name => ({ name })) };
+    };
+
+    const handler = await main({});
+    const result = await handler({ label_to_remove: "in-progress", label_to_add: "done" }, {});
+
+    expect(readCalls).toBe(2);
+    expect(setLabelsCalls).toBe(0);
+    expect(result.success).toBe(false);
+    expect(result.skipped).not.toBe(true);
+    expect(result.error).toContain("Original error: REST permission denied");
+    expect(mockCore.errors).toContain(`Failed to replace label: ${result.error}`);
+  });
+
   it.each([
     [
       "HTTP 503",
@@ -596,7 +706,106 @@ describe("replace_label", () => {
     }
   });
 
-  it("should reject a successful setLabels response that omits label_to_add", async () => {
+  it.each([{ mutationLabels: ["bug"] }, { mutationLabels: ["in-progress", "bug", "done"] }, { mutationLabels: ["in-progress", "bug"] }])(
+    "verifies stale mutation labels $mutationLabels with one read and no repeated write",
+    async ({ mutationLabels }) => {
+      const graphql = mockGithub.graphql;
+      vi.spyOn(mockGithub, "graphql").mockImplementation(async (query, variables) => {
+        const result = await graphql(query, variables);
+        if (result.addLabelsToLabelable) {
+          result.addLabelsToLabelable.labelable.labels.nodes = mutationLabels.map(name => ({ name }));
+        }
+        return result;
+      });
+      const getIssue = vi.spyOn(mockGithub.rest.issues, "get");
+      const setLabels = vi.spyOn(mockGithub.rest.issues, "setLabels");
+      const handler = await main({ target: "123", allowed_remove: ["in-progress"], allowed_add: ["done"], max: 1 });
+
+      const result = await handler({ label_to_remove: "in-progress", label_to_add: "done" }, {});
+
+      expect(result.success).toBe(true);
+      expect(result.after_state.labels).toEqual(["bug", "done"]);
+      expect(mockCore.errors).toEqual([]);
+      expect(getIssue).toHaveBeenCalledTimes(3);
+      expect(getIssue).toHaveBeenLastCalledWith({
+        owner: "test-owner",
+        repo: "test-repo",
+        issue_number: 123,
+      });
+      expect(setLabels).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each([
+    ["HTTP 503", { status: 503 }],
+    ["rate limit", { status: 429 }],
+    ["transport timeout", { code: "ETIMEDOUT" }],
+  ])("retries a transient %s verification failure without repeating the mutation", async (_name, properties) => {
+    const graphql = mockGithub.graphql;
+    vi.spyOn(mockGithub, "graphql").mockImplementation(async (query, variables) => {
+      const result = await graphql(query, variables);
+      if (result.addLabelsToLabelable) result.addLabelsToLabelable.labelable.labels.nodes = [{ name: "bug" }];
+      return result;
+    });
+    const getIssue = mockGithub.rest.issues.get;
+    let reads = 0;
+    vi.spyOn(mockGithub.rest.issues, "get").mockImplementation(async params => {
+      if (++reads === 3) throw Object.assign(new Error(`Temporary ${_name} verification failure`), properties);
+      return getIssue(params);
+    });
+    const setLabels = vi.spyOn(mockGithub.rest.issues, "setLabels");
+
+    vi.useFakeTimers();
+    try {
+      const handler = await main({});
+      const resultPromise = handler({ label_to_remove: "in-progress", label_to_add: "done" }, {});
+      await vi.runAllTimersAsync();
+      const result = await resultPromise;
+      expect(result.success).toBe(true);
+      expect(result.after_state.labels).toEqual(["bug", "done"]);
+      expect(reads).toBe(4);
+      expect(setLabels).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["non-retryable", 404, 1],
+    ["retry exhaustion", 503, 6],
+  ])("reports a %s verification read failure without repeating the mutation", async (_name, status, verificationAttempts) => {
+    const graphql = mockGithub.graphql;
+    vi.spyOn(mockGithub, "graphql").mockImplementation(async (query, variables) => {
+      const result = await graphql(query, variables);
+      if (result.addLabelsToLabelable) result.addLabelsToLabelable.labelable.labels.nodes = [{ name: "bug" }];
+      return result;
+    });
+    const getIssue = mockGithub.rest.issues.get;
+    let reads = 0;
+    vi.spyOn(mockGithub.rest.issues, "get").mockImplementation(async params => {
+      if (++reads > 2) throw Object.assign(new Error("Verification unavailable"), { status });
+      return getIssue(params);
+    });
+    const setLabels = vi.spyOn(mockGithub.rest.issues, "setLabels");
+
+    vi.useFakeTimers();
+    try {
+      const handler = await main({});
+      const resultPromise = handler({ label_to_remove: "in-progress", label_to_add: "done" }, {});
+      await vi.runAllTimersAsync();
+      const result = await resultPromise;
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("Verification unavailable");
+      expect(mockCore.errors).toContain(`Failed to replace label: ${result.error}`);
+      expect(reads).toBe(2 + verificationAttempts);
+      expect(setLabels).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("should reject when mutation and verification read both omit label_to_add", async () => {
+    const getIssue = vi.spyOn(mockGithub.rest.issues, "get");
     mockGithub.rest.issues.setLabels = async () => ({
       data: [{ name: "bug" }],
     });
@@ -606,12 +815,14 @@ describe("replace_label", () => {
 
     expect(result).toEqual({
       success: false,
-      error: 'replace_label: label_to_add "done" not found in POST-setLabels response',
+      error: 'replace_label: label_to_add "done" not found after label update',
     });
     expect(mockCore.errors).toContain(result.error);
+    expect(getIssue).toHaveBeenCalledTimes(3);
   });
 
-  it("should reject a successful setLabels response that retains label_to_remove", async () => {
+  it("should reject when mutation and verification read both retain label_to_remove", async () => {
+    const getIssue = vi.spyOn(mockGithub.rest.issues, "get");
     mockGithub.rest.issues.setLabels = async () => ({
       data: [{ name: "in-progress" }, { name: "bug" }, { name: "done" }],
     });
@@ -621,9 +832,10 @@ describe("replace_label", () => {
 
     expect(result).toEqual({
       success: false,
-      error: 'replace_label: label_to_remove "in-progress" still present after setLabels call',
+      error: 'replace_label: label_to_remove "in-progress" still present after label update',
     });
     expect(mockCore.errors).toContain(result.error);
+    expect(getIssue).toHaveBeenCalledTimes(3);
   });
 
   describe("allowed-transitions", () => {

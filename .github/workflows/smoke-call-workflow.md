@@ -40,7 +40,7 @@ imports:
 tools:
   cli-proxy: true
 features:
-  gh-aw-detection: false
+  system-prompt: lazy
 sandbox:
   agent:
     id: awf

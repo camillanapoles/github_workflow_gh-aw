@@ -31,6 +31,7 @@ esac`)
 	require.NoError(t, err)
 	content, err := os.ReadFile(lifecycleStorePath(run.Run.LogsPath))
 	require.NoError(t, err)
+	assert.Contains(t, string(content), `"schema_version":7`)
 	cold := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(cold, "lifecycle.jsonl"), content, 0o600))
 	data, err := refreshRetainedAdoption(t.Context(), cold, "acme/repo", 10)
@@ -91,6 +92,8 @@ func TestRetainedAdoptionRejectsUnrelatedCommandModes(t *testing.T) {
 }
 
 func TestRetainedLifecycleExecutionOmitsUnneededPayload(t *testing.T) {
+	t.Parallel()
+
 	execution := retainedLifecycleExecution(CreatedItemReport{
 		Type: "submit_pull_request_review", Number: 42,
 		Metadata: map[string]any{"review_id": 7, "body": "do not retain"},

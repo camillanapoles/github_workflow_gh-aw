@@ -675,14 +675,14 @@ func TestGetContainerPin_DefaultMCPGatewayReleaseDigest(t *testing.T) {
 	image := constants.DefaultMCPGatewayContainer + ":" + string(constants.DefaultMCPGatewayVersion)
 	pin, ok := GetContainerPin(image)
 	require.True(t, ok, "Expected embedded container pin for %s", image)
-	assert.Equal(t, "sha256:0d7e6b64b3d13b2afed8988be5bf961d0dc65eb74989939df1f2d612eac3f9e3", pin.Digest)
+	assert.Equal(t, "sha256:5eee4c6cbe6185ae729019e070470a82a915297bf8c8fb26702f79636185e630", pin.Digest)
 	assert.Equal(t, image+"@"+pin.Digest, pin.PinnedImage)
 }
 
 func TestGetContainerPin_DefaultFirewallImagesArePinned(t *testing.T) {
 	t.Parallel()
 	version := strings.TrimPrefix(string(constants.DefaultFirewallVersion), "v")
-	for _, role := range []string{"agent", "api-proxy", "cli-proxy", "enclave-agent", "enclave-mcp-server", "enclave-script", "router", "squid"} {
+	for _, role := range []string{"agent", "agent-act", "api-proxy", "build-tools", "cli-proxy", "enclave-agent", "enclave-mcp-server", "enclave-script", "router", "squid"} {
 		t.Run(role, func(t *testing.T) {
 			t.Parallel()
 			image := constants.DefaultFirewallRegistry + "/" + role + ":" + version
@@ -1102,6 +1102,15 @@ func TestApplyActionPinMapping(t *testing.T) {
 			assert.Equal(t, tt.wantMapNotificationKeys, mapNotifications, "unexpected number of mapping notification keys")
 		})
 	}
+}
+
+func TestApplyActionPinMapping_NilContext(t *testing.T) {
+	t.Parallel()
+
+	gotRepo, gotVersion := applyActionPinMapping("actions/checkout", "v4", nil)
+
+	assert.Equal(t, "actions/checkout", gotRepo)
+	assert.Equal(t, "v4", gotVersion)
 }
 
 // TestApplyContainerPinMapping verifies the redirect, miss, invalid-value, and

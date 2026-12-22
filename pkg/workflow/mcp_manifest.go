@@ -7,47 +7,65 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
+	"github.com/github/gh-aw/pkg/workflow/toolconfig"
 )
 
 func workQueueMCPToolNames(data *WorkflowData) []string {
-	tools := []string{"work_queue_read", "work_queue_explain"}
-	if workQueueRuntimeRole(data) != "observer" {
-		tools = append(tools, "work_queue_submit", "work_queue_dispatch_next", "work_queue_claim_finish")
-	}
-	return tools
+	return data.EffectiveTools().WorkQueue.MCPToolNames(hasWorkQueueDispatchTargets(data))
 }
 
-func collectMCPServersForManifest(data *WorkflowData) []GHAWManifestMCPServer {
-	if data == nil {
-		return []GHAWManifestMCPServer{}
+// ManifestMCPDeclarations supplies mcp inspect with connection details that
+// must not be included in the normalized lock-file inventory.
+func ManifestMCPDeclarations(data *WorkflowData) (tools, servers map[string]any) {
+	tools = data.EffectiveTools().ToMap()
+	if !primaryGitHubMCPEnabled(data) {
+		delete(tools, "github")
 	}
+	servers = data.Tools.MCPServerDeclarations()
+	if isGitHubCLIModeEnabled(data) {
+		delete(servers, "github")
+	}
+	return tools, servers
+}
 
-	serversByName := make(map[string]GHAWManifestMCPServer)
+func manifestInventory(data *WorkflowData, useSamples ...bool) []lockmanifest.MCPServer {
+	if data == nil {
+		return []lockmanifest.MCPServer{}
+	}
+	setup := gatewaySetupServers(data)
+	serversByName := make(map[string]lockmanifest.MCPServer)
 	add := func(name string, tools []string) {
 		name = strings.TrimSpace(name)
 		if name == "" {
 			return
 		}
-		serversByName[name] = GHAWManifestMCPServer{
+		serversByName[name] = lockmanifest.MCPServer{
 			Name:  name,
-			Tools: normalizeManifestToolNames(tools),
+			Tools: tools,
 		}
 	}
 
-	// collectMCPTools intentionally excludes GitHub when gh-proxy is configured,
-	// because that mode exposes GitHub access through the gh CLI rather than MCP.
-	for _, toolName := range collectMCPTools(data) {
+	if usesWebFetchMCP(data) {
+		add(webFetchMCPServer, []string{"web_fetch"})
+	}
+
+	for _, toolName := range setup.names {
 		switch toolName {
-		case "cache-memory":
-			// cache-memory is collected for setup sequencing but is backed by a file
-			// share, not an MCP server entry in generated engine configs.
-			continue
+		case lspMCPServerName:
+			if data.EffectiveTools().LSP.MCPEnabled() {
+				add(toolName, lspMCPTools(data))
+			} else if toolConfig, ok := setup.tools[toolName].(map[string]any); ok {
+				add(toolName, collectGenericMCPManifestTools(toolConfig))
+			}
 		case "github":
-			add("github", collectGitHubMCPManifestTools(data.Tools["github"]))
+			tools, source := collectGitHubMCPManifestTools(setup.tools["github"])
+			serversByName[toolName] = lockmanifest.MCPServer{Name: toolName, Tools: tools, ToolsSource: source}
 		case "agentic-workflows":
 			add(constants.AgenticWorkflowsMCPServerID.String(), []string{"*"})
 		case "safe-outputs":
-			add(constants.SafeOutputsMCPServerID.String(), collectSafeOutputsManifestTools(data))
+			add(constants.SafeOutputsMCPServerID.String(), collectSafeOutputsManifestTools(data, useSamples...))
 		case "ledger":
 			add("ledger", []string{"ledger_append", "ledger_get", "ledger_query", "ledger_status"})
 		case "work-queue":
@@ -61,27 +79,29 @@ func collectMCPServersForManifest(data *WorkflowData) []GHAWManifestMCPServer {
 			// exposed tools are the normalized target names collected below.
 			continue
 		default:
-			if toolConfig, ok := data.Tools[toolName].(map[string]any); ok {
+			if toolConfig, ok := setup.tools[toolName].(map[string]any); ok {
 				add(toolName, collectGenericMCPManifestTools(toolConfig))
 			}
 		}
 	}
 
-	if len(serversByName) == 0 {
-		return []GHAWManifestMCPServer{}
-	}
 	names := sliceutil.SortedKeys(serversByName)
-	servers := make([]GHAWManifestMCPServer, 0, len(names))
+	servers := make([]lockmanifest.MCPServer, 0, len(names))
 	for _, name := range names {
-		servers = append(servers, serversByName[name])
+		server := serversByName[name]
+		server.Tools = normalizeManifestToolNames(server.Tools)
+		if len(server.Tools) == 0 {
+			server.ToolsSource = ""
+		}
+		servers = append(servers, server)
 	}
 	return servers
 }
 
-func collectGitHubMCPManifestTools(toolValue any) []string {
-	githubConfig := parseGitHubTool(toolValue)
+func collectGitHubMCPManifestTools(toolValue any) ([]string, string) {
+	githubConfig := toolconfig.GitHub(toolValue)
 	if githubConfig != nil && len(githubConfig.Allowed) > 0 {
-		return githubConfig.Allowed.ToStringSlice()
+		return githubConfig.Allowed.ToStringSlice(), "allowed"
 	}
 
 	githubTool, ok := toolValue.(map[string]any)
@@ -99,7 +119,7 @@ func collectGitHubMCPManifestTools(toolValue any) []string {
 	}
 	toolToToolset, err := getGitHubToolToToolsetMap()
 	if err != nil {
-		return nil
+		return nil, ""
 	}
 
 	tools := make([]string, 0, len(defaultTools))
@@ -110,7 +130,7 @@ func collectGitHubMCPManifestTools(toolValue any) []string {
 			}
 		}
 	}
-	return tools
+	return tools, "toolsets-snapshot"
 }
 
 func collectGenericMCPManifestTools(toolConfig map[string]any) []string {
@@ -122,7 +142,7 @@ func collectGenericMCPManifestTools(toolConfig map[string]any) []string {
 }
 
 func collectLedgerSafeOutputToolNames(ledgerConfig *LedgerToolConfig) []string {
-	tools := computeEnabledToolNames(&WorkflowData{LedgerConfig: ledgerConfig})
+	tools := ledgerToolNames(ledgerConfig)
 	if ledgerConfig.Enabled() {
 		for _, ledger := range ledgerConfig.Ledgers {
 			switch ledger.Type {
@@ -138,17 +158,19 @@ func collectLedgerSafeOutputToolNames(ledgerConfig *LedgerToolConfig) []string {
 	return sliceutil.SortedKeys(tools)
 }
 
-func collectSafeOutputsManifestTools(data *WorkflowData) []string {
-	tools := collectLedgerSafeOutputToolNames(data.LedgerConfig)
+func collectSafeOutputsManifestTools(data *WorkflowData, useSamples ...bool) []string {
+	if effectiveSamplesFlag(data, useSamples...) {
+		return []string{"noop"}
+	}
+
+	tools := collectLedgerSafeOutputToolNames(data.EffectiveTools().Memory.Ledger)
 	safeOutputs := data.SafeOutputs
 	if safeOutputs == nil {
 		return tools
 	}
 
-	for fieldName, toolName := range safeOutputFieldMapping {
-		if hasSafeOutputFieldSet(safeOutputs, fieldName) {
-			tools = append(tools, toolName)
-		}
+	for name := range safeoutputs.ConfiguredTools(safeOutputs) {
+		tools = append(tools, name)
 	}
 	tools = append(tools, normalizedMapKeys(safeOutputs.Jobs)...)
 	tools = append(tools, normalizedMapKeys(safeOutputs.Scripts)...)

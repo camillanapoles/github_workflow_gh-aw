@@ -1,117 +1,97 @@
 // @ts-check
-import { afterEach, describe, expect, it, vi } from "vitest";
-import fs from "fs";
-import path from "path";
-import os from "node:os";
-import { main, renderSummary } from "./work_queue_summary.cjs";
-import { serializeTransactionLog } from "./work_queue_replay.cjs";
-import { queueFixture } from "./work_queue_lifecycle.test_helpers.cjs";
+import { describe, expect, it } from "vitest";
+import { createRequire } from "node:module";
 
-const directories = [];
-afterEach(() => {
-  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
-});
-function snapshotFile(fixture) {
-  const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "gh-aw-queue-summary-"));
-  directories.push(directory);
-  const filename = path.join(directory, "snapshot.json");
-  fs.writeFileSync(filename, JSON.stringify({ version: 3, sha: "activation", worker: fixture.assignment, origin: fixture.dispatcher, captured_at: fixture.at, transactionLog: serializeTransactionLog(fixture.transactions) }));
-  return filename;
+const require = createRequire(import.meta.url);
+const { checkpointRestoredKeys, renderWorkQueue, writeUpdateSummary, runSummaryStep } = require("./work_queue_summary.cjs");
+const { replay } = require("./work_queue_replay.cjs");
+const ledger = require("./work_queue_ledger.test_helpers.cjs");
+const { checkpointCommit } = require("./work_queue_checkpoint.cjs");
+
+/** A runtime recording appended summaries and warnings; fail makes writes throw. */
+function summaryRuntime(fail = false) {
+  const written = /** @type {string[]} */ [];
+  const warnings = /** @type {string[]} */ [];
+  let buffer = "";
+  const summary = {
+    addRaw(/** @type {string} */ text) {
+      buffer += text;
+      return summary;
+    },
+    async write() {
+      if (fail) {
+        throw new Error("disk full");
+      }
+      written.push(buffer);
+      buffer = "";
+    },
+  };
+  return { runtime: { env: { GITHUB_SERVER_URL: "https://github.com" }, core: { summary, warning: (/** @type {string} */ m) => warnings.push(m) } }, written, warnings };
 }
-function finish(fixture, handle, outcome) {
-  fixture.append("finish", { dispatch_id: fixture.assignment.dispatch_id, claim_handle: handle, outcome }, { ...fixture.workerActor, dispatch_id: fixture.assignment.dispatch_id, claim_handle: handle });
+
+function submitted() {
+  const log = ledger.testSubmit([], ledger.testWork("a"), ledger.testWork("b"));
+  const state = replay(log);
+  return { state, commit: state.transactions[0] };
 }
 
-describe("fair DAG queue lifecycle summaries", () => {
-  it("summarizes genuine observer absence without calling an empty authoritative ledger valid", async () => {
-    const fixture = queueFixture({ granted: false });
-    const snapshotPath = snapshotFile(fixture);
-    fs.writeFileSync(snapshotPath, JSON.stringify({ version: 3, sha: null, worker: null, origin: fixture.dispatcher, role: "observer", captured_at: fixture.at, transactionLog: "" }));
-    const addRaw = vi.fn(() => ({ write: async () => {} }));
-    await main({ snapshotPath, githubClient: fixture.githubClient, context: fixture.dispatcherContext, readWorkQueueLog: async () => ({ sha: null, transactions: [] }), core: { summary: { addRaw }, warning: vi.fn() } });
-    expect(addRaw).toHaveBeenCalledWith(expect.stringContaining("0 Work nodes; 0 new checked commits"));
-    expect(addRaw).toHaveBeenCalledWith(expect.stringContaining("read-only queue observer"));
-    await expect(
-      main({ snapshotPath, githubClient: fixture.githubClient, context: fixture.dispatcherContext, readWorkQueueLog: async () => ({ sha: "existing", transactions: [] }), core: { summary: { addRaw }, warning: vi.fn() } })
-    ).rejects.toThrow(/summarize/);
+describe("work_queue_summary", () => {
+  it("heads the first update, renders eight, then one capping note", async () => {
+    const { runtime, written } = summaryRuntime();
+    const { state, commit } = submitted();
+    for (let index = 0; index < 11; index++) {
+      await writeUpdateSummary(runtime, state, commit, "b".repeat(40), "work-queue");
+    }
+    expect(written).toHaveLength(9);
+    expect(written[0].startsWith("### Work queue updates\n\n")).toBe(true);
+    expect(written.slice(1, 8).every(text => text.startsWith("<details>\n<summary>2 tasks added</summary>"))).toBe(true);
+    expect(written[8]).toBe("Later work queue changes in this step are not shown here; the ledger history has every change.\n\n");
   });
 
-  it("summarizes genuine dispatcher absence but rejects an existing policyless ledger", async () => {
-    const fixture = queueFixture({ granted: false });
-    const snapshotPath = snapshotFile(fixture);
-    fs.writeFileSync(snapshotPath, JSON.stringify({ version: 3, sha: null, worker: null, origin: fixture.dispatcher, role: "dispatcher", captured_at: fixture.at, transactionLog: "" }));
-    const addRaw = vi.fn(() => ({ write: async () => {} }));
-    const options = { snapshotPath, githubClient: fixture.githubClient, context: fixture.dispatcherContext, core: { summary: { addRaw }, warning: vi.fn() } };
-    await main({ ...options, readWorkQueueLog: async () => ({ sha: null, transactions: [] }) });
-    expect(addRaw).toHaveBeenCalledWith(expect.stringContaining("0 Work nodes; 0 new checked commits"));
-    await expect(main({ ...options, readWorkQueueLog: async () => ({ sha: "existing", transactions: [] }) })).rejects.toThrow(/summarize/);
+  it("warns, without failing, when the update summary cannot be written", async () => {
+    const { runtime, warnings } = summaryRuntime(true);
+    const { state, commit } = submitted();
+    await writeUpdateSummary(runtime, state, commit, "b".repeat(40), "work-queue");
+    expect(warnings).toEqual(["Queue update committed, but its step summary could not be written. Publication and Claim accounting are unchanged."]);
   });
 
-  it("distinguishes observer reports from unassigned queue-control authority", () => {
-    const fixture = queueFixture({ granted: false });
-    const summary = renderSummary({ projection: fixture.state, worker: null, role: "observer" }, fixture.state);
-    expect(summary).toContain("read-only queue observer");
-    expect(summary).toContain("Queue mutations and worker Claim effects are unavailable");
-    expect(summary).toContain("ordinary configured outputs retain their normal authorization");
-    expect(summary).not.toContain("Queue-control intents");
+  it("escapes and truncates display text and degrades links without a trusted server", () => {
+    const work = ledger.testWork("a", (/** @type {any} */ w) => (w.node_key = "<b>|`x`" + "y".repeat(60)));
+    const log = ledger.testSubmit([], work);
+    const state = replay(log);
+    const trusted = renderWorkQueue(state, null, "b".repeat(40), "work-queue", "https://github.com");
+    expect(trusted).toContain("<code>&lt;b&gt;&#124;&#96;x&#96;" + "y".repeat(41) + "...</code>");
+    expect(trusted).toContain('<a href="https://github.com/owner/repo/commits/work-queue">history</a>');
+    const untrusted = renderWorkQueue(state, null, "b".repeat(40), "work-queue", "http://evil.example");
+    expect(untrusted).not.toContain("<a href=");
+    expect(untrusted).toContain("<summary>Work queue now: 1 pending, 0 running, 0 completed, 0 cancelled</summary>");
   });
 
-  it("distinguishes independent mixed outcomes, pending delivery and retained native reservation", () => {
-    const fixture = queueFixture({ bound: true });
-    const snapshot = { projection: fixture.state, worker: fixture.assignment };
-    finish(fixture, "h1", "completed");
-    finish(fixture, "h2", "cancelled");
-    finish(fixture, "h3", "completed");
-    const summary = renderSummary(snapshot, fixture.state);
-    expect(summary).toContain("completed_with_cancellations");
-    expect(summary).toContain("2 completed, 1 cancelled, 0 unsettled");
-    expect(summary).toContain("Native reservation: **retained**");
-    expect(summary).toContain("Completion does not imply verified delivery");
-    expect(summary).toContain("| Completion | 2 |");
-    expect(summary).toContain("| ClaimCancellation | 1 |");
-    expect(summary).not.toContain("stored task");
-    expect(summary).not.toContain(fixture.assignment.claims[0].work_id);
-    expect(summary).toMatch(/<\/details>\n\n\n$/);
+  it("masks the values ::add-mask:: lines of displayed text register", () => {
+    const rendered = renderWorkQueue(submitted().state, null, "b".repeat(40), "q hunter2value\n::add-mask::hunter2value", "https://github.com");
+    expect(rendered).toContain("on branch <code>q [redacted] </code>");
+    expect(rendered).not.toContain("hunter2value");
   });
 
-  it("labels started/unbound reservations as unresolved, never stopped or empty", () => {
-    const fixture = queueFixture({ started: true });
-    const summary = renderSummary({ projection: fixture.state, worker: fixture.assignment }, fixture.state);
-    expect(summary).toContain("1 outstanding native reservations (1 unbound or unresolved)");
-    expect(summary).toContain("Assigned group: **pending**");
+  it("finds no checkpoint keys in a ledger without a leading Checkpoint", () => {
+    expect(checkpointRestoredKeys(submitted().state, "works")).toEqual([]);
   });
 
-  it("writes a read-only progressive summary from the current canonical ledger", async () => {
-    const fixture = queueFixture({ bound: true });
-    const snapshotPath = snapshotFile(fixture);
-    finish(fixture, "h1", "completed");
-    const addRaw = vi.fn(() => ({ write: async () => {} }));
-    await main({ snapshotPath, githubClient: fixture.githubClient, context: fixture.workerContext, readWorkQueueLog: fixture.readWorkQueueLog, core: { summary: { addRaw }, warning: vi.fn() } });
-    expect(addRaw).toHaveBeenCalledWith(expect.stringContaining("<details>"));
-    expect(addRaw).toHaveBeenCalledWith(expect.stringContaining("1 new checked commits"));
-    expect(addRaw).toHaveBeenCalledWith(expect.stringContaining("Work nodes"));
-    expect(addRaw).toHaveBeenCalledWith(expect.stringContaining(fixture.assignment.claims[0].work_id.slice(0, 12)));
-    expect(addRaw.mock.calls[0][0]).toContain("</details>\n\n\n<details>");
-    expect(addRaw.mock.calls[0][0]).toMatch(/<\/details>\n\n\n$/);
+  it("heads a checkpoint as a ledger change and lists restored Work before later Work", () => {
+    const prior = replay(ledger.testSubmit([], ledger.testWork("a"), ledger.testWork("b")));
+    const checkpoint = checkpointCommit(prior, ledger.TEST_ACTORS.reconciler, 1);
+    const state = replay(ledger.testSubmit([checkpoint], ledger.testWork("d"), ledger.testWork("c")));
+    expect(checkpointRestoredKeys(state, "works")).toEqual(Object.keys(prior.works).sort());
+    const rendered = renderWorkQueue(state, checkpoint, "b".repeat(40), "work-queue", "https://github.com");
+    expect(rendered).toContain("<summary>Ledger change recorded</summary>");
+    expect(rendered).toContain("| n/a | Ledger operation <code>Checkpoint</code> recorded. | n/a | none |");
+    expect([...rendered.matchAll(/\.\.\.<\/code> \/ <code>(\w)<\/code>/g)].map(match => match[1])).toEqual(["b", "a", "d", "c"]);
   });
 
-  it("reports ledger validation failure without inventing a successful state", async () => {
-    const fixture = queueFixture({ bound: true });
-    const snapshotPath = snapshotFile(fixture);
-    const addRaw = vi.fn(() => ({ write: async () => {} }));
-    await expect(
-      main({
-        snapshotPath,
-        context: fixture.workerContext,
-        githubClient: fixture.githubClient,
-        readWorkQueueLog: async () => {
-          throw new Error("private data");
-        },
-        core: { warning: vi.fn(), summary: { addRaw } },
-      })
-    ).rejects.toThrow(/summarize/);
-    expect(addRaw).toHaveBeenCalledWith(expect.stringContaining("no successful queue state is inferred"));
-    expect(addRaw.mock.calls[0][0]).not.toContain("private data");
-    expect(addRaw.mock.calls[0][0]).toMatch(/<\/details>\n\n\n$/);
+  it("writes the unavailable summary and fails when the snapshot is unreadable", async () => {
+    const { runtime, written, warnings } = summaryRuntime();
+    await expect(runSummaryStep(runtime, { snapshot: "/nonexistent/work-queue.snapshot.json" })).rejects.toThrow("Failed to summarize work queue activity");
+    expect(warnings).toEqual(["Work queue activity is unavailable; the snapshot or the ledger could not be read."]);
+    expect(written).toEqual(["### Work queue activity\n\n<details>\n<summary>Show queue activity</summary>\n\nActivity is unavailable; no queue state is inferred from an unreadable ledger.\n\n</details>\n\n\n"]);
   });
 });

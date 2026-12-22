@@ -7,13 +7,12 @@
 // allowlist check is required in this handler.
 
 const fs = require("fs");
-const { scopedArtifactFilename } = require("./work_queue_claim_scope.cjs");
 const path = require("path");
 
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { generateGitPatch, getGitPatchFailureMessage } = require("./generate_git_patch.cjs");
 const { hasLocalOriginRemoteTrackingRef, execLocalGitSync: execGitSync } = require("./git_helpers.cjs");
-const { isAncestorCommit, describeGitFailure, sanitizeBranchNameForPatch } = require("./git_patch_utils.cjs");
+const { isAncestorCommit, describeGitFailure, sanitizeBranchNameForPatch, getPatchPathForBranch, getPatchPathForBranchInRepo, transportWritePath, resolveVerifiedBaseSha } = require("./git_patch_utils.cjs");
 const { normalizeCommitSHA } = require("./commit_sha_helpers.cjs");
 const { ERR_SYSTEM } = require("./error_codes.cjs");
 
@@ -56,11 +55,11 @@ function sanitizeBranchNameForBundle(branchName) {
 /**
  * Get the bundle file path for a given branch name
  * @param {string} branchName - The branch name
+ * @param {string} [artifactId] - Per-invocation transport identifier
  * @returns {string} The full bundle file path
  */
-function getBundlePathForBranch(branchName) {
-  const sanitized = sanitizeBranchNameForBundle(branchName);
-  return scopedArtifactFilename(`/tmp/gh-aw/aw-${sanitized}.bundle`);
+function getBundlePathForBranch(branchName, artifactId) {
+  return getPatchPathForBranch(branchName, artifactId).replace(/\.patch$/, ".bundle");
 }
 
 /**
@@ -77,12 +76,11 @@ function sanitizeRepoSlugForBundle(repoSlug) {
  * Used for multi-repo scenarios to prevent bundle file collisions
  * @param {string} branchName - The branch name
  * @param {string} repoSlug - The repository slug (owner/repo)
+ * @param {string} [artifactId] - Per-invocation transport identifier
  * @returns {string} The full bundle file path including repo disambiguation
  */
-function getBundlePathForBranchInRepo(branchName, repoSlug) {
-  const sanitizedBranch = sanitizeBranchNameForBundle(branchName);
-  const sanitizedRepo = sanitizeRepoSlugForBundle(repoSlug);
-  return scopedArtifactFilename(`/tmp/gh-aw/aw-${sanitizedRepo}-${sanitizedBranch}.bundle`);
+function getBundlePathForBranchInRepo(branchName, repoSlug, artifactId) {
+  return getPatchPathForBranchInRepo(branchName, repoSlug, artifactId).replace(/\.patch$/, ".bundle");
 }
 
 /**
@@ -102,6 +100,7 @@ function getBundlePathForBranchInRepo(branchName, repoSlug) {
  * @param {string} [options.cwd] - Working directory for git commands. Defaults to GITHUB_WORKSPACE or process.cwd().
  *   Use this for multi-repo scenarios where repos are checked out to subdirectories.
  * @param {string} [options.repoSlug] - Repository slug (owner/repo) to include in bundle filename for disambiguation.
+ * @param {string} [options.artifactId] - Per-invocation transport identifier.
  *   Required for multi-repo scenarios to prevent bundle file collisions.
  * @param {string[]} [options.excludedFiles] - Glob patterns for files to exclude from the pushed commit set.
  *   When set, the bundle is synthesized from the same filtered patch used for validation so the pushed files
@@ -110,6 +109,7 @@ function getBundlePathForBranchInRepo(branchName, repoSlug) {
  *   PR head in incremental mode (for example refs/remotes/origin/pr-head for fork PR checkouts).
  * @param {string} [options.incrementalBaseSha] - Explicit commit SHA to use as the pre-agent
  *   PR head in incremental mode. Takes precedence over incrementalBaseRef when present.
+ * @param {string} [options.verifiedBaseSha] - Independently verified pre-run base commit.
  * @returns {Promise<Object>} Object with bundle info or error
  */
 async function generateGitBundle(branchName, baseBranch, options = {}) {
@@ -122,7 +122,8 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
   // Support custom cwd for multi-repo scenarios
   const cwd = options.cwd || process.env.GITHUB_WORKSPACE || process.cwd();
 
-  const bundlePath = options.repoSlug ? getBundlePathForBranchInRepo(branchName, options.repoSlug) : getBundlePathForBranch(branchName);
+  const canonicalPath = options.repoSlug ? getBundlePathForBranchInRepo(branchName, options.repoSlug, options.artifactId) : getBundlePathForBranch(branchName, options.artifactId);
+  const bundlePath = transportWritePath(canonicalPath);
 
   // Filtered patches contain the resolved base-to-tip tree, including merge
   // resolutions, rather than a replay of the branch's non-merge commits.
@@ -205,7 +206,8 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
     if (branchName) {
       debugLog(`Strategy 1: Checking if branch '${branchName}' exists locally`);
       try {
-        execGitSync(["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], { cwd });
+        const branchRef = `refs/heads/${branchName}`;
+        execGitSync(["show-ref", "--verify", "--quiet", branchRef], { cwd });
         debugLog(`Strategy 1: Branch '${branchName}' exists locally`);
 
         // Determine base ref for bundle generation
@@ -239,7 +241,7 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
             // Same-repository fallback: use only the pre-fetched local tracking ref.
             debugLog(`Strategy 1 (incremental): Resolving origin/${branchName}`);
             if (hasLocalOriginRemoteTrackingRef(branchName, { cwd, suppressLogs: true })) {
-              baseRef = `origin/${branchName}`;
+              baseRef = `refs/remotes/origin/${branchName}`;
               debugLog(`Strategy 1 (incremental): Using existing remote tracking ref, baseRef=${baseRef}`);
             } else {
               debugLog(`Strategy 1 (incremental): origin/${branchName} not present locally, failing without fetching`);
@@ -288,12 +290,12 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
             // and on a partial clone it needs base-side objects that were never fetched.
             // GITHUB_SHA is the commit the agent started from and is fully local.
             const dispatchedSha = normalizeCommitSHA(githubSha);
-            const branchTipSha = execGitSync(["rev-parse", branchName], { cwd }).trim();
-            if (defaultBranchRef && dispatchedSha && dispatchedSha !== branchTipSha && isAncestorCommit(dispatchedSha, branchName, cwd) && !isAncestorCommit(dispatchedSha, defaultBranchRef, cwd)) {
+            const branchTipSha = execGitSync(["rev-parse", branchRef], { cwd }).trim();
+            if (defaultBranchRef && dispatchedSha && dispatchedSha !== branchTipSha && isAncestorCommit(dispatchedSha, branchRef, cwd) && !isAncestorCommit(dispatchedSha, defaultBranchRef, cwd)) {
               baseRef = dispatchedSha;
               debugLog(`Strategy 1 (full): GITHUB_SHA ${dispatchedSha} is not contained in origin/${defaultBranch} (non-default-branch run); using it as the bundle base instead of the merge-base`);
             } else if (defaultBranchRef) {
-              baseRef = execGitSync(["merge-base", "--", defaultBranchRef, branchName], { cwd }).trim();
+              baseRef = execGitSync(["merge-base", "--", defaultBranchRef, branchRef], { cwd }).trim();
               debugLog(`Strategy 1 (full): Computed merge-base: ${baseRef}`);
             } else {
               debugLog(`Strategy 1 (full): No remote refs available, falling through to Strategy 2`);
@@ -308,29 +310,17 @@ async function generateGitBundle(branchName, baseBranch, options = {}) {
         debugLog(`Strategy 1: Resolved baseRef ${baseRef} to SHA ${baseCommitSha}`);
 
         // Count commits to be included
-        const commitCount = parseInt(execGitSync(["rev-list", "--count", `${baseRef}..${branchName}`], { cwd }).trim(), 10);
+        const commitCount = parseInt(execGitSync(["rev-list", "--count", `${baseRef}..${branchRef}`], { cwd }).trim(), 10);
         debugLog(`Strategy 1: Found ${commitCount} commits between ${baseRef} and ${branchName}`);
 
         if (commitCount > 0) {
           // Generate bundle from the determined base to the branch
           // git bundle create <file> <range> creates a bundle with the commit range.
-          // In incremental mode, also exclude origin/<defaultBranch> when present so
-          // a "merge base branch into PR branch" workflow does not re-embed upstream
-          // commits that the remote already has.
-          const bundleCreateArgs = ["bundle", "create", bundlePath, `${baseRef}..${branchName}`];
+          // Exclude only independently verified upstream history.
+          const bundleCreateArgs = ["bundle", "create", bundlePath, `${baseRef}..${branchRef}`];
           if (mode === "incremental") {
-            const hasLocalDefaultBranch = hasLocalOriginRemoteTrackingRef(defaultBranch, {
-              cwd,
-              suppressLogs: true,
-            });
-            if (hasLocalDefaultBranch) {
-              bundleCreateArgs.push(`^origin/${defaultBranch}`);
-              debugLog(`Strategy 1 (incremental): excluding origin/${defaultBranch} from bundle prerequisites`);
-            } else {
-              const warningMessage = `Strategy 1 (incremental): origin/${defaultBranch} not present locally; bundle will include base-branch history without fetching. Add ${JSON.stringify(defaultBranch)} to checkout.fetch to enable this optimisation.`;
-              debugLog(warningMessage);
-              core.warning(warningMessage);
-            }
+            const verifiedBase = resolveVerifiedBaseSha(options.verifiedBaseSha, cwd);
+            if (verifiedBase) bundleCreateArgs.push(`^${verifiedBase}`);
           }
           execGitSync(bundleCreateArgs, { cwd });
 

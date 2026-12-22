@@ -250,20 +250,24 @@ jobs:
             try {
               health = JSON.parse(execFileSync('gh', ['aw', 'health',
                 '--repo', repository, '--start-date', retentionStart, '--end-date', end,
-                '--logs-dir', path.join(cache, 'health'), '--timeout', `${healthTimeoutSeconds}s`, '--json'], {
+                '--logs-dir', path.join(cache, 'health'), '--timeout', `${healthTimeoutSeconds}s`, '--full', '--json'], {
                 encoding: 'utf8', timeout: (healthTimeoutSeconds + 30) * 1000, // 30s slack beyond the CLI deadline
                 maxBuffer: 16 * 1024 * 1024
               }));
             } catch (error) {
               if (error.code !== 'ETIMEDOUT') throw error;
               // The subprocess was killed before reporting; retry like a CLI time budget.
-              health = {collection: {partial: true, reason: 'time_budget', subprocess_timeout: true}, workflows: []};
+              health = {schema_version: 1, coverage: {partial: true, reason: 'time_budget', subprocess_timeout: true},
+                details: {workflows: [], failure_representatives: []}};
             }
-            const discovery = health.collection;
-            if (discovery?.partial === true && discovery.reason === 'time_budget' &&
-                Array.isArray(health.workflows) &&
-                (discovery.potential_issues === undefined || Array.isArray(discovery.potential_issues)) &&
-                (discovery.failure_listing_complete !== true || discovery.failure_pass_complete !== true)) {
+            const discovery = health.coverage;
+            const workflows = health.details?.workflows;
+            const representatives = health.details?.failure_representatives;
+            if (health.schema_version !== 1 || !Array.isArray(workflows) || !Array.isArray(representatives)) {
+              throw new Error('Invalid health report; checkpoint unchanged');
+            }
+            const verified = discovery?.inventory_complete === true && discovery.verification_complete === true;
+            if (!verified && discovery?.partial === true && discovery.reason === 'time_budget') {
               const nextTimeout = Math.min(healthTimeoutSeconds + 300, 900);
               write(retryFile, {
                 version: 1, repository, checkpoint: state.checkpoint, timeout_seconds: nextTimeout,
@@ -283,34 +287,23 @@ jobs:
               await core.summary.addRaw(message + ' Partial diagnostics are in auditor-collection/health.json.').write();
               return;
             }
-            if (!discovery || !Array.isArray(health.workflows) ||
-                (discovery.partial !== false &&
-                  !(discovery.partial === true && (discovery.reason === 'failure_listing_limit' ||
-                    ((discovery.reason === 'time_budget' || discovery.reason === 'request_budget') &&
-                      discovery.failure_listing_complete === true && discovery.failure_pass_complete === true)))) ||
-                (discovery.partial === false &&
-                  (discovery.failure_listing_complete !== true || discovery.failure_pass_complete !== true)) ||
-                (discovery.potential_issues !== undefined && !Array.isArray(discovery.potential_issues))) {
-              throw new Error('Incomplete or invalid health discovery; checkpoint unchanged: ' +
-                JSON.stringify({partial: discovery?.partial, reason: discovery?.reason,
-                  failure_listing_complete: discovery?.failure_listing_complete,
-                  failure_pass_complete: discovery?.failure_pass_complete,
-                  workflows_array: Array.isArray(health.workflows)}));
+            // The historic boundary probe cap does not invalidate revision-checked current cohorts.
+            if (!verified || (discovery.partial !== false &&
+                !(discovery.partial === true &&
+                  ['job_evidence_incomplete', 'revision_boundary_incomplete'].includes(discovery.reason)))) {
+              throw new Error('Incomplete health discovery; checkpoint unchanged: ' + JSON.stringify(discovery));
             }
-            // Health is a bounded current-revision sample, not an all-run census.
-            // Only verified representatives can activate collection, even when
-            // the cheap failure inventory reaches its documented page limit.
-            const candidates = (discovery.potential_issues || []).filter(issue =>
-              issue.representative_status === 'revision_checked' &&
-              issue.workflow_path !== '.github/workflows/auditor.lock.yml' &&
-              health.workflows.some(w => w.workflow_path === issue.workflow_path && !w.intentional_failure));
-            const currentIDs = new Set(health.workflows.filter(w => !w.intentional_failure &&
+            const currentPaths = new Map(workflows.filter(w => !w.intentional_failure &&
               w.workflow_path !== '.github/workflows/auditor.lock.yml').flatMap(w =>
-              (w.revisions || []).flatMap(revision => revision.current?.run_ids || [])));
+              (w.revisions || []).filter(revision => revision.status !== 'revision_unknown').flatMap(revision =>
+                (revision.current?.run_ids || []).map(id => [id, w.workflow_path]))));
+            const candidates = representatives.filter(run =>
+              currentPaths.has(run.run_id) && currentPaths.get(run.run_id) === run.workflow_path)
+              .map(run => run.run_id);
             const pendingIDs = [...new Set([...(state.pending || []),
               ...state.backlog.filter(item => Date.parse(item.run.updated_at) >= Date.parse(retentionStart))
-                .map(item => item.run.id)])].filter(id => currentIDs.has(id));
-            const selectedIDs = [...new Set([...candidates.map(issue => issue.representative_run_id), ...pendingIDs])];
+                .map(item => item.run.id)])].filter(id => currentPaths.has(id));
+            const selectedIDs = [...new Set([...candidates, ...pendingIDs])];
             if (selectedIDs.length >= 1000 || selectedIDs.some(id => !Number.isSafeInteger(id) || id <= 0)) {
               throw new Error('Invalid or oversized tracked run scope');
             }
@@ -318,9 +311,8 @@ jobs:
             for (const id of selectedIDs) {
               const response = await request(github.rest.actions.getWorkflowRun, {run_id: id});
               if (response.data.id !== id) throw new Error('Tracked run identity changed');
-              const candidate = candidates.find(issue => issue.representative_run_id === id);
-              if (candidate && (response.data.path || '').split('@')[0] !== candidate.workflow_path) {
-                throw new Error('Health representative workflow changed');
+              if ((response.data.path || '').split('@')[0] !== currentPaths.get(id)) {
+                throw new Error('Health run workflow changed');
               }
               observed.push(response.data);
             }
@@ -333,8 +325,9 @@ jobs:
               });
               if (!Array.isArray(response.data)) throw new Error('Invalid PR listing');
               openPRs.push(...response.data.map(pr => ({
-                number: pr.number, title: pr.title, body: pr.body, url: pr.html_url,
-                head: pr.head.sha, base: pr.base.ref, draft: pr.draft
+                number: pr.number, title: pr.title, draft: pr.draft,
+                head: pr.head.ref, author: pr.user.login,
+                body: (pr.body || '').slice(0, 300)
               })));
               if (!/\brel="next"/.test(response.headers.link || '')) {
                 prsComplete = true; break;
@@ -352,6 +345,7 @@ jobs:
             });
             for (const r of agentic) {
               if (!Number.isSafeInteger(r.id) || !Number.isInteger(r.run_attempt) ||
+                 !Number.isFinite(Date.parse(r.created_at)) ||
                  !Number.isFinite(Date.parse(r.updated_at))) throw new Error('Invalid run identity');
             }
             const eligible = agentic.filter(r => r.status === 'completed' && r.conclusion === 'failure');
@@ -414,7 +408,8 @@ jobs:
               const incomplete = report.partial === true || report.complete === false ||
                 (report.coverage_status && report.coverage_status !== 'complete') ||
                 (report.continuations || []).length;
-              if (!incomplete && /^Timeout reached\b/.test(report.continuation?.message || '')) {
+              if (!(report.continuations || []).length &&
+                  /^Timeout reached\b/.test(report.continuation?.message || '')) {
                 return {deferred: 'gh-aw logs timed out'};
               }
               if (incomplete || report.continuation) {
@@ -444,7 +439,8 @@ jobs:
               } else {
                 const result = cli(['aw', 'logs', (run.path || '').split('@')[0],
                   '--repo', repository, '--after-run-id', String(run.id - 1),
-                  '--before-run-id', String(run.id + 1), '--count', '1',
+                  '--before-run-id', String(run.id + 1), '--count', '2',
+                  '--end-date', new Date(Date.parse(run.created_at) + 1000).toISOString(),
                   '--artifacts', 'info,usage', '--json', '--verbose',
                   '--cached-jsonl', path.join(dir, `logs-${versionKey}.jsonl`),
                   '--output', path.join(dir, 'artifacts'), '--timeout', '2',
@@ -454,7 +450,6 @@ jobs:
                   continue;
                 }
                 report = result.report;
-                write(reportFile, {cli_version: cliVersion, report});
               }
               if (!Array.isArray(report.runs) || report.runs.length !== 1 ||
                   report.runs[0].run_id !== run.id || report.runs[0].status !== 'completed' ||
@@ -467,6 +462,9 @@ jobs:
                 if (!Array.isArray(report.failure_clusters) || !report.failure_clusters.length) {
                   throw new Error('Missing failure clustering evidence');
                 }
+              }
+              write(reportFile, {cli_version: cliVersion, report});
+              if (!report.runs[0].intentional_failure) {
                 if (!backlog.some(item => item.key === key)) {
                   backlog.push({key, run, report_file: path.relative(cache, reportFile)});
                 }
@@ -522,15 +520,21 @@ jobs:
                 deferAudits();
                 break;
               }
-              if (currentRate.used >= ceiling - 25 || currentRate.reset !== rate.reset) {
-                throw new Error('Shared API budget exhausted or reset; checkpoint unchanged');
+              if (currentRate.reset !== rate.reset) {
+                throw new Error('API rate window reset; checkpoint unchanged');
+              }
+              if (currentRate.used >= ceiling - 25) {
+                core.warning('Shared API budget nearly exhausted; deferring audits.');
+                deferAudits();
+                break;
               }
               // Native --audit generates audit.json LOCALLY from these downloaded
               // runs, without automatic baseline or extra remote audit downloads.
               // Discovery/cache validation still shares the logs API ceiling.
               const auditResult = cli(['aw', 'logs', (member.run.path || '').split('@')[0],
                 '--repo', repository, '--after-run-id', String(member.run.id - 1),
-                '--before-run-id', String(member.run.id + 1), '--count', '1',
+                '--before-run-id', String(member.run.id + 1), '--count', '2',
+                '--end-date', new Date(Date.parse(member.run.created_at) + 1000).toISOString(),
                 '--artifacts', 'info,usage', '--audit', '--json', '--verbose',
                 '--cached-jsonl', path.join(dir, `logs-${versionKey}.jsonl`),
                 '--output', path.join(dir, 'artifacts'), '--timeout', '2',
@@ -654,59 +658,48 @@ steps:
       node-version: "24"
 imports:
   - shared/reporting.md
+features:
+  system-prompt: lazy
 ---
 
 # Auditor
 
 Read `/tmp/gh-aw/auditor/manifest.json` first. Call `noop` if it is missing,
 invalid, incomplete, has no **new** non-intentional failures, lacks a complete
-open-PR listing, or has `evidence_complete: false`. Collection failure is not an
-empty result; deferred failures remain checkpointed for later batches. Unfinished
-runs do not block ranking completed failures.
-
-Read `sampling_gaps` separately: a gap does not invalidate current evidence or
-prove historical coverage or recovery. Preserved `recovery/` snapshots retain
-the previous seen/backlog/pending state for separately authorized reconciliation.
+open-PR listing, or has `evidence_complete: false`. Treat `sampling_gaps` as a
+coverage limitation, not evidence against current failures. Collection and
+recovery details are collector-owned; use the manifest for their status.
 
 ## Success criteria and self-check
 
-Success is one validated, novel draft PR for the largest actionable evidenced
-cluster, or a `noop` explaining why no safe fix can be published. Before finishing,
-check the evidence and coverage limitations, confirm all required validation and
-fresh PR deduplication for any fix, and ensure the result distinguishes observed
-facts from inference. Never publish when a required check is incomplete.
+Publish one validated, novel draft PR for the largest actionable evidenced
+cluster, or `noop`. Report observed facts separately from inference and coverage;
+never publish if a required check is incomplete.
 
 ## Evidence and selection
 
-The trusted `collect` job builds `gh aw` from the checked-out source, then uses
-`gh aw health` and `gh aw logs`, caches
-attempt-specific evidence, and locally generates up to three audits. Read its
-compact reports and audit JSON before source inspection. Only the manifest's
-relative files were transferred; report audit paths refer to the collection
-runner. Do not rerun logs, download all artifacts, broaden the window, or
-perform further remote audits.
+Read compact reports and audit JSON before source inspection. Audit paths refer
+to the collection runner; only relative files were transferred. Do not rerun
+logs, download artifacts, broaden the window, or perform remote audits.
 
-Rank unresolved clusters by unique affected run count (descending), breaking
-ties with first failing boundaries before aftermath. Counts overlap: do not sum
-them. A cluster is a symptom grouping, not a proven shared cause. Compare the
-typed job/step, normalized error, failing component, engine/model, revision and
-configuration. Exclude intentional tests, this auditor, obsolete attempts,
-already-fixed default-branch behavior and self-recovered failures. Missing
-diagnostics remain unknown; do not invent a fix from metadata alone.
+Rank clusters by unique affected runs (descending), breaking ties by first
+failing boundary before aftermath; counts overlap. A cluster is a symptom group,
+not a proven cause. Compare job/step, error, component, engine/model, revision
+and configuration. Exclude intentional tests, this auditor, obsolete attempts,
+fixed behavior and self-recovered failures. Treat missing diagnostics as unknown.
 
-Inspect clusters in ranked order, first checking PR coverage. Select the largest
-unresolved cluster whose supplied audit proves an actionable root cause. Only
-the first three clusters have audit coverage; if the largest unresolved cluster
-has no audit or insufficient evidence, `noop` with the collection limitation
-rather than fix a smaller convenient cluster. Never retry, rerun or dispatch
-workflows, upload live tests, change credentials, or weaken security gates.
+Check PR coverage in ranked order. Fix only the largest unresolved cluster with
+an actionable supplied audit. Only the first three clusters have audits; if the
+largest unresolved cluster lacks evidence, `noop` rather than choosing a smaller
+cluster. Never retry or dispatch workflows, upload live tests, change credentials,
+or weaken security gates.
 
 ## Deduplicate against every open PR
 
-Read **all** `open_prs` in the manifest, including drafts, human PRs and PRs from
-other automations; do not filter by author, prefix, label or workflow marker.
-Compare titles and bodies semantically with the diagnosed cause and proposed
-repair. For plausible matches, inspect the PR diff through `gh` (at most five
+Read every projected `open_prs` entry, including drafts and all authors; do not
+filter by author, prefix, label or workflow marker. Compare titles and body
+previews semantically with the diagnosed cause and proposed repair. For plausible
+matches, fetch the full body and inspect the diff through `gh` (at most five
 PRs); if ambiguity remains, stop without creating a PR.
 
 Derive the publication fingerprint only after confirming the root cause:
@@ -718,9 +711,11 @@ messages, or query-local cluster IDs. Include the canonical tuple and
 AND semantically equivalent fixes without markers. If covered, skip that cluster
 and consider the next largest unresolved cluster within the audit budget.
 
-Immediately before publication refresh the entire open-PR listing with
-`gh api repos/${{ github.repository }}/pulls?state=open&per_page=100&page=N`,
-with the endpoint quoted, one page at a time, using response Link headers.
+Immediately before publication refresh the entire open-PR listing through the
+authenticated `gh` proxy, one page at a time:
+`gh api --include 'repos/${{ github.repository }}/pulls?state=open&sort=created&direction=asc&per_page=100&page=N' --jq '[.[] | {number,title,draft,head:.head.ref,author:.user.login,body:((.body//"")[0:300])}]'`.
+Inspect the response Link headers before advancing. Keep only the projected fields
+in context; fetch full body and diff only for plausible matches (at most five PRs).
 Stop after ten pages; if `rel="next"` remains, any request fails, identities
 repeat, or a possible semantic match cannot be ruled out, call `noop`.
 Reapply both fingerprint and semantic dedup to this fresh complete listing.
@@ -729,9 +724,10 @@ serializes this auditor, but cannot prevent an external author racing publicatio
 
 ## Make one focused fix
 
-Read `AGENTS.md`, `CONTRIBUTING.md` and `.github/aw/instructions.md`. Inspect the
-defective source at the failed revision (using supplied evidence and bounded
-read-only GitHub queries when unavailable locally), then confirm the same
+Read `AGENTS.md` and `.github/aw/instructions.md`. Use `grep` to find only the
+relevant format, lint and test-gate sections in `CONTRIBUTING.md`; never read it
+in full. Inspect the defective source at the failed revision (using supplied
+evidence and bounded read-only GitHub queries when unavailable locally), then confirm the same
 defect exists in this checkout. Never fetch/pull/push authenticated git remotes:
 checkout credentials are deliberately not persisted.
 
@@ -758,94 +754,3 @@ Format run references as `[§12345](https://github.com/${{ github.repository }}/
 Separate observed evidence from inference and local validation from unperformed
 live checks.
 If no safe, novel, evidenced fix is available, call `noop` with a concise reason.
-
-## Usage and collection limits
-
-Scheduled collection samples the preceding 24 hours; manual dispatch is
-default-branch recovery only and cannot activate the agent. Only revision-checked
-representatives of registered agentic workflows are eligible; superseded,
-jobless, unverified, intentional and auditor failures are excluded.
-`discovery` describes a bounded sample, not a census or fleet failure rate.
-The `failure_listing_limit` may leave rankings partial. A `time_budget` result is
-usable only if both failure inventory and representative verification completed;
-unfinished success sampling is not required for failure collection.
-
-When either failure pass times out, including a killed `gh aw health` subprocess,
-collection defers without activating the agent
-or advancing the last-successful-sample checkpoint. It uploads `health.json` and an
-explicitly incomplete manifest, preserves seen/backlog/pending state, and caches
-`health-retry.json`. The next hourly attempt increases the health budget from 300
-to 600, then at most 900 seconds, reserving roughly five minutes of the collection job for
-evidence and persistence. Continued exhaustion at the cap emits an investigation
-warning, not a healthy verdict. A deferred first-ever sample retains its validated
-initial state separately so it can retry without resetting history. A successful
-collection removes retry state and restores the normal 300-second budget.
-Other partial reasons, malformed reports and evidence errors still fail closed.
-Logs and audits use `--count 1` and stop starting queries when they cannot fit
-(with subprocess slack) before an 18-minute script deadline, reserving time for
-artifact upload and cache saving within the 25-minute job (which also covers the
-source build). A per-run logs or audit query that times out
-(`ETIMEDOUT` or a CLI `Timeout reached` continuation) leaves that run pending for
-the next hour instead of crashing collection; other incomplete reports fail closed.
-If audits must defer, new failures remain unseen/pending and cached reports are
-reused next hour without duplicating backlog entries or activating the agent early.
-
-Gaps over 24 hours are recorded in `sampling_gaps`, with content-addressed prior
-state and compact reports retained in `recovery/` and uploaded. Gaps persist and
-warn; they are not backfilled or declared healthy. Reconciliation requires separately
-authorized complete backfill or explicit gap acceptance. Invalid, missing or changed
-snapshots fail closed. Pending/backlog IDs are refreshed only in health's
-current-revision cohorts.
-Fail closed at 1,000 selected metadata runs, 1,025 metadata requests, ten PR
-pages, incomplete evidence results, or exhausted API reserve.
-Process at most 25 new failures FIFO per hour; excess candidates are checkpointed,
-never marked seen, and proceed next hour even without newly created failures.
-
-### Explicit stale-checkpoint recovery
-
-Do not delete the cache, change its namespace, or reset the checkpoint to make a
-failed collection green. If historical backfill is required, stop: this recovery
-path does **not** implement it. Health's current-revision sample cannot establish
-historical coverage.
-
-An operator who explicitly accepts the missing history may manually dispatch
-the default-branch workflow with `acknowledge_gap: true`, `recovery_cache_key`
-equal to the exact restored key shown in the failed collection log, and
-`recovery_checkpoint` equal to the exact timestamp in that cache's
-`checkpoint.json`. Acceptance covers that checkpoint through recovery startup;
-the receipt records both timestamps, actor, run ID and source cache key. Missing,
-mismatched, already-recovered, or non-stale checkpoints are rejected. The default
-unchecked input does nothing; scheduled runs never acknowledge gaps.
-
-Recovery performs no health/log/audit queries and always leaves
-`has_new_failures` false. Before advancing, it copies the original checkpoint
-byte-for-byte and every backlog-referenced query directory (including cached
-JSONL and downloaded evidence) under `recoveries/<receipt-id>/` in the same cache.
-The active state's `seen`, `backlog`, and `pending` remain unchanged; its
-`recoveries` receipts and their archives survive subsequent ordinary pruning.
-Archive report paths are relative to the archived checkpoint's directory; any
-absolute paths embedded in reports are historical runner paths. The compact
-artifact contains only the recovery receipt, not the historical evidence.
-
-Only a successful cache save persists recovery. Verify that save before treating
-it as durable; GitHub cache expiry/eviction still applies to all cached evidence.
-The next hourly collection resumes the existing bounded 24-hour health sample,
-not a census or validation of the accepted gap. Health errors still fail closed;
-time-budget deferrals retain diagnostics and bounded retry state, not permission
-to treat incomplete failure discovery as a successful sample.
-Backlog retention uses a separate now-minus-24-hours boundary, regardless of discovery
-start. Rankings cover retained sampled failures updated in that period plus this batch;
-do not activate the agent while failures remain unprocessed. Refresh retained
-processed runs outside discovery too, preserving seen identities until retention
-expires and removing superseded attempts without needlessly re-auditing identical runs.
-When no checkpoint is restored, the collector checks all Auditor run
-history before initializing state. Any prior run or retry makes missing cache a
-recovery-required error, never a fresh bootstrap: restore the checkpoint and
-recovery files from retained cache/artifacts or reconcile the loss explicitly.
-Only the current first attempt without any earlier execution may bootstrap;
-overall workflow failure does not prove that collection saved no state.
-Recovery bundles contain compact reports, not the full original raw artifacts.
-The checkpoint records a successful **collection**, independently of whether
-the agent later fixes anything; unresolved failures stay in the backlog and
-are reconsidered only when another new failure activates the agent. Cache loss
-can cause reinspection, but complete all-author semantic PR dedup remains required.

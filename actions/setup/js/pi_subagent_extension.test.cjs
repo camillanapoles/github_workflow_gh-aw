@@ -9,6 +9,7 @@ const { default: extension, subagentArgs, runPiSubagent } = await import("./pi_s
 const { writeInlineSubAgents } = await import("./extract_inline_sub_agents.cjs");
 const { stagePiArtifacts } = await import("./pi_runtime.cjs");
 const { preparePiSubagents } = await import("./pi_subagent_config.cjs");
+const { PI_NATIVE_SKILLS_ISOLATION } = await import("./system_prompt_skills.cjs");
 const { prepareMarkdownFixtures } = await import("../../../scripts/markdown_metadata_test_adapter.cjs");
 let dir;
 const agent = { name: "reader", description: "Read facts", prompt: "Read only.", declaredModel: "small", modelId: "claude-haiku-4.5", model: "aw-gateway/claude-haiku-4.5", tools: ["read"] };
@@ -30,10 +31,11 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function launcher(message, code = 0) {
+function launcher(message, code = 0, precedingRecords = []) {
   return vi.fn((_command, _args, options) => {
     const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), kill: vi.fn() });
     queueMicrotask(() => {
+      for (const record of precedingRecords) child.stdout.write(JSON.stringify(record) + "\n");
       child.stdout.write(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Python 3.12" }], stopReason: "stop", ...message } }) + "\n");
       child.emit("close", code, null);
     });
@@ -108,6 +110,31 @@ describe("Pi managed delegation", () => {
     expect(args.slice(0, 8)).toEqual(["--print", "--mode", "json", "--no-session", "--no-approve", "--no-skills", "--skill", skillPath]);
   });
 
+  it.each([
+    { tools: ["write"], args: ["--no-session"], policy: "{}" },
+    { tools: ["write", "bash"], args: ["--exclude-tools", "bash"], policy: "{}" },
+    { tools: ["write", "bash"], args: ["--no-session"], policy: '{"bash":false}' },
+    { tools: ["write", "bash"], args: ["--no-session"], policy: '{"bash":[]}' },
+    { tools: ["write", "read"], args: ["--exclude-tools", "re*"], policy: "{}" },
+  ])("rejects lazy native-skill dispatch when its declared tools cannot read AW guidance: %j", async ({ tools, args, policy }) => {
+    vi.stubEnv("GH_AW_SYSTEM_PROMPT_MODE", "lazy");
+    vi.stubEnv("GH_AW_SYSTEM_PROMPT_ISOLATION", PI_NATIVE_SKILLS_ISOLATION);
+    vi.stubEnv("GH_AW_PI_SUBAGENT_ARGS", JSON.stringify(args));
+    vi.stubEnv("GH_AW_PI_TOOL_POLICY", policy);
+    const launch = vi.fn();
+    await expect(runPiSubagent({ ...agent, name: "writer", tools }, "Write facts.", { cwd: dir }, undefined, launch)).rejects.toThrow(
+      'Pi sub-agent "writer" cannot load lazy AW guidance: include "read" in its tools or allow "bash" to read the AW skill files.'
+    );
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it("keeps an explicit write-only selection in eager mode", () => {
+    vi.stubEnv("GH_AW_SYSTEM_PROMPT_MODE", "eager");
+    vi.stubEnv("GH_AW_SYSTEM_PROMPT_ISOLATION", PI_NATIVE_SKILLS_ISOLATION);
+    const args = subagentArgs({ ...agent, tools: ["write"] }, "/trusted/system.txt");
+    expect(args.slice(-4)).toEqual(["--tools", "write", "--append-system-prompt", "/trusted/system.txt"]);
+  });
+
   it("returns the child's answer and records alias and concrete model attribution", async () => {
     const launch = launcher();
     const result = await runPiSubagent(agent, "Which Python version?", { cwd: dir }, undefined, launch);
@@ -123,6 +150,30 @@ describe("Pi managed delegation", () => {
     expect(resultEvent).toMatchObject({ invocation_id: dispatch.invocation_id, outcome: "completed", agent: "reader" });
     expect(launch.mock.calls[0][2]).toMatchObject({ shell: false, cwd: dir });
     expect(fs.existsSync(launch.mock.calls[0][1].at(-1))).toBe(false);
+  });
+
+  it("forwards child boundaries without duplicating transcript or summary text", async () => {
+    const launch = launcher(undefined, 0, [
+      { type: "session", id: "native-child", cwd: "not collected" },
+      { type: "turn_end", message: { role: "assistant", content: "not collected" } },
+      {
+        type: "agent_end",
+        messages: [
+          { role: "user", content: "not collected" },
+          { role: "assistant", content: "not collected" },
+        ],
+      },
+      { type: "compaction_end", reason: "threshold", aborted: false, result: { firstKeptEntryId: "entry", summary: "not collected" } },
+    ]);
+    await runPiSubagent(agent, "Read facts.", { cwd: dir }, undefined, launch, undefined, "parent-call");
+    const records = process.stdout.write.mock.calls.map(([line]) => JSON.parse(line));
+    expect(records[0]).toMatchObject({ type: "gh_aw_subagent_dispatch", parentToolCallId: "parent-call" });
+    expect(records.filter(record => record.event?.type === "gh_aw_pi_context_boundary").map(record => record.event.boundary)).toEqual([
+      { type: "session", id: "native-child" },
+      { type: "turn_end" },
+      { type: "agent_end", assistantCount: 1 },
+      { type: "compaction_end", reason: "threshold", aborted: false, result: { firstKeptEntryId: "entry" } },
+    ]);
   });
 
   it("passes shell-looking tasks only through stdin without changing executable or arguments", async () => {
@@ -325,7 +376,7 @@ process.stdin.on("end", () => {
       stagePiArtifacts(process.env.PI_CODING_AGENT_DIR);
       const expected = ["claude-haiku-4.5", "gpt-5.6-luna", "gpt-4o-mini"];
       const sdk = {};
-      const agents = preparePiSubagents({
+      const agents = await preparePiSubagents({
         agentDir: process.env.PI_CODING_AGENT_DIR,
         sdk,
         provider: "github-copilot",

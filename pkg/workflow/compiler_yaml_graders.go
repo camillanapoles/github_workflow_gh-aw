@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/github/gh-aw/pkg/workflow/feature/graders"
 )
 
 const graderPayloadChunkSize = 2 * 1024
@@ -51,8 +53,8 @@ func buildGraderManifest(cfg *GradersConfig, custom bool) *graderManifest {
 		if custom && g.Enabled != nil && !*g.Enabled {
 			continue
 		}
-		meta := builtinGraderMetaByID[id]
-		if slices.Contains(DefaultGraderIDs, id) && meta != nil &&
+		meta := graders.BuiltinMetaByID(id)
+		if !g.Explicit && slices.Contains(DefaultGraderIDs, id) && meta != nil &&
 			(g.Enabled == nil || *g.Enabled) && g.Name == meta.Name &&
 			g.Description == meta.Description && g.Unit == meta.Unit && g.Direction == meta.Direction &&
 			equalGraderNumber(g.Threshold, meta.Threshold) && equalGraderNumber(g.Min, meta.Min) &&
@@ -102,6 +104,9 @@ func graderEnvironment(cfg *GradersConfig) (string, error) {
 }
 
 func graderEnvironmentForJob(cfg *GradersConfig, custom bool) (string, error) {
+	if err := graders.LoadErr(); err != nil {
+		return "", err
+	}
 	payload, err := json.Marshal(buildGraderManifest(cfg, custom))
 	if err != nil {
 		return "", err

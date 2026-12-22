@@ -18,6 +18,10 @@ imports:
   - shared/squad.md
   - shared/reporting.md
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   bash: true
   github:
     mode: gh-proxy
@@ -26,6 +30,8 @@ safe-outputs:
   create-issue:
     title-prefix: "[squad:plan] "
     labels: [squad:plan]
+    planning-status: Todo
+    allowed-statuses: [Todo]
     group: true
     max: 12
     expires: 1

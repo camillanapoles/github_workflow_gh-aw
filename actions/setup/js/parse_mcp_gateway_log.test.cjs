@@ -15,6 +15,7 @@ const {
   generateModelAliasResolutionSummary,
   parseRpcMessagesJsonl,
   getRpcMessageType,
+  isIntegrityBelowMinimumDenial,
   getRpcRequestLabel,
   getMcpRateLimitHint,
   getRpcRateLimitHint,
@@ -30,6 +31,27 @@ const {
 } = require("./parse_mcp_gateway_log.cjs");
 
 describe("parse_mcp_gateway_log", () => {
+  describe("isIntegrityBelowMinimumDenial", () => {
+    const denial = { direction: "IN", server_id: "github", payload: { error: { code: -32006 } } };
+
+    test("counts inbound denials in both legacy and v2 responses", () => {
+      expect(isIntegrityBelowMinimumDenial({ ...denial, type: "RESPONSE" })).toBe(true);
+      expect(isIntegrityBelowMinimumDenial({ ...denial, event: "rpc_response", _schema: "rpc-message/v2" })).toBe(true);
+    });
+
+    test.each([
+      ["a request despite a response event", { type: "REQUEST", event: "rpc_response" }],
+      ["an outbound response", { direction: "OUT" }],
+      ["an empty server ID", { server_id: "" }],
+      ["a filtered event", { type: "DIFC_FILTERED" }],
+      ["a different error code even with matching text", { payload: { error: { code: -32005, message: "-32006 integrity_below_minimum" } } }],
+      ["a string error code", { payload: { error: { code: "-32006" } } }],
+      ["an error in the result", { payload: { result: { error: { code: -32006 } } } }],
+    ])("ignores %s", (_, overrides) => {
+      expect(isIntegrityBelowMinimumDenial({ ...denial, type: "RESPONSE", ...overrides })).toBe(false);
+    });
+  });
+
   describe("step summary byte budget", () => {
     const { MAX_STEP_SUMMARY_SIZE } = require("./log_parser_shared.cjs");
 
@@ -1206,7 +1228,7 @@ Some content here.`;
       }
     });
 
-    test("detects ai_credits_rate_limit_error from stderr.log even when rpc-messages.jsonl contains only false-positive-like content", async () => {
+    test.each([true, false])("detects rate limits from stderr.log and safely logs the legacy preview when RPC logs are absent (RPC logs: %s)", async rpcLogs => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-test-"));
       const rpcMessagesPath = path.join(tmpDir, "rpc-messages.jsonl");
       const stderrLogPath = path.join(tmpDir, "stderr.log");
@@ -1226,7 +1248,7 @@ Some content here.`;
           },
         });
         fs.writeFileSync(rpcMessagesPath, rpcPayload);
-        fs.writeFileSync(stderrLogPath, "CAPIError: 429 Too Many Requests");
+        fs.writeFileSync(stderrLogPath, "CAPIError: 429 Too Many Requests\nTool text: ##[error]quoted text");
 
         const mockCore = {
           info: vi.fn(),
@@ -1247,7 +1269,7 @@ Some content here.`;
         };
 
         fs.existsSync = vi.fn(filepath => {
-          if (filepath === "/tmp/gh-aw/mcp-logs/rpc-messages.jsonl") return true;
+          if (filepath === "/tmp/gh-aw/mcp-logs/rpc-messages.jsonl") return rpcLogs;
           if (filepath === "/tmp/gh-aw/mcp-logs/stderr.log") return true;
           if (filepath === "/tmp/gh-aw/mcp-logs/gateway.md") return false;
           if (filepath === "/tmp/gh-aw/mcp-logs/gateway.jsonl") return false;
@@ -1273,6 +1295,10 @@ Some content here.`;
         const rateLimitCall = setOutputCalls.find(([name]) => name === "ai_credits_rate_limit_error");
         expect(rateLimitCall).toBeDefined();
         expect(rateLimitCall[1]).toBe("true");
+        if (!rpcLogs) {
+          expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("Tool text: ##\\[error]quoted text"));
+          expect(mockCore.summary.addRaw).toHaveBeenCalledWith(expect.stringContaining("Tool text: ##[error]quoted text"));
+        }
       } finally {
         fs.existsSync = originalExistsSync;
         fs.readFileSync = originalReadFileSync;
@@ -2644,6 +2670,101 @@ Some content here.`;
       expect(summary.entries.map(entry => entry.runningAIC)).toEqual([1, 2, 3]);
       expect(summary.totalAIC).toBe(3);
       expect(summary.ambientContextTokens).toBe(100);
+      expect(summary.aiCreditsWarnings).toEqual([]);
+    });
+
+    test("preserves AWF cumulative credits without warning on per-request rounding", () => {
+      const deltas = [0.67928, 0.021755, 0.077842, 0.029562, 0.034874, 0.030181, 0.070997];
+      const cumulative = [0.67928, 0.701035, 0.778877, 0.808439, 0.843313, 0.873494, 0.944492];
+      const content = deltas
+        .map((delta, index) =>
+          JSON.stringify({
+            model: "gpt-4o-mini",
+            provider: "copilot",
+            ai_credits_this_response: delta,
+            ai_credits_total: cumulative[index],
+          })
+        )
+        .join("\n");
+
+      const summary = parseTokenUsageJsonl(content);
+
+      expect(summary.byModel["gpt-4o-mini"].aic).toBeCloseTo(0.944491, 10);
+      expect(summary.totalAIC).toBe(0.944492);
+      expect(summary.aiCreditsWarnings).toEqual([]);
+      expect(generateTokenUsageSummary(summary)).toContain("**0.944492**");
+    });
+
+    test("warns for a ten-micro-credit mismatch across two requests", () => {
+      const content = [0.2, 0.8]
+        .map((delta, index) =>
+          JSON.stringify({
+            model: "gpt-4o-mini",
+            provider: "copilot",
+            ai_credits_this_response: delta,
+            ai_credits_total: index === 0 ? 0.2 : 1.00001,
+          })
+        )
+        .join("\n");
+
+      const summary = parseTokenUsageJsonl(content);
+
+      expect(summary.byModel["gpt-4o-mini"].aic).toBe(1);
+      expect(summary.totalAIC).toBe(1.00001);
+      expect(summary.aiCreditsWarnings).toEqual([expect.stringContaining("differs from the sum")]);
+    });
+
+    test("accepts long-log rounding within the bound and warns just beyond it", () => {
+      const count = 2000;
+      const makeContent = total =>
+        Array.from({ length: count }, (_, index) =>
+          JSON.stringify({
+            model: "gpt-4o-mini",
+            provider: "copilot",
+            ai_credits_this_response: 0.000001,
+            ai_credits_total: index === count - 1 ? total : (index + 1) * 0.000001,
+          })
+        ).join("\n");
+
+      // 2000 deltas and one total each allow half a micro-credit: 0.0010005.
+      const within = parseTokenUsageJsonl(makeContent(0.003));
+      const beyond = parseTokenUsageJsonl(makeContent(0.003002));
+
+      expect(within.totalAIC).toBe(0.003);
+      expect(within.aiCreditsWarnings).toEqual([]);
+      expect(beyond.totalAIC).toBe(0.003002);
+      expect(beyond.aiCreditsWarnings).toEqual([expect.stringContaining("differs from the sum")]);
+    });
+
+    test("uses the observed precision of higher-precision reported credits", () => {
+      const count = 1000;
+      const content = Array.from({ length: count }, (_, index) =>
+        JSON.stringify({
+          model: "gpt-4o-mini",
+          provider: "copilot",
+          ai_credits_this_response: 0.000001001,
+          ai_credits_total: index === count - 1 ? 0.001011 : 0,
+        })
+      ).join("\n");
+
+      const summary = parseTokenUsageJsonl(content);
+
+      expect(summary.byModel["gpt-4o-mini"].aic).toBeCloseTo(0.001001, 12);
+      expect(summary.totalAIC).toBe(0.001011);
+      expect(summary.aiCreditsWarnings).toEqual([expect.stringContaining("differs from the sum")]);
+    });
+
+    test("retains the relative tolerance for large totals", () => {
+      const summary = parseTokenUsageJsonl(
+        JSON.stringify({
+          model: "gpt-4o-mini",
+          provider: "copilot",
+          ai_credits_this_response: 100,
+          ai_credits_total: 100.00009,
+        })
+      );
+
+      expect(summary.totalAIC).toBe(100.00009);
       expect(summary.aiCreditsWarnings).toEqual([]);
     });
 

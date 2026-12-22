@@ -8,11 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goccy/go-yaml"
-
 	"github.com/github/gh-aw/pkg/stringutil"
-
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/secretmasking"
+	"github.com/goccy/go-yaml"
 )
 
 func TestCollectSecretReferences(t *testing.T) {
@@ -26,6 +25,12 @@ func TestCollectSecretReferences(t *testing.T) {
 			yaml: `env:
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}`,
 			expected: []string{"GITHUB_TOKEN"},
+		},
+		{
+			name: "Static bracket secret reference",
+			yaml: `env:
+  TOKEN: ${{ secrets['MY_TOKEN'] }}`,
+			expected: []string{"MY_TOKEN"},
 		},
 		{
 			name: "Multiple secret references",
@@ -365,9 +370,9 @@ func parseGeneratedSteps(t *testing.T, generated string) []map[string]any {
 
 func TestSecretRedactionRunsWithoutWorkflowSecrets(t *testing.T) {
 	var builder strings.Builder
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
-	compiler.generateSecretRedactionStep(&builder, "", &WorkflowData{}, false)
+	compiler.generateSecretRedactionStep(compiler.stepOrderTracker, &builder, "", &WorkflowData{}, nil)
 
 	output := builder.String()
 	if !strings.Contains(output, "const { main } = require('${{ runner.temp }}/gh-aw/actions/redact_secrets.cjs');") {
@@ -390,9 +395,9 @@ func TestSecretRedactionRunsWithoutWorkflowSecrets(t *testing.T) {
 
 func TestSecretRedactionEmitsEnvMappingWithWorkflowSecrets(t *testing.T) {
 	var builder strings.Builder
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
-	compiler.generateSecretRedactionStep(&builder, "${{ secrets.MY_TOKEN }}", &WorkflowData{}, false)
+	compiler.generateSecretRedactionStep(compiler.stepOrderTracker, &builder, "${{ secrets.MY_TOKEN }} and ${{ secrets[vars.SECRET_NAME] }}", &WorkflowData{}, nil)
 
 	steps := parseGeneratedSteps(t, builder.String())
 	if len(steps) != 1 {
@@ -408,27 +413,30 @@ func TestSecretRedactionEmitsEnvMappingWithWorkflowSecrets(t *testing.T) {
 	if _, ok := env["SECRET_MY_TOKEN"]; !ok {
 		t.Errorf("Expected the secret value to be passed as SECRET_MY_TOKEN, got %#v", env)
 	}
+	if env["GH_AW_DYNAMIC_SECRET_VALUE_0"] != "${{ secrets[vars.SECRET_NAME] }}" {
+		t.Errorf("Expected the computed secret value to be passed for redaction, got %#v", env["GH_AW_DYNAMIC_SECRET_VALUE_0"])
+	}
 }
 
 func TestSecretRedactionPreparesFilesOnlyForCustomMasking(t *testing.T) {
 	tests := []struct {
 		name    string
-		masking *SecretMaskingConfig
+		masking secretmasking.Config
 		prepare bool
 	}{
 		{name: "no custom masking"},
-		{name: "empty custom masking", masking: &SecretMaskingConfig{}},
+		{name: "empty custom masking", masking: secretmasking.Config{}},
 		{
 			name:    "configured custom masking",
-			masking: &SecretMaskingConfig{Steps: []map[string]any{{"name": "Custom masking", "run": "echo redacting"}}},
+			masking: secretmasking.Config{Steps: []map[string]any{{"name": "Custom masking", "run": "echo redacting"}}},
 			prepare: true,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var builder strings.Builder
-			compiler := NewCompiler()
-			compiler.generateSecretRedactionStep(&builder, "", &WorkflowData{SecretMasking: tt.masking}, false)
+			compiler := newJobBuilderCompiler()
+			compiler.generateSecretRedactionStep(compiler.stepOrderTracker, &builder, "", &WorkflowData{SecretMasking: tt.masking}, nil)
 			steps := parseGeneratedSteps(t, builder.String())
 			with := steps[0]["with"].(map[string]any)
 			script := with["script"].(string)

@@ -7,359 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// TestDispatchWorkflowConfigTargetRepo verifies that dispatch-workflow correctly parses
-// target-repo and allowed-repos fields.
-func TestDispatchWorkflowConfigTargetRepo(t *testing.T) {
-	compiler := NewCompiler()
-
-	tests := []struct {
-		name          string
-		configMap     map[string]any
-		expectedRepo  string
-		expectedRepos []string
-		expectedRefs  []string
-		expectedToken string
-	}{
-		{
-			name: "target-repo and allowed-repos configured",
-			configMap: map[string]any{
-				"dispatch-workflow": map[string]any{
-					"workflows":     []any{"worker"},
-					"target-repo":   "githubnext/gh-aw-side-repo",
-					"allowed-repos": []any{"githubnext/gh-aw-side-repo"},
-					"allowed-refs":  []any{"refs/heads/release/*"},
-					"github-token":  "${{ secrets.TEMP_USER_PAT }}",
-				},
-			},
-			expectedRepo:  "githubnext/gh-aw-side-repo",
-			expectedRepos: []string{"githubnext/gh-aw-side-repo"},
-			expectedRefs:  []string{"refs/heads/release/*"},
-			expectedToken: "${{ secrets.TEMP_USER_PAT }}",
-		},
-		{
-			name: "multiple allowed repos",
-			configMap: map[string]any{
-				"dispatch-workflow": map[string]any{
-					"workflows":     []any{"worker"},
-					"target-repo":   "org/primary-repo",
-					"allowed-repos": []any{"org/primary-repo", "org/secondary-repo"},
-				},
-			},
-			expectedRepo:  "org/primary-repo",
-			expectedRepos: []string{"org/primary-repo", "org/secondary-repo"},
-			expectedRefs:  []string{defaultDispatchWorkflowAllowedRef},
-			expectedToken: "",
-		},
-		{
-			name: "allowed-repos as GitHub Actions expression",
-			configMap: map[string]any{
-				"dispatch-workflow": map[string]any{
-					"workflows":     []any{"worker"},
-					"target-repo":   "${{ inputs.target_repo }}",
-					"allowed-repos": "${{ inputs['allowed-repos'] }}",
-					"allowed-refs":  "${{ inputs['allowed-refs'] }}",
-				},
-			},
-			expectedRepo:  "${{ inputs.target_repo }}",
-			expectedRepos: []string{"${{ inputs['allowed-repos'] }}"},
-			expectedRefs:  []string{"${{ inputs['allowed-refs'] }}"},
-			expectedToken: "",
-		},
-		{
-			name: "no cross-repo config",
-			configMap: map[string]any{
-				"dispatch-workflow": map[string]any{
-					"workflows": []any{"worker"},
-					"max":       2,
-				},
-			},
-			expectedRepo:  "",
-			expectedRepos: nil,
-			expectedRefs:  []string{defaultDispatchWorkflowAllowedRef},
-			expectedToken: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := compiler.parseDispatchWorkflowConfig(tt.configMap)
-
-			require.NotNil(t, cfg, "config should not be nil")
-			assert.Equal(t, tt.expectedRepo, cfg.TargetRepoSlug, "TargetRepoSlug mismatch")
-			assert.Equal(t, tt.expectedRepos, cfg.AllowedRepos, "AllowedRepos mismatch")
-			assert.Equal(t, tt.expectedRefs, cfg.AllowedRefs, "AllowedRefs mismatch")
-			assert.Equal(t, tt.expectedToken, cfg.GitHubToken, "GitHubToken mismatch")
-		})
-	}
-}
-
-func TestDispatchWorkflowConfigShorthandUsesDefaultBranchRef(t *testing.T) {
-	compiler := NewCompiler()
-
-	cfg := compiler.parseDispatchWorkflowConfig(map[string]any{
-		"dispatch-workflow": []any{"worker"},
-	})
-
-	require.NotNil(t, cfg)
-	assert.Equal(t, []string{defaultDispatchWorkflowAllowedRef}, cfg.AllowedRefs)
-}
-
-// TestCreateCodeScanningAlertConfigTargetRepo verifies that create-code-scanning-alert
-// correctly parses target-repo and allowed-repos fields.
-func TestCreateCodeScanningAlertConfigTargetRepo(t *testing.T) {
-	compiler := NewCompiler()
-
-	tests := []struct {
-		name           string
-		configMap      map[string]any
-		expectedRepo   string
-		expectedRepos  []string
-		expectedToken  string
-		expectedDriver string
-	}{
-		{
-			name: "target-repo and allowed-repos configured",
-			configMap: map[string]any{
-				"create-code-scanning-alert": map[string]any{
-					"max":           10,
-					"target-repo":   "githubnext/gh-aw-side-repo",
-					"allowed-repos": []any{"githubnext/gh-aw-side-repo"},
-					"github-token":  "${{ secrets.TEMP_USER_PAT }}",
-				},
-			},
-			expectedRepo:   "githubnext/gh-aw-side-repo",
-			expectedRepos:  []string{"githubnext/gh-aw-side-repo"},
-			expectedToken:  "${{ secrets.TEMP_USER_PAT }}",
-			expectedDriver: "",
-		},
-		{
-			name: "driver and target-repo configured",
-			configMap: map[string]any{
-				"create-code-scanning-alert": map[string]any{
-					"driver":      "My Scanner",
-					"target-repo": "owner/other-repo",
-				},
-			},
-			expectedRepo:   "owner/other-repo",
-			expectedRepos:  nil,
-			expectedToken:  "",
-			expectedDriver: "My Scanner",
-		},
-		{
-			name: "no cross-repo config",
-			configMap: map[string]any{
-				"create-code-scanning-alert": map[string]any{
-					"max": 5,
-				},
-			},
-			expectedRepo:  "",
-			expectedRepos: nil,
-			expectedToken: "",
-		},
-		{
-			name: "nil config value",
-			configMap: map[string]any{
-				"create-code-scanning-alert": nil,
-			},
-			expectedRepo:  "",
-			expectedRepos: nil,
-			expectedToken: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := compiler.parseCodeScanningAlertsConfig(tt.configMap)
-
-			require.NotNil(t, cfg, "config should not be nil")
-			assert.Equal(t, tt.expectedRepo, cfg.TargetRepoSlug, "TargetRepoSlug mismatch")
-			assert.Equal(t, tt.expectedRepos, cfg.AllowedRepos, "AllowedRepos mismatch")
-			assert.Equal(t, tt.expectedToken, cfg.GitHubToken, "GitHubToken mismatch")
-			if tt.expectedDriver != "" {
-				assert.Equal(t, tt.expectedDriver, cfg.Driver, "Driver mismatch")
-			}
-		})
-	}
-}
-
-// TestPushToPullRequestBranchConfigTargetRepo verifies that push-to-pull-request-branch
-// correctly parses target-repo and allowed-repos fields.
-func TestPushToPullRequestBranchConfigTargetRepo(t *testing.T) {
-	compiler := NewCompiler()
-
-	tests := []struct {
-		name          string
-		configMap     map[string]any
-		expectedRepo  string
-		expectedRepos []string
-		expectedToken string
-	}{
-		{
-			name: "target-repo and allowed-repos configured",
-			configMap: map[string]any{
-				"push-to-pull-request-branch": map[string]any{
-					"target-repo":   "githubnext/gh-aw-side-repo",
-					"allowed-repos": []any{"githubnext/gh-aw-side-repo"},
-					"github-token":  "${{ secrets.TEMP_USER_PAT }}",
-				},
-			},
-			expectedRepo:  "githubnext/gh-aw-side-repo",
-			expectedRepos: []string{"githubnext/gh-aw-side-repo"},
-			expectedToken: "${{ secrets.TEMP_USER_PAT }}",
-		},
-		{
-			name: "multiple allowed repos",
-			configMap: map[string]any{
-				"push-to-pull-request-branch": map[string]any{
-					"target-repo":   "org/primary-repo",
-					"allowed-repos": []any{"org/primary-repo", "org/secondary-repo"},
-				},
-			},
-			expectedRepo:  "org/primary-repo",
-			expectedRepos: []string{"org/primary-repo", "org/secondary-repo"},
-			expectedToken: "",
-		},
-		{
-			name: "no cross-repo config",
-			configMap: map[string]any{
-				"push-to-pull-request-branch": map[string]any{
-					"target": "triggering",
-				},
-			},
-			expectedRepo:  "",
-			expectedRepos: nil,
-			expectedToken: "",
-		},
-		{
-			name: "nil push-to-pull-request-branch config",
-			configMap: map[string]any{
-				"push-to-pull-request-branch": nil,
-			},
-			expectedRepo:  "",
-			expectedRepos: nil,
-			expectedToken: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := compiler.parsePushToPullRequestBranchConfig(tt.configMap)
-
-			require.NotNil(t, cfg, "config should not be nil")
-			assert.Equal(t, tt.expectedRepo, cfg.TargetRepoSlug, "TargetRepoSlug mismatch")
-			assert.Equal(t, tt.expectedRepos, cfg.AllowedRepos, "AllowedRepos mismatch")
-			assert.Equal(t, tt.expectedToken, cfg.GitHubToken, "GitHubToken mismatch")
-		})
-	}
-}
-
-// TestMergePullRequestConfigTargetRepo verifies that merge-pull-request
-// correctly parses target-repo and allowed-repos fields.
-func TestMergePullRequestConfigTargetRepo(t *testing.T) {
-	compiler := NewCompiler()
-
-	tests := []struct {
-		name           string
-		configMap      map[string]any
-		expectedRepo   string
-		expectedRepos  []string
-		expectedToken  string
-		expectedTarget string
-	}{
-		{
-			name: "target, target-repo and allowed-repos configured",
-			configMap: map[string]any{
-				"merge-pull-request": map[string]any{
-					"target":        "*",
-					"target-repo":   "githubnext/gh-aw-side-repo",
-					"allowed-repos": []any{"githubnext/gh-aw-side-repo", "github/docs"},
-					"github-token":  "${{ secrets.TEMP_USER_PAT }}",
-				},
-			},
-			expectedTarget: "*",
-			expectedRepo:   "githubnext/gh-aw-side-repo",
-			expectedRepos:  []string{"githubnext/gh-aw-side-repo", "github/docs"},
-			expectedToken:  "${{ secrets.TEMP_USER_PAT }}",
-		},
-		{
-			name: "no cross-repo config",
-			configMap: map[string]any{
-				"merge-pull-request": map[string]any{
-					"required-labels": []any{"safe-to-merge"},
-				},
-			},
-			expectedTarget: "",
-			expectedRepo:   "",
-			expectedRepos:  nil,
-			expectedToken:  "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := compiler.parseMergePullRequestConfig(tt.configMap)
-
-			require.NotNil(t, cfg, "config should not be nil")
-			assert.Equal(t, tt.expectedTarget, cfg.Target, "Target mismatch")
-			assert.Equal(t, tt.expectedRepo, cfg.TargetRepoSlug, "TargetRepoSlug mismatch")
-			assert.Equal(t, tt.expectedRepos, cfg.AllowedRepos, "AllowedRepos mismatch")
-			assert.Equal(t, tt.expectedToken, cfg.GitHubToken, "GitHubToken mismatch")
-		})
-	}
-}
-
-// TestUpdateIssueConfigGitHubToken verifies that update-issue correctly parses the github-token field.
-func TestUpdateIssueConfigGitHubToken(t *testing.T) {
-	compiler := NewCompiler()
-
-	tests := []struct {
-		name          string
-		configMap     map[string]any
-		expectedToken string
-		expectedRepo  string
-		expectedRepos []string
-	}{
-		{
-			name: "github-token and allowed-repos configured",
-			configMap: map[string]any{
-				"update-issue": map[string]any{
-					"target-repo":   "githubnext/gh-aw-side-repo",
-					"allowed-repos": []any{"githubnext/gh-aw-side-repo"},
-					"github-token":  "${{ secrets.TEMP_USER_PAT }}",
-				},
-			},
-			expectedToken: "${{ secrets.TEMP_USER_PAT }}",
-			expectedRepo:  "githubnext/gh-aw-side-repo",
-			expectedRepos: []string{"githubnext/gh-aw-side-repo"},
-		},
-		{
-			name: "no token or cross-repo",
-			configMap: map[string]any{
-				"update-issue": map[string]any{
-					"body": true,
-				},
-			},
-			expectedToken: "",
-			expectedRepo:  "",
-			expectedRepos: nil,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := compiler.parseUpdateIssuesConfig(tt.configMap)
-
-			require.NotNil(t, cfg, "config should not be nil")
-			assert.Equal(t, tt.expectedToken, cfg.GitHubToken, "GitHubToken mismatch")
-			assert.Equal(t, tt.expectedRepo, cfg.TargetRepoSlug, "TargetRepoSlug mismatch")
-			assert.Equal(t, tt.expectedRepos, cfg.AllowedRepos, "AllowedRepos mismatch")
-		})
-	}
-}
 
 // TestAddCommentGitHubTokenInHandlerConfig verifies that github-token is included in
 // the handler manager config JSON for add-comment.
@@ -367,7 +18,7 @@ func TestAddCommentGitHubTokenInHandlerConfig(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test",
+		DisplayName: "Test",
 		SafeOutputs: &SafeOutputsConfig{
 			AddComments: &AddCommentsConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -405,7 +56,7 @@ func TestCreateIssueGitHubTokenInHandlerConfig(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test",
+		DisplayName: "Test",
 		SafeOutputs: &SafeOutputsConfig{
 			CreateIssues: &CreateIssuesConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -436,7 +87,7 @@ func TestCreateDiscussionGitHubTokenInHandlerConfig(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test",
+		DisplayName: "Test",
 		SafeOutputs: &SafeOutputsConfig{
 			CreateDiscussions: &CreateDiscussionsConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -466,7 +117,7 @@ func TestCreateCodeScanningAlertCrossRepoInHandlerConfig(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test",
+		DisplayName: "Test",
 		SafeOutputs: &SafeOutputsConfig{
 			CreateCodeScanningAlerts: &CreateCodeScanningAlertsConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -504,7 +155,7 @@ func TestUpdateIssueGitHubTokenInHandlerConfig(t *testing.T) {
 
 	bodyVal := true
 	workflowData := &WorkflowData{
-		Name: "Test",
+		DisplayName: "Test",
 		SafeOutputs: &SafeOutputsConfig{
 			UpdateIssues: &UpdateIssuesConfig{
 				UpdateEntityConfig: UpdateEntityConfig{
@@ -544,7 +195,7 @@ func TestMergePullRequestCrossRepoInHandlerConfig(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test",
+		DisplayName: "Test",
 		SafeOutputs: &SafeOutputsConfig{
 			MergePullRequest: &MergePullRequestConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -583,7 +234,7 @@ func TestPushToPullRequestBranchCrossRepoInHandlerConfig(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test",
+		DisplayName: "Test",
 		SafeOutputs: &SafeOutputsConfig{
 			PushToPullRequestBranch: &PushToPullRequestBranchConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -617,7 +268,7 @@ func TestDispatchWorkflowCrossRepoInHandlerConfig(t *testing.T) {
 	compiler := NewCompiler()
 
 	workflowData := &WorkflowData{
-		Name: "Test",
+		DisplayName: "Test",
 		SafeOutputs: &SafeOutputsConfig{
 			DispatchWorkflow: &DispatchWorkflowConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -655,7 +306,7 @@ func TestDispatchWorkflowCrossRepoInHandlerConfig(t *testing.T) {
 func TestWorkflowCallDispatchRepoFallsBackWhenActivationOutputMissing(t *testing.T) {
 	compiler := NewCompiler()
 	data := &WorkflowData{
-		On: "on:\n  workflow_call:\n",
+		Triggers: TriggerSummary{YAML: "on:\n  workflow_call:\n"},
 		SafeOutputs: &SafeOutputsConfig{
 			DispatchWorkflow: &DispatchWorkflowConfig{Workflows: []string{"worker"}},
 		},
@@ -733,11 +384,11 @@ func TestHandlerManagerStepPerOutputTokenInHandlerConfig(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			workflowData := &WorkflowData{
-				Name:        "Test",
+				DisplayName: "Test",
 				SafeOutputs: tt.safeOutputs,
 			}
 
-			steps, err := compiler.buildHandlerManagerStep(workflowData)
+			steps, err := compiler.standaloneSteps().buildHandlerManagerStep(workflowData)
 			require.NoError(t, err)
 			stepsContent := strings.Join(steps, "")
 
@@ -811,95 +462,12 @@ func TestParseAllowedRepos(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := ParseStringArrayFromConfig(tt.input, "allowed-repos", nil)
+			result := safeoutputs.ParseStringArrayFromConfig(tt.input, "allowed-repos", nil)
 			if tt.expected == nil {
 				assert.Emptyf(t, result, "ParseStringArrayFromConfig should return nil or empty for: %s", tt.name)
 			} else {
 				assert.Equal(t, tt.expected, result, "ParseStringArrayFromConfig mismatch")
 			}
-		})
-	}
-}
-
-// TestLinkSubIssueConfigTargetRepo verifies that link-sub-issue correctly parses
-// target-repo and allowed-repos fields, including GitHub Actions expressions for allowed-repos.
-func TestLinkSubIssueConfigTargetRepo(t *testing.T) {
-	compiler := NewCompiler()
-
-	tests := []struct {
-		name          string
-		configMap     map[string]any
-		expectedRepo  string
-		expectedRepos []string
-		expectedToken string
-	}{
-		{
-			name: "target-repo and allowed-repos configured",
-			configMap: map[string]any{
-				"link-sub-issue": map[string]any{
-					"target-repo":   "githubnext/gh-aw-side-repo",
-					"allowed-repos": []any{"githubnext/gh-aw-side-repo"},
-					"github-token":  "${{ secrets.TEMP_USER_PAT }}",
-				},
-			},
-			expectedRepo:  "githubnext/gh-aw-side-repo",
-			expectedRepos: []string{"githubnext/gh-aw-side-repo"},
-			expectedToken: "${{ secrets.TEMP_USER_PAT }}",
-		},
-		{
-			name: "multiple allowed repos",
-			configMap: map[string]any{
-				"link-sub-issue": map[string]any{
-					"target-repo":   "org/primary-repo",
-					"allowed-repos": []any{"org/primary-repo", "org/secondary-repo"},
-				},
-			},
-			expectedRepo:  "org/primary-repo",
-			expectedRepos: []string{"org/primary-repo", "org/secondary-repo"},
-			expectedToken: "",
-		},
-		{
-			name: "allowed-repos as GitHub Actions expression",
-			configMap: map[string]any{
-				"link-sub-issue": map[string]any{
-					"target-repo":   "${{ inputs.target_repo }}",
-					"allowed-repos": "${{ inputs['allowed-repos'] }}",
-				},
-			},
-			expectedRepo:  "${{ inputs.target_repo }}",
-			expectedRepos: []string{"${{ inputs['allowed-repos'] }}"},
-			expectedToken: "",
-		},
-		{
-			name: "no cross-repo config",
-			configMap: map[string]any{
-				"link-sub-issue": map[string]any{
-					"max": 5,
-				},
-			},
-			expectedRepo:  "",
-			expectedRepos: nil,
-			expectedToken: "",
-		},
-		{
-			name: "nil config value",
-			configMap: map[string]any{
-				"link-sub-issue": nil,
-			},
-			expectedRepo:  "",
-			expectedRepos: nil,
-			expectedToken: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := compiler.parseLinkSubIssueConfig(tt.configMap)
-
-			require.NotNil(t, cfg, "config should not be nil")
-			assert.Equal(t, tt.expectedRepo, cfg.TargetRepoSlug, "TargetRepoSlug mismatch")
-			assert.Equal(t, tt.expectedRepos, cfg.AllowedRepos, "AllowedRepos mismatch")
-			assert.Equal(t, tt.expectedToken, cfg.GitHubToken, "GitHubToken mismatch")
 		})
 	}
 }

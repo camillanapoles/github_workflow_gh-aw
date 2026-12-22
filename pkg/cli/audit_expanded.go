@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/agentlogs"
 	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
@@ -22,21 +24,25 @@ var auditExpandedLog = logger.New("cli:audit_expanded")
 
 // AuditEngineConfig represents the engine configuration extracted from aw_info.json
 type AuditEngineConfig struct {
-	EngineID           string                      `json:"engine_id" console:"header:Engine ID"`
-	EngineName         string                      `json:"engine_name,omitempty" console:"header:Engine Name,omitempty"`
-	Model              string                      `json:"model,omitempty" console:"header:Model,omitempty"`
-	RequestedModel     string                      `json:"requested_model,omitempty" console:"header:Requested Model,omitempty"`
-	ModelEffort        string                      `json:"model_effort,omitempty" console:"header:Model Effort,omitempty"`
-	ModelRoutingStatus string                      `json:"model_routing_status,omitempty" console:"header:Model Routing,omitempty"`
-	HarnessOutcome     *AuditHarnessRoutingOutcome `json:"harness_outcome,omitempty" console:"header:Harness Outcome,omitempty"`
-	RoutingWarning     string                      `json:"routing_warning,omitempty" console:"header:Routing Warning,omitempty"`
-	Version            string                      `json:"version,omitempty" console:"header:Version,omitempty"`
-	CLIVersion         string                      `json:"cli_version,omitempty" console:"header:CLI Version,omitempty"`
-	FirewallVersion    string                      `json:"firewall_version,omitempty" console:"header:Firewall Version,omitempty"`
-	MCPServers         []string                    `json:"mcp_servers,omitempty"`
-	TriggerEvent       string                      `json:"trigger_event,omitempty" console:"header:Trigger Event,omitempty"`
-	Repository         string                      `json:"repository,omitempty" console:"header:Repository,omitempty"`
-	DryRun             bool                        `json:"dry_run" console:"header:Dry Run"`
+	Split                *SplitRunProvenance         `json:"split,omitempty" console:"-"`
+	EngineID             string                      `json:"engine_id" console:"header:Engine ID"`
+	EngineName           string                      `json:"engine_name,omitempty" console:"header:Engine Name,omitempty"`
+	Model                string                      `json:"model,omitempty" console:"header:Model,omitempty"`
+	RequestedModel       string                      `json:"requested_model,omitempty" console:"header:Requested Model,omitempty"`
+	ModelEffort          string                      `json:"model_effort,omitempty" console:"header:Model Effort,omitempty"`
+	ModelTier            string                      `json:"model_tier,omitempty" console:"header:Model Tier,omitempty"`
+	ModelSelectionSource string                      `json:"model_selection_source,omitempty" console:"header:Model Selection Source,omitempty"`
+	ModelResolutionCause string                      `json:"model_resolution_cause,omitempty" console:"header:Model Resolution Failure,omitempty"`
+	ModelRoutingStatus   string                      `json:"model_routing_status,omitempty" console:"header:Model Routing,omitempty"`
+	HarnessOutcome       *AuditHarnessRoutingOutcome `json:"harness_outcome,omitempty" console:"header:Harness Outcome,omitempty"`
+	RoutingWarning       string                      `json:"routing_warning,omitempty" console:"header:Routing Warning,omitempty"`
+	Version              string                      `json:"version,omitempty" console:"header:Version,omitempty"`
+	CLIVersion           string                      `json:"cli_version,omitempty" console:"header:CLI Version,omitempty"`
+	FirewallVersion      string                      `json:"firewall_version,omitempty" console:"header:Firewall Version,omitempty"`
+	MCPServers           []string                    `json:"mcp_servers,omitempty"`
+	TriggerEvent         string                      `json:"trigger_event,omitempty" console:"header:Trigger Event,omitempty"`
+	Repository           string                      `json:"repository,omitempty" console:"header:Repository,omitempty"`
+	DryRun               bool                        `json:"dry_run" console:"header:Dry Run"`
 }
 
 type AuditHarnessRoutingOutcome struct {
@@ -57,16 +63,17 @@ type PromptAnalysis struct {
 
 // SessionAnalysis represents session and agent performance metrics
 type SessionAnalysis struct {
-	WallTime            string  `json:"wall_time,omitempty" console:"header:Wall Time,omitempty"`
-	TurnCount           int     `json:"turn_count,omitempty" console:"header:Turn Count,omitempty"`
-	AvgTurnDuration     string  `json:"avg_turn_duration,omitempty" console:"header:Avg Turn Duration,omitempty"`
-	AvgTimeBetweenTurns string  `json:"avg_time_between_turns,omitempty" console:"header:Avg Time Between Turns,omitempty"`
-	MaxTimeBetweenTurns string  `json:"max_time_between_turns,omitempty" console:"header:Max Time Between Turns,omitempty"`
-	TokensPerMinute     float64 `json:"tokens_per_minute,omitempty"`
-	TimeoutDetected     bool    `json:"timeout_detected"`
-	NoopCount           int     `json:"noop_count,omitempty" console:"header:Noop Count,omitempty"`
-	AgentActiveRatio    float64 `json:"agent_active_ratio,omitempty"` // 0.0 - 1.0
-	CacheWarning        string  `json:"cache_warning,omitempty" console:"header:Cache Warning,omitempty"`
+	WallTime                 string  `json:"wall_time,omitempty" console:"header:Wall Time,omitempty"`
+	TurnCount                int     `json:"turn_count,omitempty" console:"header:Turn Count,omitempty"`
+	AvgTurnDuration          string  `json:"avg_turn_duration,omitempty" console:"header:Avg Turn Duration,omitempty"`
+	AvgTimeBetweenTurns      string  `json:"avg_time_between_turns,omitempty" console:"header:Avg Time Between Turns,omitempty"`
+	MaxTimeBetweenTurns      string  `json:"max_time_between_turns,omitempty" console:"header:Max Time Between Turns,omitempty"`
+	TokensPerMinute          float64 `json:"tokens_per_minute,omitempty"`
+	TimeoutDetected          bool    `json:"timeout_detected"`
+	NoopCount                int     `json:"noop_count,omitempty" console:"header:Noop Count,omitempty"`
+	ContinuationRequestCount *int    `json:"continuation_request_count" console:"header:Continuation Requests,omitempty"`
+	AgentActiveRatio         float64 `json:"agent_active_ratio,omitempty"` // 0.0 - 1.0
+	CacheWarning             string  `json:"cache_warning,omitempty" console:"header:Cache Warning,omitempty"`
 }
 
 // SafeOutputSummary provides a summary of safe output items by type
@@ -190,12 +197,26 @@ func findAwInfoPath(logsPath string) string {
 	return ""
 }
 
+func applyModelAttributionToAuditEngineConfig(config *AuditEngineConfig, attribution effectiveModelAttribution) {
+	config.Model = attribution.Model
+	config.RequestedModel = attribution.RequestedModel
+	config.ModelEffort = attribution.Effort
+	config.ModelTier = attribution.Tier
+	config.ModelSelectionSource = attribution.SelectionSource
+	config.ModelResolutionCause = attribution.ResolutionCause
+	config.ModelRoutingStatus = attribution.RoutingStatus
+}
+
 func extractEngineConfigWithInferredEngine(logsPath, inferredEngineID string) *AuditEngineConfig {
 	if logsPath == "" {
 		return nil
 	}
 
-	awInfo := loadAwInfoForEngineConfig(logsPath)
+	sessionRouting, foundSession, sessionErr := readSessionModelRouting(logsPath)
+	if sessionErr != nil {
+		auditExpandedLog.Printf("Failed to read unified session workflow metadata: %v", sessionErr)
+	}
+	awInfo := loadAwInfoForEngineConfigWithSession(logsPath, sessionRouting, foundSession)
 	if awInfo == nil {
 		auditExpandedLog.Printf("aw_info.json not found in %s", logsPath)
 		var config *AuditEngineConfig
@@ -212,30 +233,31 @@ func extractEngineConfigWithInferredEngine(logsPath, inferredEngineID string) *A
 		if config == nil {
 			config = &AuditEngineConfig{}
 		}
-		addHarnessRoutingOutcome(config, nil, logsPath)
-		if config.EngineID == "" && config.HarnessOutcome == nil {
+		applyModelAttributionToAuditEngineConfig(config, resolveEffectiveModelAttributionWithSession(nil, sessionRouting, foundSession, nil, nil))
+		if config.EngineID == "" && sessionRouting != nil && sessionRouting.MainModelResolution != nil {
+			config.EngineID = sessionRouting.MainModelResolution.Engine
+		}
+		addHarnessRoutingOutcomeWithSession(config, nil, sessionRouting, sessionErr, logsPath)
+		if config.EngineID == "" && config.HarnessOutcome == nil && config.Model == "" && config.ModelSelectionSource == "" && config.ModelResolutionCause == "" {
 			return nil
 		}
 		return config
 	}
 
 	routing := analyzeModelRouting(logsPath)
-	attribution := resolveEffectiveModelAttribution(logsPath, awInfo, routing, nil)
 	config := &AuditEngineConfig{
-		EngineID:           awInfo.EngineID,
-		EngineName:         awInfo.EngineName,
-		Model:              attribution.Model,
-		RequestedModel:     attribution.RequestedModel,
-		ModelEffort:        attribution.Effort,
-		ModelRoutingStatus: attribution.RoutingStatus,
-		Version:            awInfo.Version,
-		CLIVersion:         awInfo.CLIVersion,
-		FirewallVersion:    awInfo.GetFirewallVersion(),
-		TriggerEvent:       awInfo.EventName,
-		Repository:         awInfo.Repository,
-		DryRun:             awInfo.DryRun,
+		Split:           awInfo.splitProvenance(),
+		EngineID:        awInfo.EngineID,
+		EngineName:      awInfo.EngineName,
+		Version:         awInfo.Version,
+		CLIVersion:      awInfo.CLIVersion,
+		FirewallVersion: awInfo.GetFirewallVersion(),
+		TriggerEvent:    awInfo.EventName,
+		Repository:      awInfo.Repository,
+		DryRun:          awInfo.DryRun,
 	}
-	addHarnessRoutingOutcome(config, awInfo, logsPath)
+	applyModelAttributionToAuditEngineConfig(config, resolveEffectiveModelAttributionWithSession(awInfo, sessionRouting, foundSession, routing, nil))
+	addHarnessRoutingOutcomeWithSession(config, awInfo, sessionRouting, sessionErr, logsPath)
 
 	// Extract MCP server names from aw_info.json steps metadata
 	if mcpNames, ok := extractMCPServerNamesFromAwInfo(logsPath); ok {
@@ -247,8 +269,7 @@ func extractEngineConfigWithInferredEngine(logsPath, inferredEngineID string) *A
 	return config
 }
 
-func addHarnessRoutingOutcome(config *AuditEngineConfig, awInfo *AwInfo, logsPath string) {
-	sessionRouting, _, err := readSessionModelRouting(logsPath)
+func addHarnessRoutingOutcomeWithSession(config *AuditEngineConfig, awInfo *AwInfo, sessionRouting *sessionModelRoutingAttribution, err error, logsPath string) {
 	var outcome *sessionModelRoutingOutcome
 	if err == nil && sessionRouting != nil {
 		outcome = sessionRouting.Outcome
@@ -299,7 +320,11 @@ func readHarnessRoutingOutcomeArtifact(logsPath string) *sessionModelRoutingOutc
 	if err != nil {
 		return nil
 	}
-	defer file.Close()
+	defer func() {
+		if err := file.Close(); err != nil {
+			auditExpandedLog.Printf("Failed to close routing outcome artifact %s: %v", path, err)
+		}
+	}()
 	content, err := io.ReadAll(io.LimitReader(file, (64<<10)+1))
 	if err != nil || len(content) > 64<<10 {
 		return nil
@@ -326,26 +351,30 @@ func readHarnessRoutingOutcomeArtifact(logsPath string) *sessionModelRoutingOutc
 }
 
 func loadAwInfoForEngineConfig(logsPath string) *AwInfo {
+	sessionRouting, foundSession, err := readSessionModelRouting(logsPath)
+	if err != nil {
+		auditExpandedLog.Printf("Failed to read unified session workflow metadata: %v", err)
+	}
+	return loadAwInfoForEngineConfigWithSession(logsPath, sessionRouting, foundSession)
+}
+
+func loadAwInfoForEngineConfigWithSession(logsPath string, sessionRouting *sessionModelRoutingAttribution, foundSession bool) *AwInfo {
 	if awInfoPath := findAwInfoPath(logsPath); awInfoPath != "" {
 		awInfo, err := parseAwInfo(awInfoPath, false)
 		if err != nil || awInfo == nil {
 			auditExpandedLog.Printf("Failed to parse aw_info.json for engine config: %v", err)
 			return nil
 		}
-		clearUntrustedAgentRoutingMetadata(logsPath, awInfoPath, awInfo)
+		sanitizeAgentMetadata(logsPath, awInfoPath, awInfo, sessionRouting)
 		return awInfo
 	}
-	sessionRouting, found, err := readSessionModelRouting(logsPath)
-	if err != nil {
-		auditExpandedLog.Printf("Failed to read unified session workflow metadata: %v", err)
-	}
-	if found {
+	if foundSession && sessionRouting != nil {
 		return sessionRouting.awInfo()
 	}
 	return nil
 }
 
-func clearUntrustedAgentRoutingMetadata(logsPath, awInfoPath string, awInfo *AwInfo) {
+func sanitizeAgentMetadata(logsPath, awInfoPath string, awInfo *AwInfo, session *sessionModelRoutingAttribution) {
 	if awInfo != nil && filepath.Clean(awInfoPath) == filepath.Join(logsPath, "agent", "aw_info.json") {
 		if awInfo.ModelRouting != nil || awInfo.ModelSelection != nil {
 			awInfo.Model = ""
@@ -354,6 +383,26 @@ func clearUntrustedAgentRoutingMetadata(logsPath, awInfoPath string, awInfo *AwI
 		awInfo.ModelRouting = nil
 		awInfo.ModelSelection = nil
 		awInfo.ModelConfig = nil
+
+		// Only a runner-authored workflow.info can supply split evidence when
+		// the sole aw_info.json is agent-writable. Logs load the session lazily.
+		if session == nil {
+			if routing, found, err := readSessionModelRouting(logsPath); err != nil {
+				auditExpandedLog.Printf("Failed to read split provenance from unified session: %v", err)
+			} else if found {
+				session = routing
+			}
+		}
+		trusted := &sessionWorkflowInfo{}
+		if session != nil && session.WorkflowInfo != nil {
+			trusted = session.WorkflowInfo
+		}
+		awInfo.CallerWorkflowRef = trusted.CallerWorkflowRef
+		awInfo.WorkflowRef = trusted.WorkflowRef
+		awInfo.WorkflowSHA = trusted.WorkflowSHA
+		awInfo.SplitSignature = trusted.SplitSignature
+		awInfo.SplitFormatVersion = trusted.SplitFormatVersion
+		awInfo.SplitCalleeVersion = trusted.SplitCalleeVersion
 	}
 }
 
@@ -386,11 +435,11 @@ func findAgentStdioLogPath(logsPath string) string {
 	}
 
 	var found string
-	walkErr := filepath.Walk(logsPath, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil || info.IsDir() {
+	walkErr := filepath.WalkDir(logsPath, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
 			return nil
 		}
-		if info.Name() == "agent-stdio.log" {
+		if d.Name() == "agent-stdio.log" {
 			found = path
 			return filepath.SkipAll
 		}
@@ -407,8 +456,6 @@ func hasUsefulFallbackMetrics(metrics LogMetrics) bool {
 }
 
 func inferBestEngineMetricsFromContent(logContent string) (LogMetrics, string) {
-	registry := workflow.GetGlobalEngineRegistry()
-	engineIDs := registry.GetSupportedEngines()
 	const (
 		// Prioritize selecting parsers that recover turn count first (primary signal for audit quality),
 		// then token usage, then tool call shape.
@@ -420,12 +467,9 @@ func inferBestEngineMetricsFromContent(logContent string) (LogMetrics, string) {
 	var bestEngineID string
 	bestScore := -1
 
-	for _, engineID := range engineIDs {
-		engine, err := registry.GetEngine(engineID)
-		if err != nil {
-			continue
-		}
-		metrics := engine.ParseLogMetrics(logContent, false)
+	for _, engineID := range agentlogs.EngineIDs() {
+		decode := agentlogs.Lookup(engineID)
+		metrics := decode(logContent, false)
 		score := metrics.TokenUsage + (metrics.Turns * fallbackTurnsWeight) + (len(metrics.ToolCalls) * fallbackToolCallsWeight)
 		if score > bestScore {
 			bestScore = score
@@ -485,8 +529,9 @@ func buildSessionAnalysis(processedRun ProcessedRun, metrics LogMetrics) *Sessio
 	run := processedRun.Run
 
 	session := &SessionAnalysis{
-		TurnCount: metrics.Turns,
-		NoopCount: run.NoopCount,
+		TurnCount:                metrics.Turns,
+		NoopCount:                run.NoopCount,
+		ContinuationRequestCount: continuationRequestCount(processedRun.ContinuationRequests),
 	}
 
 	// Wall time from run duration

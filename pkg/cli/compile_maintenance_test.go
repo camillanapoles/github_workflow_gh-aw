@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow"
+	workqueueslice "github.com/github/gh-aw/pkg/workflow/feature/workqueue"
 )
 
 func TestCompileSpecificFiles_GeneratesMaintenanceWorkflow(t *testing.T) {
@@ -579,5 +582,86 @@ Shared workflow component.
 				t.Error("Stale centralized command workflow should be deleted for shared-only workflow directory")
 			}
 		})
+	}
+}
+
+func TestCompileDirectoryWorkQueueDispatcherFailuresAreFatal(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		t.Run("strict="+strconv.FormatBool(strict), func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			workflowsDir := filepath.Join(root, ".github", "workflows")
+			if err := os.MkdirAll(workflowsDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(workflowsDir, "aw.json"), []byte(`{"work_queue":{"pools":{"reports":{"frequency":"daily"}}}}`), 0644); err != nil {
+				t.Fatal(err)
+			}
+			foreignPath := filepath.Join(workflowsDir, "wq-reports.yml")
+			const foreign = "name: hand-written\n"
+			if err := os.WriteFile(foreignPath, []byte(foreign), 0644); err != nil {
+				t.Fatal(err)
+			}
+			data := &workflow.WorkflowData{
+				DisplayName: "worker",
+				WorkflowID:  "worker",
+				Tools: &workflow.ToolsConfig{
+					WorkQueue: workqueueslice.Resolved{
+						Config:         workqueueslice.Config{Enabled: true, Worker: true},
+						PolicyResolved: true,
+					},
+				},
+			}
+			err := runPostProcessingForDirectory(context.Background(), workflow.NewCompiler(), []*workflow.WorkflowData{data}, workflow.WorkQueuePolicies{{PolicyJSON: `{"version":5}`}}, CompileConfig{Strict: strict}, ".github/workflows", root, 0, 0)
+			if !errors.Is(err, workflow.ErrWorkQueueDispatcherWorkflow) {
+				t.Fatalf("expected fatal dispatcher workflow error, got %v", err)
+			}
+			content, readErr := os.ReadFile(foreignPath)
+			if readErr != nil || string(content) != foreign {
+				t.Fatalf("failed compile changed the hand-written workflow: %q, %v", content, readErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(workflowsDir, "wq-default.yml")); !os.IsNotExist(statErr) {
+				t.Fatalf("failed compile wrote another dispatcher workflow: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestCompileDirectoryKeepsWorkQueueDispatchersAfterCompileErrors(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	workflowsDir := filepath.Join(root, ".github", "workflows")
+	if err := os.MkdirAll(workflowsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workflowsDir, "aw.json"), []byte(`{"work_queue":{"pools":{"reports":{"frequency":"daily"}}}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	data := &workflow.WorkflowData{
+		DisplayName: "worker",
+		WorkflowID:  "worker",
+		Tools: &workflow.ToolsConfig{
+			WorkQueue: workqueueslice.Resolved{
+				Config:         workqueueslice.Config{Enabled: true, Worker: true},
+				PolicyResolved: true,
+			},
+		},
+	}
+	if err := runPostProcessingForDirectory(context.Background(), workflow.NewCompiler(), []*workflow.WorkflowData{data}, workflow.WorkQueuePolicies{{PolicyJSON: `{"version":5}`}}, CompileConfig{}, ".github/workflows", root, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	dispatcher := filepath.Join(workflowsDir, "wq-reports.yml")
+	generated, err := os.ReadFile(dispatcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The only queue participant failed to compile, so no policy reaches post-processing.
+	if err := runPostProcessingForDirectory(context.Background(), workflow.NewCompiler(), nil, nil, CompileConfig{}, ".github/workflows", root, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(dispatcher)
+	if err != nil || string(content) != string(generated) {
+		t.Fatalf("a failed compile changed or deleted the dispatcher workflow: %v", err)
 	}
 }

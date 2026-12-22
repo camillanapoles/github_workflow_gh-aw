@@ -199,11 +199,11 @@ data residency:
 
 ### Advanced: Checking Firewall Logs
 
-Download the workflow run artifacts and inspect `sandbox/firewall/logs/access.log`. Each line shows whether a domain was allowed (`TCP_TUNNEL`) or blocked (`DENIED`). Verify that your `yourorg.ghe.com` domains appear as `TCP_TUNNEL`.
+Download the workflow run artifacts and inspect `sandbox/firewall/logs/squid-logs/access.log`, or `sandbox/firewall/logs/access.log` when AWF writes directly to the configured proxy logs directory (including ARC DinD with the pinned AWF version). Each line shows whether a domain was allowed (`TCP_TUNNEL` or `TCP_MISS`) or blocked (`TCP_DENIED`). Verify that your `yourorg.ghe.com` domains appear as allowed.
 
 ## Required Domains Reference
 
-For GHE Cloud with data residency, the following domains must be reachable from inside the AWF sandbox. The compiler adds most of these automatically when `api-target` is set:
+For GHE Cloud with data residency, this table covers agent-firewall hosts reachable from inside the AWF sandbox only. The compiler adds most of these automatically when `api-target` is set. Runner egress is separate; see the [self-hosted runner network requirements](/gh-aw/reference/self-hosted-runners/#network) or [ARC DinD network requirements](/gh-aw/reference/arc-dind-copilot-agent/#network-requirements).
 
 | Domain | Auto-added by compiler? | Required for |
 |--------|:-----------------------:|-------------|

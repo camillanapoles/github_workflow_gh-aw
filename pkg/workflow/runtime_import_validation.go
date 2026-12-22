@@ -11,8 +11,7 @@
 //   - extractRuntimeImportReferences() - Extracts file paths and expressions from {{#runtime-import}} macros
 //   - validateRuntimeImportFiles() - Validates expressions in all runtime-import files
 //
-// For expression security and allowlist validation, see expression_safety_validation.go.
-// For expression syntax validation, see expression_syntax_validation.go.
+// The conditions package owns expression syntax and allowlist validation.
 
 package workflow
 
@@ -24,9 +23,18 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/setutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
+
+var expressionValidationLog = logger.New("workflow:expression_safety_validation")
+
+// Local imported files are author sources and use the main prompt's allowlist.
+func validateRuntimeImportExpressionSafety(markdownContent string) error {
+	return wrapConditionValidationError(conditions.ValidateExpressionSafety(removeXMLComments(markdownContent)))
+}
 
 // runtimeImportMacroRe matches {{#runtime-import filepath}}, {{#runtime-import? filepath}},
 // and deprecated body-level {{#import}} forms normalized by the runtime.
@@ -133,7 +141,7 @@ type runtimeImportValidationResult struct {
 // workspaceDir should be the root of the repository (containing .github folder).
 // It returns any best-effort sub-agent frontmatter warnings and a non-nil error for fatal
 // expression validation failures.
-func validateRuntimeImportFiles(markdownContent string, workspaceDir string) ([]string, error) {
+func validateRuntimeImportFiles(reads *workflowReadRecorder, markdownContent string, workspaceDir string) ([]string, error) {
 	expressionValidationLog.Print("Validating runtime-import files")
 
 	refs := extractRuntimeImportReferences(markdownContent)
@@ -147,7 +155,7 @@ func validateRuntimeImportFiles(markdownContent string, workspaceDir string) ([]
 	result := runtimeImportValidationResult{}
 	seen := map[string]struct{}{}
 	for _, ref := range refs {
-		validateRuntimeImportFileReference(ref.importPath, workspaceDir, seen, &result)
+		validateRuntimeImportFileReference(reads, ref.importPath, workspaceDir, seen, &result)
 	}
 
 	if len(result.validationErrors) > 0 {
@@ -159,7 +167,7 @@ func validateRuntimeImportFiles(markdownContent string, workspaceDir string) ([]
 	return result.subAgentWarnings, nil
 }
 
-func validateRuntimeImportFileReference(filePath, workspaceDir string, seen map[string]struct{}, result *runtimeImportValidationResult) {
+func validateRuntimeImportFileReference(reads *workflowReadRecorder, filePath, workspaceDir string, seen map[string]struct{}, result *runtimeImportValidationResult) {
 	repoRootPath := strings.TrimLeft(filePath, "/")
 	isRepoRootPath := strings.HasPrefix(filePath, "/") && (strings.HasPrefix(repoRootPath, constants.GithubDir) || strings.HasPrefix(repoRootPath, ".github\\") || strings.HasPrefix(repoRootPath, ".agents/") || strings.HasPrefix(repoRootPath, ".agents\\"))
 	if runtimeImportNonLocalPattern.MatchString(filePath) && !isRepoRootPath {
@@ -174,13 +182,14 @@ func validateRuntimeImportFileReference(filePath, workspaceDir string, seen map[
 	// Match the runtime's workflows-relative paths as well as legacy compiler candidates.
 	normalized := strings.TrimPrefix(strings.TrimPrefix(repoRootPath, "./"), ".\\")
 	if !strings.HasPrefix(normalized, constants.GithubDir) && !strings.HasPrefix(normalized, ".github\\") && !strings.HasPrefix(normalized, ".agents/") && !strings.HasPrefix(normalized, ".agents\\") {
-		validateRuntimeImportFileReference(constants.WorkflowsDirSlash+filePath, workspaceDir, seen, result)
+		validateRuntimeImportFileReference(reads, constants.WorkflowsDirSlash+filePath, workspaceDir, seen, result)
 	}
 	if _, alreadySeen := seen[absolutePath]; alreadySeen {
 		return
 	}
 	seen[absolutePath] = struct{}{}
 
+	reads.recordRuntimeImport(absolutePath)
 	content, ok := readRuntimeImportFileForValidation(filePath, absolutePath, baseFolder, result)
 	if !ok {
 		return
@@ -188,7 +197,7 @@ func validateRuntimeImportFileReference(filePath, workspaceDir string, seen map[
 	body := runtimeImportValidationBody(content)
 	validateRuntimeImportContent(filePath, body, result)
 	for _, ref := range extractRuntimeImportReferences(string(body)) {
-		validateRuntimeImportFileReference(ref.importPath, workspaceDir, seen, result)
+		validateRuntimeImportFileReference(reads, ref.importPath, workspaceDir, seen, result)
 	}
 }
 
@@ -227,6 +236,15 @@ func validateRuntimeImportContent(filePath string, content []byte, result *runti
 
 	for _, w := range parser.ValidateInlineSubAgentsFrontmatter(string(content)) {
 		result.subAgentWarnings = append(result.subAgentWarnings, fmt.Sprintf("runtime-import %q: %s", filePath, w))
+	}
+	_, agents, err := parser.ExtractInlineSubAgents(string(content))
+	if err == nil {
+		for _, agent := range agents {
+			decl, err := agent.Declaration()
+			if err == nil && isReservedRouterModelName(decl.Model) {
+				result.validationErrors = append(result.validationErrors, fmt.Sprintf("%s: sub-agent %q uses a router model in a runtime import; declare it inline in the compiled workflow", filePath, agent.Name))
+			}
+		}
 	}
 	for _, w := range parser.ValidateInlineSkillsFrontmatter(string(content)) {
 		result.subAgentWarnings = append(result.subAgentWarnings, fmt.Sprintf("runtime-import %q: %s", filePath, w))

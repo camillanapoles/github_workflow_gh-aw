@@ -70,61 +70,6 @@ func TestSortStrings_NilSlice(t *testing.T) {
 	assert.Nil(t, nilSlice, "SortStrings should handle nil slice without panic")
 }
 
-func TestSortPermissionScopes(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    []PermissionScope
-		expected []PermissionScope
-	}{
-		{
-			name:     "already sorted",
-			input:    []PermissionScope{"actions", "contents", "issues"},
-			expected: []PermissionScope{"actions", "contents", "issues"},
-		},
-		{
-			name:     "reverse order",
-			input:    []PermissionScope{"pull-requests", "issues", "contents"},
-			expected: []PermissionScope{"contents", "issues", "pull-requests"},
-		},
-		{
-			name:     "mixed order",
-			input:    []PermissionScope{"issues", "actions", "pull-requests", "contents"},
-			expected: []PermissionScope{"actions", "contents", "issues", "pull-requests"},
-		},
-		{
-			name:     "empty slice",
-			input:    []PermissionScope{},
-			expected: []PermissionScope{},
-		},
-		{
-			name:     "single element",
-			input:    []PermissionScope{"contents"},
-			expected: []PermissionScope{"contents"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Make a copy to avoid modifying the test case
-			result := make([]PermissionScope, len(tt.input))
-			copy(result, tt.input)
-
-			SortPermissionScopes(result)
-
-			assert.Equal(t, tt.expected, result, "SortPermissionScopes failed for test case: %s", tt.name)
-		})
-	}
-}
-
-func TestSortPermissionScopes_NilSlice(t *testing.T) {
-	var nilSlice []PermissionScope
-
-	// Should not panic with nil slice
-	SortPermissionScopes(nilSlice)
-
-	assert.Nil(t, nilSlice, "SortPermissionScopes should handle nil slice without panic")
-}
-
 func TestSanitizeWorkflowName(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -207,72 +152,6 @@ func TestSanitizeWorkflowName(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := SanitizeWorkflowName(tt.input)
 			assert.Equal(t, tt.expected, result, "SanitizeWorkflowName failed for test case: %s", tt.name)
-		})
-	}
-}
-
-func TestShortenCommand(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "short command",
-			input:    "ls -la",
-			expected: "ls -la",
-		},
-		{
-			name:     "exactly 20 characters",
-			input:    "12345678901234567890",
-			expected: "12345678901234567890",
-		},
-		{
-			name:     "long command gets truncated",
-			input:    "this is a very long command that exceeds the limit",
-			expected: "this is a very long ...",
-		},
-		{
-			name:     "newlines replaced with spaces",
-			input:    "echo hello\nworld",
-			expected: "echo hello world",
-		},
-		{
-			name:     "multiple newlines",
-			input:    "line1\nline2\nline3",
-			expected: "line1 line2 line3",
-		},
-		{
-			name:     "long command with newlines",
-			input:    "echo this is\na very long\ncommand with newlines",
-			expected: "echo this is a very ...",
-		},
-		{
-			name:     "empty string",
-			input:    "",
-			expected: "",
-		},
-		{
-			name:     "only newlines",
-			input:    "\n\n\n",
-			expected: "   ",
-		},
-		{
-			name:     "unicode characters",
-			input:    "echo 你好世界 αβγ test",
-			expected: "echo 你好世界 α...", // Truncates at 20 bytes, not 20 characters
-		},
-		{
-			name:     "long unicode string",
-			input:    "αβγδεζηθικλμνξοπρστυφχψω",
-			expected: "αβγδεζηθικ...", // Truncates at 20 bytes, not 20 characters
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := ShortenCommand(tt.input)
-			assert.Equal(t, tt.expected, result, "ShortenCommand failed for test case: %s", tt.name)
 		})
 	}
 }

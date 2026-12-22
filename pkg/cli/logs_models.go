@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
+	"github.com/github/gh-aw/pkg/agentlogs"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/types"
-	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var logsModelsLog = logger.New("cli:logs_models")
@@ -107,12 +108,10 @@ type WorkflowRun struct {
 }
 
 // LogMetrics represents extracted metrics from log files
-// This is now an alias to the shared type in workflow package
-type LogMetrics = workflow.LogMetrics
+type LogMetrics = agentlogs.LogMetrics
 
 // ToolCallInfo represents statistics for a single tool invocation type
-// This is an alias to the shared type in workflow package
-type ToolCallInfo = workflow.ToolCallInfo
+type ToolCallInfo = agentlogs.ToolCallInfo
 
 // ProcessedRun represents a workflow run with its associated analysis
 type ProcessedRun struct {
@@ -130,6 +129,8 @@ type ProcessedRun struct {
 	MissingTools            []MissingToolReport
 	MissingData             []MissingDataReport
 	Noops                   []NoopReport
+	Incomplete              []IncompleteReport
+	ContinuationRequests    []ContinuationRequestReport
 	MCPFailures             []MCPFailureReport
 	SkillActivations        []SkillActivation
 	GatewaySteeringEvents   []GatewaySteeringEvent
@@ -182,6 +183,20 @@ type MissingToolReport struct {
 // NoopReport represents a noop message reported by an agentic workflow
 type NoopReport struct {
 	Message string `json:"message"`
+	ReportProvenance
+}
+
+// IncompleteReport represents a report_incomplete safe output: the agent
+// could not finish because of an infrastructure or tool failure.
+type IncompleteReport struct {
+	Reason  string `json:"reason"`
+	Details string `json:"details,omitempty"`
+	ReportProvenance
+}
+
+// ContinuationRequestReport records intent only, not a dispatch or successful continuation.
+type ContinuationRequestReport struct {
+	Message string `json:"message" console:"header:Message"`
 	ReportProvenance
 }
 
@@ -291,31 +306,33 @@ var ErrNoArtifacts = errors.New("no artifacts found for this run")
 // workflow run's logs and artifacts. It is embedded by both RunSummary and DownloadResult
 // so both carriers share a single definition of the analysis surface.
 type RunAnalysis struct {
-	Run                     WorkflowRun              `json:"run"`                               // Full workflow run metadata
-	Metrics                 LogMetrics               `json:"metrics"`                           // Extracted log metrics
-	AwContext               *AwContext               `json:"context,omitempty"`                 // aw_context data from aw_info.json
-	TaskDomain              *TaskDomainInfo          `json:"task_domain,omitempty"`             // Inferred workflow task domain
-	BehaviorFingerprint     *BehaviorFingerprint     `json:"behavior_fingerprint,omitempty"`    // Compact execution profile
-	AgenticAssessments      []AgenticAssessment      `json:"agentic_assessments,omitempty"`     // Derived agentic judgments
-	AccessAnalysis          *DomainAnalysis          `json:"access_analysis"`                   // Network access analysis
-	FirewallAnalysis        *FirewallAnalysis        `json:"firewall_analysis"`                 // Firewall log analysis
-	RedactedDomainsAnalysis *RedactedDomainsAnalysis `json:"redacted_domains_analysis"`         // Redacted URL domains analysis
-	MissingTools            []MissingToolReport      `json:"missing_tools"`                     // Missing tool reports
-	MissingData             []MissingDataReport      `json:"missing_data"`                      // Missing data reports
-	Noops                   []NoopReport             `json:"noops"`                             // Noop messages
-	MCPFailures             []MCPFailureReport       `json:"mcp_failures"`                      // MCP server failures
-	SkillActivations        []SkillActivation        `json:"skill_activations,omitempty"`       // Detected skill invocations
-	MCPToolUsage            *MCPToolUsageData        `json:"mcp_tool_usage,omitempty"`          // MCP tool usage data
-	TokenUsage              *TokenUsageSummary       `json:"token_usage_summary,omitempty"`     // Token usage from firewall proxy
-	ModelRouting            *ModelRoutingSummary     `json:"model_routing,omitempty"`           // AWF model routing decisions and cost attribution
-	GatewaySteeringEvents   []GatewaySteeringEvent   `json:"gateway_steering_events,omitempty"` // AI-credit and timeout steering events
-	WorkingSet              *WorkingSetMetrics       `json:"working_set,omitempty"`             // Working-set rebuild metric from usage summary
-	Ledger                  *LedgerActivity          `json:"ledger,omitempty"`                  // Recorded ledger append transactions
-	WorkQueue               *WorkQueueReport         `json:"work_queue,omitempty"`
-	Friction                *FrictionCostSummary     `json:"friction,omitempty"`                // Precomputed cost of wasted work from usage summary
-	GitHubRateLimitUsage    *GitHubRateLimitUsage    `json:"github_rate_limit_usage,omitempty"` // GitHub API quota consumption
-	JobDetails              []JobInfoWithDuration    `json:"job_details"`                       // Job execution details
-	SafeOutputs             []CreatedItemReport      `json:"safe_outputs,omitempty"`            // Entities affected by safe-output handlers
+	Run                     WorkflowRun                 `json:"run"`                            // Full workflow run metadata
+	Metrics                 LogMetrics                  `json:"metrics"`                        // Extracted log metrics
+	AwContext               *AwContext                  `json:"context,omitempty"`              // aw_context data from aw_info.json
+	TaskDomain              *TaskDomainInfo             `json:"task_domain,omitempty"`          // Inferred workflow task domain
+	BehaviorFingerprint     *BehaviorFingerprint        `json:"behavior_fingerprint,omitempty"` // Compact execution profile
+	AgenticAssessments      []AgenticAssessment         `json:"agentic_assessments,omitempty"`  // Derived agentic judgments
+	AccessAnalysis          *DomainAnalysis             `json:"access_analysis"`                // Network access analysis
+	FirewallAnalysis        *FirewallAnalysis           `json:"firewall_analysis"`              // Firewall log analysis
+	RedactedDomainsAnalysis *RedactedDomainsAnalysis    `json:"redacted_domains_analysis"`      // Redacted URL domains analysis
+	MissingTools            []MissingToolReport         `json:"missing_tools"`                  // Missing tool reports
+	MissingData             []MissingDataReport         `json:"missing_data"`                   // Missing data reports
+	Noops                   []NoopReport                `json:"noops"`                          // Noop messages
+	Incomplete              []IncompleteReport          `json:"incomplete,omitempty"`           // report_incomplete signals
+	ContinuationRequests    []ContinuationRequestReport `json:"continuation_requests"`
+	MCPFailures             []MCPFailureReport          `json:"mcp_failures"`                      // MCP server failures
+	SkillActivations        []SkillActivation           `json:"skill_activations,omitempty"`       // Detected skill invocations
+	MCPToolUsage            *MCPToolUsageData           `json:"mcp_tool_usage,omitempty"`          // MCP tool usage data
+	TokenUsage              *TokenUsageSummary          `json:"token_usage_summary,omitempty"`     // Token usage from firewall proxy
+	ModelRouting            *ModelRoutingSummary        `json:"model_routing,omitempty"`           // AWF model routing decisions and cost attribution
+	GatewaySteeringEvents   []GatewaySteeringEvent      `json:"gateway_steering_events,omitempty"` // AI-credit and timeout steering events
+	WorkingSet              *WorkingSetMetrics          `json:"working_set,omitempty"`             // Working-set rebuild metric from usage summary
+	Ledger                  *LedgerActivity             `json:"ledger,omitempty"`                  // Recorded ledger append transactions
+	WorkQueue               *WorkQueueReport            `json:"work_queue,omitempty"`
+	Friction                *FrictionCostSummary        `json:"friction,omitempty"`                // Precomputed cost of wasted work from usage summary
+	GitHubRateLimitUsage    *GitHubRateLimitUsage       `json:"github_rate_limit_usage,omitempty"` // GitHub API quota consumption
+	JobDetails              []JobInfoWithDuration       `json:"job_details"`                       // Job execution details
+	SafeOutputs             []CreatedItemReport         `json:"safe_outputs,omitempty"`            // Entities affected by safe-output handlers
 }
 
 // RunSummary represents a complete summary of a workflow run's artifacts and metrics.
@@ -332,9 +349,10 @@ type RunAnalysis struct {
 // - If the CLI version in the summary doesn't match the current version, the run is reprocessed
 // - This ensures that bug fixes and improvements in log parsing are automatically applied
 type RunSummary struct {
-	CLIVersion  string    `json:"cli_version"`  // CLI version used to process this run
-	RunID       int64     `json:"run_id"`       // Workflow run database ID
-	ProcessedAt time.Time `json:"processed_at"` // When this summary was created
+	SchemaVersion int       `json:"schema_version"` // Run summary schema version (cache invalidation key)
+	CLIVersion    string    `json:"cli_version"`    // CLI version used to process this run
+	RunID         int64     `json:"run_id"`         // Workflow run database ID
+	ProcessedAt   time.Time `json:"processed_at"`   // When this summary was created
 	RunAnalysis
 	PolicyAnalysis *PolicyAnalysis `json:"policy_analysis,omitempty"` // Firewall policy rule attribution
 	ArtifactsList  []string        `json:"artifacts_list"`            // List of downloaded artifact files
@@ -348,6 +366,7 @@ type DownloadResult struct {
 	Cached          bool // True if loaded from cached summary
 	CachedRun       *RunData
 	LogsPath        string
+	repoTarget      string // Resolved [HOST/]owner/repo for this download, independent of cached metadata.
 	cachedAudit     *AuditData
 	storageReserved bool
 }
@@ -452,30 +471,75 @@ type AwContext struct {
 	CommentID      string `json:"comment_id,omitempty"`  // ID of the triggering comment or review; empty when not a comment/review event
 }
 
+// SplitRunProvenance is evidence from this execution, not the current target of a moving ref.
+type SplitRunProvenance struct {
+	Caller        string `json:"caller,omitempty"`
+	Callee        string `json:"callee,omitempty"`
+	CalleeSHA     string `json:"callee_sha,omitempty"`
+	CalleeVersion string `json:"callee_version,omitempty"`
+	Signature     string `json:"signature"`
+	FormatVersion int    `json:"format_version,omitempty"`
+}
+
+var splitRunSignature = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+func (a *AwInfo) splitProvenance() *SplitRunProvenance {
+	if a == nil || !splitRunSignature.MatchString(a.SplitSignature) {
+		return nil
+	}
+	split := &SplitRunProvenance{Signature: a.SplitSignature}
+	if len(a.WorkflowRef) <= 1024 {
+		split.Callee = a.WorkflowRef
+	}
+	if len(a.CallerWorkflowRef) <= 1024 {
+		split.Caller = a.CallerWorkflowRef
+	}
+	if auditBOMSHA.MatchString(a.WorkflowSHA) {
+		split.CalleeSHA = a.WorkflowSHA
+	}
+	if len(a.SplitCalleeVersion) <= 200 {
+		split.CalleeVersion = a.SplitCalleeVersion
+	}
+	if a.SplitFormatVersion > 0 {
+		split.FormatVersion = a.SplitFormatVersion
+	}
+	return split
+}
+
+func (s SplitRunProvenance) summary() string {
+	return fmt.Sprintf("caller=%q callee=%q sha=%q version=%q signature=%q format=%d", s.Caller, s.Callee, s.CalleeSHA, s.CalleeVersion, s.Signature, s.FormatVersion)
+}
+
 // AwInfo represents the structure of aw_info.json files
 type AwInfo struct {
-	EngineID        string                `json:"engine_id"`
-	EngineName      string                `json:"engine_name"`
-	Model           string                `json:"model"`
-	RequestedModel  string                `json:"requested_model,omitempty"`
-	FallbackModel   string                `json:"fallback_model,omitempty"`
-	ModelRouting    *AwInfoModelRouting   `json:"model_routing,omitempty"`
-	ModelSelection  *AwInfoModelSelection `json:"model_selection,omitempty"`
-	ModelConfig     *AwInfoModelConfig    `json:"model_config,omitempty"`
-	Version         string                `json:"version"`
-	CLIVersion      string                `json:"cli_version,omitempty"` // gh-aw CLI version
-	WorkflowName    string                `json:"workflow_name"`
-	Staged          bool                  `json:"staged"`
-	DryRun          bool                  `json:"dry_run"`
-	AwfVersion      string                `json:"awf_version,omitempty"`      // AWF firewall version (new name)
-	FirewallVersion string                `json:"firewall_version,omitempty"` // AWF firewall version (old name, for backward compatibility)
-	AwmgVersion     string                `json:"awmg_version,omitempty"`     // MCP gateway version
-	AgentRuntime    string                `json:"agent_runtime,omitempty"`    // sandbox.agent.runtime value (e.g., "cloud-hypervisor"); empty when unset
-	CacheMemory     bool                  `json:"cache_memory"`               // true when the workflow declares tools.cache-memory
-	Steps           AwInfoSteps           `json:"steps,omitzero"`             // Steps metadata
-	CreatedAt       string                `json:"created_at"`
-	Context         *AwContext            `json:"context,omitempty"`       // aw_context data passed via workflow_dispatch inputs
-	TokenWeights    *types.TokenWeights   `json:"token_weights,omitempty"` // Historical/custom model cost data stored in aw_info.json
+	EngineID           string                `json:"engine_id"`
+	EngineName         string                `json:"engine_name"`
+	Model              string                `json:"model"`
+	RequestedModel     string                `json:"requested_model,omitempty"`
+	FallbackModel      string                `json:"fallback_model,omitempty"`
+	ModelRouting       *AwInfoModelRouting   `json:"model_routing,omitempty"`
+	ModelSelection     *AwInfoModelSelection `json:"model_selection,omitempty"`
+	ModelConfig        *AwInfoModelConfig    `json:"model_config,omitempty"`
+	Version            string                `json:"version"`
+	CLIVersion         string                `json:"cli_version,omitempty"` // gh-aw CLI version
+	WorkflowName       string                `json:"workflow_name"`
+	CallerWorkflowRef  string                `json:"caller_workflow_ref,omitempty"`
+	WorkflowRef        string                `json:"workflow_ref,omitempty"`
+	WorkflowSHA        string                `json:"workflow_sha,omitempty"`
+	SplitSignature     string                `json:"split_signature,omitempty"`
+	SplitFormatVersion int                   `json:"split_format_version,omitempty"`
+	SplitCalleeVersion string                `json:"split_callee_version,omitempty"`
+	Staged             bool                  `json:"staged"`
+	DryRun             bool                  `json:"dry_run"`
+	AwfVersion         string                `json:"awf_version,omitempty"`      // AWF firewall version (new name)
+	FirewallVersion    string                `json:"firewall_version,omitempty"` // AWF firewall version (old name, for backward compatibility)
+	AwmgVersion        string                `json:"awmg_version,omitempty"`     // MCP gateway version
+	AgentRuntime       string                `json:"agent_runtime,omitempty"`    // sandbox.agent.runtime value (e.g., "cloud-hypervisor"); empty when unset
+	CacheMemory        bool                  `json:"cache_memory"`               // true when the workflow declares tools.cache-memory
+	Steps              AwInfoSteps           `json:"steps,omitzero"`             // Steps metadata
+	CreatedAt          string                `json:"created_at"`
+	Context            *AwContext            `json:"context,omitempty"`       // aw_context data passed via workflow_dispatch inputs
+	TokenWeights       *types.TokenWeights   `json:"token_weights,omitempty"` // Historical/custom model cost data stored in aw_info.json
 	// Additional fields that might be present
 	RunID      NumericID `json:"run_id,omitempty"`
 	RunNumber  NumericID `json:"run_number,omitempty"`
@@ -531,6 +595,9 @@ type AwInfoModelRouting struct {
 	Mode             string `json:"mode,omitempty"`
 	SelectedID       string `json:"selected_id,omitempty"`
 	RouterVersion    string `json:"router_version,omitempty"`
+	SelectionSource  string `json:"selection_source,omitempty"`
+	FallbackReason   string `json:"fallback_reason,omitempty"`
+	FallbackTier     string `json:"fallback_tier,omitempty"`
 	FailureCode      string `json:"failure_code,omitempty"`
 	Detail           string `json:"detail,omitempty"`
 }

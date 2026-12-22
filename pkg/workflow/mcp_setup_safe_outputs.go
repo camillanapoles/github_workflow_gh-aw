@@ -9,6 +9,8 @@ import (
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/typeutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 var safeOutputsSetupLog = logger.New("workflow:mcp_setup_safe_outputs")
@@ -30,9 +32,9 @@ type fileRenderConfig struct {
 	Files []fileRenderItem `json:"files"`
 }
 
-func generateSafeOutputsSetup(c *Compiler, yaml *strings.Builder, safeOutputConfig string, workflowData *WorkflowData) {
+func generateSafeOutputsSetup(c *compilation, markdownPath string, yaml *strings.Builder, safeOutputConfig string, workflowData *WorkflowData) (map[string]string, error) {
 	if !HasSafeOutputsEnabled(workflowData.SafeOutputs) {
-		return
+		return nil, nil
 	}
 	safeOutputsSetupLog.Printf("Generating safe outputs setup: configLen=%d", len(safeOutputConfig))
 	sanitizedConfig, envKeys, envValues := buildSafeOutputsConfigRuntimeData(safeOutputConfig)
@@ -66,7 +68,7 @@ func generateSafeOutputsSetup(c *Compiler, yaml *strings.Builder, safeOutputConf
 			panic(fmt.Sprintf("BUG: failed to marshal generated file render config: %v", err))
 		}
 		yaml.WriteString("      - name: Generate Safe Outputs Config\n")
-		fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", workflowData))
+		fmt.Fprintf(yaml, "        uses: %s\n", c.getCachedActionPin("actions/github-script"))
 		yaml.WriteString("        env:\n")
 		writeYAMLEnv(yaml, "          ", "GH_AW_FILE_ROOT", constants.GhAwRootDir)
 		writeYAMLEnv(yaml, "          ", "GH_AW_FILE_CONFIG", string(fileConfigJSON))
@@ -77,10 +79,9 @@ func generateSafeOutputsSetup(c *Compiler, yaml *strings.Builder, safeOutputConf
 		yaml.WriteString(generateGitHubScriptWithRequire("create_files.cjs"))
 	}
 
-	toolsMetaJSON, err := generateToolsMetaJSON(workflowData, c.markdownPath)
+	toolsMetaJSON, err := generateToolsMetaJSON(&c.workflowReads, workflowData, markdownPath, c.getSharedImportCache())
 	if err != nil {
-		mcpSetupGeneratorLog.Printf("Error generating tools meta JSON: %v", err)
-		toolsMetaJSON = `{"description_suffixes":{},"repo_params":{},"dynamic_tools":[]}`
+		return nil, fmt.Errorf("generating tools meta JSON: %w", err)
 	}
 	sanitizedToolsMetaJSON, toolsMetaEnvKeys, toolsMetaEnvValues := buildToolsMetaRuntimeData(toolsMetaJSON)
 
@@ -105,7 +106,7 @@ func generateSafeOutputsSetup(c *Compiler, yaml *strings.Builder, safeOutputConf
 		normalizedDataSchema = workflowData.SafeOutputs.NormalizedDataSchema
 		dataEnabled = workflowData.SafeOutputs.DataEnabled
 	}
-	validationConfigJSON, err := GetValidationConfigJSONWithDataSchema(enabledTypes, mentionsBlock, dataEnabled, normalizedDataSchema)
+	validationConfigJSON, err := safeoutputs.GetValidationConfigJSONWithDataSchema(enabledTypes, mentionsBlock, dataEnabled, normalizedDataSchema)
 	if err != nil {
 		mcpSetupGeneratorLog.Printf("CRITICAL: Error generating validation config JSON: %v - validation will not work correctly", err)
 		validationConfigJSON = "{}"
@@ -122,10 +123,21 @@ func generateSafeOutputsSetup(c *Compiler, yaml *strings.Builder, safeOutputConf
 		yaml.WriteString("            " + line + "\n")
 	}
 	writeStepEnvVars(yaml, toolsMetaEnvKeys, toolsMetaEnvValues)
-	fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", workflowData))
+	fmt.Fprintf(yaml, "        uses: %s\n", c.getCachedActionPin("actions/github-script"))
 	yaml.WriteString("        with:\n")
 	yaml.WriteString("          script: |\n")
 	yaml.WriteString(generateGitHubScriptWithRequire("generate_safe_outputs_tools.cjs"))
+	// Forward only workflow inputs, not the other bindings used to write config.json.
+	inputs := make(map[string]string)
+	for _, key := range envKeys {
+		if strings.HasPrefix(key, "GH_AW_INPUT_") {
+			inputs[key] = envValues[key]
+		}
+	}
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	return inputs, nil
 }
 
 func buildSafeOutputsConfigRuntimeEnvVars(safeOutputConfig string) ([]string, map[string]string) {
@@ -167,7 +179,7 @@ func buildToolsMetaRuntimeData(toolsMetaJSON string) (string, []string, map[stri
 
 	extractor := NewExpressionExtractor()
 	expressionEnvVars := make(map[string]string)
-	expressions := ExpressionPatternDotAll.FindAllStringSubmatch(toolsMetaJSON, -1)
+	expressions := conditions.ExpressionPatternDotAll.FindAllStringSubmatch(toolsMetaJSON, -1)
 	for _, match := range expressions {
 		if len(match) < 2 {
 			continue

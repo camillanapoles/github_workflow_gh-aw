@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -392,19 +393,18 @@ func TestCacheMemoryStepsIncludeGitSetup(t *testing.T) {
 	toolsConfig, err := ParseToolsConfig(toolsMap)
 	require.NoError(t, err, "Should parse tools config")
 
-	compiler := NewCompiler()
-	cacheMemoryConfig, err := compiler.extractCacheMemoryConfig(toolsConfig)
+	cacheMemoryConfig, err := testDecodeCacheMemoryFromToolsConfig(toolsConfig)
 	require.NoError(t, err, "Should extract cache-memory config")
 
 	parsedTools := NewTools(toolsMap)
 
 	data := &WorkflowData{
-		CacheMemoryConfig: cacheMemoryConfig,
-		ParsedTools:       parsedTools,
+		Tools: parsedTools,
 	}
+	data.Tools.Memory = memory.Config{Cache: cacheMemoryConfig}
 
 	var builder strings.Builder
-	generateCacheMemorySteps(&builder, data)
+	newJobBuilderCompiler().generateCacheMemorySteps(&builder, data)
 	output := builder.String()
 
 	assert.Contains(t, output, "Setup cache-memory git repository",
@@ -432,19 +432,18 @@ func TestCacheMemoryStepsIntegrityAwareKey(t *testing.T) {
 	toolsConfig, err := ParseToolsConfig(toolsMap)
 	require.NoError(t, err, "Should parse tools config")
 
-	compiler := NewCompiler()
-	cacheMemoryConfig, err := compiler.extractCacheMemoryConfig(toolsConfig)
+	cacheMemoryConfig, err := testDecodeCacheMemoryFromToolsConfig(toolsConfig)
 	require.NoError(t, err, "Should extract cache-memory config")
 
 	parsedTools := NewTools(toolsMap)
 
 	data := &WorkflowData{
-		CacheMemoryConfig: cacheMemoryConfig,
-		ParsedTools:       parsedTools,
+		Tools: parsedTools,
 	}
+	data.Tools.Memory = memory.Config{Cache: cacheMemoryConfig}
 
 	var builder strings.Builder
-	generateCacheMemorySteps(&builder, data)
+	newJobBuilderCompiler().generateCacheMemorySteps(&builder, data)
 	output := builder.String()
 
 	// Key should start with "memory-unapproved-" followed by an 8-char hash
@@ -468,19 +467,18 @@ func TestCacheMemoryStepsNoPolicy(t *testing.T) {
 	toolsConfig, err := ParseToolsConfig(toolsMap)
 	require.NoError(t, err, "Should parse tools config")
 
-	compiler := NewCompiler()
-	cacheMemoryConfig, err := compiler.extractCacheMemoryConfig(toolsConfig)
+	cacheMemoryConfig, err := testDecodeCacheMemoryFromToolsConfig(toolsConfig)
 	require.NoError(t, err, "Should extract cache-memory config")
 
 	parsedTools := NewTools(toolsMap)
 
 	data := &WorkflowData{
-		CacheMemoryConfig: cacheMemoryConfig,
-		ParsedTools:       parsedTools,
+		Tools: parsedTools,
 	}
+	data.Tools.Memory = memory.Config{Cache: cacheMemoryConfig}
 
 	var builder strings.Builder
-	generateCacheMemorySteps(&builder, data)
+	newJobBuilderCompiler().generateCacheMemorySteps(&builder, data)
 	output := builder.String()
 
 	assert.Contains(t, output, "key: memory-none-nopolicy-",
@@ -496,12 +494,11 @@ func TestCacheMemoryGitCommitSteps(t *testing.T) {
 	toolsConfig, err := ParseToolsConfig(toolsMap)
 	require.NoError(t, err, "Should parse tools config")
 
-	compiler := NewCompiler()
-	cacheMemoryConfig, err := compiler.extractCacheMemoryConfig(toolsConfig)
+	cacheMemoryConfig, err := testDecodeCacheMemoryFromToolsConfig(toolsConfig)
 	require.NoError(t, err, "Should extract cache-memory config")
 
 	data := &WorkflowData{
-		CacheMemoryConfig: cacheMemoryConfig,
+		Tools: &ToolsConfig{Memory: memory.Config{Cache: cacheMemoryConfig}},
 	}
 
 	var builder strings.Builder
@@ -522,10 +519,12 @@ func TestCacheMemoryGitCommitSteps(t *testing.T) {
 // do not get a git commit step.
 func TestCacheMemoryGitCommitSteps_RestoreOnlySkipped(t *testing.T) {
 	data := &WorkflowData{
-		CacheMemoryConfig: &CacheMemoryConfig{
-			Caches: []CacheMemoryEntry{
-				{ID: "default", RestoreOnly: true},
-			},
+		Tools: &ToolsConfig{
+			Memory: memory.Config{Cache: &CacheMemoryConfig{
+				Caches: []CacheMemoryEntry{
+					{ID: "default", RestoreOnly: true},
+				},
+			}},
 		},
 	}
 
@@ -536,17 +535,42 @@ func TestCacheMemoryGitCommitSteps_RestoreOnlySkipped(t *testing.T) {
 	assert.Empty(t, output, "Restore-only caches should not generate a git commit step")
 }
 
+func TestCacheMemoryGitCommitSteps_ValidationGating(t *testing.T) {
+	data := &WorkflowData{
+		Tools: &ToolsConfig{
+			Memory: memory.Config{Cache: &CacheMemoryConfig{
+				Caches: []CacheMemoryEntry{
+					{ID: "filtered", AllowedExtensions: []string{".json"}},
+					{ID: "unrestricted"},
+					{ID: "custom", Validation: &MemoryValidationConfig{}},
+					{ID: "read-only", RestoreOnly: true, AllowedExtensions: []string{".json"}},
+				},
+			}},
+		},
+	}
+
+	var builder strings.Builder
+	generateCacheMemoryGitCommitSteps(&builder, data)
+	output := builder.String()
+	assert.Contains(t, output, "if: always() && steps."+cacheMemoryValidationStepID("filtered")+".outcome == 'success'")
+	assert.Contains(t, output, "Commit cache-memory changes (unrestricted)\n        if: always()")
+	assert.Contains(t, output, "if: always() && steps."+cacheMemoryValidationStepID("custom")+".outcome == 'success'")
+	assert.NotContains(t, output, "Commit cache-memory changes (read-only)")
+}
+
 // TestCacheMemoryArtifactUploadAddsGitIntegrityCheck verifies that cache-memory artifact uploads
 // run a best-effort git fsck/reseed step before upload to avoid ENOENT failures from corrupt .git stores.
 func TestCacheMemoryArtifactUploadAddsGitIntegrityCheck(t *testing.T) {
 	data := &WorkflowData{
-		CacheMemoryConfig: &CacheMemoryConfig{
-			Caches: []CacheMemoryEntry{
-				{ID: "default"},
-			},
-		},
 		SafeOutputs: &SafeOutputsConfig{
 			ThreatDetection: &ThreatDetectionConfig{},
+		},
+		Tools: &ToolsConfig{
+			Memory: memory.Config{Cache: &CacheMemoryConfig{
+				Caches: []CacheMemoryEntry{
+					{ID: "default"},
+				},
+			}},
 		},
 	}
 
@@ -637,16 +661,15 @@ func TestCacheMemorySteps_PreAgentSanitizationEnvVar(t *testing.T) {
 	toolsConfig, err := ParseToolsConfig(toolsMap)
 	require.NoError(t, err, "Should parse tools config")
 
-	compiler := NewCompiler()
-	cacheMemoryConfig, err := compiler.extractCacheMemoryConfig(toolsConfig)
+	cacheMemoryConfig, err := testDecodeCacheMemoryFromToolsConfig(toolsConfig)
 	require.NoError(t, err, "Should extract cache-memory config")
 
 	data := &WorkflowData{
-		CacheMemoryConfig: cacheMemoryConfig,
+		Tools: &ToolsConfig{Memory: memory.Config{Cache: cacheMemoryConfig}},
 	}
 
 	var builder strings.Builder
-	generateCacheMemorySteps(&builder, data)
+	newJobBuilderCompiler().generateCacheMemorySteps(&builder, data)
 	output := builder.String()
 
 	assert.Contains(t, output, "GH_AW_ALLOWED_EXTENSIONS: '.json:.md:.txt'",
@@ -655,29 +678,53 @@ func TestCacheMemorySteps_PreAgentSanitizationEnvVar(t *testing.T) {
 
 // TestCacheMemorySteps_NoExtensionsNoSanitizationEnvVar verifies that the default
 // empty extensions list (all allowed) does NOT emit GH_AW_ALLOWED_EXTENSIONS,
-// so the sanitization step does not remove any files.
+// so pre-agent sanitization does not remove files based on extension.
 func TestCacheMemorySteps_NoExtensionsNoSanitizationEnvVar(t *testing.T) {
-	toolsMap := map[string]any{
-		"cache-memory": true,
+	tests := []struct {
+		name        string
+		cacheMemory any
+	}{
+		{name: "boolean true", cacheMemory: true},
+		{name: "omitted extensions", cacheMemory: map[string]any{}},
+		{name: "explicit empty extensions", cacheMemory: map[string]any{
+			"allowed-extensions": []any{},
+		}},
+		{name: "named cache with omitted extensions", cacheMemory: []any{
+			map[string]any{"id": "session"},
+		}},
+		{name: "named cache with explicit empty extensions", cacheMemory: []any{
+			map[string]any{"id": "session", "allowed-extensions": []any{}},
+		}},
 	}
 
-	toolsConfig, err := ParseToolsConfig(toolsMap)
-	require.NoError(t, err, "Should parse tools config")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			toolsConfig, err := ParseToolsConfig(map[string]any{
+				"cache-memory": tt.cacheMemory,
+			})
+			require.NoError(t, err, "Should parse tools config")
 
-	compiler := NewCompiler()
-	cacheMemoryConfig, err := compiler.extractCacheMemoryConfig(toolsConfig)
-	require.NoError(t, err, "Should extract cache-memory config")
+			cacheMemoryConfig, err := testDecodeCacheMemoryFromToolsConfig(toolsConfig)
+			require.NoError(t, err, "Should extract cache-memory config")
+			require.NotNil(t, cacheMemoryConfig)
+			require.Len(t, cacheMemoryConfig.Caches, 1)
+			assert.Empty(t, cacheMemoryConfig.Caches[0].AllowedExtensions,
+				"Default and explicit empty lists should allow all extensions")
 
-	data := &WorkflowData{
-		CacheMemoryConfig: cacheMemoryConfig,
+			data := &WorkflowData{
+				Tools: &ToolsConfig{Memory: memory.Config{Cache: cacheMemoryConfig}},
+			}
+
+			var builder strings.Builder
+			newJobBuilderCompiler().generateCacheMemorySteps(&builder, data)
+			output := builder.String()
+
+			assert.Contains(t, output, "Setup cache-memory git repository",
+				"Should still run pre-agent sanitization with all extensions allowed")
+			assert.NotContains(t, output, "GH_AW_ALLOWED_EXTENSIONS",
+				"Should NOT pass GH_AW_ALLOWED_EXTENSIONS when all extensions are allowed (empty list)")
+		})
 	}
-
-	var builder strings.Builder
-	generateCacheMemorySteps(&builder, data)
-	output := builder.String()
-
-	assert.NotContains(t, output, "GH_AW_ALLOWED_EXTENSIONS",
-		"Should NOT pass GH_AW_ALLOWED_EXTENSIONS when all extensions are allowed (empty list)")
 }
 
 // TestCacheMemoryAllowedExtensions_ValidationAndEscaping verifies that:
@@ -690,11 +737,11 @@ func TestCacheMemoryAllowedExtensions_ValidationAndEscaping(t *testing.T) {
 	t.Run("isValidFileExtension helper", func(t *testing.T) {
 		valid := []string{".json", ".md", ".txt", ".csv", ".JSON", ".MD", ".1"}
 		for _, ext := range valid {
-			assert.True(t, isValidFileExtension(ext), "Expected %q to be valid", ext)
+			assert.True(t, memory.IsValidFileExtension(ext), "Expected %q to be valid", ext)
 		}
 		invalid := []string{"json", ".json.bak", ".json ", ".", ".json'evil", ".json\nevil", "", "."}
 		for _, ext := range invalid {
-			assert.False(t, isValidFileExtension(ext), "Expected %q to be invalid", ext)
+			assert.False(t, memory.IsValidFileExtension(ext), "Expected %q to be invalid", ext)
 		}
 	})
 
@@ -706,8 +753,7 @@ func TestCacheMemoryAllowedExtensions_ValidationAndEscaping(t *testing.T) {
 		}
 		toolsConfig, err := ParseToolsConfig(toolsMap)
 		require.NoError(t, err, "Should parse tools config")
-		compiler := NewCompiler()
-		_, err = compiler.extractCacheMemoryConfig(toolsConfig)
+		_, err = testDecodeCacheMemoryFromToolsConfig(toolsConfig)
 		require.Error(t, err, "Should reject invalid extension at parse time")
 		require.ErrorContains(t, err, "no-leading-dot", "Error should identify the bad value")
 	})

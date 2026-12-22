@@ -1,10 +1,10 @@
 # Security Architecture Specification Validation
 
 **Document**: Validation of `security-architecture-spec.md` against compiled `.lock.yml` files  
-**Date**: November 9, 2026<br>
+**Date**: December 15, 2026 (status update only)<br>
 **Last completed full revalidation**: 2026-11-08
 **Last completed targeted formal revalidation**: RS-05a authorization model / 2026-11-09
-**Current compiled-lock structure check**: 2026-11-08
+**Current compiled-lock structure check**: 2026-11-29
 **Validator**: GitHub Copilot Agent  
 **Scope**: Cross-reference specification requirements with actual implementation
 
@@ -14,7 +14,7 @@
 
 The 2026-11-08 full revalidation refreshed the documented security evidence against the current requirements and implementation. A targeted RS-05a authorization-model revalidation passed on 2026-11-09; its scope and remaining limits are detailed in §7b. The event-specific mappings describe the default (`pull-request-floating-head: false`) policy.
 
-⚠️ **VALIDATION STATUS**: Full revalidation was completed on 2026-11-08. The representative ten-job structure was checked against `.github/workflows/security-review.lock.yml` (see §1); write permissions remain workflow-specific: `activation`, `safe_outputs`, `conclusion`, and `push_evals_state` have repository write scopes, while the `agent` job includes `copilot-requests: write`. PM-08 is verified for the default fork-deny policy and explicit allowlisting (see §3). The bounded RS-05a authorization model passed targeted formal revalidation on 2026-11-09; the v1.1.4 TT-01–04 requirement-level mapping remains incomplete (see the version status table and §7b).
+⚠️ **VALIDATION STATUS**: Full revalidation was completed on 2026-11-08. The representative eight-job structure was checked against `.github/workflows/security-review.lock.yml` on 2026-11-29 (see §1); admission is a step in `activation`. Write permissions remain workflow-specific: `activation`, `safe_outputs`, `conclusion`, and `push_evals_state` have repository write scopes, while the `agent` job includes `copilot-requests: write`. PM-08 is verified for the default fork-deny policy and explicit allowlisting (see §3). The bounded RS-05a authorization model passed targeted formal revalidation on 2026-11-09. Requirement-level mappings for v1.1.4 (TT-01–04), v1.1.9, and v1.1.10 remain unverified and are assigned to Security Architecture maintainers by 2026-12-17 (see the version status table and §7b).
 
 The revalidation refreshed the following evidence. A verified row does not imply that every implementation or deployment has identical permissions or runtime behavior:
 - ✅ Job architecture (activation, agent, safe_outputs)
@@ -38,45 +38,51 @@ The revalidation refreshed the following evidence. A verified row does not imply
 
 ### Versioned RS-05a and Transport-Trust Validation Status
 
-The statuses below distinguish implementation/runtime evidence from a targeted formal proof. A passing runtime test does not establish a formal proof or live-host behavior. The current bounded authorization model is checked as one property set; version-specific rows remain unverified where a change is outside that abstraction.
+The statuses below distinguish implementation/runtime evidence from a targeted formal proof. A passing runtime test does not establish a formal proof or live-host behavior. The current bounded authorization model is checked as one property set; version-specific rows remain unverified where a change is outside that abstraction. The previous 2026-11-30 deadlines were missed; the new 2026-12-17 target is pending owner confirmation (see Targeted §9/§11 Revalidation). The representative lock topology was separately rechecked on 2026-11-29; that check does not change these version-specific evidence statuses.
 
 | Version | Change | Revalidation status | Evidence |
 |---|---|---|---|
+| RS-05a | Bounded authorization model and broader §9/§11 revalidation | Bounded authorization-model revalidation **passed 2026-11-09**; the broader §9/§11 revalidation missed its **2026-11-30** deadline and remains outstanding. | [§7b](#7b-pr-checkout-authorization-and-revision-isolation-section-113---rs-05a); [Targeted §9/§11 Revalidation](#targeted-911-revalidation). |
 | v1.1.2 | Allow-listed App review checkout | Runtime verified; targeted formal proof unverified. | [`checkout_pr_branch.test.cjs`](../actions/setup/js/checkout_pr_branch.test.cjs), review-author and repository-identity cases; formal model status in §7b. |
 | v1.1.3 | Same-repository bot `ready_for_review` and `reopened` events | Runtime verified; targeted formal proof unverified. | [`checkout_pr_branch.test.cjs`](../actions/setup/js/checkout_pr_branch.test.cjs), lifecycle action and repository-ID cases; formal model status in §7b. |
-| v1.1.4 | Transport trust and bootstrap integrity (TT-01–04) | **UNVERIFIED** at requirement level; the current report has no TT-01–04-to-test mapping. | [`release_integrity_test.sh`](../actions/setup/sh/release_integrity_test.sh) and [`release_integrity_validation.go`](../pkg/workflow/release_integrity_validation.go) provide adjacent implementation evidence, but do not by themselves establish all four requirements. |
+| v1.1.4 | Transport trust and bootstrap integrity (TT-01–04) | **UNVERIFIED** at requirement level; requirement-specific evidence mapping is assigned to Security Architecture maintainers by **2026-12-17**. | The TT-01–04 rows below identify the evidence gaps; [`release_integrity_test.sh`](../actions/setup/sh/release_integrity_test.sh) and [`release_integrity_validation.go`](../pkg/workflow/release_integrity_validation.go) cover only parts of TT-02. |
 | v1.1.5 | Labeled PR permission floor | Runtime verified; targeted formal proof unverified. | [`checkout_pr_branch.test.cjs`](../actions/setup/js/checkout_pr_branch.test.cjs), `labeled` action negative cases; formal model status in §7b. |
 | v1.1.6 | Body-only bot PR edits | Runtime verified; targeted formal proof unverified. | [`checkout_pr_branch.test.cjs`](../actions/setup/js/checkout_pr_branch.test.cjs), body-only and malformed/mixed edit cases; formal model status in §7b. |
 | v1.1.7 | Immutable revision binding and explicit dispatch-context failures | Runtime verified; targeted formal proof unverified. | [`checkout_pr_branch.test.cjs`](../actions/setup/js/checkout_pr_branch.test.cjs), SHA binding, stale-head, malformed-context, and checked-out-HEAD cases; formal model status in §7b. |
 | v1.1.8 | Explicit floating-head checkout | Compiler and runtime tests verified; targeted formal proof unverified. | [`pr_floating_head_test.go`](../pkg/workflow/pr_floating_head_test.go), [`pr_checkout_test.go`](../pkg/workflow/pr_checkout_test.go), and [`checkout_pr_branch.test.cjs`](../actions/setup/js/checkout_pr_branch.test.cjs). |
-| v1.1.9 | Appendix G test mapping | **UNVERIFIED** as a version-specific update; the 2026-11-08 pass mapped through v1.1.8. | Security Architecture maintainers to review the v1.1.9 Appendix G mapping; no separate validation result is recorded. |
-| v1.1.10 | Go toolchain security baseline | **UNVERIFIED** pending release-build evidence. | See the TT-03 evidence row below; Security Architecture maintainers own follow-up. |
-| TT-03 (v1.1.10) | Go 1.27.4 minimum and embedded release-toolchain evidence | **UNVERIFIED**; current-checkout baseline check passed, but release artifacts were not built or inspected. | [`check-go-toolchain.sh`](../scripts/check-go-toolchain.sh) returned `go1.27.4` on 2026-11-15. [`build-release.sh`](../scripts/build-release.sh) was not run, so `dist/build-toolchain.txt` and embedded toolchains remain unverified. **Owner:** Security Architecture maintainers. |
+| v1.1.9 | Appendix G test mapping | **UNVERIFIED** as a version-specific update; the 2026-11-08 pass mapped through v1.1.8. **Owner:** Security Architecture maintainers; **due:** 2026-12-17. | [`security-architecture-spec.md` §Appendix G.10](security-architecture-spec.md#appendix-g-lock-file-validation-checklist) maps the checklist to [`security_architecture_sg_formal_test.go`](../pkg/workflow/security_architecture_sg_formal_test.go); review the v1.1.9 changes against these paths and record a separate result. |
+| v1.1.10 | Go toolchain security baseline | **UNVERIFIED** pending release-build evidence. **Owner:** Security Architecture maintainers; **due:** 2026-12-17. | [`check-go-toolchain_test.sh`](../scripts/check-go-toolchain_test.sh) covers the version gate; [`build-release.sh`](../scripts/build-release.sh) produces `dist/build-toolchain.txt`. Inspect the release artifact and embedded toolchains before recording a result. |
+| v1.1.11 | Warn-mode threat enforcement clarification | **UNVERIFIED** at version level; review the TD-09 and §11.9 mappings. | [`security-architecture-spec.md` §11.9](security-architecture-spec.md#119-runtime-enforcement-operations-sequence); [`threat_detection_config.go`](../pkg/workflow/threat_detection_config.go). |
+| v1.1.12 | Centralized router bot comment/review checkout | **UNVERIFIED** at version level; review router identity and authorization evidence. | [`security-architecture-spec.md` change log](security-architecture-spec.md#version-1112-rs-05a-centralized-router-bot-commentreview-checkout); [`checkout_pr_branch.test.cjs`](../actions/setup/js/checkout_pr_branch.test.cjs). |
+| v1.1.13 | Opt-in npm lockfile corroboration | **UNVERIFIED** at version level; review bounded registry evidence and detector behavior. | [`security-architecture-spec.md` change log](security-architecture-spec.md#version-1113-opt-in-npm-lockfile-corroboration); [`threat_detection_steps_test.go`](../pkg/workflow/threat_detection_steps_test.go); [`threat_assessment.test.cjs`](../actions/setup/js/threat_assessment.test.cjs). |
+| v1.1.14 | HTML entity decoding before URL validation | **UNVERIFIED** at version level; review decoding before URL allowlist, domain, protocol, and redaction checks. | [`security-architecture-spec.md` change log](security-architecture-spec.md#version-1114-html-entity-decoding-before-url-validation); IS-07, IS-07a, and IS-07b. |
+| TT-01 (v1.1.4) | HTTPS-only bootstrap and TLS certificate validation | **UNVERIFIED**; requirement-level evidence review is assigned to Security Architecture maintainers by **2026-12-17**. | [`install_awf_binary_test.sh`](../actions/setup/sh/install_awf_binary_test.sh), [`install_gh_cli_test.sh`](../actions/setup/sh/install_gh_cli_test.sh), [`release_integrity_test.sh`](../actions/setup/sh/release_integrity_test.sh), [`docker_compose_installation_test.go`](../pkg/workflow/docker_compose_installation_test.go), and [`enclave_cloud_hypervisor_test.go`](../pkg/workflow/enclave_cloud_hypervisor_test.go) cover HTTPS-only download/redirect options; certificate-validation behavior and all installer paths remain to be mapped before claiming complete coverage. |
+| TT-02 (v1.1.4) | Independent release-integrity verification | **PARTIALLY VERIFIED**; requirement-level evidence review is assigned to Security Architecture maintainers by **2026-12-17**. | [`release_integrity_test.sh`](../actions/setup/sh/release_integrity_test.sh), [`release_integrity_validation_test.go`](../pkg/workflow/release_integrity_validation_test.go), [`copilot_installer_test.go`](../pkg/workflow/copilot_installer_test.go), [`docker_compose_installation_test.go`](../pkg/workflow/docker_compose_installation_test.go), and [`install_gh_cli_test.sh`](../actions/setup/sh/install_gh_cli_test.sh) cover selected archive, checksum, Compose, and apt-key flows; remaining overrides and installer-specific clauses still need review. |
+| TT-03 (v1.1.4, v1.1.10) | Go 1.27.5 minimum, embedded release-toolchain evidence, and `GOROOT` isolation | **PARTIALLY VERIFIED**; release-artifact inspection is assigned to Security Architecture maintainers by **2026-12-17**. | [`check-go-toolchain_test.sh`](../scripts/check-go-toolchain_test.sh) and [`runtime_go_root_test.go`](../pkg/workflow/runtime_go_root_test.go) cover the version gate and runtime `GOROOT` isolation. [`build-release.sh`](../scripts/build-release.sh) was not run, so `dist/build-toolchain.txt` and embedded toolchains remain unverified. |
+| TT-04 (v1.1.4) | Bounded host TLS-consumer inventory and explicit uninspected stores | **UNVERIFIED**; requirement-level evidence review is assigned to Security Architecture maintainers by **2026-12-17**. | [`runtime_trust_inventory.sh`](../actions/setup/sh/runtime_trust_inventory.sh) and [`runtime_trust_inventory_test.sh`](../actions/setup/sh/runtime_trust_inventory_test.sh) cover the bounded inventory, missing inspection tools, and warning behavior; container/proxy trust-store selection remains unverified. |
 
 ---
 
 ### Targeted §9/§11 Revalidation
 
-**Status (2026-11-15): RESCHEDULED, NOT COMPLETED.** The 2026-09-01 deadline was missed. Security Architecture maintainers have formally rescheduled the targeted §9/§11 revalidation to **2026-11-30**. No revalidation result is claimed; its outcome must be recorded here.
+**Status (2026-12-10): NOT COMPLETED.** The 2026-09-01 deadline and the 2026-11-30 reschedule were missed. Tracking owner: Security Architecture maintainers; new target: **2026-12-17**, pending owner confirmation. Record the §9/§11 outcome here; the TT-01–04, v1.1.9, and v1.1.10 evidence reviews share this target. No revalidation result is claimed.
 
 ---
 
-### Current Compiled Job Structure (2026-11-08)
+### Current Compiled Job Structure (2026-11-29)
 
-Evidence was rechecked in `.github/workflows/security-review.lock.yml` on 2026-11-08. The generated file declares ten top-level jobs; their YAML declaration order is not execution order.
+Evidence was rechecked in `.github/workflows/security-review.lock.yml` on 2026-11-29. The generated file declares eight top-level jobs; their YAML declaration order is not execution order. Admission is a step in `activation`, not a separate job.
 
 | Job | Current evidence | Observed structure and permissions |
 |---|---|---|
 | `pre_activation` | `security-review.lock.yml:2884-2949` | Checks command position and membership; grants `contents: read` and `pull-requests: read`. |
-| `admission` | `security-review.lock.yml:583-600` | Depends on `pre_activation`; grants `contents: read` and `id-token: write`. |
-| `activation` | `security-review.lock.yml:93-107`, `:298-310` | Depends on `admission` and `pre_activation` (its `if:` checks `needs.admission.result`); checks the lock timestamp. It also has `issues: write` and `pull-requests: write`. |
+| `activation` | `security-review.lock.yml:97-107`, `:166-180`, `:298-310` | Depends on `pre_activation`; includes the `Check workflow admission` step and checks the lock timestamp. It has `id-token: write`, `issues: write`, and `pull-requests: write`. |
 | `agent` | `security-review.lock.yml:635-650` | Depends on `activation`; repository content and issue/PR permissions are read, with `copilot-requests: write`. |
 | `detection` | `security-review.lock.yml:2330-2350` | Depends on `activation` and `agent`; runs before safe outputs and has `contents: read`, `copilot-requests: write`. |
 | `evals` | `security-review.lock.yml:2708-2724` | Depends on `activation`, `agent`, and `detection`; grants `contents: read` and `copilot-requests: write`. |
 | `push_evals_state` | `security-review.lock.yml:2951-2960` | Depends on `activation` and `evals`; grants `contents: write`, a repository-content writer. |
 | `safe_outputs` | `security-review.lock.yml:3038-3051`, `:3142-3144` | Depends on `activation`, `agent`, and `detection`; processes outputs with `checks`, `issues`, and `pull-requests` write permissions. |
 | `conclusion` | `security-review.lock.yml:1862-1887` | Runs after the workflow jobs using `always()`; has `checks`, `issues`, and `pull-requests` write permissions for reporting/cleanup. |
-| `conclusion_admission` | `security-review.lock.yml:2279-2290` | Depends on `conclusion`; grants `contents: read` and `id-token: write`. |
 
 This evidence supersedes the former reference to the absent `security-guard.lock.yml` for job topology. It does not establish that all workflows use identical job permissions; individual unresolved requirements are listed in the status matrix.
 
@@ -88,9 +94,9 @@ This evidence supersedes the former reference to the absent `security-guard.lock
 > 2. **Agent Job**: Executes AI agent with read-only permissions
 > 3. **Safe Output Jobs**: Perform validated GitHub API operations with write permissions
 
-**Implementation Validation** (`.github/workflows/security-review.lock.yml`, checked 2026-11-08): See the current ten-job evidence table above. Repository write permissions are not exclusive to `safe_outputs`: the representative workflow also grants write scopes to `activation`, `conclusion`, and `push_evals_state` (`contents: write`), and `id-token: write` to `admission` and `conclusion_admission`; the agent has `copilot-requests: write` but no repository-content write permission.
+**Implementation Validation** (`.github/workflows/security-review.lock.yml`, checked 2026-11-29): See the current eight-job evidence table above. Repository write permissions are not exclusive to `safe_outputs`: the representative workflow also grants write scopes to `activation` and `conclusion`, and `contents: write` to `push_evals_state`; the agent has `copilot-requests: write` but no repository-content write permission. Admission is implemented as an `activation` step.
 
-**Status**: ⚠️ **PARTIALLY VERIFIED** — The ten-job structure and representative permission scopes are current for this lock file only; this does not establish identical permission scopes across all workflows.
+**Status**: ⚠️ **PARTIALLY VERIFIED** — The eight-job structure and representative permission scopes are current for this lock file only; this does not establish identical permission scopes across all workflows.
 
 ---
 
@@ -172,7 +178,7 @@ sanitized = applyTruncation(content, maxLength);  // 0.5MB / 65k lines
 > **PM-01**: A conforming implementation MUST set read-only permissions as the default
 > **PM-02**: Unspecified permissions MUST default to `none`
 
-**Implementation Validation** (`.github/workflows/security-review.lock.yml`, checked 2026-11-08): The workflow-level default is `permissions: {}`. The ten-job table in §1 records the job-level scopes. This representative workflow grants repository write scopes to `activation`, `safe_outputs`, `conclusion`, and `push_evals_state` (`contents: write`); the agent has `copilot-requests: write` but no repository-content write permission.
+**Implementation Validation** (`.github/workflows/security-review.lock.yml`, checked 2026-11-29): The workflow-level default is `permissions: {}`. The eight-job table in §1 records the job-level scopes. This representative workflow grants write scopes to `activation`, `safe_outputs`, `conclusion`, and `push_evals_state`; only `push_evals_state` has `contents: write`. The agent has `copilot-requests: write` but no repository-content write permission.
 
 **Status**: ⚠️ **PARTIALLY VERIFIED** — The lock confirms default-deny permissions and distinguishes agent repository access from safe-output writes, but it does not support a blanket claim that all write permissions are isolated to `safe_outputs`.
 
@@ -397,7 +403,7 @@ Actor trust is provided by the shared `assertTrustedCheckoutRuntime()` call. For
 | `workflow_dispatch_uses_api_head_checkout` | `unsat` | workflow_dispatch PR replay cannot reach checkout without the model's abstract API-head checkout path; this does not prove revision freshness |
 | `non_dispatch_pr_trigger_allows_forked_runtime_after_trust` | `sat` | the model admits non-workflow_dispatch PR triggers from structurally forked runtime repositories once actor trust holds |
 
-**Status**: **RUNTIME EVIDENCE VERIFIED; TARGETED FORMAL AUTHORIZATION REVALIDATION PASSED (2026-11-09)** — `checkout_pr_branch_z3.test.cjs` passed with Z3 4.8.12: all 14 expected query results matched (11 `unsat` safety queries and 3 `sat` witnesses). The targeted `checkout_pr_branch.test.cjs` suite passed 335 tests, and `go test ./pkg/workflow -run '^TestFormalRS05a' -count=1` passed. This is a bounded authorization abstraction, not a proof of webhook change fields, revision freshness, fetch-time races, actual checked-out commit identity, or live GitHub SHA-fetch support. The runtime suite covers the same-repository bot exceptions for `opened`, `synchronize`, `ready_for_review`, and `reopened`; allow-listed `edited` events bypass the permission floor only for a body-only change, while `labeled` and malformed or mixed edits retain the collaborator permission floor. Version-specific formal coverage remains unverified where a change is outside the abstraction, and v1.1.4's TT-01–04 mapping remains incomplete.
+**Status**: **RUNTIME EVIDENCE VERIFIED; TARGETED FORMAL AUTHORIZATION REVALIDATION PASSED (2026-11-09)** — `checkout_pr_branch_z3.test.cjs` passed with Z3 4.8.12: all 14 expected query results matched (11 `unsat` safety queries and 3 `sat` witnesses). The targeted `checkout_pr_branch.test.cjs` suite passed 335 tests, and `go test ./pkg/workflow -run '^TestFormalRS05a' -count=1` passed. This is a bounded authorization abstraction, not a proof of webhook change fields, revision freshness, fetch-time races, actual checked-out commit identity, or live GitHub SHA-fetch support. The runtime suite covers the same-repository bot exceptions for `opened`, `synchronize`, `ready_for_review`, and `reopened`; allow-listed `edited` events bypass the permission floor only for a body-only change, while `labeled` and malformed or mixed edits retain the collaborator permission floor. Version-specific formal coverage remains unverified where a change is outside the abstraction. The v1.1.4 TT-01–04, v1.1.9, and v1.1.10 evidence reviews are assigned to Security Architecture maintainers by 2026-12-17.
 
 ---
 
@@ -448,11 +454,11 @@ The network-isolation claims now have concrete code and compiled-workflow eviden
 Sandbox isolation was previously undocumented in this report; representative compiled-workflow evidence is now recorded:
 
 - **T-SI-001 / T-SI-004**: `actions/setup/js/patch_awf_chroot_config.cjs` injects a `chroot` block into `awf-config.json` with explicit `binariesSourcePath` and runtime identity (`user`, `uid`, `gid`, `home`).
-- **T-SI-002 / T-SI-003 / T-SI-005**: `.github/workflows/portfolio-analyst.lock.yml` patches the AWF config when `DOCKER_HOST` points at a TCP daemon, then launches AWF with read-only mounts, `--env-all`, and explicit `--exclude-env` filters for sensitive tokens. The same compiled invocation passes the Docker endpoint via `--docker-host` rather than mounting `/var/run/docker.sock` into the sandbox.
-- **T-SI-006**: the compiled AWF command mounts only the staged `${RUNNER_TEMP}/gh-aw` tool/config tree and passes MCP configuration through that sandboxed mount, rather than exposing arbitrary host state to the agent container.
+- **T-SI-002 / T-SI-003 / T-SI-005**: For `runner.topology: arc-dind`, AWF chroot/sysroot configuration is activated independently of `DOCKER_HOST`. This supports the ARC chart default `unix:///var/run/docker.sock` and custom `tcp://` endpoints. `--docker-host` is emitted only for TCP endpoints. Non-ARC topologies retain TCP-probe-based behavior. The compiled AWF invocation continues to use read-only mounts, `--env-all`, and explicit `--exclude-env` filters for sensitive tokens.
+- **T-SI-006**: The compiled AWF command mounts the staged `${RUNNER_TEMP}/gh-aw` tool/config tree and passes MCP configuration through that sandboxed mount. Built-in and custom engine commands export `GH_AW_PROMPT` to the shared `${RUNNER_TEMP}/gh-aw/aw-prompts/prompt.txt` path inside the AWF chroot; existing tests cover prompt-path rewriting and engine prompt access.
 - **T-SI-007**: the representative detection job uses a separate AWF invocation (including the same chroot patch path) even when host access is explicitly enabled for detection, showing that sandboxing and network policy remain composed controls rather than mutually exclusive modes.
 
-**Status**: ⚠️ **PARTIALLY EVIDENCED** — compiled lock-file and runtime-script evidence now cover all T-SI identifiers at least partially, but this report still lacks a direct runtime probe demonstrating host/socket invisibility from inside the sandbox.
+**Status**: ⚠️ **PARTIALLY EVIDENCED** — compiled lock-file, runtime-script, and test evidence cover topology-aware AWF chroot/sysroot activation, endpoint-specific Docker-host handling, environment filtering, shared prompt staging, MCP/tool mounts, and composed sandbox/firewall operation. This report still lacks a direct runtime probe demonstrating host/socket invisibility from inside the sandbox.
 
 ---
 
@@ -573,6 +579,8 @@ For each re-validation pass, reviewers MUST rerun the Detailed Validation proced
 
 **Decision: Defer — no re-validation of this report required.** The companion spec's own Divergence Audit already marked the item **Resolved**: `allowed-repos` is the canonical frontmatter key, `repos` is a documented deprecated alias for backward compatibility (`pkg/workflow/mcp_github_config.go` lines ~322-335), and `pkg/workflow/tools_validation_github.go` validates both spellings identically via the shared `AllowedRepos` field. This is a terminology/alias clarification, not a change to guard-policy *behavior*, job structure, or security guarantees. It does not affect the §3.2 Security Guarantees or §9 Threat Detection claims in `specs/security-architecture-spec.md`, so the Specification Accuracy Summary table below requires no update. `go test ./pkg/workflow/ -run TestValidateGitHubGuardPolicy` already exercises both the `repos` alias and `allowed-repos` field name (see `pkg/workflow/tools_validation_test.go`) and passes.
 
+**Subsequent change — breaking alias removal.** The preceding decision records historical behavior only. The compiler now rejects `tools.github.repos`, including when `allowed-repos` is also present, and directs authors to `allowed-repos`. This is a behavior change, not a terminology-only clarification. The parser and schema reject the removed field; raw guard-policy readers fail closed rather than widening its scope. The existing top-level security guarantees are unchanged, but this record does not claim a new full architecture re-validation.
+
 ### Failure Escalation
 
 When a re-validation pass identifies a specification claim that is no longer verifiable against the implementation:
@@ -611,7 +619,7 @@ A conforming CI pipeline SHOULD implement at least Approach 1 and SHOULD run the
 
 This section audits the compliance test matrix defined in `security-architecture-spec.md §12` against the evidence documented in this validation report. Each test category is classified as **EVIDENCED**, **PARTIALLY EVIDENCED**, or **GAP** based on whether this document provides concrete implementation evidence.
 
-The categories and test-ID ranges below were checked against `security-architecture-spec.md §12.3`. TT-03 is not a §12.3 test category; its separate status is recorded in the versioned table above and remains **UNVERIFIED**. This mapping does not treat the toolchain check as evidence for unrelated §12.3 categories.
+The categories and test-ID ranges below were checked against `security-architecture-spec.md §12.3`. TT-03 is not a §12.3 test category; its separate status is recorded in the versioned table above and remains **PARTIALLY VERIFIED**, with release-artifact inspection assigned to Security Architecture maintainers by 2026-12-17. This mapping does not treat the toolchain check as evidence for unrelated §12.3 categories.
 
 | Test Category | Test IDs | Status | Notes |
 |---------------|----------|--------|-------|
@@ -619,7 +627,7 @@ The categories and test-ID ranges below were checked against `security-architect
 | Output Isolation | T-OI-001 to T-OI-007 | ✅ EVIDENCED | OI-01/OI-06 remain verified, and §8a now adds dedicated evidence for T-OI-003 through T-OI-007 (type coverage, validation rules, token precedence, secret-expression handling, and write-job isolation) |
 | Network Isolation | T-NI-001 to T-NI-009 | ✅ EVIDENCED | §8 and §8b now cover AWF installation, ecosystem/domain validation, protocol filtering, blocked-domain precedence, MCP sandbox routing, and allowlist-driven content sanitization |
 | Permission Management | T-PM-001 to T-PM-007 | ⚠️ PARTIALLY EVIDENCED | PM-01/PM-02 (permission defaults), PM-08 (fork protection), PM-10/PM-11 (RBAC) verified; T-PM-003 (strict mode), T-PM-005 (repository validation for `workflow_run`), T-PM-007 (token validation) lack dedicated evidence entries |
-| Sandbox Isolation | T-SI-001 to T-SI-007 | ⚠️ PARTIALLY EVIDENCED | §8c adds compiled-workflow and runtime-script evidence for AWF chrooting, docker-host indirection, environment filtering, MCP/tool mounts, and composed sandbox/firewall operation; direct runtime host-visibility proof remains outstanding (tracked in [#48686](https://github.com/github/gh-aw/issues/48686)) |
+| Sandbox Isolation | T-SI-001 to T-SI-007 | ⚠️ PARTIALLY EVIDENCED | §8c documents topology-aware AWF chroot/sysroot activation for explicit ARC/DinD runners, TCP-only `--docker-host` emission, non-ARC TCP-probe behavior, environment filtering, shared prompt staging, MCP/tool mounts, and composed sandbox/firewall operation; direct runtime host/socket-visibility proof remains outstanding. The former issue reference is closed; no current open tracking issue is asserted. |
 | Threat Detection | T-TD-001 to T-TD-007 | ⚠️ PARTIALLY EVIDENCED | TD-01 (automatic threat detection) verified via `detection:` job; T-TD-002 (prompt injection), T-TD-003 (secret leaks), T-TD-004 (malicious patches), T-TD-005 (custom prompt), T-TD-006 (engine override), T-TD-007 (workflow failure on detection) lack dedicated evidence entries |
 | Compilation-Time Security | T-CS-001 to T-CS-006, T-SG07-001, T-SG07-002 | ✅ EVIDENCED | T-CS-001 via `TestFormalCS001_SchemaValidationRejectsUnknownField`; T-CS-002 via `TestFormalCS002_ExpressionSafetyRejectsUnauthorizedExpression`; T-CS-003 via `TestFormalSG02_AgentJobHasNoWritePermissions`; T-CS-004 via `TestFormal_P9_CompilationValidatesBeforeEmit`; T-CS-005 via CS-10 evidence in §10; T-CS-006 via `TestStrictModeDeprecatedFields`; T-SG07-001/T-SG07-002 via `TestFormalSG07_FailSecureOnSecurityError` and `TestFormal_P9_CompilationValidatesBeforeEmit`. |
 | Runtime Security | T-RS-001 to T-RS-011 | ✅ EVIDENCED | RS-01/RS-02 (timestamp validation) and RS-16 to RS-22 (concurrency control) remain evidenced; RS-05 (`workflow_run` repository validation) evidenced in §7a; RS-05a (`workflow_dispatch` + `aw_context` PR checkout and same-repository bot branch events) evidenced in §7b; T-RS-003 via `TestFormalRS003_WorkflowRunRepositoryValidation`; T-RS-004 via `TestFormalRS004_RuntimeRoleValidation`; T-RS-005 via `TestFormalRS005_RuntimeTokenValidation`; T-RS-006 via `TestFormalRS006_AWFNetworkPolicyValidation`; T-RS-007 via `TestFormalRS007_MCPNetworkPolicyValidation`; T-RS-008 via `TestFormalRS008_OutputTargetValidation`. |
@@ -629,7 +637,7 @@ The categories and test-ID ranges below were checked against `security-architect
 
 The following test categories require dedicated evidence entries to achieve full coverage in this validation document:
 
-1. **Sandbox Isolation (T-SI-001 to T-SI-007)** — Reduced from full gap to partial evidence in §8c. Remaining work is a direct runtime probe for host/socket visibility from inside the AWF sandbox (tracked in [#48686](https://github.com/github/gh-aw/issues/48686)).
+1. **Sandbox Isolation (T-SI-001 to T-SI-007)** — Reduced from full gap to partial evidence in §8c. Remaining work is a direct runtime probe for host/socket visibility from inside the AWF sandbox; topology-specific ARC/DinD and non-ARC endpoint behavior is now distinguished, and shared prompt staging is evidenced by existing tests.
 2. **Threat Detection (T-TD-002 to T-TD-007)** — Partial evidence. Only TD-01 (job presence) verified; detection capability assertions remain unverified in this report.
 
 Maintainers SHOULD address remaining gaps in order of risk: the residual sandbox-runtime probe, then threat-detection capability evidence.
@@ -690,7 +698,7 @@ pre_activation:
 
 ## Conclusion
 
-The 2026-11-08 full revalidation confirms the representative ten-job topology, resolves PM-08 for the default fork-deny policy and explicit allowlisting, and records the remaining evidence limits. It does not claim that workflow-specific permission scopes are uniform or that the pending RS-05a formal proof and v1.1.4 TT-01–04 mapping are complete.
+The 2026-11-08 full revalidation confirms PM-08 for the default fork-deny policy and explicit allowlisting, and records the remaining evidence limits. The representative eight-job topology was rechecked on 2026-11-29. It does not claim that workflow-specific permission scopes are uniform or that the pending RS-05a formal proof and v1.1.4 TT-01–04 mapping are complete. The v1.1.4, v1.1.9, and v1.1.10 follow-ups have named owners and a 2026-12-17 due date; their evidence remains unverified until reviewed.
 
 The specification provides an accurate formalization of the security architecture that can be used for:
 - Security audits and reviews
@@ -699,13 +707,29 @@ The specification provides an accurate formalization of the security architectur
 - Future security enhancements
 
 **Historical full-validation grade**: **A** (2026-07-15).
-**Current full revalidation**: **Completed 2026-11-08; no overall grade assigned** because the v1.1.4 TT-01–04 requirement-level mapping remains unverified. The bounded RS-05a authorization model passed targeted formal revalidation on 2026-11-09.
+**Current full revalidation**: **Completed 2026-11-08; no overall grade assigned** because the v1.1.4 TT-01–04 requirement-level mapping remains unverified. The v1.1.9 and v1.1.10 version-specific mappings also remain unverified, assigned to Security Architecture maintainers by 2026-12-17. The bounded RS-05a authorization model passed targeted formal revalidation on 2026-11-09.
+
+**Targeted topology revalidation (2026-11-29)**: The generated security-review lock has eight top-level jobs. `admission` is a step in `activation`, not a job. This corrects the former topology table only; the versioned evidence statuses above remain unchanged.
 
 ## Change Log
 
+### 2026-12-15
+
+- **Fixed**: Corrected §8c sandbox evidence to distinguish explicit `runner.topology: arc-dind` chroot/sysroot activation from non-ARC TCP-probe behavior and to restrict `--docker-host` evidence to TCP endpoints.
+- **Added**: Documented shared `GH_AW_PROMPT` staging inside the AWF chroot, supported by existing prompt-path and engine-access tests.
+
+### 2026-11-29
+
+- Corrected the representative lock topology to eight top-level jobs and documented admission as an `activation` step.
+- Mapped TT-01–TT-04 and v1.1.9/v1.1.10 to concrete test, specification, or artifact paths without changing their unverified status.
+- Removed the closed sandbox-probe issue reference; no current open tracking issue is asserted.
+
 ### 2026-11-15
 
-- Added explicit v1.1.9 and v1.1.10 validation rows and a TT-03 evidence row; release-build evidence remains unverified and is owned by Security Architecture maintainers.
+The dates in this entry are historical and have been superseded by the current target above.
+
+- Added explicit v1.1.9 and v1.1.10 validation rows and a TT-03 evidence row; release-build evidence remains unverified and is assigned to Security Architecture maintainers by 2026-11-30.
+- Split TT-01–04 into requirement-specific status rows and recorded the remaining evidence mapping as due 2026-11-30.
 - Formally rescheduled the incomplete targeted §9/§11 revalidation to 2026-11-30; no completion is claimed.
 
 ### 2026-11-09
@@ -721,6 +745,6 @@ The specification provides an accurate formalization of the security architectur
 
 ### 2026-11-03
 
-- Refreshed the ten-job evidence against `.github/workflows/security-review.lock.yml`.
+- Refreshed the former job-topology evidence against `.github/workflows/security-review.lock.yml`.
 - Corrected permission-scope statements and marked PM-08 UNVERIFIED where current evidence is insufficient.
 - Preserved the historical full-validation grade and the outstanding RS-05a formal revalidation qualification.

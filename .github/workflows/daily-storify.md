@@ -15,6 +15,8 @@ permissions:
   copilot-requests: write
 tracker-id: daily-storify
 model: router/economy
+model-routing:
+  adaptive: true
 engine:
   id: codex
   model-provider: github
@@ -37,13 +39,14 @@ tools:
     mode: gh-proxy
     toolsets: [default, issues, pull_requests, actions, discussions]
 imports:
+  - shared/reporting.md
   - shared/aw-logs-24h-fetch.md
   - uses: shared/daily-audit-base.md
     with:
       title-prefix: "[storify] "
       expires: 2d
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: episodes_analyzed
     question: Did the workflow identify and analyze episode-level activity from the last 24 hours?

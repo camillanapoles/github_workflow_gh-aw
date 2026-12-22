@@ -179,7 +179,10 @@ timeout-minutes: 60
 		if !ok || step["id"] != "agentic_execution" {
 			continue
 		}
-		assert.Equal(t, uint64(60), step["timeout-minutes"])
+		assert.Equal(t, uint64(62), step["timeout-minutes"])
+		env, ok := step["env"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, uint64(60), env["GH_AW_TIMEOUT_MINUTES"])
 		return
 	}
 	t.Fatal("agentic_execution step not found")
@@ -267,37 +270,43 @@ func TestAllEnginesEmitTimeoutMinutes(t *testing.T) {
 	}{
 		{
 			name:         "no timeout set — default emitted",
-			workflowData: &WorkflowData{Name: "test-workflow"},
+			workflowData: &WorkflowData{DisplayName: "test-workflow"},
 			wantTimeout:  defaultTimeout,
 			description:  "engine should emit the default timeout when none is specified",
 		},
 		{
+			name:         "explicit timeout-minutes: 0",
+			workflowData: &WorkflowData{DisplayName: "test-workflow", TimeoutMinutes: "timeout-minutes: 0"},
+			wantTimeout:  "0",
+			description:  "engine should preserve explicit zero timeout-minutes",
+		},
+		{
 			name:         "explicit timeout-minutes: 15",
-			workflowData: &WorkflowData{Name: "test-workflow", ParsedFrontmatter: &FrontmatterConfig{TimeoutMinutes: func() *TemplatableInt32 { v := TemplatableInt32("15"); return &v }()}},
+			workflowData: &WorkflowData{DisplayName: "test-workflow", TimeoutMinutes: "timeout-minutes: 15"},
 			wantTimeout:  "15",
 			description:  "engine should forward the explicit timeout value",
 		},
 		{
 			name:         "timeout as expression",
-			workflowData: &WorkflowData{Name: "test-workflow", ParsedFrontmatter: &FrontmatterConfig{TimeoutMinutes: func() *TemplatableInt32 { v := TemplatableInt32("${{ inputs.timeout }}"); return &v }()}},
+			workflowData: &WorkflowData{DisplayName: "test-workflow", TimeoutMinutes: "timeout-minutes: ${{ inputs.timeout }}"},
 			wantTimeout:  "${{ inputs.timeout }}",
 			description:  "engine should forward GitHub Actions expressions verbatim",
 		},
 		{
 			name:         "legacy timeout-minutes field (numeric)",
-			workflowData: &WorkflowData{Name: "test-workflow", TimeoutMinutes: "timeout-minutes: 30"},
+			workflowData: &WorkflowData{DisplayName: "test-workflow", TimeoutMinutes: "timeout-minutes: 30"},
 			wantTimeout:  "30",
 			description:  "engine should honor already-extracted timeout-minutes values",
 		},
 		{
 			name:         "legacy timeout-minutes field (expression)",
-			workflowData: &WorkflowData{Name: "test-workflow", TimeoutMinutes: "timeout-minutes: ${{ inputs.timeout }}"},
+			workflowData: &WorkflowData{DisplayName: "test-workflow", TimeoutMinutes: "timeout-minutes: ${{ inputs.timeout }}"},
 			wantTimeout:  "${{ inputs.timeout }}",
 			description:  "engine should honor already-extracted expression timeout values",
 		},
 		{
 			name:         "legacy timeout-minutes field — malformed value falls back to default",
-			workflowData: &WorkflowData{Name: "test-workflow", TimeoutMinutes: "timeout-minutes: not-a-number\ninjected: yaml"},
+			workflowData: &WorkflowData{DisplayName: "test-workflow", TimeoutMinutes: "timeout-minutes: not-a-number\ninjected: yaml"},
 			wantTimeout:  defaultTimeout,
 			description:  "engine must fall back to default for non-integer, non-expression raw values to prevent malformed YAML",
 		},
@@ -313,7 +322,7 @@ func TestAllEnginesEmitTimeoutMinutes(t *testing.T) {
 
 			for _, tt := range tests {
 				t.Run(tt.name, func(t *testing.T) {
-					execSteps := engine.GetExecutionSteps(tt.workflowData, "/tmp/gh-aw/test.log")
+					execSteps := engine.GetExecutionSteps(NewMainEngineRun(tt.workflowData), "/tmp/gh-aw/test.log")
 					require.NotEmpty(t, execSteps, "engine must return at least one execution step")
 
 					// Find the agentic_execution step (it may not be the first step for engines
@@ -336,4 +345,25 @@ func TestAllEnginesEmitTimeoutMinutes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCompilePreservesZeroTimeoutMinutes(t *testing.T) {
+	compile := func(t *testing.T, timeoutLine string) string {
+		t.Helper()
+		compiler := NewCompiler(WithNoEmit(true))
+		source := "---\non: workflow_dispatch\nengine: copilot\n" + timeoutLine + "---\nTest timeout handling.\n"
+		data, err := compiler.ParseWorkflowString(source, "timeout-test.md")
+		require.NoError(t, err)
+		yamlContent, err := compiler.CompileToYAML(data, "timeout-test.md")
+		require.NoError(t, err)
+		return yamlContent
+	}
+
+	zeroYAML := compile(t, "timeout-minutes: 0\n")
+	assert.Contains(t, zeroYAML, "timeout-minutes: 0\n")
+	assert.Contains(t, zeroYAML, "GH_AW_TIMEOUT_MINUTES: 0\n")
+
+	omittedYAML := compile(t, "")
+	assert.Contains(t, omittedYAML, "timeout-minutes: ${{ fromJSON(vars.GH_AW_DEFAULT_TIMEOUT_MINUTES || '20') }}")
+	assert.NotContains(t, omittedYAML, "timeout-minutes: 0\n")
 }

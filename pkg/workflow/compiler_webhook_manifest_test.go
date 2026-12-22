@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -62,15 +64,15 @@ func TestWebhookManifestCompilation(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
 			data, err := compiler.ParseWorkflowString(source, path)
 			require.NoError(t, err)
-			expected, err := json.Marshal(data.WebhookSubscriptions)
+			expected, err := json.Marshal(data.Connectors.WebhookSubscriptions)
 			require.NoError(t, err)
 			require.NoError(t, compiler.CompileWorkflow(path))
 			lock, err := os.ReadFile(stringutil.MarkdownToLockFile(path))
 			require.NoError(t, err)
-			manifest, err := ExtractGHAWManifestFromLockFile(string(lock))
+			manifest, err := lockmanifest.Extract(string(lock))
 			require.NoError(t, err)
 			require.NotNil(t, manifest)
-			assert.Equal(t, currentGHAWManifestVersion, manifest.Version)
+			assert.Equal(t, lockmanifest.Version, manifest.Version)
 			actual, err := json.Marshal(manifest.WebhookSubscriptions)
 			require.NoError(t, err)
 			assert.JSONEq(t, string(expected), string(actual))
@@ -113,7 +115,7 @@ func TestWebhookManifestCompilation(t *testing.T) {
 			}
 			encoded, err := manifest.ToJSON()
 			require.NoError(t, err)
-			roundtrip, err := ExtractGHAWManifestFromLockFile("# gh-aw-manifest: " + encoded + "\n")
+			roundtrip, err := lockmanifest.Extract("# gh-aw-manifest: " + encoded + "\n")
 			require.NoError(t, err)
 			assert.Equal(t, manifest, roundtrip)
 		})
@@ -122,28 +124,27 @@ func TestWebhookManifestCompilation(t *testing.T) {
 
 func TestWebhookManifestSerializationFailure(t *testing.T) {
 	var header strings.Builder
-	data := &WorkflowData{WebhookSubscriptions: []WebhookSubscription{{
-		Conditions: []WebhookCondition{{Values: []any{make(chan string)}}},
-	}}}
-	err := NewCompiler().generateManifestHeader(&header, data, nil, nil)
+	data := &WorkflowData{
+		Connectors: ConnectorState{
+			WebhookSubscriptions: []WebhookSubscription{{
+				Conditions: []WebhookCondition{{Values: []any{make(chan string)}}},
+			}},
+		},
+	}
+	err := NewCompiler().generateManifestHeader(&header, data, headerInventory{})
 	require.ErrorContains(t, err, "cannot generate gh-aw-manifest header")
 	assert.Empty(t, header.String(), "compilation must not silently omit an unserializable declaration")
 }
 
 func TestWorkQueueMetadataManifestCompilation(t *testing.T) {
-	const contract = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	data := &WorkflowData{
-		Tools: map[string]any{"work-queue": map[string]any{"worker": true}},
-		WorkQueuePolicy: &WorkQueuePolicyConfig{
-			WorkerContract: contract,
-		},
+		Tools: &ToolsConfig{WorkQueue: workQueueWorkerPolicySlice()},
 	}
 
 	var header strings.Builder
-	require.NoError(t, NewCompiler().generateManifestHeader(&header, data, nil, nil))
-	manifest, err := ExtractGHAWManifestFromLockFile(header.String())
+	require.NoError(t, NewCompiler().generateManifestHeader(&header, data, headerInventory{}))
+	manifest, err := lockmanifest.Extract(header.String())
 	require.NoError(t, err)
 	require.NotNil(t, manifest.WorkQueue)
 	assert.True(t, manifest.WorkQueue.Worker)
-	assert.Equal(t, contract, manifest.WorkQueue.LogicalContract)
 }

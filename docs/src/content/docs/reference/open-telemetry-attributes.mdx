@@ -5,6 +5,9 @@ sidebar:
   order: 205
 ---
 
+import { Image } from 'astro:assets';
+import episodeHops from '../../../assets/diagrams/open-telemetry-attributes-2026-11-30.svg';
+
 This page is the low-level attribute inventory for built-in OpenTelemetry emitted by GitHub Agentic Workflows.
 
 For setup and usage, see [OpenTelemetry](/gh-aw/reference/open-telemetry/).
@@ -143,23 +146,23 @@ These attributes carry model, token, and stop-reason data on built-in agent span
     </tr>
   </thead>
   <tbody>
-    <tr><td><code>gen_ai.provider.name</code></td><td>Current GenAI provider name, for example <code>github</code>, <code>anthropic</code>, or <code>openai</code>.</td></tr>
-    <tr><td><code>gen_ai.system</code></td><td>Deprecated by OpenTelemetry and superseded by <code>gen_ai.provider.name</code>. gh-aw retains this compatibility attribute by default; it is not deprecated by gh-aw in this version.</td></tr>
+    <tr><td><code>gen_ai.provider.name</code></td><td>Current GenAI provider name, for example <code>github</code>, <code>anthropic</code>, or <code>openai</code>. Copilot BYOK runs report the configured provider, such as <code>azure.ai.openai</code> for Azure endpoints.</td></tr>
+    <tr><td><code>gen_ai.system</code></td><td>Deprecated by OpenTelemetry and superseded by <code>gen_ai.provider.name</code>. gh-aw emits this compatibility attribute only with <code>gen_ai_compat</code>.</td></tr>
     <tr><td><code>gh-aw.engine.id</code></td><td>Raw gh-aw engine identifier.</td></tr>
     <tr><td><code>gen_ai.request.model</code></td><td>Requested model name.</td></tr>
     <tr><td><code>gh-aw.model.requested</code></td><td>Configured model request, including a routing placeholder when applicable.</td></tr>
     <tr><td><code>gh-aw.model.effort</code></td><td>Effective reasoning effort for the selected routed model.</td></tr>
-    <tr><td><code>gen_ai.operation.name</code></td><td><code>chat</code> by default; <code>invoke_agent</code> with <code>gen_ai_v1</code>.</td></tr>
+    <tr><td><code>gen_ai.operation.name</code></td><td><code>invoke_agent</code> by default; <code>chat</code> with <code>gen_ai_compat</code>.</td></tr>
     <tr><td><code>gen_ai.agent.name</code></td><td>Workflow name on the built-in agent span.</td></tr>
-    <tr><td><code>gen_ai.workflow.name</code></td><td>Removed from the current GenAI conventions and superseded by <code>gen_ai.agent.name</code>. gh-aw retains this compatibility attribute by default.</td></tr>
+    <tr><td><code>gen_ai.workflow.name</code></td><td>Removed from the current GenAI conventions and superseded by <code>gen_ai.agent.name</code>. gh-aw emits this compatibility attribute only with <code>gen_ai_compat</code>.</td></tr>
     <tr><td><code>gen_ai.response.model</code></td><td>Resolved runtime model when available.</td></tr>
     <tr><td><code>gen_ai.response.finish_reasons</code></td><td>Array of stop reasons, defaulting to <code>unknown</code> when needed.</td></tr>
-    <tr><td><code>gen_ai.usage.input_tokens</code></td><td>Input token count.</td></tr>
+    <tr><td><code>gen_ai.usage.input_tokens</code></td><td>Input token count. By default it includes cache-read and cache-write tokens once; with <code>gen_ai_compat</code> it keeps the source's reported meaning.</td></tr>
     <tr><td><code>gen_ai.usage.output_tokens</code></td><td>Output token count.</td></tr>
     <tr><td><code>gen_ai.usage.cache_read.input_tokens</code></td><td>Cache-read token count.</td></tr>
     <tr><td><code>gen_ai.usage.cache_write.input_tokens</code></td><td>Current cache-write token count.</td></tr>
-    <tr><td><code>gen_ai.usage.cache_creation.input_tokens</code></td><td>No longer defined by the current GenAI conventions; superseded by <code>gen_ai.usage.cache_write.input_tokens</code>. gh-aw retains this compatibility alias by default.</td></tr>
-    <tr><td><code>gen_ai.usage.total_tokens</code></td><td>Removed from the current GenAI conventions; gh-aw retains this compatibility attribute by default. It is input plus output, excluding cache, with no standard replacement.</td></tr>
+    <tr><td><code>gen_ai.usage.cache_creation.input_tokens</code></td><td>No longer defined by the current GenAI conventions; superseded by <code>gen_ai.usage.cache_write.input_tokens</code>. gh-aw emits this compatibility alias only with <code>gen_ai_compat</code>.</td></tr>
+    <tr><td><code>gen_ai.usage.total_tokens</code></td><td>Removed from the current GenAI conventions; gh-aw emits this compatibility attribute only with <code>gen_ai_compat</code>. It is input plus output, excluding cache, with no standard replacement.</td></tr>
     <tr><td><code>gh-aw.harness.attempts</code></td><td>Integer count of started harness attempts, including the initial attempt.</td></tr>
     <tr><td><code>gh-aw.harness.retry_reasons</code></td><td>String array of failure classes in attempt order, including terminal failures. Repeated classes are preserved; first-attempt success produces an empty array.</td></tr>
   </tbody>
@@ -196,7 +199,27 @@ These attributes are emitted at most once per run, on the agent job's conclusion
   </tbody>
 </table>
 
-Routing spans do not include ranked choices, selected IDs, conversation hashes, classifier rationale or degraded-reason text, or per-request details. Non-routed runs and non-agent conclusion spans do not include <code>gh-aw.model_routing.*</code> attributes. Classifier AI credits are not added to or subtracted from <code>gh-aw.aic</code>.
+Routing spans do not include ranked choices, selected IDs, conversation hashes, classifier rationale or degraded-reason text, or per-request details. Non-routed runs do not include <code>gh-aw.model_routing.*</code> attributes. The eleven attributes above appear only on the agent job's conclusion span (<code>gh-aw.agent.conclusion</code>); non-agent conclusion spans omit them. Classifier AI credits are not added to or subtracted from <code>gh-aw.aic</code>.
+
+### Routing observation attributes
+
+These attributes are emitted on the conclusion job's span (<code>gh-aw.conclusion.conclusion</code>) whenever <code>usage/aw_session.jsonl</code> contains a valid <code>routing.observation</code> event with <code>provenance.component === "collector"</code> and <code>provenance.phase === "conclusion"</code>.
+
+<table>
+  <thead>
+    <tr>
+      <th>Attribute</th>
+      <th>Type</th>
+      <th>Description</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td><code>gh-aw.model_routing.observation.outcome</code></td><td>string</td><td>Collector-emitted routing verdict: <code>success</code>, <code>failure</code>, or <code>skip</code>.</td></tr>
+    <tr><td><code>gh-aw.model_routing.observation.skip_reason</code></td><td>string</td><td>Skip reason when <code>outcome</code> is <code>skip</code>: <code>cancelled</code>, <code>infrastructure</code>, <code>rate_limited</code>, <code>pair_mismatch</code>, or <code>unknown_evidence</code>. Omitted for <code>success</code> and <code>failure</code>.</td></tr>
+  </tbody>
+</table>
+
+Both attributes are omitted when no valid collector-emitted <code>routing.observation</code> is present (non-routed runs, runs where the agent made no requests, untrusted provenance, or missing, unreadable, or malformed session files), and <code>skip</code> is never synthesized. The reader validates <code>usage/aw_session.jsonl</code> strictly across the whole file, so a single malformed line anywhere in the file (invalid UTF-8, non-JSON whitespace, corrupt or truncated JSONL, or a non-event JSON record) omits both attributes. Non-conclusion job spans omit these attributes. These attributes report the collector verdict rather than final adaptive learning coverage: a <code>success</code> or <code>failure</code> verdict can still be recorded as uncounted by <code>push_routing_history</code> in <code>runs.jsonl</code> (for example <code>receipt_missing</code>, <code>receipt_mismatch</code>, <code>awaiting_success</code>, <code>environment_failure</code>, <code>before_reset</code>, or <code>older_definition</code>).
 
 ## Workflow-call and episode attributes
 
@@ -223,6 +246,8 @@ The episode ID stays fixed across hops. Each child records its immediate caller'
     <tr><td><code>gh-aw.root.workflow_id</code></td><td>Root workflow identifier.</td></tr>
   </tbody>
 </table>
+
+<Image src={episodeHops} alt="Three workflow hops share an episode ID; each child hop points to its immediate caller as its parent." />
 
 ## Adoption summary attributes
 
@@ -351,7 +376,33 @@ Gate attributes exclude endpoints, audiences, tokens, invocation and decision ID
 
 ## Work queue attributes
 
-Runtime queue spans use `gh-aw.work_queue.*` for verified queue-state snapshots, backlog age, delivery barriers, logical/native capacity, publication retries, and reconciliation outcomes. See the [queue health attribute inventory](/gh-aw/reference/work-queue/#opentelemetry-queue-health) for field meanings and snapshot freshness rules. These measurements are span attributes, not continuously sampled metrics.
+Queue runtime helpers emit one span per outer ledger operation: `work_queue.read` or `work_queue.publish`. Nested reads and publications fold into the outer span. Attributes describe only committed results; candidate operations are never recorded. See [OpenTelemetry queue health](/gh-aw/reference/work-queue/#opentelemetry-queue-health) for usage.
+
+<table>
+  <thead>
+    <tr><th>Attribute</th><th>Type</th><th>Description</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>gh-aw.work_queue.operation</code></td><td>string</td><td>Outer operation: <code>read</code> or <code>publish</code>.</td></tr>
+    <tr><td><code>gh-aw.work_queue.publication.attempts</code></td><td>int</td><td>Compare-and-swap publication attempts.</td></tr>
+    <tr><td><code>gh-aw.work_queue.publication.conflict</code></td><td>int</td><td>Attempts that lost a ref-update race and re-planned.</td></tr>
+    <tr><td><code>gh-aw.work_queue.publication.ambiguous</code></td><td>int</td><td>Attempts whose write outcome was unknown and was re-read.</td></tr>
+    <tr><td><code>gh-aw.work_queue.publication.commits</code></td><td>int</td><td>Commits this operation appended.</td></tr>
+    <tr><td><code>gh-aw.work_queue.publication.recovered</code></td><td>int</td><td>Publications found already committed on re-read.</td></tr>
+    <tr><td><code>gh-aw.work_queue.request.kind</code></td><td>string</td><td>Committed request kind: <code>submit</code>, <code>dispatch_next</code>, <code>launch</code>, <code>bind</code>, <code>finish</code>, <code>release</code>, <code>cancel_work</code>, <code>checkpoint</code>, <code>tracker_link</code>, or <code>migrate</code>.</td></tr>
+    <tr><td><code>gh-aw.work_queue.reason</code></td><td>string</td><td>Scheduler plan reason: <code>no_work</code>, <code>no_eligible_work</code>, <code>capacity_blocked</code>, <code>claim_budget_reached</code>, or <code>prefix_complete</code>.</td></tr>
+    <tr><td><code>gh-aw.work_queue.outcome</code></td><td>string</td><td><code>started</code>, <code>launch_failed</code>, <code>bound</code>, <code>released</code>, <code>settled</code>, or <code>blocked</code>. <code>blocked</code> marks the span as an error.</td></tr>
+    <tr><td><code>gh-aw.work_queue.error.type</code></td><td>string</td><td>Stable error code when the operation throws, such as <code>ledger_invalid</code>, <code>unsupported_protocol</code>, or <code>cas_exhausted</code>.</td></tr>
+    <tr><td><code>gh-aw.work_queue.queue.id</code></td><td>string</td><td>SHA-256 of the lowercased owner, repository, and queue branch.</td></tr>
+    <tr><td><code>gh-aw.work_queue.snapshot.present</code></td><td>boolean</td><td>Whether a replayed projection was observed.</td></tr>
+    <tr><td><code>gh-aw.work_queue.work.&lt;state&gt;</code></td><td>int</td><td>Work counts by state in the observed projection: <code>total</code>, <code>available</code>, <code>claimed</code>, <code>completed</code>, <code>cancelled</code>.</td></tr>
+    <tr><td><code>gh-aw.work_queue.claims.open</code></td><td>int</td><td>Open Claims in the observed projection.</td></tr>
+    <tr><td><code>gh-aw.work_queue.dispatches.&lt;state&gt;</code></td><td>int</td><td>Non-closed dispatches by state: <code>reserved</code>, <code>started</code>, <code>bound</code>.</td></tr>
+    <tr><td><code>gh-aw.work_queue.committed.&lt;kind&gt;</code></td><td>int</td><td>Committed operations of each kind: <code>Work</code>, <code>Claim</code>, <code>Dispatch</code>, <code>Bound</code>, <code>Completion</code>, <code>ClaimCancellation</code>, <code>WorkCancellation</code>, <code>Release</code>.</td></tr>
+  </tbody>
+</table>
+
+Projection counts are present only when <code>snapshot.present</code> is true. These measurements are span attributes, not continuously sampled metrics, and are never scheduling inputs.
 
 ## Trace files and artifacts
 

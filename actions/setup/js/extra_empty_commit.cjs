@@ -54,9 +54,10 @@ function isCrossRepoTarget(repoOwner, repoName) {
  * @param {string[]|string} [options.allowedRepos] - Allowed repository patterns for allowlist validation
  * @param {() => void} [options.assertTransportUnchanged]
  * @param {boolean} [options.requireExistingBranch=false] - Never recreate a deleted PR branch
- * @returns {Promise<{success: boolean, skipped?: boolean, error?: string}>}
+ * @param {string} [options.expectedRemoteHead] - Require the existing branch to still point to this commit
+ * @returns {Promise<{success: boolean, skipped?: boolean, error?: string, commit_sha?: string}>}
  */
-async function pushExtraEmptyCommit({ branchName, repoOwner, repoName, commitMessage, newCommitCount, allowedRepos: allowedReposInput, assertTransportUnchanged, requireExistingBranch = false }) {
+async function pushExtraEmptyCommit({ branchName, repoOwner, repoName, commitMessage, newCommitCount, allowedRepos: allowedReposInput, assertTransportUnchanged, requireExistingBranch = false, expectedRemoteHead }) {
   const token = process.env.GH_AW_CI_TRIGGER_TOKEN;
 
   if (!token || !token.trim()) {
@@ -175,6 +176,12 @@ async function pushExtraEmptyCommit({ branchName, repoOwner, repoName, commitMes
       try {
         core.info(`Fetching and syncing with remote branch ${branchName}`);
         await exec.exec("git", ["fetch", remoteUrl, branchName]);
+        if (expectedRemoteHead) {
+          const fetchedHead = await exec.getExecOutput("git", ["rev-parse", "FETCH_HEAD"], { silent: true, ignoreReturnCode: true });
+          if (fetchedHead.exitCode !== 0 || fetchedHead.stdout.trim() !== expectedRemoteHead) {
+            throw new Error(`PR branch ${branchName} no longer points to the verified signed commit; refusing CI trigger publication`);
+          }
+        }
         await exec.exec("git", ["reset", "--hard", "FETCH_HEAD"]);
         core.info(`Synced local branch with remote ${branchName}`);
       } catch (error) {
@@ -206,6 +213,7 @@ async function pushExtraEmptyCommit({ branchName, repoOwner, repoName, commitMes
       }
 
       let committedViaApi = false;
+      let commitSha;
       if (expectedHeadOid && typeof global.getOctokit === "function") {
         try {
           core.info(`Attempting to create verified empty commit via GitHub API (createCommitOnBranch)`);
@@ -228,19 +236,35 @@ async function pushExtraEmptyCommit({ branchName, repoOwner, repoName, commitMes
           if (!newOid) {
             throw new Error("createCommitOnBranch did not return a commit OID");
           }
+          commitSha = newOid;
           core.info(`Verified empty commit created via GitHub API (oid=${newOid})`);
+          committedViaApi = true;
           // Update the local branch HEAD to the API-created commit so that any
           // downstream git state reads see the new OID rather than stale data.
           try {
             await exec.exec("git", ["fetch", remoteUrl, branchName]);
+            if (expectedRemoteHead) {
+              const fetchedHead = await exec.getExecOutput("git", ["rev-parse", "FETCH_HEAD"], { silent: true, ignoreReturnCode: true });
+              if (fetchedHead.exitCode !== 0 || fetchedHead.stdout.trim() !== newOid) {
+                throw new Error(`PR branch ${branchName} moved after the CI trigger commit; refusing to sync a competing tip`);
+              }
+            }
             await exec.exec("git", ["reset", "--hard", "FETCH_HEAD"]);
             core.info(`Updated local branch to API-created commit ${newOid}`);
           } catch (updateErr) {
+            if (expectedRemoteHead) throw updateErr;
             core.info(`Could not update local branch to API-created commit: ${getErrorMessage(updateErr)}`);
           }
-          committedViaApi = true;
         } catch (apiError) {
+          if (committedViaApi) throw apiError;
           assertTransportUnchanged?.();
+          if (expectedRemoteHead) {
+            const remoteHead = await exec.getExecOutput("git", ["ls-remote", remoteUrl, `refs/heads/${branchName}`], { silent: true, ignoreReturnCode: true });
+            const currentHead = remoteHead.exitCode === 0 ? remoteHead.stdout.trim().split(/\s+/)[0] : "";
+            if (currentHead !== expectedRemoteHead) {
+              throw new Error(`PR branch ${branchName} moved after signed-commit recovery; refusing CI trigger fallback`);
+            }
+          }
           core.info(`GitHub API commit creation unavailable, falling back to git commit + push: ${getErrorMessage(apiError)}`);
         }
       }
@@ -256,7 +280,7 @@ async function pushExtraEmptyCommit({ branchName, repoOwner, repoName, commitMes
         }
         await exec.exec("git", ["remote", "add", "ci-trigger", remoteUrl]);
         await exec.exec("git", ["commit", "--allow-empty", "-m", message]);
-        await require("./work_queue_git_effects.cjs").assertGitPushAuthorized({ remote: "ci-trigger", branch: branchName });
+        await require("./work_queue_client.cjs").assertGitPushAuthorized({ remote: "ci-trigger", branch: branchName });
         assertTransportUnchanged?.();
         const pushArgs = ["push"];
         if (requireExistingBranch) {
@@ -264,11 +288,15 @@ async function pushExtraEmptyCommit({ branchName, repoOwner, repoName, commitMes
           pushArgs.push(`--force-with-lease=refs/heads/${branchName}:${expectedHeadOid}`);
         }
         await exec.exec("git", [...pushArgs, "ci-trigger", branchName]);
+        const headResult = await exec.getExecOutput("git", ["rev-parse", "HEAD"], { silent: true, ignoreReturnCode: true });
+        if (headResult.exitCode === 0) {
+          commitSha = headResult.stdout.trim();
+        }
       }
 
       core.info(`Extra empty commit pushed to ${branchName} successfully`);
 
-      return { success: true };
+      return { success: true, ...(commitSha ? { commit_sha: commitSha } : {}) };
     } finally {
       // Clean up the temporary remote and restore previous checkout auth state.
       try {

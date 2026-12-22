@@ -6,7 +6,8 @@ import { spawnSync } from "node:child_process";
 import { generateSessionSchemas, SCHEMA_DIRECTORY } from "./generate_session_schemas.cjs";
 import { validateSession, createSessionValidator } from "./validate_session.cjs";
 import { collectUnifiedSession, parseEngineSession, SESSION_FILE_FORMAT_VERSION } from "../unified_session.cjs";
-import { serializeSessionArtifact } from "../session_artifact.cjs";
+import { serializeSessionArtifact, inspectSessionCheckpoint } from "../session_artifact.cjs";
+import { computeGraders } from "../trace_graders.cjs";
 import { normalizeUnifiedSessionEvent } from "../unified_session_payload.cjs";
 import { sessionCLI } from "../session_cli.cjs";
 import { success as claudeSuccess } from "../fixtures/claude_ci_sessions.cjs";
@@ -44,6 +45,26 @@ describe("Generated session schemas", () => {
     }
     expect(createSessionValidator("agent").array([])).toBe(true);
     expect(createSessionValidator("unified").array([header])).toBe(true);
+  });
+
+  it("validates and grades a minimal UAS file from an external producer", () => {
+    const source = fs.readFileSync(path.join(import.meta.dirname, "../fixtures/uas-external-producer.jsonl"), "utf8");
+    const events = source
+      .trimEnd()
+      .split("\n")
+      .map(line => JSON.parse(line));
+    expect(validateSession(source, "unified")).toBe(events.length);
+
+    const { output } = computeGraders(events);
+    const values = Object.fromEntries(output.results.map(result => [result.id, result.value]));
+    expect(values).toMatchObject({
+      "execution-step-count": 1,
+      "execution-duration": 480,
+      "context-growth": 1,
+      "tool-failure-count": 1,
+      "tool-result-coverage": 1,
+      "event-entropy-rate": 0,
+    });
   });
 
   it("validates canonical core events, extensions, native metadata and supplied falsy values without mutation", () => {
@@ -99,6 +120,18 @@ describe("Generated session schemas", () => {
     expect(validateSession(jsonl([header, unified({ type: "vendor.progress", data: { arbitrary: { body: false } } })]))).toBe(2);
   });
 
+  it.each(["harness", "startup"])("validates normalized transient_error reasons in %s attempts and retry summaries", layer => {
+    const attempt = { attempt: 1, exitCode: 1, failureClasses: ["transient_error"], reason: "transient_error" };
+    const event = normalizeUnifiedSessionEvent({ type: "harness.attempt", data: { ...attempt, layer } });
+    const retry = normalizeUnifiedSessionEvent({
+      type: "harness.retry",
+      data: { attempts: layer === "harness" ? 1 : 0, exitCode: 1, attemptResults: layer === "harness" ? [attempt] : [], ...(layer === "startup" ? { startupAttemptResults: [attempt] } : {}) },
+    });
+    expect(event.data.reason).toBe("transient_error");
+    expect(validateSession(jsonl([header, unified(event), unified(retry)]))).toBe(3);
+    expect(() => validateSession(jsonl([header, unified({ ...event, data: { ...event.data, reason: "unrecognized_error" } })]))).toThrow("Invalid session event");
+  });
+
   it("requires boolean output truncation in canonical and unified completions", () => {
     for (const outputTruncated of [true, false]) {
       const event = { type: "tool.execution_complete", data: { output: "preview\n", outputTruncated } };
@@ -129,6 +162,18 @@ describe("Generated session schemas", () => {
       { ...delivery, trigger: "unknown", threshold: null },
     ]) {
       expect(() => validateSession(jsonl([header, usage(invalid)]))).toThrow("Invalid session event");
+    }
+  });
+
+  it.each(["safe_output.result", "safe_output.error"])("validates full hexadecimal revision SHAs in %s", type => {
+    const data = { type: "push_to_pull_request_branch", headRepo: "product/app", revisionStatus: "confirmed" };
+    const session = fields => jsonl([header, unified({ type, data: { ...data, ...fields } })]);
+    for (const sha of ["a1".repeat(20), "aB".repeat(32)]) {
+      expect(validateSession(session({ commitSha: sha, headSha: sha }))).toBe(2);
+    }
+    for (const sha of ["a".repeat(7), "a".repeat(41), "g".repeat(40)]) {
+      expect(() => validateSession(session({ commitSha: sha }))).toThrow("Invalid session event");
+      expect(() => validateSession(session({ headSha: sha }))).toThrow("Invalid session event");
     }
   });
 
@@ -294,7 +339,8 @@ describe("Generated session schemas", () => {
         .concat([[extension.type, extension.data]])
     );
     const reconstructed = sessionCLI(["reconstruct", root, engine]);
-    expect(validateSession(reconstructed)).toBe(saved.length);
+    expect(validateSession(reconstructed)).toBe(saved.length + 1);
+    expect(inspectSessionCheckpoint(reconstructed).status).toBe("valid");
     expect(
       JSON.parse(
         reconstructed
@@ -446,5 +492,194 @@ describe("Generated session schemas", () => {
     const generator = path.join(import.meta.dirname, "generate_session_schemas.cjs");
     expect(spawnSync(process.execPath, [generator, "--check"], { cwd: root, encoding: "utf8" }).status).toBe(0);
     expect(spawnSync(process.execPath, [generator, "--invalid"], { cwd: root, encoding: "utf8" }).status).toBe(1);
+  });
+
+  it("validates fallback selection provenance on firewall.model_routing and workflow.info and rejects invalid enum values", () => {
+    const valid = [
+      header,
+      {
+        type: "workflow.info",
+        data: {
+          modelRouting: {
+            status: "selected",
+            wireModel: "gpt-5.3-codex",
+            selectionSource: "fallback",
+            fallbackReason: "no_route",
+            fallbackTier: "standard",
+          },
+        },
+        provenance: { component: "workflow", phase: "conclusion", path: "usage/aw_info.json", index: 0 },
+      },
+      {
+        type: "firewall.model_routing",
+        data: {
+          stage: "selection",
+          wireModel: "gpt-5.3-codex",
+          selectionSource: "fallback",
+          fallbackReason: "no_route",
+          fallbackTier: "standard",
+          router: null,
+        },
+        provenance: { component: "firewall", phase: "agent", path: "sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl", index: 0 },
+      },
+    ];
+    expect(validateSession(jsonl(valid), "unified", "jsonl")).toBe(3);
+
+    const invalidSource = [
+      header,
+      {
+        type: "firewall.model_routing",
+        data: { stage: "selection", selectionSource: "heuristic" },
+        provenance: { component: "firewall", phase: "agent", path: "sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl", index: 0 },
+      },
+    ];
+    expect(() => validateSession(jsonl(invalidSource), "unified", "jsonl")).toThrow();
+
+    const invalidTier = [
+      header,
+      {
+        type: "workflow.info",
+        data: { modelRouting: { status: "selected", selectionSource: "fallback", fallbackTier: "extreme" } },
+        provenance: { component: "workflow", phase: "conclusion", path: "usage/aw_info.json", index: 0 },
+      },
+    ];
+    expect(() => validateSession(jsonl(invalidTier), "unified", "jsonl")).toThrow();
+  });
+
+  it("validates per-request modelFallback on firewall.model_routing and firewall.token_usage", () => {
+    const valid = [
+      header,
+      {
+        type: "firewall.model_routing",
+        data: {
+          stage: "request",
+          requestId: "r1",
+          routed: "as_selected",
+          modelFallback: { requestedModel: "claude-haiku-5.5", fromModel: "claude-haiku-5.5", model: "claude-haiku-4.5", provider: "anthropic", reason: "model_not_supported" },
+        },
+        provenance: { component: "firewall", phase: "agent", path: "sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl", index: 0 },
+      },
+      {
+        type: "firewall.token_usage",
+        data: { requestId: "r1", provider: "anthropic", model: "claude-haiku-4-5", modelFallback: {} },
+        provenance: { component: "firewall", phase: "agent", path: "sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl", index: 1 },
+      },
+    ];
+    expect(validateSession(jsonl(valid), "unified", "jsonl")).toBe(3);
+
+    const masked = serializeSessionArtifact(valid, ["model_not_supported", "haiku-5.5"], { rejectStructuralRedaction: true });
+    expect(validateSession(masked, "unified", "jsonl")).toBe(3);
+    expect(JSON.parse(masked.split("\n")[1]).data.modelFallback).toEqual({ model: "claude-haiku-4.5", provider: "anthropic" });
+
+    const invalidExtra = [
+      header,
+      {
+        type: "firewall.token_usage",
+        data: { requestId: "r1", modelFallback: { extra: "not-allowed" } },
+        provenance: { component: "firewall", phase: "agent", path: "sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl", index: 0 },
+      },
+    ];
+    expect(() => validateSession(jsonl(invalidExtra), "unified", "jsonl")).toThrow();
+
+    const invalidFreeForm = [
+      header,
+      {
+        type: "firewall.model_routing",
+        data: { stage: "request", requestId: "r1", modelFallback: { reason: "arbitrary diagnostic with spaces" } },
+        provenance: { component: "firewall", phase: "agent", path: "sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl", index: 0 },
+      },
+    ];
+    expect(() => validateSession(jsonl(invalidFreeForm), "unified", "jsonl")).toThrow();
+  });
+
+  it("validates non-routed tier-fallback model.resolution events with empty configured_model and no_eligible_candidate", () => {
+    const valid = [
+      header,
+      {
+        type: "model.resolution",
+        data: {
+          engine: "copilot",
+          role: "main",
+          configured_model: "",
+          resolved_model: "gpt-5.3-codex",
+          provider: "copilot",
+          status: "resolved",
+          cause: null,
+          effort: "medium",
+          tier: "standard",
+          selection_source: "tier_fallback",
+        },
+        provenance: { component: "model_resolution", phase: "agent", path: "agent/model-resolution.json", index: 0 },
+      },
+      {
+        type: "model.resolution",
+        data: {
+          engine: "copilot",
+          role: "main",
+          configured_model: "",
+          resolved_model: null,
+          provider: "copilot",
+          status: "failed",
+          cause: "no_eligible_candidate",
+          selection_source: "tier_fallback",
+        },
+        provenance: { component: "model_resolution", phase: "agent", path: "agent/model-resolution.json", index: 1 },
+      },
+      {
+        type: "model.resolution",
+        data: {
+          engine: "pi",
+          role: "main",
+          configured_model: "opus",
+          resolved_model: "claude-opus-5.5",
+          provider: "copilot",
+          status: "resolved",
+          cause: null,
+        },
+        provenance: { component: "model_resolution", phase: "agent", path: "agent/model-resolution.json", index: 2 },
+      },
+    ];
+    expect(validateSession(jsonl(valid), "unified", "jsonl")).toBe(4);
+
+    for (const badField of [{ effort: "bogus" }, { tier: "bogus" }, { selection_source: "bogus" }, { cause: "unknown_cause" }]) {
+      const invalid = [
+        header,
+        {
+          type: "model.resolution",
+          data: {
+            engine: "copilot",
+            role: "main",
+            configured_model: "",
+            resolved_model: "gpt-5.3-codex",
+            provider: "copilot",
+            status: "resolved",
+            cause: null,
+            ...badField,
+          },
+          provenance: { component: "model_resolution", phase: "agent", path: "agent/model-resolution.json", index: 0 },
+        },
+      ];
+      expect(() => validateSession(jsonl(invalid), "unified", "jsonl")).toThrow();
+    }
+
+    // Discriminated union invariants: failed records reject non-null effort/tier/resolved_model; success rejects empty resolved_model or non-null cause.
+    const invalidPayloads = [
+      { engine: "copilot", role: "main", configured_model: "", resolved_model: null, provider: "copilot", status: "failed", cause: "no_eligible_candidate", tier: "standard" },
+      { engine: "copilot", role: "main", configured_model: "", resolved_model: null, provider: "copilot", status: "failed", cause: "no_eligible_candidate", effort: "medium" },
+      { engine: "copilot", role: "main", configured_model: "", resolved_model: "gpt-5.3-codex", provider: "copilot", status: "failed", cause: "no_eligible_candidate" },
+      { engine: "copilot", role: "main", configured_model: "", resolved_model: "", provider: "copilot", status: "resolved", cause: null },
+      { engine: "copilot", role: "main", configured_model: "", resolved_model: "gpt-5.3-codex", provider: "copilot", status: "resolved", cause: "no_eligible_candidate" },
+    ];
+    for (const data of invalidPayloads) {
+      const invalid = [
+        header,
+        {
+          type: "model.resolution",
+          data,
+          provenance: { component: "model_resolution", phase: "agent", path: "agent/model-resolution.json", index: 0 },
+        },
+      ];
+      expect(() => validateSession(jsonl(invalid), "unified", "jsonl")).toThrow();
+    }
   });
 });

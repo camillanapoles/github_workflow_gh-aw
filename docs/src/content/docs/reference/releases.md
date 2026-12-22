@@ -101,27 +101,35 @@ Review and commit the changed workflow `.md` and generated `.lock.yml` files. Fi
 
 ### Copilot Web Tools in Offline BYOK Mode
 
-Copilot runs with `COPILOT_OFFLINE=true` in offline BYOK mode. Compilation rejects `tools.web-search` in both CLI and SDK modes, and `tools.web-fetch` in CLI mode.
+Copilot runs with `COPILOT_OFFLINE=true` in both CLI and SDK modes. Compilation rejects native `tools.web-search`; `gh aw fix --write` removes that declaration. See [web search configuration](/gh-aw/reference/web-search/) for alternatives.
 
-`gh aw fix --write` removes these unsupported declarations. If the workflow still needs web access, configure an [MCP server](/gh-aw/reference/tools/#custom-mcp-servers-mcp-servers) instead, or switch to an engine that supports the required tools, such as `engine: codex`. See [web search configuration](/gh-aw/reference/web-search/).
-
-For fetching only, enable Copilot SDK mode to retain `tools.web-fetch`:
+For fetching only, enable `tools.web-fetch`:
 
 ```aw
 engine:
   id: copilot
-  copilot-sdk: true
 tools:
   web-fetch:
 ```
 
-SDK mode provides a custom proxy-aware fetch tool that follows `network.allowed`; it does **not** enable native web search.
+Both CLI and SDK use the built-in MCP server inside AWF. Fetching follows `network.allowed` and does not enable native web search.
 
 ### Explicit Bash Configuration with `min-integrity: none`
 
 Strict mode requires an explicit `tools.bash` setting when `tools.github.min-integrity` is `none`, so shell access is intentional when processing untrusted content.
 
-`gh aw fix --write` inserts `tools.bash: false` when the setting is absent. Keep this value if shell access is unnecessary. If the workflow needs shell commands, declare a limited allowlist instead:
+`gh aw fix --write` inserts `tools.bash: false` when the setting is absent and disables shell-backed CLI modes. Keep this value if shell access is unnecessary. In strict mode, disabling Bash also requires `tools.cli-proxy: false` and an MCP-backed GitHub mode rather than `gh-proxy`:
+
+```aw
+tools:
+  bash: false
+  cli-proxy: false
+  github:
+    mode: local
+    min-integrity: none
+```
+
+If the workflow needs shell commands, declare a limited allowlist instead:
 
 ```aw
 tools:
@@ -164,7 +172,7 @@ These two commands address different concerns:
 `upgrade` brings the repository's agentic workflow infrastructure up to date with the current version of `gh aw`. It:
 
 1. Self-updates the `gh aw` extension to the latest version
-2. Regenerates the dispatcher agent file (like `gh aw init`)
+2. Refreshes the `agentic-workflows` dispatcher skill and applicable Copilot setup files
 3. Applies codemods to fix deprecated syntax across all workflow markdown files
 4. Updates GitHub Actions versions in `actions-lock.json`
 5. Recompiles all workflows to produce fresh `.lock.yml` files
@@ -201,7 +209,7 @@ gh aw update --create-pull-request     # Open a PR with the changes
 
 | Command | What it updates | When to use |
 |---------|----------------|-------------|
-| `gh aw upgrade` | Tooling: agent files, codemods, action pins, compiled lock files | After installing a new `gh aw` version; periodic maintenance |
+| `gh aw upgrade` | Tooling: repository setup, codemods, action pins, compiled lock files | After installing a new `gh aw` version; periodic maintenance |
 | `gh aw update` | Workflow content: markdown files sourced from other repositories | When upstream workflows have released new versions |
 
 > [!TIP]

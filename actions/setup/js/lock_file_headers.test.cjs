@@ -2,8 +2,7 @@ const { Readable } = require("node:stream");
 const { readLockFileHeaders, parseLockFileHeaders } = require("./lock_file_headers.cjs");
 
 describe("shared JSON lock headers", () => {
-  it("preserves the work-queue reader interface and ignores workflow YAML", async () => {
-    expect(require("./work_queue_provisioning.cjs").readLockFileHeaders).toBe(readLockFileHeaders);
+  it("reads JSON headers and ignores workflow YAML", async () => {
     const content = '# gh-aw-metadata: {"name":"worker"}\n# gh-aw-manifest: {"version":1}\n# generated\ninvalid: [yaml\n';
     expect(await readLockFileHeaders(Readable.from([content]))).toEqual(parseLockFileHeaders(content.split("\n")));
   });
@@ -18,7 +17,7 @@ describe("shared JSON lock headers", () => {
     expect(parseLockFileHeaders([`# gh-aw-manifest: ${JSON.stringify(manifest)}`]).manifest).toEqual(manifest);
     expect(parseLockFileHeaders(['# gh-aw-manifest: {"agent_metadata":{"source":{"rate":1e999}}}']).manifest).toBeUndefined();
     expect(parseLockFileHeaders(['# gh-aw-manifest: {"agent_metadata":{"source":{"rate":0.25,"rate":0.5}}}']).manifest).toBeUndefined();
-    expect(() => require("./work_queue_codec.cjs").parseStrictJSON('{"rate":0.25}')).toThrow();
+    expect(() => require("./strict_json.cjs").parseStrictJSON('{"rate":0.25}')).toThrow();
     expect(parseLockFileHeaders(['# gh-aw-manifest: {"version":1e0,"agent_metadata":{"rate":0.25}}']).manifest).toBeUndefined();
     expect(parseLockFileHeaders(['# gh-aw-manifest: {"version":1,"inventory":{"agent_metadata":{"rate":0.25}}}']).manifest).toBeUndefined();
   });

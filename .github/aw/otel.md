@@ -29,19 +29,19 @@ Resource attributes identify the service and workflow run, for example `service.
 | Work queue | `gh-aw.work_queue.*` |
 
 See the [OpenTelemetry attribute reference](../../docs/src/content/docs/reference/open-telemetry-attributes.mdx) for attribute descriptions and availability.
-For work-queue operation names and instrumentation availability, see [OpenTelemetry queue health](../../docs/src/content/docs/reference/work-queue.md#open-telemetry-queue-health).
+For work-queue operation names and instrumentation availability, see [OpenTelemetry queue health](../../docs/src/content/docs/reference/work-queue.md#opentelemetry-queue-health).
 
 AI credits (`gh-aw.aic`) and token usage belong to the span that owns the usage: usually the dedicated agent span, or the executing job's conclusion span when no dedicated agent span is emitted. A run can have other conclusion spans that do not own that usage. Deduplicate records by trace ID and span ID before aggregating mirrored data. Explicit numeric zero is a measured value; missing cost or token data is not zero.
 
-Work-queue attributes are point-in-time snapshots on operation spans. They are not counters and should not be summed across operations. Queue identifiers are hashed; treat remaining high-cardinality values as trace data rather than default metric dimensions.
+Work-queue spans carry projection counts (point-in-time, do not sum across operations) and per-operation publication/commit counts. Queue identifiers are hashed; treat remaining high-cardinality values as trace data rather than default metric dimensions.
 
 ## Export and local artifacts
 
 The configured OTLP protocol can be `http/json` or `http/protobuf`, selected with `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` or `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL`. Traces use `/v1/traces`; logs use `/v1/logs`. JSON and protobuf are supported for network export.
 
-When the helper telemetry artifact is uploaded, `otel.jsonl` contains one raw OTLP/HTTP JSON fragment per line, with `resourceSpans` for traces. It is not a flattened event stream. Session logs are exported to the configured endpoint and are not included in this local trace mirror. Some engine-native spans export directly to the configured backend and may not appear in the helper artifact, so the artifact is not a complete trace inventory.
+When the helper telemetry artifact is uploaded, `otel.jsonl` contains one raw OTLP/HTTP JSON fragment per line, with `resourceSpans` for traces. It is not a flattened event stream. Session logs are exported to the configured endpoint and are not included in this local trace mirror. For default/current AWF-sandboxed runs using effective AWF v0.25.3 or later, the builder excludes OTLP endpoint and header variables from agent, engine, and detection steps; older pins may inherit them. Unsandboxed runs are not subject to this AWF exclusion. See the [Copilot CLI sandbox note](/gh-aw/reference/open-telemetry/#copilot-cli-spans-in-awf-sandboxed-runs). The artifact is not a complete trace inventory.
 
-Durable engine spans, when available, are included in the exported trace stream and local trace mirror. Export failures can be represented by `gh-aw.otlp.export_errors` and `gh-aw.otlp.export_error_details`; those attributes describe observed export problems, not necessarily missing local records.
+Engine-native spans can be included in the exported trace stream when the engine has access to a configured endpoint; they are not necessarily included in the gh-aw helper's local trace mirror. When Copilot CLI spans are available in the backend, search for spans such as `chat` and `execute_tool` and correlate by `github.run_id` where present. This depends on the CLI and workflow configuration and does not guarantee export. Export failures can be represented by `gh-aw.otlp.export_errors` and `gh-aw.otlp.export_error_details`; those attributes describe observed export problems, not necessarily missing local records.
 
 ## Encoding and privacy
 
@@ -67,13 +67,17 @@ jq -r '.resourceSpans[]?.scopeSpans[]?.spans[]? | select(.status.code==2) | [.na
 
 An empty result does not establish zero usage. For backend queries, filter resource identity at the resource level and job or measurement fields at the span level. Follow trace/span identity when combining backend exports with local mirrors.
 
+Load the sections below only when needed: measurement selection, metrics, emitter coverage, and discrepancies with the specification. Treat this reference as background; verify current behavior against code before asserting it.
+
+<!-- instruction-prefix-end -->
+
 ## Measurement selection
 
 Choose the owning span first, then the attribute. Missing attributes mean unknown; they are not zero.
 
 | Question | Use | Owner and conditions |
 |---|---|---|
-| Agent latency | Span duration of `gh-aw.<job>.agent` | Dedicated agent span, when `agent_cli_start_ms` and `agent_output.json` timing allow it |
+| Agent latency | Span duration of `invoke_agent <workflow>` (`gh-aw.<job>.agent` with `gen_ai_compat`) | Dedicated agent span, when `agent_cli_start_ms` and `agent_output.json` timing allow it |
 | Job wall time | `gh-aw.action_minutes` (minutes) | Conclusion span; computed as `(end - start) / 60000` |
 | Tokens | `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_write.input_tokens` | Dedicated agent span; otherwise the conclusion span of the job that owns usage. Compatibility mode also emits `gen_ai.usage.cache_creation.input_tokens` and `gen_ai.usage.total_tokens` |
 | AI credits | `gh-aw.aic` (double) | Usage-owning span only; explicit zero is measured, absence is unknown |
@@ -86,7 +90,7 @@ Choose the owning span first, then the attribute. Missing attributes mean unknow
 | Outputs | `gh-aw.output.item_count`, `gh-aw.output.item_types` | Conclusion span |
 | Graders | `gh-aw.graders.count`, `passed`, `failed`, `errors`, `unavailable`, `other`; `grader.result` events | Conclusion span for the job that owns the results. Includes operational-value grader results |
 | Evals | `gh-aw.evals.count`, `yes`, `no`, `unknown`; `eval.result` events; `gh-aw.evals.status` for not-evaluated | Evals job span |
-| Work queue | `gh-aw.work_queue.*` on `work_queue.<op>.run` spans | Point-in-time snapshots on operation spans. Do not sum |
+| Work queue | `gh-aw.work_queue.*` on `work_queue.read` and `work_queue.publish` spans | Projection counts are point-in-time; do not sum |
 | Adoption evaluation | No OTLP producer in this checkout | `gh-aw.adoption.*` is documented in the public reference. Spec §13 describes a downstream `gh-aw.adoption.evaluate` span; no `gh-aw.outcome.*` attribute exists in the spec or public reference |
 
 Use `gh-aw.run.attempt` and `github.run_id` to correlate spans from re-runs. Do not use identifiers, error messages, or URLs as metric dimensions.
@@ -99,7 +103,7 @@ Metrics are gated by `GH_AW_OTEL_METRICS === "true"` (`actions/setup/js/otlp_met
 |---|---|---|---|---|
 | `gh_aw.job.duration` (alias `gh_aw.run.duration`) | Histogram | `s` | Every conclusion | `gh-aw.job.name`, `gh-aw.workflow.name`, `cicd.pipeline.task.run.result`, `gh-aw.engine.id`, `gen_ai.request.model` |
 | `gh_aw.job.errors` (alias `gh_aw.run.errors`) | Counter | `{job}` / `{run}` | Result is `failure`, `timed_out`, or `cancelled` | `cicd.pipeline.task.run.result` |
-| `gen_ai.client.token.usage` | Counter | `{token}` | Jobs that own usage; not emitted when `gen_ai_v1` is opted in | `gen_ai.token.type`, `gen_ai.request.model`, `gh-aw.engine.id` |
+| `gen_ai.client.token.usage` | Counter | `{token}` | Jobs that own usage; only emitted with `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_compat` | `gen_ai.token.type`, `gen_ai.request.model`, `gh-aw.engine.id` |
 | `gh_aw.tokens.input`, `.output`, `.cache_read`, `.cache_write` | Counter | `{token}` | Jobs that own usage | Same as above |
 | `gen_ai.client.inference.usage.{input,output,cache_read.input,cache_write.input}_tokens` | Counter | `{token}` | Jobs that own usage, with a resolved engine provider; zero is omitted | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.token.modality` |
 | `gen_ai.invoke_agent.duration` | Histogram | `s` | Dedicated agent span exists | `gen_ai.operation.name`, `gen_ai.agent.name`, `error.type` on failure |
@@ -123,13 +127,13 @@ Source evidence is limited to implementation and tests; this table lists emitter
 |---|---|---|---|
 | Job setup | `gh-aw.<job>.setup`, `gh-aw.job.setup` | `actions/setup/js/send_otlp_span.cjs` `sendJobSetupSpan` | Signals, Identity |
 | Job conclusion | `gh-aw.<job>.conclusion`, `gh-aw.job.conclusion` | `send_otlp_span.cjs` `sendJobConclusionSpan`; `action_conclusion_otlp.cjs` | Identity, Query recipes |
-| Agent | Compatibility: `gh-aw.<job>.agent` (`CLIENT`); opt-in: `invoke_agent <workflow>` (`INTERNAL`) | `send_otlp_span.cjs` `sendJobConclusionSpan` (`hasDedicatedAgentSpan`) | Identity, Query recipes |
+| Agent | Default: `invoke_agent <workflow>` (`INTERNAL`); `gen_ai_compat`: `gh-aw.<job>.agent` (`CLIENT`) | `send_otlp_span.cjs` `sendJobConclusionSpan` (`hasDedicatedAgentSpan`) | Identity, Query recipes |
 | Exceptions | `exception` events | `send_otlp_span.cjs` `buildSpanEvents` | Signals |
 | Graders | `grader.result` events; `gh-aw.graders.*` on the agent conclusion span | `send_otlp_span.cjs` `buildGraderTelemetry`, `selectGraderOutputForJob` | Signals, Identity |
 | Evals | `eval.result`, `eval.status` events; `gh-aw.evals.*` | `send_otlp_span.cjs` `buildEvalTelemetry` | Signals |
 | Experiments | `gh-aw.experiment.<name>`, `gh-aw.experiments` | `send_otlp_span.cjs` `buildExperimentAttributes` | Identity |
 | Admission | `gh-aw.admission`, `gh-aw.admission.http` (HTTP spans carry `traceparent`) | `actions/setup/js/check_admission.cjs` `main` | Signals |
-| Work queue | `work_queue.<op>.run`, where `<op>` is `read`, `compact`, `publish`, `dispatch`, `reconcile`, or `reconcile_dispatch` | `actions/setup/js/work_queue_telemetry.cjs` `observeQueueOperation` (via `otlp.cjs` `logSpan`) | Work-queue attributes |
+| Work queue | `work_queue.read`, `work_queue.publish` (nested operations fold into the outer span) | `pkg/workqueue/telemetry.go` `observeQueueOperation` (exported by `pkg/workqueue/otlp.go`) | Work-queue attributes |
 | Custom spans | `<toolName>.run` | `actions/setup/js/otlp.cjs` `logSpan` | Signals |
 | Session logs | `otel.log` records in the `gh-aw.session` scope | `actions/setup/js/send_otlp_session_logs.cjs` `sendSessionLogs` | Signals |
 | Usage and firewall | `gh-aw.aic`, `gen_ai.usage.*`, `gh-aw.firewall.*`, `gh-aw.mcp.*` on the owning span | `send_otlp_span.cjs` `sendJobConclusionSpan` | Measurements |

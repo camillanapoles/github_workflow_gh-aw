@@ -4,10 +4,10 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 var permissionsValidationLog = logger.New("workflow:permissions_validation")
@@ -79,24 +79,6 @@ type ValidatableTool interface {
 	IsReadOnly() bool
 }
 
-// GetToolsets implements ValidatableTool for GitHubToolConfig
-func (g *GitHubToolConfig) GetToolsets() string {
-	if g == nil {
-		// Should not happen - ValidatePermissions checks for nil before calling this
-		return ""
-	}
-	// Convert toolset array to comma-separated string
-	// If empty, expandDefaultToolset will apply defaults
-	toolsetsStr := strings.Join(g.Toolset.ToStringSlice(), ",")
-	return expandDefaultToolset(toolsetsStr)
-}
-
-// IsReadOnly implements ValidatableTool for GitHubToolConfig.
-// The GitHub MCP server always operates in read-only mode.
-func (g *GitHubToolConfig) IsReadOnly() bool {
-	return true
-}
-
 // collectRequiredPermissions collects all required permissions for the given toolsets
 func collectRequiredPermissions(toolsets []string, readOnly bool) map[PermissionScope]PermissionLevel {
 	if permissionsValidationLog.Enabled() {
@@ -118,7 +100,7 @@ func collectRequiredPermissions(toolsets []string, readOnly bool) map[Permission
 		for _, scope := range perms.ReadPermissions {
 			// Skip GitHub App-only permission scopes; these cannot be set via GITHUB_TOKEN
 			// and are validated separately in validateGitHubAppOnlyPermissions.
-			if IsGitHubAppOnlyScope(scope) {
+			if permissions.IsGitHubAppOnlyScope(scope) {
 				if permissionsValidationLog.Enabled() {
 					permissionsValidationLog.Printf("Skipping GitHub App-only scope %s for toolset %s", scope, toolset)
 				}

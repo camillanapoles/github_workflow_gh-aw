@@ -73,14 +73,17 @@ const UploadCodeCoverageJobName JobName = "upload_code_coverage"
 const ConclusionJobName JobName = "conclusion"
 const ConclusionAdmissionJobName JobName = "conclusion_admission"
 const GradersJobName JobName = "graders"
+const StructuralDiffsJobName JobName = "structural_diffs"
 const UnlockJobName JobName = "unlock"
 const PushExperimentsStateJobName JobName = "push_experiments_state"
 const ReportExperimentsJobName JobName = "report_experiments"
 const PushEvalsStateJobName JobName = "push_evals_state"
 const PushRepoMemoryJobName JobName = "push_repo_memory"
+const PushRoutingHistoryJobName JobName = "push_routing_history"
 const PushLedgerChangesJobName JobName = "push_ledger_changes"
 const UpdateCacheMemoryJobName JobName = "update_cache_memory"
 const UpdateDriveMemoryJobName JobName = "update_drive_memory"
+const WorkQueueScheduleJobName JobName = "work_queue_schedule"
 
 // AgentFailureStepName is the generated conclusion step that reports agent failures.
 const AgentFailureStepName = "Handle agent failure"
@@ -136,6 +139,7 @@ var KnownBuiltInJobNames = map[string]struct{}{
 	string(ConclusionJobName):          {},
 	string(ConclusionAdmissionJobName): {},
 	string(GradersJobName):             {},
+	string(StructuralDiffsJobName):     {},
 	string(UnlockJobName):              {},
 }
 
@@ -149,6 +153,8 @@ var MaintenanceJobDependencies = map[string]JobName{
 	string(PushEvalsStateJobName):       AgentJobName,
 	string(PushExperimentsStateJobName): ActivationJobName,
 	string(ReportExperimentsJobName):    ConclusionJobName,
+	string(PushRoutingHistoryJobName):   ConclusionJobName,
+	string(WorkQueueScheduleJobName):    PreActivationJobName,
 }
 
 // IsCompilerOwnedJobName includes generated maintenance jobs, which are not
@@ -195,6 +201,12 @@ const EvalsStatusFilename Filename = "evals_status.json"
 
 // EvalsBranchPrefix is the branch prefix used for durable eval result storage.
 const EvalsBranchPrefix = "evals"
+
+// RoutingJudgeQualityID and RoutingJudgeEnvironmentID are the built-in routing judge question IDs.
+const (
+	RoutingJudgeQualityID     = "routing_quality"
+	RoutingJudgeEnvironmentID = "routing_environment"
+)
 
 // LegacyDetectionArtifactName is the old artifact name used before the rename.
 // Kept for backward compatibility when downloading artifacts from older workflow runs.
@@ -262,16 +274,11 @@ const ActivationArtifactName ArtifactName = "activation"
 const InfoArtifactName ArtifactName = "info"
 
 // ActivationStageAmbientFoldersStepName is the step name used to stage ambient
-// folders before the activation artifact is packaged. It is a stable anchor
-// used to determine the insertion point for jobs.activation.steps injected
-// via built-in job step merging; keep it in sync with any renames of that
-// step.
+// folders before the activation artifact is packaged.
 const ActivationStageAmbientFoldersStepName = "Stage ambient folders for activation artifact"
 
 // ActivationUploadArtifactStepName is the step name used to upload the
-// activation artifact. It is a stable anchor used to determine the insertion
-// point for jobs.activation.steps injected via built-in job step merging;
-// keep it in sync with any renames of that step.
+// activation artifact.
 const ActivationUploadArtifactStepName = "Upload activation artifact"
 
 // ExperimentArtifactName is the artifact name for A/B experiment state
@@ -281,6 +288,9 @@ const ExperimentArtifactName ArtifactName = "experiment"
 // UsageArtifactName is the compact artifact produced by the conclusion job with
 // workflow-run metadata and token-usage files used by lightweight reporting paths.
 const UsageArtifactName ArtifactName = "usage"
+
+// UnifiedSessionArtifactName is the conclusion job's unarchived session download.
+const UnifiedSessionArtifactName ArtifactName = "uas.jsonl"
 
 // SafeOutputItemsArtifactName is the artifact name for the safe output items manifest.
 // This artifact contains the JSONL manifest of all items created by safe output handlers
@@ -344,6 +354,7 @@ const RemoveTriggerLabelStepID StepID = "remove_trigger_label"
 const GetTriggerLabelStepID StepID = "get_trigger_label"
 const CheckRateLimitStepID StepID = "check_rate_limit"
 const CheckCooldownStepID StepID = "check_cooldown"
+const CheckWorkQueueBackoffStepID StepID = "check_work_queue_backoff"
 const CheckSkipRolesStepID StepID = "check_skip_roles"
 const CheckSkipBotsStepID StepID = "check_skip_bots"
 const CheckSkipIfCheckFailingStepID StepID = "check_skip_if_check_failing"
@@ -374,6 +385,7 @@ const CommandPositionOkOutput = "command_position_ok"
 const MatchedCommandOutput = "matched_command"
 const RateLimitOkOutput = "rate_limit_ok"
 const CooldownOkOutput = "cooldown_ok"
+const WorkQueueBackoffOkOutput = "work_queue_backoff_ok"
 const SkipRolesOkOutput = "skip_roles_ok"
 const SkipBotsOkOutput = "skip_bots_ok"
 const SkipIfCheckFailingOkOutput = "skip_if_check_failing_ok"

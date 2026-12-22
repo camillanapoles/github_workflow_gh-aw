@@ -19,6 +19,8 @@ Before tool selection, apply the
 success criteria and repository scripts/tests. Infer browser needs without a
 mandatory extra interview question; include supporting lifecycle permissions.
 
+For engine and inference selection, use the [decision guide](agentic-engine.md).
+
 Follow the [interview](#interview-framework), [decision mappings](#decision-heuristics),
 and [confirmation](#confirmation-format) before the [generation template](#generation-template).
 Apply the [validation checklist](#validation-checklist) and the
@@ -124,14 +126,11 @@ Map to:
 - `secrets:` / `env:` wiring for integration tokens
 - GHES/GHEC settings such as `engine.api-target` and `aw.json` `ghes: true` (when applicable)
 
-### Phase 7: Engine (optional)
+### Phase 7: Agentic engine and inference
 
-Ask **"Any AI engine preference?"** only when the request contains ambiguous
-engine-specific hints.
-
-Omit `engine:` and let the configured default apply unless there's an explicit
-preference or a requirement the default can't satisfy — then map to `engine:`,
-trying Copilot first.
+Honor only an explicitly specified engine; otherwise do not recommend one,
+omit `engine`, and use the compiler default. Apply inference policy separately.
+Record explicit preferences only during authorized generation.
 
 ### Phase 7b: Skills, Plugins, LSP & Evals (optional)
 
@@ -140,7 +139,7 @@ Ask only when relevant: **"Does the agent need extra domain knowledge, agent plu
 Map to:
 - `skills:` — pinned external skills (`owner/repo/skill@sha`) or local paths (`.github/skills/<name>`) when the agent needs domain knowledge (see `.github/aw/skills.md`)
 - `plugins:` — pinned agent plugins (`owner/repo[/path]@ref`) when the user names specific plugins; experimental and unsupported by `gemini`/`pi` (see `.github/aw/skills.md`)
-- `lsp:` — language servers for code intelligence; **experimental** and only valid with `engine: copilot` (see `.github/aw/lsp.md`)
+- `tools.lsp` — experimental language servers for native Copilot tools, MCP symbol navigation, or structural diffs. Set `agent: false` for MCP or structural diffs on other engines (see `.github/aw/lsp.md`).
 - `evals:` — binary YES/NO questions checking whether the run met its goals; requires `safe-outputs:` so `agent_output.json` exists (see `.github/aw/evals.md`)
 
 gh-aw installs `skills:` and `plugins:` entries before the agent runs. Never emit install steps or prompt instructions that fetch skills or plugins on the fly.
@@ -178,7 +177,8 @@ Use this exact structure:
 📋 Proposed workflow:
 - Name: <workflow-id>
 - Trigger: <event + key options>
-- Engine: <explicit engine or default (omitted)>
+- Agentic engine: <explicit engine ID, or compiler default>
+- Inference: <provider, model or routing policy, and authentication mode>
 - Tools: <tool summary>
 - Safe outputs: <list or none>
 - Network: <allowed summary>
@@ -190,6 +190,10 @@ Use this exact structure:
 Then ask: **"Ready to generate, or want to adjust anything?"**
 
 For maintenance workflows, also add `Repository signals` and `Initial maintenance portfolio` fields (see [create-agentic-workflow.md](create-agentic-workflow.md)).
+
+Include an `engine` declaration only when the user or repository `preferences.md`
+explicitly specifies one; otherwise omit it and use the compiler default. Do
+not infer or recommend an engine from repository signals or examples.
 
 ## Generation Template
 
@@ -206,10 +210,13 @@ permissions:
   contents: read
   issues: read
   pull-requests: read
+  # copilot-requests: write  # Only for confirmed organization-billed Copilot inference
 tools:
   github:
     mode: gh-proxy
     toolsets: [default]
+  # lsp:                        # Optional; see .github/aw/lsp.md
+  #   languages: [go]
 steps:
   - name: <optional data prefetch>
     run: |
@@ -225,11 +232,6 @@ skills:
   - <owner/repo/skill@sha or .github/skills/<name> — only if domain knowledge is needed>
 plugins:
   - <owner/repo[/path]@ref — only if the user asked for specific agent plugins>
-lsp:
-  <language-key>:                 # optional, engine: copilot only (experimental)
-    command: <server-executable>
-    fileExtensions:
-      ".<ext>": <language-id>
 evals:
   - id: <eval-id>                 # optional, requires safe-outputs
     question: <binary YES/NO question about the agent output>
@@ -261,7 +263,7 @@ Before final output, run this internal self-check:
 - [ ] `intent:` is a concise outcome, and the selected architecture follows the augmented IntentSpec
 - [ ] Prompt instructs agent to call `noop` when no action is needed
 - [ ] Prompt states applicability, required effects, and inverse/no-op conditions
-- [ ] Unnecessary defaults are omitted (for example `engine: copilot`)
+- [ ] Selected engine is explicit; inference settings match the confirmed plan
 - [ ] If reading GitHub data, `steps:` pre-fetches compact JSON (DataOps)
 - [ ] `tools.github.mode` is `gh-proxy` unless broader MCP toolsets are explicitly needed
 - [ ] Only required toolsets are listed (avoid blanket toolset lists)
@@ -271,7 +273,7 @@ Before final output, run this internal self-check:
 - [ ] `skills:` entries are pinned (`owner/repo/skill@sha`) or local paths, and only added when domain knowledge is needed
 - [ ] `plugins:` entries are pinned (`owner/repo[/path]@ref`) and only added when the user asked for specific agent plugins
 - [ ] Skills and plugins are declared in frontmatter — no on-the-fly install steps or prompt-driven installation
-- [ ] `lsp:` is only used with `engine: copilot` (experimental; omit otherwise)
+- [ ] `tools.lsp` selects only the needed consumers and languages; native LSP requires Copilot
 - [ ] `evals:` questions are binary YES/NO and `safe-outputs:` is declared so `agent_output.json` exists
 - [ ] Evals, when used, cover both an intent-required effect and a counter-case through separate scenario fixtures or scenario-aware questions; do not require mutually exclusive outcomes from one run
 - [ ] For each third-party service/MCP integration, required secrets/env vars are listed

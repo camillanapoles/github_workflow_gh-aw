@@ -18,8 +18,8 @@ permissions:
 
   copilot-requests: write
 engine:
-  id: copilot
-  copilot-sdk: true
+  id: pi
+  model-provider: github
 
 max-tool-denials: 3
 network:
@@ -49,7 +49,7 @@ timeout-minutes: 15
 tools:
   cli-proxy: true
 features:
-  gh-aw-detection: true
+  system-prompt: eager # Pi lazy mode does not support the imported PR data setup steps.
 evals:
   - id: prompt_patterns_analyzed
     question: Did the agent analyze prompt patterns used in Copilot PR interactions?

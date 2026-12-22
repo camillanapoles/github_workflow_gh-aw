@@ -10,7 +10,6 @@ package workflow
 
 import (
 	"github.com/github/gh-aw/pkg/constants"
-	"github.com/github/gh-aw/pkg/sliceutil"
 )
 
 // sandboxRuntimeProfile describes the effective sandbox behavior for one runtime.
@@ -70,32 +69,6 @@ var sandboxRuntimeProfiles = map[AgentRuntime]sandboxRuntimeProfile{
 	},
 }
 
-// supportedAgentRuntimes lists the runtime values accepted in frontmatter, in
-// documentation order.
-var supportedAgentRuntimes = []AgentRuntime{
-	AgentRuntimeDocker,
-	AgentRuntimeDockerSudoIptables,
-	AgentRuntimeCloudHypervisor,
-	AgentRuntimeNVX,
-}
-
-// supportedAgentRuntimeNames returns the supported runtime values as strings.
-func supportedAgentRuntimeNames() []string {
-	return sliceutil.Map(supportedAgentRuntimes, func(runtime AgentRuntime) string {
-		return string(runtime)
-	})
-}
-
-// isSupportedAgentRuntime reports whether the given runtime value is supported.
-// An empty value is supported and resolves to the default docker profile.
-func isSupportedAgentRuntime(runtime AgentRuntime) bool {
-	if runtime == "" {
-		return true
-	}
-	_, ok := sandboxRuntimeProfiles[runtime]
-	return ok
-}
-
 // resolveSandboxRuntimeProfile returns the profile for an agent configuration.
 // An unset (or unknown) runtime resolves to the default docker profile, which
 // keeps the secure Docker default when runtime is omitted.
@@ -116,10 +89,26 @@ func getSandboxRuntimeProfile(workflowData *WorkflowData) sandboxRuntimeProfile 
 
 // isLegacySecurityRuntime returns true when the workflow uses the
 // docker-sudo-iptables profile (privileged AWF, iptables networking, host access).
-func isLegacySecurityRuntime(workflowData *WorkflowData) bool {
-	agentConfig := getAgentConfig(workflowData)
-	if agentConfig == nil || agentConfig.Disabled {
-		return false
+func isLegacySecurityRuntime(input engineInput) bool {
+	return activeSandboxProfile(getAgentConfig(input)).LegacySecurity
+}
+
+// An omitted runtime defaults to Docker only when an agent sandbox is present.
+func activeSandboxProfile(agent *AgentSandboxConfig) sandboxRuntimeProfile {
+	if agent == nil || agent.Disabled {
+		return sandboxRuntimeProfile{}
 	}
-	return resolveSandboxRuntimeProfile(agentConfig).LegacySecurity
+	return resolveSandboxRuntimeProfile(agent)
+}
+
+func (p sandboxRuntimeProfile) isolatedAgent() bool {
+	return p.NetworkIsolation && !p.SupportsHostAccess
+}
+
+func (p sandboxRuntimeProfile) isolateSidecars(phase string) bool {
+	if p.Runtime == AgentRuntimeNVX {
+		return true
+	}
+	// Standalone detection and evaluation runs have no MCP sidecars.
+	return phase != runPhaseDetection && phase != runPhaseEvals && p.isolatedAgent()
 }

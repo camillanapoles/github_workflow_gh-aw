@@ -4,8 +4,174 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/parser"
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+func stepBuildContext(frontmatter map[string]any, data *WorkflowData, imports *parser.ImportsResult) *workflowBuildContext {
+	return &workflowBuildContext{
+		frontmatter:  &parser.FrontmatterResult{Frontmatter: frontmatter},
+		engineSetup:  &engineSetupResult{importsResult: imports},
+		workflowData: data,
+	}
+}
+
+func lockJobs(t *testing.T, lock string) map[string]map[string]any {
+	t.Helper()
+	var workflow struct {
+		Jobs map[string]map[string]any `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(lock), &workflow))
+	return workflow.Jobs
+}
+
+// stepEnv is shared by default and integration-tagged compilation tests.
+func stepEnv(t *testing.T, job map[string]any, id string) map[string]any {
+	t.Helper()
+	for _, step := range job["steps"].([]any) {
+		if step := step.(map[string]any); step["id"] == id {
+			return step["env"].(map[string]any)
+		}
+	}
+	t.Fatalf("step %s not found", id)
+	return nil
+}
+
+// Standalone builders share a fixture graph, never a graph on the host.
+type jobBuilder struct {
+	*compilation
+	jobManager       *JobManager
+	stepOrderTracker *StepOrderTracker
+}
+
+func newJobBuilderCompiler(opts ...CompilerOption) *jobBuilder {
+	return withTestJobs(NewCompiler(opts...))
+}
+
+func withTestJobs(c *Compiler) *jobBuilder {
+	return &jobBuilder{compilation: c.standaloneSteps(), jobManager: NewJobManager(), stepOrderTracker: NewStepOrderTracker()}
+}
+
+// Standalone output fixtures supply the graph and adapters they configured.
+func (c *jobBuilder) outputInputs(path string) outputJobInputs {
+	return outputJobInputs{jobs: c.jobManager, order: c.stepOrderTracker, engines: c.engineBinding, markdownPath: path}
+}
+
+func (c *jobBuilder) buildCustomJobs(data *WorkflowData, hasActivation bool) error {
+	return c.assembleCustomJobs(c.outputInputs(c.markdownPath), data, hasActivation)
+}
+
+func (c *jobBuilder) buildPushRepoMemoryJob(data *WorkflowData, detection bool) (*Job, error) {
+	return c.assemblePushRepoMemoryJob(c.jobManager, data, detection)
+}
+
+func (c *compilation) generateSetupStep(data *WorkflowData, setupActionRef string, destination string, enableArtifactClient bool, traceID string, parentSpanID string) []string {
+	return c.generateSetupStepForJob(nil, "", data, setupActionRef, destination, enableArtifactClient, traceID, parentSpanID, "").steps
+}
+
+func (c *jobBuilder) buildConsolidatedSafeOutputsJob(data *WorkflowData, name, path string) (*Job, []string, error) {
+	return c.assembleConsolidatedSafeOutputsJob(c.outputInputs(path), data, name)
+}
+
+func (c *compilation) buildHandlerManagerStep(data *WorkflowData) ([]string, error) {
+	return c.buildBoundHandlerManagerStep(c.engineBinding, data)
+}
+
+func (c *compilerInputs) addHandlerManagerConfigEnvVar(steps *[]string, data *WorkflowData) {
+	c.addBoundHandlerManagerConfigEnvVar(c.engineBinding, steps, data)
+}
+
+func (c *jobBuilder) buildWorkQueuePreparedAdapterJob(data *WorkflowData, name string, config []byte, detection bool) (*Job, error) {
+	return c.assembleWorkQueuePreparedAdapterJob(c.outputInputs(c.markdownPath), data, name, config, detection)
+}
+
+func (c *jobBuilder) buildConclusionJob(data *WorkflowData, name string, outputs []string) (*Job, error) {
+	return c.assembleConclusionJob(c.outputInputs(c.markdownPath), data, name, outputs)
+}
+
+func (c *compilation) buildDetectionJob(data *WorkflowData, prompt activationResult) (*Job, error) {
+	var selected []detectionCheckout
+	if needsDetectionCheckoutState(data) {
+		var err error
+		selected, err = c.testWorkspaceCheckouts(data)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return c.assembleDetectionJob(c.engineBinding, data, prompt, selected)
+}
+
+func (c *compilation) buildDetectionJobSteps(data *WorkflowData, prompt activationResult, preceding ...string) []string {
+	return c.assembleDetectionSteps(c.engineBinding, data, prompt, false, preceding...)
+}
+
+func (c *compilation) buildInstallDetectionEngineForExternalDetectorStep(data *WorkflowData) []string {
+	return c.installDetectorEngine(c.engineBinding, data, c.getThreatDetectionEngineID(data))
+}
+
+func (c *compilation) buildExternalDetectorExecutionStep(data *WorkflowData) []string {
+	return c.executeDetectorEngine(c.engineBinding, data, c.getThreatDetectionEngineID(data))
+}
+
+func (c *compilerInputs) builderInputs() jobInputs {
+	return jobInputs{c.engineBinding, c.markdownPath}
+}
+
+func (c *compilation) buildActivationJob(data *WorkflowData, preActivation bool, safety, lock string) (*Job, []*ExpressionMapping, error) {
+	return c.builderInputs().buildActivationJob(c, data, preActivation, safety, lock)
+}
+
+func (c *jobBuilder) buildMainJob(data *WorkflowData, activation activationResult) (*Job, *WorkflowData, error) {
+	job, result, err := c.builderInputs().buildMainJob(c.compilation, c.stepOrderTracker, data, activation)
+	if err != nil {
+		return nil, nil, err
+	}
+	return job, result.data, nil
+}
+
+func (c *compilerInputs) collectPromptSections(data *WorkflowData) []PromptSection {
+	return c.collectBoundPromptSections(c.engineCatalog, data)
+}
+
+func (c *Compiler) testBuild(t *testing.T, data *WorkflowData, file fileInputs) *compilation {
+	t.Helper()
+	build, err := c.beginCompilation(data, file)
+	require.NoError(t, err)
+	return build
+}
+
+// Direct lint fixtures have no rendered safe outputs.
+func (c *compilation) lintCompiledWorkflow(data *WorkflowData, content, sourcePath string) error {
+	if !c.lint {
+		return nil
+	}
+	return c.lintFinalWorkflow(data, content, sourcePath, lintOrigins{actions: c.compilerGeneratedActionRefs(data, nil)})
+}
+
+// Standalone header fixtures bypass document preparation.
+func (c *compilerInputs) generateWorkflowHeader(yaml *strings.Builder, data *WorkflowData, frontmatterHash, bodyHash string, inventory headerInventory, repoConfig *RepoConfig) error {
+	return c.headerInputs(data).generateWorkflowHeader(yaml, data, frontmatterHash, bodyHash, inventory, repoConfig)
+}
+
+func (c *compilerInputs) generateManifestHeader(yaml *strings.Builder, data *WorkflowData, inventory headerInventory) error {
+	return generateManifestHeader(yaml, data, inventory, c.effectiveUseSamples(data))
+}
+
+// Generation-only fixtures can omit host validation, unlike production callers.
+func (c *Compiler) generateYAML(data *WorkflowData, markdownPath string) (string, []string, []string, error) {
+	build, err := c.beginCompilation(data, c.inputsFor(markdownPath))
+	if err != nil {
+		return "", nil, nil, err
+	}
+	defer c.acceptCompilation(build)
+	doc, err := build.prepareWorkflowYAML(data, jobInputs{build.engineBinding, markdownPath})
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return doc.finalize(markdownPath)
+}
 
 func containsInNonCommentLines(content, search string) bool {
 	lines := strings.SplitSeq(content, "\n")
@@ -101,4 +267,9 @@ func TestExtractJobSection(t *testing.T) {
 		got := extractJobSection(yamlContent, "missing")
 		assert.Empty(t, got)
 	})
+}
+
+func (c *compilation) buildSinglePushRepoMemoryStep(data *WorkflowData, memory RepoMemoryEntry, useRequire, idMap bool) string {
+	entry, _ := dailyAICRepoMemoryEntry(data)
+	return buildSinglePushRepoMemoryStep(c.references().generated, memory, useRequire, idMap, entry.ID)
 }

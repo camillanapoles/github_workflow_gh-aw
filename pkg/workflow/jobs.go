@@ -12,6 +12,9 @@ import (
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/workflow/actions"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 var jobLog = logger.New("workflow:jobs")
@@ -22,6 +25,7 @@ const runtimeFeaturesEnvVarExpression = "${{ vars.GH_AW_RUNTIME_FEATURES }}"
 const pushExperimentsStateJobName = string(constants.PushExperimentsStateJobName)
 const pushEvalsStateJobName = string(constants.PushEvalsStateJobName)
 const pushRepoMemoryJobName = string(constants.PushRepoMemoryJobName)
+const pushRoutingHistoryJobName = string(constants.PushRoutingHistoryJobName)
 const pushLedgerChangesJobName = string(constants.PushLedgerChangesJobName)
 const updateCacheMemoryJobName = string(constants.UpdateCacheMemoryJobName)
 
@@ -42,6 +46,7 @@ var runtimeFeaturesBuiltInJobNames = map[string]struct{}{
 	string(constants.ReportExperimentsJobName):   {},
 	pushEvalsStateJobName:                        {},
 	pushRepoMemoryJobName:                        {},
+	pushRoutingHistoryJobName:                    {},
 	pushLedgerChangesJobName:                     {},
 	updateCacheMemoryJobName:                     {},
 	updateDriveMemoryJobName:                     {},
@@ -55,23 +60,31 @@ type Job struct {
 	If                         string
 	HasWorkflowRunSafetyChecks bool // If true, the job's if condition includes workflow_run safety checks
 	PermissionsComment         string
-	Permissions                string
+	Permissions                *Permissions
+	AuthoredPermissions        *Permissions
+	permissionLayout           permissionLayout
 	CacheMode                  string
 	TimeoutMinutes             int
 	TimeoutMinutesExpression   string
 	Concurrency                string            // Job-level concurrency configuration
 	Environment                string            // Job environment configuration
+	Defaults                   string            // Job-level run defaults
 	Strategy                   string            // Job strategy configuration (matrix strategy)
 	Container                  string            // Job container configuration
 	Services                   string            // Job services configuration
+	Snapshot                   string            // Job snapshot configuration
+	CancelTimeoutMinutes       string            // Job cancellation timeout
 	Env                        map[string]string // Job-level environment variables
 	ContinueOnError            *bool             // continue-on-error flag for the job (nil means unset)
-	Steps                      []string
+	steps                      jobsteps.List
+	setup                      setupRequirements
+	storage                    storageRequirements
+	hasSecretMaskingSteps      bool
 	Needs                      []string          // Job dependencies (needs clause)
 	Outputs                    map[string]string // YAML-ready scalar snippets, emitted verbatim by WriteJobsYAML
 	actionsCondition           bool
 	experimentsBrokerReporter  bool
-	// Actions contributes typed steps after Steps, and typed conditions,
+	// Actions contributes trailing typed steps, and typed conditions,
 	// environment values, and output bindings. It is lowered after all job
 	// augmentation so output references can derive dependencies centrally.
 	Actions *actions.Job
@@ -83,7 +96,21 @@ type Job struct {
 	SecretsInherit bool              // When true, emits "secrets: inherit" (passes all caller secrets)
 }
 
-// JobManager manages a collection of jobs and handles dependency validation
+func (job *Job) ensurePermissions() *Permissions {
+	// Augment the scopes the initial job would emit, not the broader "all"
+	// defaults. An empty block contributes no grants to an additive merge.
+	job.permissionLayout = standardPermissions
+	if job.Permissions == nil || job.Permissions.IsExplicitEmpty() {
+		job.Permissions = tokenperms.New()
+	} else if job.Permissions.HasAll {
+		job.Permissions = job.Permissions.ForJob()
+	}
+	return job.Permissions
+}
+
+// JobManager owns the mutable graph for one build. Typed contributions are
+// lowered back into this graph atomically. Wiring, guards and activation metadata
+// can still change jobs afterwards, up to checkout indexing and rendering.
 type JobManager struct {
 	jobs     map[string]*Job
 	jobOrder []string // Job names in sorted alphabetical order
@@ -110,6 +137,9 @@ func (jm *JobManager) AddJob(job *Job) error {
 		return fmt.Errorf("job '%s' already exists", job.Name)
 	}
 
+	if err := job.steps.IndexMints(); err != nil {
+		return fmt.Errorf("cannot wire create-token in job %q: %w", job.Name, err)
+	}
 	jobLog.Printf("Adding job: %s", job.Name)
 	jm.jobs[job.Name] = job
 	jm.jobOrder = append(jm.jobOrder, job.Name)
@@ -124,35 +154,21 @@ func (jm *JobManager) GetJob(name string) (*Job, bool) {
 	return job, exists
 }
 
+// ordered visits the current jobs in emission order, without copying the map.
+func (jm *JobManager) ordered(yield func(string, *Job) bool) {
+	for _, name := range jm.jobOrder {
+		if !yield(name, jm.jobs[name]) {
+			return
+		}
+	}
+}
+
 // GetAllJobs returns all jobs in the manager
 func (jm *JobManager) GetAllJobs() map[string]*Job {
 	// Return a copy to prevent external modification
 	result := make(map[string]*Job)
 	maps.Copy(result, jm.jobs)
 	return result
-}
-
-// extractStepName extracts the step name from a YAML step string
-// Returns empty string if no name is found
-func extractStepName(stepYAML string) string {
-	// Look for "name: " in the step YAML
-	// Format is typically "      - name: Step Name" with various indentation
-	lines := strings.SplitSeq(stepYAML, "\n")
-	for line := range lines {
-		trimmed := strings.TrimSpace(line)
-		// Remove leading dash if present
-		trimmed = strings.TrimPrefix(trimmed, "-")
-		trimmed = strings.TrimSpace(trimmed)
-
-		if after, ok := strings.CutPrefix(trimmed, "name:"); ok {
-			// Extract the name value after "name:"
-			name := strings.TrimSpace(after)
-			// Remove quotes if present
-			name = strings.Trim(name, "\"'")
-			return name
-		}
-	}
-	return ""
 }
 
 // detectCycles uses DFS to detect cycles in the job dependency graph
@@ -162,12 +178,12 @@ func (jm *JobManager) detectCycles() error {
 	visitState := make(map[string]int)
 
 	// Initialize all jobs as unvisited
-	for jobName := range jm.jobs {
+	for _, jobName := range jm.jobOrder {
 		visitState[jobName] = 0
 	}
 
 	// Run DFS from each unvisited job
-	for jobName := range jm.jobs {
+	for _, jobName := range jm.jobOrder {
 		if visitState[jobName] == 0 {
 			if err := jm.dfsVisit(jobName, visitState); err != nil {
 				return err
@@ -206,33 +222,45 @@ func (jm *JobManager) dfsVisit(jobName string, visitState map[string]int) error 
 // *strings.Builder (e.g. generateWorkflowBody) should prefer this method over
 // RenderToYAML to reduce allocations.
 func (jm *JobManager) WriteJobsYAML(b *strings.Builder) {
-	jobLog.Printf("Rendering %d jobs to YAML", len(jm.jobs))
-	if len(jm.jobs) == 0 {
-		b.WriteString("jobs:\n")
-		return
-	}
+	jm.writeJobsYAML(b)
+}
 
+type checkoutPositions map[string][]int
+
+// The emitted document is authoritative for validation. Keep only the
+// positions of generated steps, adjusted for runner-specific insertions.
+func (jm *JobManager) writeJobsYAML(b *strings.Builder) checkoutPositions {
+	jobLog.Printf("Rendering %d jobs to YAML", len(jm.jobs))
 	b.WriteString("jobs:\n")
 
-	// jobOrder is kept sorted alphabetically by AddJob
-	for _, jobName := range jm.jobOrder {
-		job := jm.jobs[jobName]
+	var positions checkoutPositions
+	for name, job := range jm.ordered {
+		origins := job.steps.CheckoutOrigins()
 		if strings.TrimSpace(strings.TrimPrefix(job.RunsOn, "runs-on:")) == "windows-latest" &&
 			(job.Name != string(constants.ReportExperimentsJobName) || job.experimentsBrokerReporter) {
 			var jobYAML strings.Builder
 			jm.renderJobTo(&jobYAML, job)
-			b.WriteString(renderStepForRunner(jobYAML.String(), job.RunsOn, job.Name))
-			continue
+			var rendered string
+			rendered, origins = renderStepForRunnerWithOrigins(jobYAML.String(), job.RunsOn, job.Name, origins)
+			b.WriteString(rendered)
+		} else {
+			jm.renderJobTo(b, job)
 		}
-		jm.renderJobTo(b, job)
+		if job.steps.HasCheckouts() {
+			if positions == nil {
+				positions = make(checkoutPositions)
+			}
+			positions[name] = origins
+		}
 	}
+	return positions
 }
 
 // renderJobTo writes a single job to b directly, with no intermediate string allocation.
 //
 //nolint:largefunc // The renderer preserves the generated workflow field order.
 func (jm *JobManager) renderJobTo(b *strings.Builder, job *Job) {
-	jobLog.Printf("Rendering job: %s (steps=%d, needs=%d, reusable=%t)", job.Name, len(job.Steps), len(job.Needs), job.Uses != "")
+	jobLog.Printf("Rendering job: %s (steps=%d, needs=%d, reusable=%t)", job.Name, job.steps.Len(), len(job.Needs), job.Uses != "")
 
 	fmt.Fprintf(b, "  %s:\n", job.Name) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 
@@ -266,14 +294,14 @@ func (jm *JobManager) renderJobTo(b *strings.Builder, job *Job) {
 
 		if job.actionsCondition {
 			b.WriteString("    if: \"")
-			b.WriteString(escapeForYAMLDoubleQuoted(job.If))
+			b.WriteString(conditions.EscapeForYAMLDoubleQuoted(job.If))
 			b.WriteString("\"\n")
-		} else if hasNewlineInStringLiteral(job.If) {
+		} else if conditions.HasNewlineInStringLiteral(job.If) {
 			// The condition contains a literal newline inside a GitHub Actions expression string literal
 			// (e.g. startsWith(body, '/command\n') for matching bot comments with attribution metadata).
 			// Use a YAML double-quoted scalar so the \n escape is preserved as a real newline after
 			// YAML parsing, which GitHub Actions then evaluates correctly.
-			fmt.Fprintf(b, "    if: \"%s\"\n", escapeForYAMLDoubleQuoted(job.If)) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
+			fmt.Fprintf(b, "    if: \"%s\"\n", conditions.EscapeForYAMLDoubleQuoted(job.If)) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 		} else if strings.Contains(job.If, "\n") || len(job.If) > int(constants.MaxExpressionLineLength) {
 			// Use YAML folded style for multiline expressions or long expressions
 			b.WriteString("    if: >\n")
@@ -288,7 +316,7 @@ func (jm *JobManager) renderJobTo(b *strings.Builder, job *Job) {
 				}
 			} else {
 				// Long single-line expression, break it into logical lines
-				lines := BreakLongExpression(job.If)
+				lines := conditions.BreakLongExpression(job.If)
 				for _, line := range lines {
 					fmt.Fprintf(b, "      %s\n", strings.TrimSpace(line)) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 				}
@@ -323,6 +351,9 @@ func (jm *JobManager) renderJobTo(b *strings.Builder, job *Job) {
 	if job.Services != "" {
 		fmt.Fprintf(b, "    %s\n", job.Services) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 	}
+	if job.Defaults != "" {
+		fmt.Fprintf(b, "    %s\n", strings.TrimRight(job.Defaults, "\n")) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
+	}
 
 	// Add permissions section
 	if job.PermissionsComment != "" {
@@ -330,8 +361,11 @@ func (jm *JobManager) renderJobTo(b *strings.Builder, job *Job) {
 			fmt.Fprintf(b, "    %s\n", line) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 		}
 	}
-	if job.Permissions != "" {
-		fmt.Fprintf(b, "    %s\n", job.Permissions) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
+	if permissions := job.Permissions.RenderWithLayout(job.permissionLayout); permissions != "" {
+		if job.Name == string(constants.ConclusionJobName) {
+			permissions = strings.Replace(permissions, "      issues: write", "      issues: write # Enabled by issue reporting, safe outputs, steering, work queues, reaction cleanup, or explicit job permissions.", 1)
+		}
+		fmt.Fprintf(b, "    %s\n", permissions) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 	}
 	if job.CacheMode != "" {
 		b.WriteString("    cache-mode: " + job.CacheMode + "\n")
@@ -348,6 +382,12 @@ func (jm *JobManager) renderJobTo(b *strings.Builder, job *Job) {
 		fmt.Fprintf(b, "    timeout-minutes: %s\n", job.TimeoutMinutesExpression) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 	} else if job.TimeoutMinutes > 0 {
 		fmt.Fprintf(b, "    timeout-minutes: %d\n", job.TimeoutMinutes) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
+	}
+	if job.CancelTimeoutMinutes != "" {
+		fmt.Fprintf(b, "    %s\n", job.CancelTimeoutMinutes) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
+	}
+	if job.Snapshot != "" {
+		fmt.Fprintf(b, "    %s\n", job.Snapshot) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 	}
 
 	// Add continue-on-error only when explicitly set
@@ -420,12 +460,9 @@ func (jm *JobManager) renderJobTo(b *strings.Builder, job *Job) {
 		}
 	} else {
 		// Add steps section (only for non-reusable workflow jobs)
-		if len(job.Steps) > 0 {
+		if job.steps.Len() > 0 {
 			b.WriteString("    steps:\n")
-			for _, step := range job.Steps {
-				// Each step is already formatted with proper indentation
-				b.WriteString(step)
-			}
+			_ = job.steps.WriteYAML(b) // strings.Builder writes cannot fail.
 		}
 	}
 

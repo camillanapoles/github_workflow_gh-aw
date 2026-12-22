@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
@@ -83,7 +82,7 @@ func computeGeminiToolsCore(tools map[string]any) []string {
 		toolsCore = append(toolsCore, "web_fetch")
 	}
 
-	sort.Strings(toolsCore)
+	slices.Sort(toolsCore)
 	return toolsCore
 }
 
@@ -126,8 +125,9 @@ func computeGeminiShellTools(bashConfig any) []string {
 //     may have been written by convert_gateway_config_gemini.sh with MCP server
 //     configuration. The merge preserves the MCP server config while adding
 //     the context and tools settings.
-func (e *GeminiEngine) generateGeminiSettingsStep(workflowData *WorkflowData) GitHubActionStep {
-	geminiToolsLog.Printf("Generating Gemini settings step for: %s", workflowData.Name)
+func (e *GeminiEngine) geminiBaseConfigJSON(input engineInput) string {
+	workflowData := engineSettings(input)
+	geminiToolsLog.Printf("Generating Gemini settings step for: %s", workflowData.Name())
 
 	tools := withMountedCLIShellCommandsInRestrictedBash(workflowData)
 
@@ -156,6 +156,12 @@ func (e *GeminiEngine) generateGeminiSettingsStep(workflowData *WorkflowData) Gi
 		configJSON = []byte(`{"context":{"includeDirectories":["/tmp/"]},"tools":{"core":[]}}`)
 	}
 
+	return string(configJSON)
+}
+
+func (e *GeminiEngine) generateGeminiSettingsStep(workflowData *EngineRun) GitHubActionStep {
+	configJSON := e.geminiBaseConfigJSON(workflowData)
+
 	// Generate a shell script that:
 	// - Creates the .gemini directory if needed
 	// - Merges settings into an existing settings.json (from MCP gateway setup), or
@@ -181,7 +187,7 @@ fi`
 		"      - name: Write Gemini Config",
 	}
 	env := map[string]string{
-		"GH_AW_GEMINI_BASE_CONFIG": string(configJSON),
+		"GH_AW_GEMINI_BASE_CONFIG": configJSON,
 	}
 	stepLines = FormatStepWithCommandAndEnv(stepLines, command, env)
 	return GitHubActionStep(stepLines)
@@ -190,23 +196,30 @@ fi`
 // Gemini strictly filters shell environments in GitHub Actions. Preserve
 // explicit literal engine settings after agent overrides, never credentials or
 // runtime expressions.
-func (e *GeminiEngine) geminiShellEnvironment(data *WorkflowData) []string {
-	if data.EngineConfig == nil {
-		return nil
-	}
+func (e *GeminiEngine) geminiShellEnvironment(data *EngineRun) []string {
 	excluded := ComputeAWFExcludeEnvVarNames(data, e.GetRequiredSecretNames(data))
 	agentConfig := getAgentConfig(data)
 	var allowed []string
-	for name, value := range data.EngineConfig.Env {
-		if agentConfig != nil {
-			if override, ok := agentConfig.Env[name]; ok {
-				value = override
+	if data.EngineConfig() != nil {
+		for name, value := range data.EngineConfig().Env {
+			if agentConfig != nil {
+				if override, ok := agentConfig.Env[name]; ok {
+					value = override
+				}
+			}
+			if !slices.Contains(excluded, name) && !geminiSensitiveEnvName.MatchString(name) && !strings.Contains(value, "${{") {
+				allowed = append(allowed, name)
 			}
 		}
-		if !slices.Contains(excluded, name) && !geminiSensitiveEnvName.MatchString(name) && !strings.Contains(value, "${{") {
-			allowed = append(allowed, name)
+	}
+	if usesWebFetchMCPForEngine(e, data) {
+		for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE"} {
+			if !slices.ContainsFunc(excluded, func(value string) bool { return strings.EqualFold(value, name) }) &&
+				!slices.ContainsFunc(allowed, func(value string) bool { return strings.EqualFold(value, name) }) {
+				allowed = append(allowed, name)
+			}
 		}
 	}
-	sort.Strings(allowed)
+	slices.Sort(allowed)
 	return allowed
 }

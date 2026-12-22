@@ -119,13 +119,13 @@ func TestAddCommentTargetRepoIntegration(t *testing.T) {
 			// Create compiler with trial mode if needed
 			compiler := NewCompiler()
 			if tt.trialLogicalRepoSlug != "" {
-				compiler.SetTrialMode(true)
-				compiler.SetTrialLogicalRepoSlug(tt.trialLogicalRepoSlug)
+				compiler.trialMode = true
+				compiler.trialLogicalRepoSlug = tt.trialLogicalRepoSlug
 			}
 
 			// Parse workflow data
 			workflowData := &WorkflowData{
-				Name: tt.frontmatter["name"].(string),
+				DisplayName: tt.frontmatter["name"].(string),
 			}
 
 			// Extract safe outputs configuration
@@ -136,13 +136,13 @@ func TestAddCommentTargetRepoIntegration(t *testing.T) {
 			}
 
 			// Build the consolidated safe outputs job (handler manager)
-			job, _, err := compiler.buildConsolidatedSafeOutputsJob(workflowData, "main", "")
+			job, _, err := withTestJobs(compiler).buildConsolidatedSafeOutputsJob(workflowData, "main", "")
 			if err != nil {
 				t.Fatalf("Failed to build consolidated safe outputs job: %v", err)
 			}
 
 			// Convert steps to string to check for target-repo in handler config
-			jobYAML := strings.Join(job.Steps, "")
+			jobYAML := strings.Join(job.stepFragments(), "")
 
 			if tt.shouldHaveTargetRepo {
 				// Check that target-repo is in the handler config JSON

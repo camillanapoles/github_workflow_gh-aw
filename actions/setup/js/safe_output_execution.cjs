@@ -1,7 +1,8 @@
 // @ts-check
 
 const { ERR_PERMISSION } = require("./error_codes.cjs");
-const { classifySafeOutputResult, pickOutcomeField } = require("./safe_outputs_status.cjs");
+const { classifySafeOutputResult, isSafeOutputExecutionStatus, pickOutcomeField } = require("./safe_outputs_status.cjs");
+const { parseRepoSlug, isExactRepoSlug } = require("./repo_helpers.cjs");
 const { AsyncLocalStorage } = require("node:async_hooks");
 
 const invocationContext = new AsyncLocalStorage();
@@ -51,7 +52,6 @@ function projectAuthorization(source) {
   return result;
 }
 
-const EXECUTION_STATUSES = new Set(["success", "failed", "skipped", "warning", "cancelled", "deferred", "delegated", "staged", "failure"]);
 const RESULT_URL_FIELDS = [
   "url",
   "html_url",
@@ -71,6 +71,12 @@ const RESULT_URL_FIELDS = [
   "workflow_run_url",
 ];
 
+/** @param {unknown} value @returns {string|undefined} */
+function canonicalSafeOutputRepo(value) {
+  if (typeof value !== "string" || value.length > 200 || value.trim() !== value) return undefined;
+  return isExactRepoSlug(parseRepoSlug(value)) ? value : undefined;
+}
+
 /**
  * Keep resource identity, never signed query parameters or free-form URL paths.
  * Unknown providers are omitted rather than risking titles or credentials.
@@ -87,7 +93,7 @@ function canonicalSafeOutputUrl(value) {
     const advisory = /^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/security\/advisories\/GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}\/?$/.test(url.pathname);
     if (
       !advisory &&
-      !/^\/(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:(?:issues|pull|discussions|runs|check-runs|actions\/artifacts|security\/code-scanning)\/[0-9]+|actions\/runs\/[0-9]+(?:\/(?:artifacts|job)\/[0-9]+)?|commit\/[a-fA-F0-9]{40,64})|(?:users|orgs)\/[A-Za-z0-9_.-]+\/projects\/[0-9]+)\/?$/.test(
+      !/^\/(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:(?:issues|pull|discussions|runs|check-runs|actions\/artifacts|security\/code-scanning)\/[0-9]+|pull\/[1-9][0-9]*\/artifacts\/[1-9][0-9]*|actions\/runs\/[0-9]+(?:\/(?:artifacts|job)\/[0-9]+)?|commit\/[a-fA-F0-9]{40,64})|(?:users|orgs)\/[A-Za-z0-9_.-]+\/projects\/[0-9]+)\/?$/.test(
         url.pathname
       )
     )
@@ -102,11 +108,54 @@ function canonicalSafeOutputUrl(value) {
 }
 
 /**
+ * @param {any} source
+ * @returns {import("./types/unified_session").PullRequestArtifactEvidence | undefined}
+ */
+function projectPullRequestArtifact(source) {
+  if (!source || typeof source !== "object" || Array.isArray(source)) return undefined;
+  /** @type {import("./types/unified_session").PullRequestArtifactEvidence} */
+  const artifact = {};
+  for (const key of ["identifier", "pull_request_number"]) {
+    if (Number.isSafeInteger(source[key]) && source[key] > 0) artifact[key] = source[key];
+  }
+  if (Number.isSafeInteger(source.size_bytes) && source.size_bytes >= 0) artifact.size_bytes = source.size_bytes;
+  if (typeof source.name === "string" && /^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._-]{0,230}$/u.test(source.name)) artifact.name = source.name;
+  if (source.artifact_type === "generic" || source.artifact_type === "embedded_html") artifact.artifact_type = source.artifact_type;
+  const repo = canonicalSafeOutputRepo(source.repository);
+  if (repo) artifact.repository = repo;
+  if (typeof source.commit_oid === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(source.commit_oid)) artifact.commit_oid = source.commit_oid;
+  if (typeof source.sha256 === "string" && /^[a-f0-9]{64}$/i.test(source.sha256)) artifact.sha256 = source.sha256;
+  if (["created", "versioned", "staged", "failed", "indeterminate"].includes(source.outcome)) artifact.outcome = source.outcome;
+  if (typeof source.error_class === "string" && /^[a-z_]{1,80}$/.test(source.error_class)) artifact.error_class = source.error_class;
+  return Object.keys(artifact).length ? artifact : undefined;
+}
+
+/**
+ * @param {any} source
+ * @returns {Array<{name?: string, success: boolean, url?: string, number?: number, error?: string}>}
+ */
+function projectPullRequestArtifactResults(source) {
+  if (!Array.isArray(source)) return [];
+  return source.slice(0, 5).flatMap(entry => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const result = { success: entry.success === true };
+    if (typeof entry.name === "string" && entry.name.length <= 462 && !/[\u0000-\u001f\u007f]/.test(entry.name)) result.name = entry.name;
+    const url = canonicalSafeOutputUrl(entry.url);
+    if (url) result.url = url;
+    if (Number.isSafeInteger(entry.number) && entry.number > 0) result.number = entry.number;
+    if (typeof entry.error === "string" && entry.error.length <= 256 && !/[\u0000-\u001f\u007f]/.test(entry.error)) result.error = entry.error;
+    return [result];
+  });
+}
+
+/**
  * Project safe-output execution evidence through one allowlist.
  * @param {any} source
+ * @param {boolean} [includeRevision]
+ * @param {boolean} [includeArtifactResults]
  * @returns {Record<string, any>}
  */
-function projectSafeOutputData(source) {
+function projectSafeOutputData(source, includeRevision = false, includeArtifactResults = false) {
   const data = {};
   if (!source || typeof source !== "object" || Array.isArray(source)) return data;
   for (const key of ["type", "repo", "provider", "identifier", "errorCode"]) {
@@ -118,14 +167,32 @@ function projectSafeOutputData(source) {
   }
   if (typeof source.output_id === "string" && /^so_[A-Za-z0-9_-]{12}$/.test(source.output_id)) data.output_id = source.output_id;
   if (source.identifier === null) data.identifier = null;
-  if (EXECUTION_STATUSES.has(source.status)) data.status = source.status;
+  if (isSafeOutputExecutionStatus(source.status) || source.status === "failure") data.status = source.status;
   if (typeof source.staged === "boolean") data.staged = source.staged;
   if (typeof source.execution_trace === "string" && source.execution_trace.length <= 1024 && /^[A-Za-z]{4}(?:_[A-Za-z]{4})*$/.test(source.execution_trace)) data.execution_trace = source.execution_trace;
   if (source.operation_outcome === "indeterminate") data.operation_outcome = "indeterminate";
+  if (includeRevision) {
+    if (source.type === "create_pull_request" && source.metadata?.fallback_used === true) data.metadata = { fallback_used: true };
+    const headRepo = canonicalSafeOutputRepo(source.head_repo ?? source.headRepo);
+    const normalizeFullCommitSHA = value => (typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value) ? value : undefined);
+    const commitSha = source.commit_sha_unconfirmed === true ? undefined : normalizeFullCommitSHA(source.commit_sha ?? source.commitSha);
+    const headSha = normalizeFullCommitSHA(source.head_sha ?? source.headSha);
+    const rawRevisionStatus = source.revision_status ?? source.revisionStatus;
+    const hasRevisionEvidence = rawRevisionStatus !== undefined || source.head_sha !== undefined || source.headSha !== undefined;
+    const revisionStatus = rawRevisionStatus === "unavailable" ? "unavailable" : headSha && (rawRevisionStatus === undefined || rawRevisionStatus === "confirmed") ? "confirmed" : hasRevisionEvidence ? "unavailable" : undefined;
+    if (headRepo) data.headRepo = headRepo;
+    if (revisionStatus && commitSha) data.commitSha = commitSha;
+    if (revisionStatus === "confirmed") data.headSha = headSha;
+    if (revisionStatus) data.revisionStatus = revisionStatus;
+  }
   const authorization = projectAuthorization(source.authorization);
   if (authorization) data.authorization = authorization;
   const url = canonicalSafeOutputUrl(source.url);
   if (url) data.url = url;
+  if (includeArtifactResults) {
+    const artifacts = projectPullRequestArtifactResults(source.artifacts);
+    if (artifacts.length) data.artifacts = artifacts;
+  }
   return data;
 }
 
@@ -144,20 +211,27 @@ function buildSafeOutputExecutions(results, staged = false) {
       const status = classifySafeOutputResult(item);
       const isStaged = staged || pickOutcomeField(item, "staged") === true;
       const url = !isStaged && (status === "success" || status === "warning") ? RESULT_URL_FIELDS.map(field => canonicalSafeOutputUrl(result?.[field])).find(Boolean) : undefined;
+      const artifact = record.type === "create_pull_request_artifact" ? projectPullRequestArtifact(result?.artifact) : undefined;
       return {
         timestamp: new Date().toISOString(),
-        ...projectSafeOutputData({
-          type: record.type,
-          messageIndex: record.messageIndex,
-          output_id: record.output_id,
-          errorCode: record.errorCode,
-          status: isStaged && status === "success" ? "staged" : status,
-          staged: isStaged,
-          operation_outcome: pickOutcomeField(item, "operation_outcome"),
-          execution_trace: pickOutcomeField(item, "execution_trace"),
-          authorization: record.authorization,
-          url,
-        }),
+        ...(artifact ? { artifact } : {}),
+        ...projectSafeOutputData(
+          {
+            type: record.type,
+            messageIndex: record.messageIndex,
+            output_id: record.output_id,
+            errorCode: record.errorCode,
+            status: isStaged && status === "success" ? "staged" : status,
+            staged: isStaged,
+            operation_outcome: pickOutcomeField(item, "operation_outcome"),
+            execution_trace: pickOutcomeField(item, "execution_trace"),
+            authorization: record.authorization,
+            url,
+            artifacts: record.type === "create_pull_request" ? result?.artifacts : undefined,
+          },
+          false,
+          true
+        ),
       };
     });
   });
@@ -196,4 +270,15 @@ function finalizeBufferedReviewExecutions(results, repo, prNumber, review) {
   }
 }
 
-module.exports = { canonicalSafeOutputUrl, projectSafeOutputData, buildSafeOutputExecutions, finalizeBufferedReviewExecutions, withSafeOutputInvocation, currentSafeOutputInvocation, authorizeSafeOutputInvocation, projectAuthorization };
+module.exports = {
+  canonicalSafeOutputUrl,
+  projectSafeOutputData,
+  projectPullRequestArtifact,
+  projectPullRequestArtifactResults,
+  buildSafeOutputExecutions,
+  finalizeBufferedReviewExecutions,
+  withSafeOutputInvocation,
+  currentSafeOutputInvocation,
+  authorizeSafeOutputInvocation,
+  projectAuthorization,
+};

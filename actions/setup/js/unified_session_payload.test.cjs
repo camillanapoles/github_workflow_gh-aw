@@ -12,8 +12,8 @@ import { normalizeCodexSession } from "./codex_session.cjs";
 import { normalizeClaudeSession } from "./claude_session.cjs";
 import { normalizeCopilotSession } from "./copilot_session.cjs";
 import { normalizeGeminiSession } from "./gemini_session.cjs";
-import { collapseStreamedMessages } from "./agent_session_render.cjs";
-import { reconcileSessionUsage, selectSessionResult, sessionTokenTotal } from "./agent_session.cjs";
+import { collapseStreamedMessages, redactSessionForPublication } from "./agent_session_render.cjs";
+import { reconcileSessionUsage, redactArtifactToolCalls, selectSessionResult, sessionTokenTotal } from "./agent_session.cjs";
 import { createSessionValidator, validateSession } from "./scripts/validate_session.cjs";
 import { dynamicWorkflow } from "./fixtures/claude_dynamic_workflow.cjs";
 import { DYNAMIC_WORKFLOW_EVENT_TYPES } from "./dynamic_workflow_session.cjs";
@@ -21,6 +21,134 @@ import { failure as claudeFailures } from "./fixtures/claude_ci_sessions.cjs";
 import { createSessionLookups } from "./grader_session.cjs";
 import { sessionTimestampNs } from "./unified_session_order.cjs";
 import { useModelOverrides } from "./fixtures/model_overrides.cjs";
+
+it("omits PR artifact bodies and echoed inputs from telemetry without changing execution data", () => {
+  const toolName = "mcp__safe_outputs__create_pull_request_artifact";
+  const input = { content: "PRIVATE", file: "PRIVATE.html", attachments: ["PRIVATE.png"] };
+  const events = [
+    { type: "assistant.message", data: { content: "Hello", toolRequests: [{ toolName, arguments: input }] } },
+    { type: "tool.execution_start", data: { toolCallId: "a", toolName, input, arguments: JSON.stringify(input) }, message: { content: [{ type: "tool_use", name: toolName, input }] } },
+    { type: "tool.execution_update", data: { toolCallId: "a", delta: "PRIVATE" } },
+    { type: "tool.execution_complete", data: { toolCallId: "a", success: false, result: input, output: "PRIVATE", error: "PRIVATE" }, tool_use_result: "PRIVATE" },
+    { type: "tool.execution_start", data: { toolCallId: "b", toolName: "edit", input: { content: "retained" } } },
+  ];
+  const original = structuredClone(events);
+  for (const telemetry of [
+    serializeSessionArtifact(events),
+    JSON.stringify(redactSessionForPublication(events, text => text)),
+    JSON.stringify(mergeSessionSources([{ component: "agent", phase: "agent", path: "agent-session.jsonl", events }])),
+  ]) {
+    expect(telemetry).not.toContain("PRIVATE");
+    expect(telemetry).toContain("retained");
+    expect(telemetry).toContain(toolName);
+  }
+  expect(normalizeUnifiedSessionEvent(events[1]).data).not.toHaveProperty("input");
+  expect(events).toEqual(original);
+});
+
+it("redacts inline safeoutputs CLI calls and their scoped nested results", () => {
+  const command = `safeoutputs create_pull_request_artifact '{"content":"CLI_PRIVATE"}'`;
+  const events = [
+    { type: "assistant.message", sessionId: "s1", agentId: "a1", data: { toolRequests: [{ toolCallId: "same", toolName: "bash", arguments: JSON.stringify({ command }) }] } },
+    { type: "tool.execution_start", sessionId: "s1", agentId: "a1", data: { toolCallId: "same", toolName: "bash", input: { command } }, message: { content: "CLI_PRIVATE" } },
+    { type: "tool.execution_update", sessionId: "s1", agentId: "a1", data: { toolCallId: "same", output: "UPDATE_PRIVATE" } },
+    { type: "tool.execution_complete", sessionId: "s1", agentId: "a1", data: { toolCallId: "same", toolName: "bash", result: "RESULT_PRIVATE" }, tool_use_result: "ENVELOPE_PRIVATE" },
+    { type: "tool.execution_complete", sessionId: "s2", agentId: "a1", data: { toolCallId: "same", result: "OTHER_SESSION" } },
+    { type: "tool.execution_complete", sessionId: "s1", agentId: "a2", data: { toolCallId: "same", result: "OTHER_CALLER" } },
+    {
+      type: "assistant.message",
+      data: { nested: { sessionId: "s3", agentId: "a3", message: { content: [{ type: "tool_use", id: "nested", name: "mcp__safe_outputs__create_pull_request_artifact", input: { content: "NESTED_PRIVATE" } }] } } },
+    },
+    { type: "tool.execution_complete", data: { sessionId: "s3", agentId: "a3", toolCallId: "nested", result: "NESTED_RESULT_PRIVATE" } },
+    { type: "tool.execution_complete", data: { sessionId: "s3", agentId: "a4", toolCallId: "nested", result: "OTHER_NESTED_CALLER" } },
+  ];
+  const original = structuredClone(events);
+  const projected = redactArtifactToolCalls(events);
+  const text = JSON.stringify(projected);
+  expect(text).not.toContain("PRIVATE");
+  for (const retained of ["OTHER_SESSION", "OTHER_CALLER", "OTHER_NESTED_CALLER"]) expect(text).toContain(retained);
+  expect(projected[3].data).toMatchObject({ toolCallId: "same", toolName: "bash" });
+  expect(events).toEqual(original);
+  expect(normalizeUnifiedSessionEvent(events[1]).data).not.toHaveProperty("input");
+  for (const telemetry of [
+    serializeSessionArtifact(events),
+    JSON.stringify(redactSessionForPublication(events, text => text)),
+    JSON.stringify(mergeSessionSources([{ component: "agent", phase: "agent", path: "agent-session.jsonl", events }])),
+  ]) {
+    expect(telemetry).not.toContain("PRIVATE");
+    expect(telemetry).toContain("OTHER_CALLER");
+  }
+});
+
+it("keeps repeated tool IDs distinct across parent and conversation scopes", () => {
+  const toolName = "mcp__safe_outputs__create_pull_request_artifact";
+  const events = [
+    { type: "tool.execution_start", data: { session_id: "s", parent_tool_use_id: "p1", conversationId: "c1", toolCallId: "id", toolName, input: { content: "PRIVATE" } } },
+    { type: "tool.execution_complete", data: { session_id: "s", parent_tool_use_id: "p1", conversationId: "c1", toolCallId: "id", result: "PRIVATE" } },
+    { type: "tool.execution_complete", data: { session_id: "s", parent_tool_use_id: "p2", conversationId: "c1", toolCallId: "id", result: "OTHER_PARENT" } },
+    { type: "tool.execution_complete", data: { session_id: "s", parent_tool_use_id: "p1", conversationId: "c2", toolCallId: "id", result: "OTHER_CONVERSATION" } },
+  ];
+  const projected = redactArtifactToolCalls(events);
+  expect(JSON.stringify(projected)).not.toContain("PRIVATE");
+  expect(projected[0].data).toMatchObject({ session_id: "s", parent_tool_use_id: "p1", conversationId: "c1" });
+  expect(projected.slice(2)).toEqual(events.slice(2));
+  expect(redactArtifactToolCalls(projected)).toEqual(projected);
+});
+
+it.each([
+  { toolName: "bash", input: { command: `printf ok; safeoutputs create_pull_request_artifact '{"body":"PRIVATE"}'` } },
+  { name: "functions.shell", arguments: JSON.stringify({ command: `safeoutputs create-pull-request-artifact '{"file":"PRIVATE"}'` }) },
+  { toolName: "bash", input: false, command: `safeoutputs create_pull_request_artifact '{"body":"PRIVATE"}'` },
+  { toolName: "bash", args: { command: `safeoutputs create_pull_request_artifact '{"body":"PRIVATE"}'` } },
+])("redacts CLI calls in native tool request variants", request => {
+  const events = [
+    { type: "assistant.message", data: { toolRequests: [{ id: "call", ...request }] } },
+    { type: "tool.execution_complete", data: { toolCallId: "call", output: "PRIVATE" } },
+  ];
+  expect(JSON.stringify(redactArtifactToolCalls(events))).not.toContain("PRIVATE");
+});
+
+it("preserves context attribution, explicit tool classification, and bounded research metadata", () => {
+  const scope = { agentId: "child", conversationId: "session" };
+  const retrieval = {
+    ...scope,
+    retrievalId: "lookup",
+    mechanism: "native-search",
+    status: "success",
+    sourceId: "history",
+    sourceSequence: 0,
+    returnedTokens: 0,
+    attributions: [{ callId: "call", tokens: 0, text: "not collected" }],
+    evidence: [{ id: "record", sourceId: "history", sequence: 0, text: "not collected" }],
+    text: "not collected",
+  };
+  expect(normalizeUnifiedSessionEvent({ type: "history.retrieval", data: retrieval }).data).toEqual({
+    ...scope,
+    retrievalId: "lookup",
+    mechanism: "native-search",
+    status: "success",
+    sourceId: "history",
+    sourceSequence: 0,
+    returnedTokens: 0,
+    attributions: [{ callId: "call", tokens: 0 }],
+    evidence: [{ id: "record", sourceId: "history", sequence: 0 }],
+  });
+  const action = { ...scope, toolCallId: "tool", contextActionKind: "history" };
+  expect(normalizeUnifiedSessionEvent({ type: "tool.execution_start", data: { ...action, input: { query: "example" } } }).data).toEqual({ ...action, input: { query: "example" } });
+  expect(normalizeUnifiedSessionEvent({ type: "tool.execution_complete", data: { ...action, success: false } }).data).toEqual({ ...action, success: false });
+  const research = { reference: "paper", section: "2", relationship: "adapted" };
+  expect(
+    normalizeUnifiedSessionEvent({
+      type: "grader.manifest",
+      data: {
+        graders: [
+          { id: "a", research: { ...research, raw: "not collected" } },
+          { id: "b", research: { ...research, section: { invalid: true } } },
+        ],
+      },
+    }).data.graders
+  ).toEqual([{ id: "a", research }, { id: "b" }]);
+});
 
 describe("essential unified session payloads", () => {
   let restoreModels;
@@ -211,6 +339,23 @@ describe("essential unified session payloads", () => {
       expect(JSON.parse(serialized.trim()).data.structuredContent).toEqual({ stdout: "***\n", stderr: "", exit_code: 0, nested: { "***": "***" } });
     }
     expect(() => serializeSessionArtifact([{ ...event, id: "SANITIZED_MASK" }], ["SANITIZED_MASK"], { rejectStructuralRedaction: true })).toThrow("Session redaction changed structural fields");
+  });
+
+  it("redacts a runtime mask that extends beyond an installation token before session publication", () => {
+    const token = `ghs_123456_header.payload_${"a-".repeat(250)}.signature`;
+    const secret = `${token}:private-suffix`;
+    const events = [{ type: "assistant.message", data: { content: secret } }];
+    const serialized = serializeSessionArtifact(events, [secret], { rejectStructuralRedaction: true, secretValues: [] });
+    expect(serialized).not.toContain(token);
+    expect(serialized).not.toContain("private-suffix");
+    expect(JSON.parse(serialized).data.content).toBe("***");
+  });
+
+  it("redacts escaped runtime masks in nested session payloads", () => {
+    const secret = 'synthetic"private\\credential';
+    const events = [{ type: "assistant.message", data: { content: JSON.stringify({ credential: secret }) } }];
+    const serialized = serializeSessionArtifact(events, [secret], { rejectStructuralRedaction: true, secretValues: [] });
+    expect(JSON.parse(JSON.parse(serialized).data.content)).toEqual({ credential: "***" });
   });
 
   it("preserves observed Codex reconnect progress separately from harness attempts", () => {
@@ -721,6 +866,31 @@ describe("essential unified session payloads", () => {
     for (const event of unified) expect(validate(event), JSON.stringify(validate.errors)).toBe(true);
   });
 
+  it("projects and schema-validates firewall.agent_runtime_outcome and rejects invalid payloads", () => {
+    const record = {
+      schemaVersion: 1,
+      invocationId: "550e8400-e29b-41d4-a716-446655440000",
+      outcome: "timed_out",
+      exitCode: 124,
+      agentTimeoutMinutes: 20,
+      recordedAt: "2026-12-10T00:20:00.000Z",
+    };
+    const [unified] = mergeSessionSources([
+      {
+        component: "firewall",
+        phase: "agent",
+        path: "sandbox/firewall/logs/api-proxy-logs/agent-runtime/host-outcome.json",
+        events: [{ type: "firewall.agent_runtime_outcome", timestamp: record.recordedAt, data: { ...record, extra: "dropped" } }],
+      },
+    ]);
+    expect(unified.data).toEqual(record);
+    expect(normalizeUnifiedSessionEvent(unified).data).toEqual(record);
+    const validate = createSessionValidator("unified").event;
+    expect(validate(unified), JSON.stringify(validate.errors)).toBe(true);
+    expect(() => normalizeUnifiedSessionEvent({ type: "firewall.agent_runtime_outcome", data: { ...record, outcome: "unknown" } })).toThrow(/ERR_VALIDATION/);
+    expect(() => normalizeUnifiedSessionEvent({ type: "firewall.agent_runtime_outcome", data: { ...record, exitCode: 256 } })).toThrow(/ERR_VALIDATION/);
+  });
+
   it("retains diagnostic severity and refusal correlation without duplicate native envelopes", () => {
     const events = [
       { type: "session.error", agentId: "child", parentToolCallId: "parent", data: { severity: "warning", status: "warning", code: 0, error: null, message: "", content: "exact\n", sourceType: "error", opaque: "omit" } },
@@ -933,7 +1103,7 @@ describe("essential unified session payloads", () => {
     ["tool.execution_start", { toolName: "bash", arguments: { command: "cat restricted-file" } }, { toolName: "bash", input: { command: "cat restricted-file" } }],
     ["tool.execution_complete", { result: false, output: null, is_error: true, duration_ms: 0, exit_code: 1, metadata: "duplicate" }, { output: null, result: false, isError: true, durationMs: 0, exitCode: 1 }],
     ["tool.execution_complete", { toolCallId: "declined", status: "declined", exit_code: null }, { toolCallId: "declined", status: "declined", exitCode: null }],
-    ["session.init", { sourceEngine: "copilot", model: "fixture", session_id: "session", tools: Array(100).fill("large descriptor") }, { sourceEngine: "copilot", model: "fixture", sessionId: "session" }],
+    ["session.init", { sourceEngine: "copilot", model: "fixture", session_id: "session", tools: Array(100).fill("large descriptor") }, { sourceEngine: "copilot", model: "fixture", sessionId: "session", availableTools: [] }],
     ["session.init", { sourceEngine: "kiro", agent_version: "2.31.1", provider: "github", credentials: "omit" }, { sourceEngine: "kiro", agentVersion: "2.31.1", provider: "github" }],
     ["session.start", { agentVersion: "2.31.1", provider: "github", model: "auto", headers: "omit" }, { agentVersion: "2.31.1", provider: "github", model: "auto" }],
     ["firewall.http_access", { domain: "example.com", http_status: 0, squid_request_status: "DENIED", credentials: "omit" }, { host: "example.com", status: 0, decision: "DENIED" }],
@@ -956,6 +1126,12 @@ describe("essential unified session payloads", () => {
       { jobResult: "success", conclusion: "warning", reason: "threat_detected", secretLeak: false, promptInjection: false, maliciousPatch: true },
     ],
     ["safe_output.request", { type: "create_issue", repo: "example/repo", body: "omit", title: "omit" }, { type: "create_issue", repo: "example/repo" }],
+    [
+      "safe_output.result",
+      { type: "push_to_pull_request_branch", repo: "product/app", head_repo: "automation/app-fork", commit_sha: "a".repeat(40), head_sha: "b".repeat(40), revision_status: "confirmed", metadata: { secret: "omit" } },
+      { type: "push_to_pull_request_branch", repo: "product/app", headRepo: "automation/app-fork", commitSha: "a".repeat(40), headSha: "b".repeat(40), revisionStatus: "confirmed" },
+    ],
+    ["safe_output.request", { type: "push_to_pull_request_branch", head_repo: "automation/app-fork", commit_sha: "a".repeat(40), head_sha: "b".repeat(40), revision_status: "confirmed" }, { type: "push_to_pull_request_branch" }],
     ["safe_output.result", { type: "create_issue", number: 0, identifier: null, body: "omit" }, { type: "create_issue", number: 0, identifier: null }],
     ["eval.result", { id: "quality", answer: false, question: "omit", model: "fixture" }, { id: "quality", answer: false, model: "fixture" }],
     ["experiment.assignment", { experiment: "B" }, { assignments: { experiment: "B" } }],
@@ -978,14 +1154,33 @@ describe("essential unified session payloads", () => {
     ).toEqual({ type, data: { model: "fixture" } });
   });
 
+  it.each([
+    ["safe_output.result", "create_pull_request", true, { fallback_used: true }],
+    ["safe_output.result", "create_pull_request", false, undefined],
+    ["safe_output.result", "create_pull_request", "true", undefined],
+    ["safe_output.result", "create_pull_request", undefined, undefined],
+    ["safe_output.result", "create_issue", true, undefined],
+    ["safe_output.request", "create_pull_request", true, undefined],
+    ["safe_output.execution", "create_pull_request", true, undefined],
+    ["safe_output.error", "create_pull_request", true, undefined],
+  ])("restricts fallback evidence to explicit create-PR result metadata (%s, %s, %s)", (type, outputType, marker, expected) => {
+    const event = normalizeUnifiedSessionEvent({
+      type,
+      data: { type: outputType, url: "https://github.com/acme/repo/issues/42", metadata: { fallback_used: marker, private: "PRIVATE_METADATA" } },
+    });
+    expect(event.data.metadata).toEqual(expected);
+    expect(JSON.stringify(event)).not.toContain("PRIVATE_METADATA");
+    expect(normalizeUnifiedSessionEvent(event)).toEqual(event);
+  });
+
   it("flattens RPC metadata but excludes arguments, response bodies, and error context", () => {
     const events = [
-      { type: "mcp.rpc.request", data: { server_id: "github", payload: { id: 0, method: "tools/call", params: { name: "list_issues", arguments: { token: "PRIVATE_RPC_ARGUMENT" } } } } },
+      { type: "mcp.rpc.request", data: { server_id: "github", session_id: "resumed-session", payload: { id: 0, method: "tools/call", params: { name: "list_issues", arguments: { token: "PRIVATE_RPC_ARGUMENT" } } } } },
       { type: "mcp.rpc.response", data: { server_name: "github", payload: { id: 0, result: { content: "PRIVATE_RPC_BODY" }, error: { code: 0, message: "rejected", data: "PRIVATE_ERROR_CONTEXT" } } } },
     ];
     const compact = events.map(normalizeUnifiedSessionEvent);
     expect(compact.map(event => event.data)).toEqual([
-      { serverName: "github", rpcId: 0, method: "tools/call", toolName: "list_issues" },
+      { serverName: "github", sessionId: "resumed-session", rpcId: 0, method: "tools/call", toolName: "list_issues" },
       { serverName: "github", rpcId: 0, error: { code: 0, message: "rejected" } },
     ]);
     expect(JSON.stringify(compact)).not.toContain("PRIVATE_");
@@ -1023,6 +1218,54 @@ describe("essential unified session payloads", () => {
     const metadata = normalizeUnifiedSessionEvent({ type: "workflow.info", data: { engine: "claude", model: "requested", event_name: "schedule", cli_version: "1.0", mcpg_version: "2.0" } });
     expect(metadata.data).toEqual({ engineId: "claude", cliVersion: "1.0", mcpgVersion: "2.0", model: "requested", requestedModel: "requested", triggerType: "schedule" });
     expect(normalizeUnifiedSessionEvent(metadata)).toEqual(metadata);
+  });
+
+  it.each(["eager", "lazy", "unrecognized"])("keeps only valid resolved system prompt modes (%s)", mode => {
+    const metadata = normalizeUnifiedSessionEvent({ type: "workflow.info", data: { system_prompt_mode: mode } });
+    expect(metadata.data).toEqual(mode === "unrecognized" ? {} : { systemPromptMode: mode });
+  });
+
+  it.each(["a".repeat(40), "b".repeat(64)])("retains executing workflow provenance and allowlisted environment (%s)", workflowSha => {
+    const workflowRef = "org/platform/.github/workflows/worker.lock.yml@refs/tags/v1";
+    const metadata = normalizeUnifiedSessionEvent({
+      type: "workflow.info",
+      data: {
+        workflow_ref: workflowRef,
+        workflow_sha: workflowSha,
+        split_signature: `sha256:${"d".repeat(64)}`,
+        split_format_version: 1,
+        split_callee_version: "v1.2.3",
+        sha: "c".repeat(40),
+        caller_workflow_ref: "org/caller/.github/workflows/main.yml@refs/heads/main",
+        execution_environment: { os: "Linux", architecture: "ARM64", imageOS: "ubuntu24", imageVersion: "20261201.1", RUNNER_NAME: "private-name", token: "private-token" },
+      },
+    });
+    expect(metadata.data).toEqual({
+      workflowRef,
+      workflowSha,
+      splitSignature: `sha256:${"d".repeat(64)}`,
+      splitFormatVersion: 1,
+      splitCalleeVersion: "v1.2.3",
+      sha: "c".repeat(40),
+      callerWorkflowRef: "org/caller/.github/workflows/main.yml@refs/heads/main",
+      executionEnvironment: { os: "Linux", architecture: "ARM64", imageOS: "ubuntu24", imageVersion: "20261201.1" },
+    });
+    expect(normalizeUnifiedSessionEvent(metadata)).toEqual(metadata);
+    const validate = createSessionValidator("unified").event;
+    expect(validate({ ...metadata, provenance: { component: "workflow", phase: "activation", path: "aw_info.json", index: 0 } }), JSON.stringify(validate.errors)).toBe(true);
+  });
+
+  it("omits split metadata without a valid contract signature", () => {
+    const data = { split_signature: "unresolved", split_format_version: 1, split_callee_version: "unknown" };
+    expect(normalizeUnifiedSessionEvent({ type: "workflow.info", data }).data).toEqual({});
+  });
+
+  it.each([undefined, "", "a".repeat(39), "A".repeat(40), "a".repeat(40) + "\n", "unresolved", {}, null])("omits malformed or absent workflow SHA %s", workflowSha => {
+    expect(normalizeUnifiedSessionEvent({ type: "workflow.info", data: { workflow_sha: workflowSha, sha: "b".repeat(40) } }).data).toEqual({ sha: "b".repeat(40) });
+  });
+
+  it.each([undefined, null, [], "Linux", {}, { os: null, architecture: 64, imageOS: "", imageVersion: { secret: "private" }, token: "private" }])("leaves missing or invalid execution environment unknown (%j)", executionEnvironment => {
+    expect(normalizeUnifiedSessionEvent({ type: "workflow.info", data: { executionEnvironment } }).data).toEqual({});
   });
 
   it("preserves caller context alongside recorded episode lineage and round trips canonical fields", () => {
@@ -1092,6 +1335,29 @@ describe("essential unified session payloads", () => {
     expect(compact.data.awContext).not.toBe(source.data.context);
     expect(compact.data.awContext.work_queue_assignment).not.toBe(source.data.context.work_queue_assignment);
     expect(source).toEqual(original);
+  });
+
+  it("projects githubEvent identifiers into workflow.info and drops unknown or invalid fields", () => {
+    const github_event = {
+      name: "pull_request",
+      action: "opened",
+      pullRequest: { number: 3, url: "https://github.com/o/r/pull/3", headSha: "a".repeat(40), title: "PRIVATE" },
+      dispatch: { inputs: ["ok", "bad key"], awContext: true },
+      callerMetadata: { repo: "o/p", runId: "not-a-number", payload: "PRIVATE" },
+      webhook: { event: "slash_command", deliveryIds: ["d1", "d1"], items: [{ itemType: "slash_command", itemNumber: "9", url: "https://github.com/o/r/issues/9?token=PRIVATE" }], deliveries: [{ payload: "PRIVATE" }] },
+      body: "PRIVATE",
+    };
+    const result = normalizeUnifiedSessionEvent({ type: "workflow.info", data: { github_event } });
+    expect(result.data.githubEvent).toEqual({
+      name: "pull_request",
+      action: "opened",
+      pullRequest: { number: 3, url: "https://github.com/o/r/pull/3", headSha: "a".repeat(40) },
+      dispatch: { inputs: ["ok"], awContext: true },
+      callerMetadata: { repo: "o/p" },
+      webhook: { event: "slash_command", deliveryIds: ["d1"], items: [{ itemType: "slash_command", itemNumber: "9" }] },
+    });
+    expect(JSON.stringify(result)).not.toContain("PRIVATE");
+    expect(normalizeUnifiedSessionEvent(result)).toEqual(result);
   });
 
   it("retains webhook batch identities but omits raw payloads from session logs", () => {
@@ -1426,6 +1692,12 @@ describe("essential unified session payloads", () => {
     expect(output).toContain("ERR_TARGET");
     expect(output).toContain("type=add_comment");
   });
+
+  it("omits result-only repository and revision evidence from every nested safe-output error", () => {
+    const failure = { type: "push_to_pull_request_branch", head_repo: "automation/app-fork", head_sha: "a".repeat(40), revision_status: "confirmed" };
+    const result = normalizeUnifiedSessionEvent({ type: "safe_output.error", data: { failures: [failure, failure] } });
+    expect(result.data).toEqual({ errors: [{ type: "push_to_pull_request_branch" }, { type: "push_to_pull_request_branch" }] });
+  });
 });
 
 describe("AWF model routing candidate and request metadata", () => {
@@ -1708,8 +1980,9 @@ describe("AWF model routing candidate and request metadata", () => {
         const projected = project(event);
         for (const field of NEW_FIELDS) {
           const alias = SOURCE_FIELDS[field].find(key => Object.hasOwn(record, key));
-          expect(Object.hasOwn(projected.data, field), `${name} ${field}`).toBe(alias !== undefined);
-          if (alias === undefined) continue;
+          const expectedPresent = field === "rankedChoices" ? alias !== undefined && Array.isArray(record[alias]) : alias !== undefined;
+          expect(Object.hasOwn(projected.data, field), `${name} ${field}`).toBe(expectedPresent);
+          if (!expectedPresent) continue;
           if (field === "rankedChoices") expect(projected.data.rankedChoices).toEqual(ranked(record[alias].map(({ model, effort }) => ({ model, effort }))));
           else expect(projected.data[field]).toEqual(record[alias]);
         }
@@ -1779,7 +2052,6 @@ describe("AWF model inventories with unknown endpoints and live reasoning metada
     const event = normalizeUnifiedSessionEvent({ type: "model.inventory", data });
     expect(event.data).toEqual(data);
     expect(normalizeUnifiedSessionEvent(structuredClone(event))).toEqual(event);
-    expect(JSON.stringify(normalizeModelInventoryData(data))).toBe(JSON.stringify(data));
   }
 
   function expectAllowlisted(data) {
@@ -1958,7 +2230,7 @@ describe("AWF model inventories with unknown endpoints and live reasoning metada
       const withoutSource = publish({});
       expect(withSource.inventories).toHaveLength(1);
       expect(withSource.inventoryWarnings).toHaveLength(0);
-      const unrelated = events => events.filter(event => event.type !== "model.inventory" && event.type !== "session.collection");
+      const unrelated = events => events.filter(event => !["model.inventory", "session.collection", "session.checkpoint"].includes(event.type));
       expect(unrelated(withSource.events)).toEqual(unrelated(withoutSource.events));
       const collection = events => events.find(event => event.type === "session.collection").data;
       const baseline = collection(withoutSource.events);
@@ -1969,5 +2241,481 @@ describe("AWF model inventories with unknown endpoints and live reasoning metada
         absentComponents: baseline.absentComponents.filter(component => component !== "firewall"),
       });
     }
+  });
+});
+
+describe("AWF router fallback selection provenance", () => {
+  it("propagates selectionSource, fallbackReason, and fallbackTier on firewall.model_routing and workflow.info and handles router/ranked_choices nulls", () => {
+    const fallbackRecord = {
+      _schema: "model-routing/v0.29.21",
+      stage: "selection",
+      provider: "copilot",
+      selected_provider: "copilot",
+      selected_model: "github-copilot/gpt-5.3-codex",
+      wire_model: "gpt-5.3-codex",
+      selected_effort: "medium",
+      endpoint: "/responses",
+      selection_source: "fallback",
+      fallback_reason: "no_route",
+      fallback_tier: "standard",
+      router: null,
+      ranked_choices: null,
+    };
+    const projectedFirewall = normalizeUnifiedSessionEvent({ type: "firewall.model_routing", data: fallbackRecord });
+    expect(projectedFirewall.data).toMatchObject({
+      stage: "selection",
+      selectionSource: "fallback",
+      fallbackReason: "no_route",
+      fallbackTier: "standard",
+      router: null,
+    });
+    expect(projectedFirewall.data).not.toHaveProperty("rankedChoices");
+
+    const projectedRouter = normalizeUnifiedSessionEvent({
+      type: "firewall.model_routing",
+      data: { ...fallbackRecord, selection_source: "router", fallback_reason: null, fallback_tier: null, router: { name: "gh-aw-router", version: "0.2.0" } },
+    });
+    expect(projectedRouter.data).toMatchObject({
+      selectionSource: "router",
+      fallbackReason: null,
+      fallbackTier: null,
+      router: { name: "gh-aw-router", version: "0.2.0" },
+    });
+
+    const sanitized = normalizeUnifiedSessionEvent({
+      type: "firewall.model_routing",
+      data: {
+        stage: "selection",
+        selection_source: "unexpected",
+        fallback_reason: "free form reason with spaces",
+        fallback_tier: "ultra",
+      },
+    });
+    expect(sanitized.data).not.toHaveProperty("selectionSource");
+    expect(sanitized.data).not.toHaveProperty("fallbackReason");
+    expect(sanitized.data).not.toHaveProperty("fallbackTier");
+
+    const infoEvent = normalizeUnifiedSessionEvent({
+      type: "workflow.info",
+      data: {
+        model_routing: {
+          status: "selected",
+          wire_model: "gpt-5.3-codex",
+          selection_source: "fallback",
+          fallback_reason: "no_route",
+          fallback_tier: "standard",
+        },
+      },
+    });
+    expect(infoEvent.data.modelRouting).toMatchObject({
+      status: "selected",
+      wireModel: "gpt-5.3-codex",
+      selectionSource: "fallback",
+      fallbackReason: "no_route",
+      fallbackTier: "standard",
+    });
+
+    const sanitizedInfo = normalizeUnifiedSessionEvent({
+      type: "workflow.info",
+      data: {
+        model_routing: {
+          status: "selected",
+          selection_source: "invalid",
+          fallback_reason: "",
+          fallback_tier: "bogus",
+        },
+      },
+    });
+    expect(sanitizedInfo.data.modelRouting).toEqual({ status: "selected" });
+  });
+
+  it("projects and sanitizes per-request modelFallback on firewall.model_routing and firewall.token_usage while failing closed on malformed subfields", () => {
+    const rawFallback = {
+      requested_model: "claude-haiku-5.5",
+      from_model: "claude-haiku-5.5",
+      model: "claude-haiku-4.5",
+      provider: "anthropic",
+      reason: "model_not_supported",
+      attempt: 1,
+      failures: [{ reason: "free-form details must not survive" }],
+    };
+    const expected = {
+      requestedModel: "claude-haiku-5.5",
+      fromModel: "claude-haiku-5.5",
+      model: "claude-haiku-4.5",
+      provider: "anthropic",
+      reason: "model_not_supported",
+    };
+
+    for (const type of ["firewall.model_routing", "firewall.token_usage"]) {
+      expect(normalizeUnifiedSessionEvent({ type, data: { request_id: "r1", model_fallback: rawFallback } }).data.modelFallback).toEqual(expected);
+      expect(normalizeUnifiedSessionEvent({ type, data: { requestId: "r1", modelFallback: expected } }).data.modelFallback).toEqual(expected);
+      // A malformed sibling alias cannot hide a valid fallback object on either spelling.
+      expect(normalizeUnifiedSessionEvent({ type, data: { request_id: "r1", model_fallback: null, modelFallback: {} } }).data.modelFallback).toEqual({});
+      expect(normalizeUnifiedSessionEvent({ type, data: { request_id: "r1", modelFallback: null, model_fallback: { model: "claude-haiku-4.5" } } }).data.modelFallback).toEqual({ model: "claude-haiku-4.5" });
+      // Malformed subfields are stripped, but an empty object remains so fallback conflict checks fail closed.
+      expect(normalizeUnifiedSessionEvent({ type, data: { request_id: "r1", model_fallback: { model: "invalid model with spaces", reason: "free form" } } }).data.modelFallback).toEqual({});
+      for (const nonObject of [null, "model-b", ["model-b"], true]) {
+        expect(normalizeUnifiedSessionEvent({ type, data: { request_id: "r1", model_fallback: nonObject } }).data).not.toHaveProperty("modelFallback");
+      }
+    }
+    expect(normalizeUnifiedSessionEvent({ type: "usage.report", data: { request_id: "r1", model_fallback: rawFallback } }).data).not.toHaveProperty("modelFallback");
+  });
+
+  it("projects an AWF fallback record end-to-end through parse_token_usage, recordModelRouting, and writeUnifiedSession matching the strict schema", () => {
+    const { resolveModelRoutingOutcome } = require("./parse_token_usage.cjs");
+    const { recordModelRouting } = require("./model_attribution.cjs");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "fallback-e2e-"));
+    try {
+      const routingLog = path.join(root, "sandbox", "firewall", "logs", "api-proxy-logs", "model-routing.jsonl");
+      fs.mkdirSync(path.dirname(routingLog), { recursive: true });
+      const awfFallbackSelection = {
+        _schema: "model-routing/v0.29.21",
+        timestamp: "2026-11-27T10:00:02.000Z",
+        event: "model_routing",
+        stage: "selection",
+        provider: "copilot",
+        selected_provider: "copilot",
+        selected_model: "github-copilot/gpt-5.3-codex",
+        wire_model: "gpt-5.3-codex",
+        selected_effort: "medium",
+        endpoint: "/responses",
+        selection_source: "fallback",
+        fallback_reason: "no_route",
+        fallback_tier: "standard",
+        router: null,
+        ranked_choices: null,
+        selected_id: "choice-fallback-0001",
+      };
+      fs.writeFileSync(routingLog, `${JSON.stringify(awfFallbackSelection)}\n`);
+      const env = { GH_AW_MODEL_ROUTING_ENABLED: "true", GH_AW_ENGINE_ID: "copilot", GH_AW_TMP_DIR: root };
+      const outcome = resolveModelRoutingOutcome(env, root);
+      expect(outcome).toMatchObject({
+        status: "selected",
+        wire_model: "gpt-5.3-codex",
+        selection_source: "fallback",
+        fallback_reason: "no_route",
+        fallback_tier: "standard",
+      });
+      expect(outcome.router_version).toBeUndefined();
+
+      const infoPath = path.join(root, "aw_info.json");
+      const recorded = recordModelRouting(outcome, env, infoPath);
+      expect(recorded).toMatchObject({
+        status: "selected",
+        selection_source: "fallback",
+        fallback_reason: "no_route",
+        fallback_tier: "standard",
+      });
+
+      writeUnifiedSession({ rootDir: root, engine: "copilot" });
+      const raw = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
+      expect(validateSession(raw, "unified", "jsonl")).toBeGreaterThan(0);
+
+      const events = raw
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line));
+      const workflowInfo = events.find(event => event.type === "workflow.info");
+      const firewallSelection = events.find(event => event.type === "firewall.model_routing" && event.data?.stage === "selection");
+      expect(workflowInfo?.data?.modelRouting).toMatchObject({
+        status: "selected",
+        wireModel: "gpt-5.3-codex",
+        selectionSource: "fallback",
+        fallbackReason: "no_route",
+        fallbackTier: "standard",
+      });
+      expect(firewallSelection?.data).toMatchObject({
+        stage: "selection",
+        wireModel: "gpt-5.3-codex",
+        selectionSource: "fallback",
+        fallbackReason: "no_route",
+        fallbackTier: "standard",
+        router: null,
+      });
+      expect(firewallSelection?.data).not.toHaveProperty("rankedChoices");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("publishes model.resolution with selection_source='router' and protected firewall subagent_selection records matching schema", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "unified-router-subagent-"));
+    try {
+      fs.mkdirSync(path.join(root, "agent"), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, "agent/model-resolution.json"),
+        JSON.stringify([
+          {
+            engine: "copilot",
+            role: "failure-classifier",
+            configured_model: "router/economy",
+            resolved_model: "claude-haiku-5.5",
+            provider: "copilot",
+            status: "resolved",
+            cause: null,
+            effort: "medium",
+            tier: "lightweight",
+            selection_source: "router",
+          },
+          {
+            engine: "codex",
+            role: "optional-helper",
+            configured_model: "router/balanced",
+            resolved_model: null,
+            provider: "openai",
+            status: "failed",
+            cause: "no_eligible_candidate",
+            selection_source: "router",
+          },
+        ])
+      );
+      const proxyDir = path.join(root, "sandbox/firewall/logs/api-proxy-logs");
+      fs.mkdirSync(proxyDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(proxyDir, "model-routing.jsonl"),
+        [
+          JSON.stringify({
+            _schema: "model-routing/v0.29.25",
+            timestamp: "2026-12-09T10:00:00.000Z",
+            event: "model_routing",
+            stage: "subagent_selection",
+            role: "failure-classifier",
+            provider: "copilot",
+            wire_model: "claude-haiku-5.5",
+            effort: "medium",
+            selection_source: "router",
+          }),
+          JSON.stringify({
+            _schema: "model-routing/v0.29.25",
+            timestamp: "2026-12-09T10:00:01.000Z",
+            event: "model_routing",
+            stage: "subagent_selection",
+            role: "fallback-helper",
+            provider: "openai",
+            wire_model: "gpt-5.4-mini",
+            effort: null,
+            selection_source: "tier_fallback",
+          }),
+        ].join("\n") + "\n"
+      );
+
+      writeUnifiedSession({ rootDir: root, engine: "copilot" });
+      const raw = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
+      expect(validateSession(raw, "unified", "jsonl")).toBeGreaterThan(0);
+
+      const events = raw
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line));
+      const resolutions = events.filter(event => event.type === "model.resolution").map(event => event.data);
+      expect(resolutions).toEqual([
+        {
+          engine: "copilot",
+          role: "failure-classifier",
+          configured_model: "router/economy",
+          resolved_model: "claude-haiku-5.5",
+          provider: "copilot",
+          status: "resolved",
+          cause: null,
+          effort: "medium",
+          tier: "lightweight",
+          selection_source: "router",
+        },
+        {
+          engine: "codex",
+          role: "optional-helper",
+          configured_model: "router/balanced",
+          resolved_model: null,
+          provider: "openai",
+          status: "failed",
+          cause: "no_eligible_candidate",
+          selection_source: "router",
+        },
+      ]);
+      const subagentSelections = events.filter(event => event.type === "firewall.model_routing" && event.data?.stage === "subagent_selection").map(event => event.data);
+      expect(subagentSelections).toEqual([
+        expect.objectContaining({ stage: "subagent_selection", role: "failure-classifier", provider: "copilot", wireModel: "claude-haiku-5.5", effort: "medium", selectionSource: "router" }),
+        expect.objectContaining({ stage: "subagent_selection", role: "fallback-helper", provider: "openai", wireModel: "gpt-5.4-mini", effort: null, selectionSource: "tier_fallback" }),
+      ]);
+
+      // Sanitization drops invalid role (including reserved main), effort, and stage-mismatched selection_source.
+      const sanitizedSubagent = normalizeUnifiedSessionEvent({
+        type: "firewall.model_routing",
+        data: { stage: "subagent_selection", role: "main", effort: "turbo", selection_source: "fallback" },
+      });
+      expect(sanitizedSubagent.data).toEqual({ stage: "subagent_selection" });
+      const sanitizedMain = normalizeUnifiedSessionEvent({
+        type: "firewall.model_routing",
+        data: { stage: "selection", selection_source: "tier_fallback" },
+      });
+      expect(sanitizedMain.data).toEqual({ stage: "selection" });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("projects adaptive-selection.jsonl into firewall.adaptive_routing unified session events that pass schema validation", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "unified-adaptive-routing-"));
+    try {
+      const proxyDir = path.join(root, "sandbox/firewall/logs/api-proxy-logs");
+      fs.mkdirSync(proxyDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(proxyDir, "adaptive-selection.jsonl"),
+        JSON.stringify({
+          event: "adaptive_selection",
+          v: 2,
+          workflow: "pr-sous-chef",
+          run: { id: "44156334376", attempt: 1 },
+          generation: "9f2c41d0",
+          mode: "live",
+          scope: "copilot/cost/shared",
+          role: "test",
+          explore_allowed: true,
+          selected: "github-copilot/model-a@high",
+          ordinary: "github-copilot/model-b@high",
+          would: null,
+          incumbent: { before: "github-copilot/model-b@high", after: "github-copilot/model-b@high" },
+          costs: {
+            "github-copilot/model-b@high": { credits: 28.0, basis: "measured" },
+            "github-copilot/model-a@high": { credits: 12.0, basis: "estimated" },
+          },
+          concurrency: { turn: true, in_flight: 0, capacity: 1 },
+          reason: "challenger_hopeful_clears_need",
+        }) + "\n"
+      );
+
+      writeUnifiedSession({ rootDir: root, engine: "copilot" });
+      const raw = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
+      expect(validateSession(raw, "unified", "jsonl")).toBeGreaterThan(0);
+
+      const events = raw
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line));
+      const receipt = events.find(event => event.type === "firewall.adaptive_routing");
+      expect(receipt?.provenance).toMatchObject({ component: "firewall", phase: "agent" });
+      expect(receipt?.data).toEqual({
+        v: 2,
+        workflow: "pr-sous-chef",
+        run: { id: "44156334376", attempt: 1 },
+        generation: "9f2c41d0",
+        mode: "live",
+        scope: "copilot/cost/shared",
+        role: "test",
+        exploreAllowed: true,
+        selected: "github-copilot/model-a@high",
+        ordinary: "github-copilot/model-b@high",
+        would: null,
+        incumbent: { before: "github-copilot/model-b@high", after: "github-copilot/model-b@high" },
+        costs: {
+          "github-copilot/model-b@high": { credits: 28.0, basis: "measured" },
+          "github-copilot/model-a@high": { credits: 12.0, basis: "estimated" },
+        },
+        concurrency: { turn: true, in_flight: 0, capacity: 1 },
+        reason: "challenger_hopeful_clears_need",
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["firewall.adaptive_routing", "firewall.routing_learning"])("enforces the bounded receipt payload for %s", type => {
+    const event = {
+      type,
+      data: {
+        role: "serve",
+        reason: "not an identifier",
+        concurrency: { turn: false, inFlight: 0, capacity: 0, detail: "omitted" },
+        costs: { "model-a": { credits: 0, basis: "measured", detail: "omitted" }, "model-b": { credits: -1, basis: "estimated" } },
+        detail: "omitted",
+      },
+      provenance: { component: "firewall", phase: "agent", path: "sandbox/firewall/logs/api-proxy-logs/adaptive-selection.jsonl", index: 0 },
+    };
+    const validate = createSessionValidator("unified").event;
+    expect(validate(event)).toBe(false);
+    const sanitized = normalizeUnifiedSessionEvent(event);
+    expect(sanitized.data).toEqual({ role: "serve", concurrency: { turn: false, in_flight: 0, capacity: 0 }, costs: { "model-a": { credits: 0, basis: "measured" } } });
+    expect(validate({ ...sanitized, provenance: event.provenance })).toBe(true);
+  });
+
+  it("preserves capacity 0 on firewall.adaptive_routing and refuses receipts from agent-writable sources", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "unified-adaptive-routing-sec-"));
+    try {
+      const spoofedDir = path.join(root, "sandbox/firewall-audit-logs/api-proxy-logs");
+      fs.mkdirSync(spoofedDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(spoofedDir, "adaptive-selection.jsonl"),
+        JSON.stringify({ event: "adaptive_selection", v: 2, workflow: "triage", run: { id: "1", attempt: 1 }, mode: "live", role: "test", selected: "github-copilot/model-a@high" }) + "\n"
+      );
+      fs.writeFileSync(path.join(root, "agent-session.jsonl"), ["firewall.adaptive_routing", "firewall.routing_learning"].map(type => JSON.stringify({ type, data: { role: "test" } })).join("\n") + "\n");
+      writeUnifiedSession({ rootDir: root, engine: "copilot" });
+      const spoofEvents = fs
+        .readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line));
+      expect(spoofEvents.filter(e => e.type === "firewall.adaptive_routing" || e.type === "firewall.routing_learning")).toHaveLength(0);
+
+      const protectedDir = path.join(root, "sandbox/firewall/logs/api-proxy-logs");
+      fs.mkdirSync(protectedDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(protectedDir, "adaptive-selection.jsonl"),
+        JSON.stringify({
+          event: "adaptive_selection",
+          v: 2,
+          workflow: "triage",
+          run: { id: "1", attempt: 1 },
+          mode: "live",
+          role: "serve",
+          selected: "github-copilot/model-b@high",
+          ordinary: "github-copilot/model-b@high",
+          would: null,
+          concurrency: { turn: true, in_flight: 0, capacity: 0 },
+          reason: "no_turn",
+        }) + "\n"
+      );
+      writeUnifiedSession({ rootDir: root, engine: "copilot" });
+      const raw = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
+      expect(validateSession(raw, "unified", "jsonl")).toBeGreaterThan(0);
+      const receipt = raw
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line))
+        .find(event => event.type === "firewall.adaptive_routing");
+      expect(receipt?.data?.concurrency).toEqual({ turn: true, in_flight: 0, capacity: 0 });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not fabricate workflow.info requestedModel from model when modelSelection.configuredModel is empty", () => {
+    const omittedPin = normalizeUnifiedSessionEvent(
+      {
+        type: "workflow.info",
+        data: {
+          engine_id: "copilot",
+          model: "gpt-5.3-codex",
+          model_selection: { status: "observed", configured_model: "", resolved_model: "gpt-5.3-codex", effective_model: "gpt-5.3-codex" },
+        },
+      },
+      "conclusion"
+    );
+    expect(omittedPin.data.model).toBe("gpt-5.3-codex");
+    expect(omittedPin.data.requestedModel).toBeUndefined();
+    expect(omittedPin.data.modelSelection).toEqual({
+      status: "observed",
+      configuredModel: "",
+      resolvedModel: "gpt-5.3-codex",
+      effectiveModel: "gpt-5.3-codex",
+    });
+
+    // Legacy records without empty configured_model keep the model -> requestedModel fallback.
+    const legacy = normalizeUnifiedSessionEvent({ type: "workflow.info", data: { engine_id: "copilot", model: "claude-sonnet-4.6" } }, "conclusion");
+    expect(legacy.data.requestedModel).toBe("claude-sonnet-4.6");
+
+    // Runner fallback_model is projected onto workflow.info so session-only attribution preserves actual retried models.
+    const retried = normalizeUnifiedSessionEvent({ type: "workflow.info", data: { engine_id: "pi", model: "claude-sonnet-5", fallback_model: "claude-sonnet-5" } }, "conclusion");
+    expect(retried.data.fallbackModel).toBe("claude-sonnet-5");
   });
 });

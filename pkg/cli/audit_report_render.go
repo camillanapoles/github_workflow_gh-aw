@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -45,9 +45,13 @@ func renderConsole(data AuditData, logsPath string) {
 		}
 	}
 	renderConsoleSession(data.SessionAnalysis)
+	if err := renderContinuationRequests(os.Stderr, data.ContinuationRequests); err != nil {
+		auditReportLog.Printf("Failed to render continuation requests: %v", err)
+	}
 	renderConsoleTokenUsage(data.FirewallTokenUsage)
 	renderConsoleDetectionModelUsage(data.DetectionModelUsage)
 	renderConsoleModelRouting(data.ModelRouting)
+	renderConsoleModelResolution(data.EngineConfig)
 	renderConsoleModelCatalog(data.ModelCatalog, data.EngineConfig)
 	renderConsoleModelEndpointMismatches(data.ModelEndpointMismatches)
 	renderConsoleGitHubAPIUsage(data.GitHubRateLimitUsage)
@@ -87,6 +91,9 @@ func renderConsoleOverview(data AuditData) {
 		data.Overview.Event,
 		renderConsoleEngineInfo(data.EngineConfig),
 	)
+	if data.EngineConfig != nil && data.EngineConfig.Split != nil {
+		fmt.Fprintf(os.Stderr, "  split: %s\n", data.EngineConfig.Split.summary())
+	}
 }
 
 func renderConsoleStatusIcon(conclusion string) string {
@@ -148,6 +155,15 @@ func formatAuditComparisonRoute(route *AuditComparisonRoute) string {
 	}
 	if route.RouterVersion != "" {
 		value += " router=" + safeModelRoutingText(route.RouterVersion)
+	}
+	if route.SelectionSource == "fallback" {
+		value += " selection_source=fallback"
+		if route.FallbackReason != "" {
+			value += " fallback_reason=" + safeModelRoutingText(route.FallbackReason)
+		}
+		if route.FallbackTier != "" {
+			value += " fallback_tier=" + safeModelRoutingText(route.FallbackTier)
+		}
 	}
 	if route.EffectiveEndpoint != "" {
 		value += " effective_endpoint=" + safeModelRoutingText(route.EffectiveEndpoint)
@@ -217,6 +233,11 @@ func renderConsoleSession(session *SessionAnalysis) {
 	if session.NoopCount > 0 {
 		line += fmt.Sprintf(" noops=%d", session.NoopCount)
 	}
+	if session.ContinuationRequestCount == nil {
+		line += " continuation_requests=unavailable"
+	} else {
+		line += fmt.Sprintf(" continuation_requests=%d", *session.ContinuationRequestCount)
+	}
 	fmt.Fprintln(os.Stderr, line)
 }
 
@@ -250,6 +271,34 @@ func renderConsoleTokenUsage(tokenUsage *TokenUsageSummary) {
 	}
 }
 
+func renderConsoleModelResolution(engine *AuditEngineConfig) {
+	if engine == nil || (engine.ModelSelectionSource == "" && engine.ModelTier == "" && engine.ModelResolutionCause == "") {
+		return
+	}
+	if engine.ModelResolutionCause != "" {
+		line := "  model_resolution: status=failed cause=" + engine.ModelResolutionCause
+		if engine.ModelSelectionSource != "" {
+			line += " selection_source=" + engine.ModelSelectionSource
+		}
+		fmt.Fprintln(os.Stderr, safeModelRoutingText(line))
+		return
+	}
+	line := "  model_resolution:"
+	if engine.Model != "" {
+		line += " selected=" + engine.Model
+		if engine.ModelEffort != "" {
+			line += ":" + engine.ModelEffort
+		}
+	}
+	if engine.ModelTier != "" {
+		line += " tier=" + engine.ModelTier
+	}
+	if engine.ModelSelectionSource != "" {
+		line += " selection_source=" + engine.ModelSelectionSource
+	}
+	fmt.Fprintln(os.Stderr, safeModelRoutingText(line))
+}
+
 func renderConsoleModelRouting(routing *ModelRoutingSummary) {
 	if routing == nil {
 		return
@@ -259,6 +308,13 @@ func renderConsoleModelRouting(routing *ModelRoutingSummary) {
 	if routing.Failure != nil {
 		fmt.Fprintf(os.Stderr, "    failure: code=%s detail=%s\n",
 			safeModelRoutingText(routing.Failure.Code), safeModelRoutingText(routing.Failure.Detail))
+	}
+	if observation := routing.Observation; observation != nil {
+		line := "    observation: outcome=" + observation.Outcome
+		if observation.Reason != "" {
+			line += " reason=" + observation.Reason
+		}
+		fmt.Fprintln(os.Stderr, safeModelRoutingText(line))
 	}
 	fmt.Fprintf(os.Stderr, "    cost_aic: classifier=%.3f selected_model=%.3f deviated=%.3f\n",
 		routing.ClassifierCost.AIC, routing.SelectedModelCost.AIC, routing.DeviatedTrafficCost.AIC)
@@ -301,6 +357,15 @@ func renderConsoleModelRoutingSelection(routing *ModelRoutingSummary) {
 		line += " router=" + routing.RouterName
 		if routing.RouterVersion != "" {
 			line += "@" + routing.RouterVersion
+		}
+	}
+	if routing.SelectionSource == "fallback" {
+		line += " selection_source=fallback"
+		if routing.FallbackReason != "" {
+			line += " fallback_reason=" + safeModelRoutingText(routing.FallbackReason)
+		}
+		if routing.FallbackTier != "" {
+			line += " fallback_tier=" + safeModelRoutingText(routing.FallbackTier)
 		}
 	}
 	if routing.LatencyMs > 0 {
@@ -352,7 +417,7 @@ func formatModelRoutingCounts(counts map[string]int) string {
 	for key := range counts {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
 		parts = append(parts, fmt.Sprintf("%s=%d", safeModelRoutingText(key), counts[key]))
@@ -814,8 +879,12 @@ func renderConsoleGraders(graders *GradersData) {
 	if graders == nil || len(graders.Results) == 0 {
 		return
 	}
-	fmt.Fprintf(os.Stderr, "  graders: pass=%d fail=%d error=%d unavailable=%d\n",
+	summary := fmt.Sprintf("  graders: pass=%d fail=%d error=%d unavailable=%d",
 		graders.Passed, graders.Failed, graders.ErrorCount, graders.UnavailableCount)
+	if graders.Observed > 0 {
+		summary += fmt.Sprintf(" observed=%d", graders.Observed)
+	}
+	fmt.Fprintln(os.Stderr, summary)
 	for _, result := range graders.Results {
 		line := fmt.Sprintf("    %s %s=%s", result.Status, result.ID, formatGraderValue(result))
 		if result.Threshold != nil {
@@ -823,6 +892,9 @@ func renderConsoleGraders(graders *GradersData) {
 		}
 		if result.Direction != "" {
 			line += " direction=" + result.Direction
+		}
+		if evidence := result.Evidence; evidence != nil {
+			line += fmt.Sprintf(" evidence=%s/%s n=%d", evidence.Mode, evidence.Interpretation, evidence.SampleSize)
 		}
 		if detail := graderDetailText(result); detail != "" {
 			line += " (" + detail + ")"
@@ -848,7 +920,7 @@ func renderConsoleExperiments(experiments *ExperimentData) {
 	for name, variant := range experiments.Assignments {
 		parts = append(parts, name+"="+variant)
 	}
-	sort.Strings(parts)
+	slices.Sort(parts)
 	fmt.Fprintf(os.Stderr, "  experiments: %s\n", strings.Join(parts, " "))
 }
 

@@ -3,6 +3,23 @@ import { test, expect } from "@playwright/test";
 const summary = "/gh-aw/reference/enterprise-configuration/#deployment-and-runner-applicability";
 const awf = "https://github.com/github/gh-aw-firewall/blob/main/docs/";
 
+test("using at scale maps self-hosted routing for each job group", async ({ page }) => {
+  const response = await page.goto("/gh-aw/guides/using-at-scale/#self-hosted-runners");
+  expect(response?.status()).toBe(200);
+
+  const content = page.locator(".sl-markdown-content");
+  const routing = content.locator("ul").filter({ hasText: "runs-on-slim:" });
+  await expect(routing).toContainText("runs-on: selects only the main agent job");
+  await expect(routing).toContainText("runs-on-slim: selects framework job runners, including safe-output jobs");
+  await expect(routing).toContainText("safe-outputs.runs-on: overrides the runner for safe-output jobs");
+  await expect(routing).toContainText("safe-outputs.threat-detection.runs-on: selects the detection job runner");
+  await expect(content.getByRole("link", { name: "Configuring the framework job runner", exact: true })).toHaveAttribute("href", "/gh-aw/reference/self-hosted-runners/#configuring-the-framework-job-runner");
+  await expect(content.getByRole("link", { name: "require_self_hosted_runners", exact: true })).toHaveAttribute("href", "/gh-aw/reference/self-hosted-runners/");
+  await expect(content).toContainText("fail compilation if any generated job selects a GitHub-hosted runner");
+  await expect(content).toContainText("GitHub-hosted runners are not available on GHES");
+  await expect(content.locator(`a[href="${summary}"]`)).toBeVisible();
+});
+
 test("enterprise reference separates deployment, topology, and support evidence", async ({ page }) => {
   const response = await page.goto(summary);
   expect(response?.status()).toBe(200);
@@ -84,10 +101,21 @@ test("GHES troubleshooting distinguishes inference availability from repository 
   await expect(errorTable).toContainText("classic PATs are rejected");
   await expect(errorTable).not.toContainText("or classic PAT with");
   const diagnosis = "Possible endpoint, account, model, or policy mismatch; this error alone does not prove a GitHub Connect issue";
-  await expect(content.locator("tr").filter({ hasText: "Error loading models: 400 Bad Request" })).toContainText(diagnosis);
+  const modelError = content.locator("tr").filter({ hasText: "Error loading models: 400 Bad Request" });
+  await expect(modelError).toContainText(diagnosis);
+  await modelError.getByRole("link", { name: "check the run's model list" }).click();
+  await expect(page).toHaveURL(/\/gh-aw\/reference\/auth\/#check-the-runs-model-list$/);
+  await expect(page.locator("#check-the-runs-model-list")).toBeVisible();
+  await expect(page.locator(".sl-markdown-content")).toContainText("sandbox/firewall/awf-reflect.json");
+  await expect(page.locator(".sl-markdown-content")).toContainText("models_fetch_complete");
 
   await page.goto("/gh-aw/reference/auth/");
   const authEntry = page.locator(".sl-markdown-content p").filter({ hasText: "Error loading models: 400 Bad Request" }).locator("+ p");
   await expect(authEntry).toContainText(diagnosis);
   await expect(authEntry.getByRole("link", { name: "Copilot Engine Prerequisites on GHES" })).toHaveAttribute("href", "/gh-aw/troubleshooting/common-issues/#copilot-engine-prerequisites-on-ghes");
+
+  await page.goto("/gh-aw/reference/billing/");
+  await expect(content).toContainText("sandbox/firewall/awf-reflect.json");
+  await expect(content).toContainText("models_fetch_complete");
+  await expect(content.getByRole("link", { name: "Check the run's model list" })).toHaveAttribute("href", "/gh-aw/reference/auth/#check-the-runs-model-list");
 });

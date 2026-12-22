@@ -50,6 +50,13 @@ collection time is not a substitute.
 A recorded skipped safe-output job can establish zero deliveries. Missing optional
 artifacts do not discard execution evidence already present in the download cache.
 
+When `create_pull_request` creates a fallback issue, the manifest preserves
+`metadata.fallback_used: true` from the handler result. The CLI validates the
+issue URL against its host, repository, and number and records delivery as
+`create_pull_request_fallback_issue`, with adoption `not_applicable`. It is not a
+delivered PR, adoption, or merge. An issue URL without the explicit marker remains
+conflicting PR evidence; the CLI never infers fallback from the URL.
+
 ## Adoption rules
 
 The shared registry in `pkg/lifecycle` versions the rules for built-in output
@@ -61,7 +68,7 @@ types. Unknown or custom types remain unsupported until a rule is registered.
 | `rejected` | A supported provider observation established rejection or reversal. |
 | `pending` | The proposal is awaiting a qualifying decision. |
 | `lifecycle` | Legacy retained automated decision without its outcome; replaced on refresh. |
-| `not_applicable` | Infrastructure bookkeeping does not represent repository value. |
+| `not_applicable` | Infrastructure bookkeeping or a PR fallback issue does not establish adoption. |
 | `unknown` | Evidence or a supported rule is missing. |
 
 Created issues and pull requests require the exact delivered resource and an
@@ -83,8 +90,11 @@ reversal. Other proposal types retain pending/unobserved coverage until their
 provider adapter is implemented.
 
 Summaries separate `accepted_human`, `accepted_automation`, and
-`accepted_delivery_fallback`. Value attribution counts only `explicit_human`
-adoption.
+`accepted_delivery_fallback`. Operational-value policy version 1 counts only
+verified `explicit_human` adoption. Version 2 also counts accepted automation
+and can use exact-time merge metadata when no lifecycle record exists and the
+recipe pins the PR producer with `author_login`. Delivery fallbacks never count;
+daily acceptance rows remain human-only.
 Provider errors remain evidence diagnostics, not fabricated rejection or deletion.
 A 404 can mean lost visibility and does not prove that an object was deleted.
 

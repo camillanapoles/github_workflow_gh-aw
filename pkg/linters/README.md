@@ -2,6 +2,8 @@
 
 The `linters` package namespace contains custom static analysis linters used by `gh-aw` quality checks.
 
+For new analyzers, use a lowercase directory and Go package name without separators. Existing hyphenated directories and underscored package names are legacy exceptions; retain their names to avoid breaking imports.
+
 ## Overview
 
 This package currently provides custom Go analyzers in the following subpackages:
@@ -28,7 +30,8 @@ The method names mentioned in analyzer descriptions (such as `Err`, `Flush`, `Re
 - `errorsnewerrorstring` — reports `errors.New(err.Error())` calls that discard the original error and break error-chain matching.
 - `errortypeassertion` — reports type assertions from `error` to concrete types and recommends `errors.As`.
 - `errstringmatch` — reports `strings.Contains(err.Error(), "...")` patterns and recommends `errors.Is` / `errors.As`.
-- `fileclosenotdeferred` — reports non-deferred file `Close()` calls that can leak resources.
+- `execcommandoutputerrdiscard` — reports `exec.Cmd.Output()` failures that do not preserve stderr diagnostics and `CombinedOutput()` results that are discarded on failure.
+- `fileclosenotdeferred` — reports manually closed files without a matching deferred `Close()`, which can leak resources.
 - `filepathwalkpreferwalkdir` — reports `filepath.Walk` calls and recommends `filepath.WalkDir`.
 - `execcommandwithoutcontext` — reports `exec.Command(...)` calls inside functions that already receive `context.Context` and should use `exec.CommandContext(...)`.
 - `fmterrorfnoverbs` — reports `fmt.Errorf` calls whose format string contains no verbs, recommending `errors.New` instead.
@@ -40,6 +43,7 @@ The method names mentioned in analyzer descriptions (such as `Err`, `Flush`, `Re
 - `goroutinemissingrecover` — reports goroutines started via a function literal whose body does not install a top-level `defer func() { recover() }()` guard.
 - `goroutineresourceleak` — reports goroutine resource acquisitions without deferred cleanup before a possible exit, channels without a close or safely buffered send/receive pair, and loop-launched goroutines without matching `WaitGroup` synchronization.
 - `hardcodedfilepath` — reports hard-coded file path string literals that match known path constants or should be extracted into named constants; also annotates paths that appear in log/print calls.
+- `hasprefixdotdotpathescape` — reports `strings.HasPrefix(value, "..")` checks on path-like values, identified by path-related names or `path`/`filepath` operations; checks on ordinary text are ignored. Check the exact `..` component and separator or use `filepath.IsLocal`. Not enforced in CI until existing checks are reviewed.
 - `httpclientnotimeout` — reports `net/http.Client` composite literals that do not set a `Timeout` field.
 - `httpnoctx` — reports HTTP client and package-level HTTP calls that do not accept a `context.Context`.
 - `httprespbodyclose` — reports directly matched HTTP response `Body.Close()` calls that are not deferred.
@@ -47,6 +51,7 @@ The method names mentioned in analyzer descriptions (such as `Err`, `Flush`, `Re
 - `ignoredlocalerror` — reports ignored error results from functions in the `github.com/github/gh-aw` module.
 - `ioutildeprecated` — reports uses of deprecated `io/ioutil` functions (deprecated since Go 1.16) and suggests their replacements in the `io` and `os` packages.
 - `jsondecodertrailingdataunchecked` — reports in-memory JSON decoders whose first `Decode` is not followed by a `Decode` that checks for `io.EOF`, allowing trailing JSON data to go unnoticed.
+- `jsondecoderunknownfields` — reports `json.NewDecoder` calls whose decoder does not call `DisallowUnknownFields` before decoding.
 - `jsonmarshalignoredeerror` — reports `json.Marshal` and `json.Unmarshal` calls where the error return is discarded.
 - `jsonunmarshalbytesconversion` — reports `json.Unmarshal([]byte(s), ...)` calls where `s` is a string; use a decoder for streams, or require a second `Decode` to return `io.EOF` to preserve whole-document validation.
 - `largefunc` — reports function bodies that exceed a configurable line-count threshold.
@@ -60,9 +65,11 @@ The method names mentioned in analyzer descriptions (such as `Err`, `Flush`, `Re
 - `nilctxpassed` — reports function calls where `nil` is passed as a `context.Context` argument; the correct idioms are `context.Background()` or `context.TODO()`.
 - `osgetenvlibrary` — reports `os.Getenv` calls in library packages (`pkg/*`) where environment access should be injected.
 - `osisnotexist` — reports `os.IsNotExist`, `os.IsExist`, `os.IsPermission`, and `os.IsTimeout`, which do not inspect arbitrary wrapped errors. Immediate checks of fresh, unmodified errors from direct filesystem `os` calls in an adjacent assignment or enclosing `if` initializer are exempt. Use `errors.Is` with `fs.ErrNotExist`, `fs.ErrExist`, or `fs.ErrPermission`. For timeouts, use `errors.As` with `interface{ Timeout() bool }` and check `Timeout()`; `errors.Is(err, os.ErrDeadlineExceeded)` only covers deadline errors, not every timeout.
+- `osexitafterdefer` — reports calls to the package-level functions `os.Exit` and `log.Fatal`/`Fatalf`/`Fatalln`, including stable local function aliases, appearing after a `defer` in the same function. Methods on `*log.Logger`, including `log.Default().Fatal`, are outside its scope. The check is source-order based and does not determine whether both statements can execute on the same path.
 - `osexitinlibrary` — reports `os.Exit` calls in library packages (`pkg/*`) where process termination should be delegated to `cmd/*` entry points.
 - `osopenreadallpreferreadfile` — implements the `osopen-readall-prefer-readfile` rule: recommends `os.ReadFile` when a newly declared `os.Open` file is used only by a direct deferred `Close` and one `io.ReadAll` or `ioutil.ReadAll` in the same block. Extra uses, reassignment, nested reads, and write-side opens are excluded. No automatic fix is offered; review open/read error handling when simplifying.
 - `osremoveuncheckedcleanup` — reports `os.Remove` and `os.RemoveAll` expression and `go` statements whose errors are discarded, which can hide cleanup failures.
+- `osstatignoredeerrorderef` — reports dereferences of `os.Stat` and `os.Lstat` results when their errors are discarded without a preceding nil check.
 - `ossetenvlibrary` — reports `os.Setenv` calls in library packages (`pkg/*`) where side effects should be isolated.
 - `packagelevelmutableslicemap` — reports package-level (file/package-scope) `var` slice/map declarations mutated from inside a function body via `append()` re-assignment, index assignment, or `delete()`. Mutations inside a top-level `init()` are exempt.
 - `panic-in-library-code` — reports `panic()` calls in library packages (`pkg/*`) where errors should be returned instead.
@@ -72,6 +79,7 @@ The method names mentioned in analyzer descriptions (such as `Err`, `Flush`, `Re
 - `reflect-deepequal-usage` (Go package `reflectdeepequalusage`) — reports `reflect.DeepEqual()` calls, including calls through local function-value aliases, that should use typed equality operators or type-specific comparison functions. Alias resolution is conservative: aliases must have a declaration initializer and no reassignment or address escape; package-level aliases are not resolved.
 - `regexpcompileinfunction` — reports `regexp.Compile` / `regexp.MustCompile` and their POSIX variants called inside functions that should be package-level.
 - `regexpdynamicpattern` — reports regexp compile calls whose pattern is not a compile-time constant string.
+- `regexpmatchstringinfunction` — reports `regexp.MatchString` and `regexp.Match` calls with constant patterns inside functions. Compile valid patterns once at package level and use the compiled regexp's `MatchString` or `Match` method; check error-handling semantics before replacing `Match` calls with `MustCompile`. Dot imports are not detected. The `-regexpmatchstringinfunction.hot-threshold` flag controls coverage gating (default 1; 0 disables it).
 - `seenmapbool` — reports `map[string]bool` used as a set (values always `true`) that should use `map[string]struct{}` instead.
 - `slicemakezerolength` — reports zero-length slice allocations before known-size range loops that append exactly one element per iteration, where the range length provides a capacity hint.
 - `sortbasicslices` — reports `sort.Strings`, `sort.Ints`, and `sort.Float64s` calls that can be replaced with `slices.Sort`.
@@ -95,8 +103,10 @@ The method names mentioned in analyzer descriptions (such as `Err`, `Flush`, `Re
 - `timeafterleak` — reports `time.After` calls used as the channel-receive expression in a `select` case inside a `for` or `range` loop that leak a timer channel on each iteration when another case fires first.
 - `timesleepnocontext` — reports `time.Sleep` calls inside functions that already receive a `context.Context`, where a context-aware `select` should be used instead.
 - `timenowsub` — reports `time.Now().Sub(t)` calls that should be simplified to `time.Since(t)`.
+- `timeurlparseignorederror` — reports `time.Parse`, `time.ParseInLocation`, and `url.Parse` calls whose error return is discarded.
 - `tolowerequalfold` — reports case-insensitive string comparisons using `strings.ToLower`/`ToUpper` that should use `strings.EqualFold`.
 - `trimleftright` — reports `strings.TrimLeft`/`TrimRight` calls with a multi-character literal cutset where `TrimPrefix`/`TrimSuffix` was likely intended.
+- `trimspacestringbytes` — reports `strings.TrimSpace(string(b))` for byte slices and recommends considering `bytes.TrimSpace(b)`. Convert the result to `string` if needed; the returned slice aliases the input.
 - `typeassertionnil` — reports single-value type assertions to pointer types and recommends the two-value form.
 - `typeassertionokdiscarded` — reports two-value type assertions whose `ok` result is discarded.
 - `unchecked-deferred-close` (Go package `unchecked_deferredclose`) — reports deferred `Close()` calls that discard the returned error.
@@ -104,8 +114,10 @@ The method names mentioned in analyzer descriptions (such as `Err`, `Flush`, `Re
 - `uncheckedtypeassertion` — reports single-value type assertions where unchecked panics are possible.
 - `uncheckedflushreturn` — reports `Flush()` method calls where the error return is discarded, which silently drops buffered data on failure.
 - `walkdirignoredeerror` — reports `filepath.Walk` and `filepath.WalkDir` calls where the error return is discarded, hiding traversal failures. The analyzer lives in `walk-dir-ignored-error`.
+- `walkfuncerrshadow` — reports `filepath.Walk` and `filepath.WalkDir` callbacks whose `err` parameter shadows an outer error assigned from the walk call.
 - `wgdonenotdeferred` — reports non-deferred `sync.WaitGroup.Done()` calls that can deadlock on panics or early returns.
 - `writebytestring` — reports `w.Write([]byte(s))` calls where `s` is a string, which can be replaced with `io.WriteString` to avoid an unnecessary `[]byte` allocation.
+- `writefilepublicpermsensitive` — reports `os.WriteFile`, creating `os.OpenFile`, and `os.MkdirAll` calls using a world-accessible `constants.FilePermPublic` mode when a path or written content contains a sensitive word such as `token`, `secret`, `key`, `credential`, `password`, `auth`, or `env`. Words are matched as identifier/string segments, including camelCase and punctuation boundaries; package and function identifiers are ignored. Non-creating `os.OpenFile` calls and constant modes without world permissions are ignored. This is a heuristic, not data-flow analysis; review findings and use a restricted file or directory mode where appropriate. Existing files are not made private by changing their creation mode.
 - `internal` — shared helper packages for analyzers (file checks, `nolint` handling, and coverage-aware perf gating).
 
 Analyzer leaf packages expose one analyzer each and are specified centrally in this README rather than through repetitive per-analyzer READMEs. The shared helper packages under `internal/` are documented in [`internal/README.md`](internal/README.md); they are implementation details, not separately supported public APIs.
@@ -163,12 +175,41 @@ Built-in `len` and `cap` calls, comparisons, receives, and type conversions are
 not themselves handoffs. A launched goroutine's return values are discarded, so
 returning a channel does not transfer ownership.
 
+## Performance tiers and profiling
+
+Analyzers are split into a **fast** and a **slow** tier (`tiers.go`) so CI can
+run each tier in its own step with its own timeout. `slowAnalyzers` maps each
+slow analyzer to the reason it is slow; every other registered analyzer is fast,
+and `tiers_test.go` checks that the two tiers partition `All()`.
+
+- `GH_AW_LINT_TIER=fast|slow|all` selects the tier for `cmd/linters`
+  (`make golint-custom LINTER_TIER=fast`, or `make golint-custom-fast` /
+  `make golint-custom-slow`). The default is `all`.
+- Analyzers outside the selected tier become inert stubs that keep their flags,
+  so shared flags still parse. Explicitly enabling an analyzer from the other
+  tier (for example `-rawloginlib` with `LINTER_TIER=fast`) is an error.
+- CI steps that set `LINTER_TIER` may only list analyzers from that tier
+  (`TestCITierStepsMatchTiers`).
+
+Profile with the multichecker's built-in flag:
+
+```bash
+go build -o /tmp/gh-aw-linters ./cmd/linters
+/tmp/gh-aw-linters -cpuprofile=/tmp/lint.prof ./cmd/... ./pkg/...
+go tool pprof -top -cum /tmp/lint.prof | grep 'pkg/linters/'
+```
+
+Classify an analyzer as slow when its cumulative run time is at least ~0.3s per
+full-repository run, or when it requires `internal/parentmap`. Analyzers that
+need child-to-parent links should require `parentmap.Analyzer` (passed to
+`analyzerutil.New`) instead of building their own per-file parent map.
+
 ## Coverage-aware perf gating
 
 Micro-optimizations flagged by allocation/perf linters (e.g. `stringsconcatloop`, `appendoneelement`,
 `appendbytestring`, `bytesbufferstring`, `bytescomparestring`, `lenstringsplit`, `mapclearloop`,
 `readerstringconv`, `reflectdeepequalusage`, `seenmapbool`, `slicemakezerolength`, `sortslice`, `splitindexzero`, `stringssplitfirst`,
-`stringbytesroundtrip`, `stringsjoinone`, `tolowerequalfold`, and `writebytestring`) only matter on hot paths: applying them to code that tests never execute adds
+`stringbytesroundtrip`, `stringsjoinone`, `tolowerequalfold`, `trimspacestringbytes`, and `writebytestring`) only matter on hot paths: applying them to code that tests never execute adds
 churn without a measurable benefit. These linters consult the shared
 `pkg/linters/internal/coverage` package, which loads a Go coverage profile (produced by
 `go test -covermode=count -coverprofile=<path>`) referenced by the `GH_AW_LINT_COVERAGE_PROFILE`
@@ -210,8 +251,9 @@ environment variable and gates findings on the recorded execution hit count for 
 | `errorsnewerrorstring` | Custom `go/analysis` analyzer that flags `errors.New(err.Error())` calls that discard the original error and break `errors.Is` / `errors.As` matching |
 | `errortypeassertion` | Custom `go/analysis` analyzer that flags type assertions from `error` to concrete types and recommends `errors.As` |
 | `errstringmatch` | Custom `go/analysis` analyzer that flags brittle `strings.Contains(err.Error(), "...")` checks |
+| `execcommandoutputerrdiscard` | Custom `go/analysis` analyzer that reports `exec.Cmd.Output()` failures that do not preserve stderr diagnostics and `CombinedOutput()` results discarded on failure |
 | `execcommandwithoutcontext` | Custom `go/analysis` analyzer that flags `exec.Command(...)` calls that should use `exec.CommandContext(...)` in context-receiving functions |
-| `fileclosenotdeferred` | Custom `go/analysis` analyzer that flags file `Close()` calls that are not deferred immediately |
+| `fileclosenotdeferred` | Custom `go/analysis` analyzer that flags manual file `Close()` calls without a matching deferred `Close()` |
 | `filepathwalkpreferwalkdir` | Custom `go/analysis` analyzer that flags `filepath.Walk` calls and recommends `filepath.WalkDir` |
 | `fmterrorfnoverbs` | Custom `go/analysis` analyzer that flags `fmt.Errorf` calls with no format verbs, recommending `errors.New` |
 | `formatintitoa` | Custom `go/analysis` analyzer that simplifies decimal `strconv.FormatInt(int64(x), 10)` calls on `int` arguments to `strconv.Itoa(x)` |
@@ -220,8 +262,9 @@ environment variable and gates findings on the recorded execution hit count for 
 | `generatedyamlheredoc` | Custom `go/analysis` analyzer that flags shell heredocs embedded in generated workflow YAML |
 | `globwalkignorederror` | Custom `go/analysis` analyzer that flags `filepath.Glob` and `os.ReadDir` calls where the error return is discarded with `_` |
 | `goroutinemissingrecover` | Custom `go/analysis` analyzer that flags goroutines started via a function literal that do not install a top-level defer/recover guard |
-| `goroutineresourceleak` | Custom `go/analysis` analyzer that flags goroutine resource acquisitions without immediate deferred cleanup, channels without a close or safely buffered send/receive pair, and loop-launched goroutines without matching `WaitGroup` synchronization |
+| `goroutineresourceleak` | Custom `go/analysis` analyzer that flags goroutine resource acquisitions without deferred cleanup before a possible exit, channels without a close or safely buffered send/receive pair, and loop-launched goroutines without matching `WaitGroup` synchronization |
 | `hardcodedfilepath` | Custom `go/analysis` analyzer that flags hard-coded file path string literals that match known path constants or should be extracted as named constants; annotates paths in log/print calls |
+| `hasprefixdotdotpathescape` | Custom `go/analysis` analyzer that flags overbroad `strings.HasPrefix(value, "..")` checks on path-like values |
 | `httpclientnotimeout` | Custom `go/analysis` analyzer that flags `net/http.Client` composite literals without a `Timeout` field |
 | `httpnoctx` | Custom `go/analysis` analyzer that flags HTTP calls that do not accept a `context.Context` |
 | `httprespbodyclose` | Custom `go/analysis` analyzer that flags directly matched HTTP response `Body.Close()` calls that are not deferred |
@@ -229,6 +272,7 @@ environment variable and gates findings on the recorded execution hit count for 
 | `ignoredlocalerror` | Custom `go/analysis` analyzer that flags discarded errors from functions in the `github.com/github/gh-aw` module |
 | `ioutildeprecated` | Custom `go/analysis` analyzer that flags deprecated `io/ioutil` function calls (deprecated since Go 1.16) and suggests replacements in the `io` and `os` packages |
 | `jsondecodertrailingdataunchecked` | Custom `go/analysis` analyzer that flags in-memory JSON decoders whose first `Decode` is not followed by a `Decode` that checks for `io.EOF` |
+| `jsondecoderunknownfields` | Custom `go/analysis` analyzer that flags `json.NewDecoder` calls whose decoder does not call `DisallowUnknownFields` before decoding |
 | `jsonmarshalignoredeerror` | Custom `go/analysis` analyzer that flags `json.Marshal`/`json.Unmarshal` calls where the error return is discarded |
 | `jsonunmarshalbytesconversion` | Custom `go/analysis` analyzer that flags `json.Unmarshal([]byte(s), ...)` calls where `s` is a string and recommends `strings.NewReader(s)` for streams or requiring a second `Decode` to return `io.EOF` for whole-document validation |
 | `largefunc` | Custom `go/analysis` analyzer that flags large functions with actionable diagnostics |
@@ -243,23 +287,26 @@ environment variable and gates findings on the recorded execution hit count for 
 | `osgetenvlibrary` | Custom `go/analysis` analyzer that flags `os.Getenv` usage in library packages |
 | `osisnotexist` | Custom `go/analysis` analyzer that flags legacy `os` error predicates and recommends wrapped-error-aware checks |
 | `osopenreadallpreferreadfile` | Custom `go/analysis` analyzer that recommends `os.ReadFile` for an `os.Open` file used only by deferred `Close` and one `ReadAll` |
+| `osexitafterdefer` | Custom `go/analysis` analyzer that flags process termination calls following a defer in the same function |
 | `osexitinlibrary` | Custom `go/analysis` analyzer that flags `os.Exit` usage in library packages |
 | `osremoveuncheckedcleanup` | Custom `go/analysis` analyzer that flags discarded errors from `os.Remove` and `os.RemoveAll` expression and `go` statements |
+| `os-stat-ignored-error-deref` (`osstatignoredeerrorderef`) | Custom `go/analysis` analyzer that flags dereferences of `os.Stat` and `os.Lstat` results after their errors are discarded without a nil check |
 | `ossetenvlibrary` | Custom `go/analysis` analyzer that flags `os.Setenv` usage in library packages |
 | `packagelevelmutableslicemap` | Custom `go/analysis` analyzer that flags package-level slice/map `var` declarations mutated from inside a function body via `append()` re-assignment, index assignment, or `delete()` |
-| `panic-in-library-code` | Custom `go/analysis` analyzer that flags `panic()` usage in library packages |
+| `panic-in-library-code` (`panicinlibrarycode`) | Custom `go/analysis` analyzer that flags `panic()` usage in library packages |
 | `prefercutprefix` | Custom `go/analysis` analyzer that flags matching `strings.HasPrefix`/`HasSuffix` guards followed by `strings.TrimPrefix`/`TrimSuffix` calls and recommends `strings.CutPrefix`/`CutSuffix` |
 | `rawloginlib` | Custom `go/analysis` analyzer that flags standard-library `log` package calls in library packages |
 | `readerstringconv` | Custom `go/analysis` analyzer that flags `strings.NewReader(string(b))` and `bytes.NewReader([]byte(s))` conversions and recommends the reader matching the original data |
 | `reflect-deepequal-usage` (`reflectdeepequalusage`) | Custom `go/analysis` analyzer that flags `reflect.DeepEqual()` calls that should use typed equality operators or type-specific comparison functions |
 | `regexpcompileinfunction` | Custom `go/analysis` analyzer that flags regexp compilation inside function bodies |
 | `regexpdynamicpattern` | Custom `go/analysis` analyzer that flags regexp compile calls with non-constant patterns |
+| `regexpmatchstringinfunction` | Custom `go/analysis` analyzer that flags regexp match calls with constant patterns inside functions |
 | `seenmapbool` | Custom `go/analysis` analyzer that flags `map[string]bool` used as a set that should use `map[string]struct{}` |
 | `slicemakezerolength` | Custom `go/analysis` analyzer that flags zero-length slice allocations before known-size range loops that append one element per iteration |
 | `sortbasicslices` | Custom `go/analysis` analyzer that flags `sort.Strings`, `sort.Ints`, and `sort.Float64s` calls that can be replaced with `slices.Sort` |
 | `sortslice` | Custom `go/analysis` analyzer that flags `sort.Slice` / `sort.SliceStable` calls that should use `slices.SortFunc` / `slices.SortStableFunc` |
 | `splitindexzero` | Custom `go/analysis` analyzer that flags `strings.SplitN(s, sep, 2)[0]` calls that allocate a slice to read only the first segment |
-| `splitlines-on-newline` | Custom `go/analysis` analyzer that flags `strings.Split` calls using a newline separator |
+| `splitlines-on-newline` (`splitlinesonnewline`) | Custom `go/analysis` analyzer that flags `strings.Split` calls using a newline separator |
 | `sprintferrdot` | Custom `go/analysis` analyzer that flags redundant `.Error()` calls on error values passed to `fmt` format functions |
 | `sprintferrorsnew` | Custom `go/analysis` analyzer that flags `errors.New(fmt.Sprintf(...))` calls that should use `fmt.Errorf` instead |
 | `sprintfbool` | Custom `go/analysis` analyzer that flags `fmt.Sprintf("%t", b)` calls where `b` is a single bool value and suggests using `strconv.FormatBool(b)` instead |
@@ -277,8 +324,10 @@ environment variable and gates findings on the recorded execution hit count for 
 | `timeafterleak` | Custom `go/analysis` analyzer that flags `time.After` in `select` cases inside loops that leak a timer channel on each iteration when another case fires first |
 | `timesleepnocontext` | Custom `go/analysis` analyzer that flags `time.Sleep` calls in context-aware functions |
 | `timenowsub` | Custom `go/analysis` analyzer that flags `time.Now().Sub(t)` calls that should use `time.Since(t)` |
+| `timeurlparseignorederror` | Custom `go/analysis` analyzer that flags `time.Parse`, `time.ParseInLocation`, and `url.Parse` calls whose error return is discarded |
 | `tolowerequalfold` | Custom `go/analysis` analyzer that flags case-insensitive comparisons via `strings.ToLower`/`ToUpper` that should use `strings.EqualFold` |
 | `trimleftright` | Custom `go/analysis` analyzer that flags `strings.TrimLeft`/`TrimRight` calls with a multi-character literal cutset where `TrimPrefix`/`TrimSuffix` was likely intended |
+| `trimspacestringbytes` | Custom `go/analysis` analyzer that reports `strings.TrimSpace(string(b))` for byte slices and recommends considering `bytes.TrimSpace(b)` |
 | `typeassertionnil` | Custom `go/analysis` analyzer that flags single-value type assertions to pointer types and recommends the two-value form |
 | `typeassertionokdiscarded` | Custom `go/analysis` analyzer that flags two-value type assertions whose `ok` result is discarded |
 | `unchecked-slice-index` (`uncheckedsliceindex`) | Custom `go/analysis` analyzer that reports slice and string indexes without proven bounds checks |
@@ -289,6 +338,7 @@ environment variable and gates findings on the recorded execution hit count for 
 | `walkfuncerrshadow` | Custom `go/analysis` analyzer that flags `filepath.Walk`/`filepath.WalkDir` callbacks whose `err` parameter shadows an outer `err` variable assigned from the walk call |
 | `wgdonenotdeferred` | Custom `go/analysis` analyzer that flags non-deferred `sync.WaitGroup.Done()` calls |
 | `writebytestring` | Custom `go/analysis` analyzer that flags `w.Write([]byte(s))` calls where `s` is a string that can be replaced with `io.WriteString` |
+| `writefilepublicpermsensitive` | Custom `go/analysis` analyzer that flags `FilePermPublic` on potentially sensitive paths or content |
 | `internal` | Shared helper subpackages used by analyzers (`internal/filecheck`, `internal/nolint`, `internal/resourcetracker`) |
 
 ### Namespace exports
@@ -297,6 +347,14 @@ environment variable and gates findings on the recorded execution hit count for 
 |---|---|
 | `All` | Returns the canonical registry of all custom analyzers as `[]*analysis.Analyzer` for multichecker wiring, test assertions, and documentation consistency checks |
 | `ErrorMessageAnalyzer` | Compatibility alias to `pkg/linters/errormessage.Analyzer` |
+
+### Analyzer tiers
+
+| Symbol | Description |
+|---|---|
+| `TierAll`, `TierFast`, `TierSlow` | Accepted tier names for `SelectTier` and the `GH_AW_LINT_TIER` environment variable. |
+| `IsSlow` | Reports whether an analyzer name belongs to the slow tier. |
+| `SelectTier` | Selects analyzers for a tier while preserving command-line flags for excluded analyzers; rejects flags that explicitly enable an analyzer outside the selected tier. |
 
 ## Usage Examples
 
@@ -309,6 +367,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/errormessage"
 	"github.com/github/gh-aw/pkg/linters/errorsnewerrorstring"
 	"github.com/github/gh-aw/pkg/linters/errstringmatch"
+	"github.com/github/gh-aw/pkg/linters/execcommandoutputerrdiscard"
 	"github.com/github/gh-aw/pkg/linters/execcommandwithoutcontext"
 	"github.com/github/gh-aw/pkg/linters/fileclosenotdeferred"
 	"github.com/github/gh-aw/pkg/linters/hardcodedfilepath"
@@ -326,6 +385,7 @@ import (
 	"github.com/github/gh-aw/pkg/linters/rawloginlib"
 	"github.com/github/gh-aw/pkg/linters/regexpcompileinfunction"
 	"github.com/github/gh-aw/pkg/linters/regexpdynamicpattern"
+	"github.com/github/gh-aw/pkg/linters/regexpmatchstringinfunction"
 	"github.com/github/gh-aw/pkg/linters/sortbasicslices"
 	"github.com/github/gh-aw/pkg/linters/sortslice"
 	"github.com/github/gh-aw/pkg/linters/sprintfbool"
@@ -346,6 +406,7 @@ _ = excessivefuncparams.Analyzer
 _ = errormessage.Analyzer
 _ = errorsnewerrorstring.Analyzer
 _ = errstringmatch.Analyzer
+_ = execcommandoutputerrdiscard.Analyzer
 _ = execcommandwithoutcontext.Analyzer
 _ = fileclosenotdeferred.Analyzer
 _ = hardcodedfilepath.Analyzer
@@ -363,6 +424,7 @@ _ = prefercutprefix.Analyzer
 _ = rawloginlib.Analyzer
 _ = regexpcompileinfunction.Analyzer
 _ = regexpdynamicpattern.Analyzer
+_ = regexpmatchstringinfunction.Analyzer
 _ = sortbasicslices.Analyzer
 _ = sortslice.Analyzer
 _ = sprintfbool.Analyzer
@@ -390,6 +452,7 @@ _ = typeassertionnil.Analyzer
 - `github.com/github/gh-aw/pkg/linters/errormessage` — error-message analyzer subpackage (also re-exported as `ErrorMessageAnalyzer`)
 - `github.com/github/gh-aw/pkg/linters/errortypeassertion` — error-type-assertion analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/errstringmatch` — err-string-match analyzer subpackage
+- `github.com/github/gh-aw/pkg/linters/execcommandoutputerrdiscard` — exec-command-output-error-discard analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/execcommandwithoutcontext` — exec-command-without-context analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/excessivefuncparams` — excessive-func-params analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/fileclosenotdeferred` — file-close-not-deferred analyzer subpackage
@@ -399,12 +462,14 @@ _ = typeassertionnil.Analyzer
 - `github.com/github/gh-aw/pkg/linters/fprintlnsprintf` — fprintln-sprintf analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/globwalkignorederror` — glob-walk-ignored-error analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/hardcodedfilepath` — hard-coded-file-path analyzer subpackage
+- `github.com/github/gh-aw/pkg/linters/hasprefixdotdotpathescape` — parent-path prefix analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/httpclientnotimeout` — HTTP-client-timeout analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/httpnoctx` — HTTP-no-context analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/httprespbodyclose` — HTTP-response-body-close analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/httpstatuscode` — http-status-code analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/ignoredlocalerror` — ignored-local-error analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/ioutildeprecated` — ioutil-deprecated analyzer subpackage
+- `github.com/github/gh-aw/pkg/linters/jsondecoderunknownfields` — json-decoder-unknown-fields analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/jsonmarshalignoredeerror` — json-marshal-ignored-error analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/largefunc` — large-func analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/lenstringsplit` — len-strings-split analyzer subpackage
@@ -418,6 +483,8 @@ _ = typeassertionnil.Analyzer
 - `github.com/github/gh-aw/pkg/linters/osisnotexist` — os-error-predicate analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/osopenreadallpreferreadfile` — os.Open/ReadAll simplification analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/osremoveuncheckedcleanup` — os-remove-unchecked-cleanup analyzer subpackage
+- `github.com/github/gh-aw/pkg/linters/os-stat-ignored-error-deref` — os-stat-ignored-error-deref analyzer subpackage
+- `github.com/github/gh-aw/pkg/linters/osexitafterdefer` — exit-after-defer analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/osexitinlibrary` — os-exit-in-library analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/ossetenvlibrary` — os-setenv-library analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/packagelevelmutableslicemap` — package-level-mutable-slice-map analyzer subpackage
@@ -427,6 +494,7 @@ _ = typeassertionnil.Analyzer
 - `github.com/github/gh-aw/pkg/linters/readerstringconv` — reader-string-conversion analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/regexpcompileinfunction` — regexp-compile-in-function analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/regexpdynamicpattern` — regexp-dynamic-pattern analyzer subpackage
+- `github.com/github/gh-aw/pkg/linters/regexpmatchstringinfunction` — regexp-match-in-function analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/seenmapbool` — seen-map-bool analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/sortbasicslices` — sort-basic-slices analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/sortslice` — sort-slice analyzer subpackage
@@ -445,8 +513,10 @@ _ = typeassertionnil.Analyzer
 - `github.com/github/gh-aw/pkg/linters/stringssplitfirst` — strings-split-first analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/timeafterleak` — time-after-leak analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/timesleepnocontext` — time-sleep-no-context analyzer subpackage
+- `github.com/github/gh-aw/pkg/linters/timeurlparseignorederror` — time-url-parse-ignored-error analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/tolowerequalfold` — to-lower-equal-fold analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/trimleftright` — trim-left-right analyzer subpackage
+- `github.com/github/gh-aw/pkg/linters/trimspacestringbytes` — trim-space-string-bytes analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/typeassertionnil` — type-assertion-nil analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/typeassertionokdiscarded` — type-assertion-ok-discarded analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/unchecked-slice-index` — unchecked-slice-index analyzer subpackage
@@ -456,6 +526,7 @@ _ = typeassertionnil.Analyzer
 - `github.com/github/gh-aw/pkg/linters/walkfuncerrshadow` — walk-func-err-shadow analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/wgdonenotdeferred` — wg-done-not-deferred analyzer subpackage
 - `github.com/github/gh-aw/pkg/linters/writebytestring` — write-byte-string analyzer subpackage
+- `github.com/github/gh-aw/pkg/linters/writefilepublicpermsensitive` — sensitive public permission analyzer subpackage
 
 **Transitive / Internal helpers**:
 - `github.com/github/gh-aw/pkg/linters/internal/filecheck` — shared file-path filtering helpers used by multiple analyzers
@@ -475,6 +546,7 @@ _ = typeassertionnil.Analyzer
 - `typeassertionnil` is registered but excluded from CI enforcement pending a cross-platform enforcement-readiness audit.
 - `unchecked_deferredclose` is registered but excluded from CI enforcement until existing deferred `Close()` findings are remediated.
 - `walkdirignoredeerror` is registered but excluded from CI enforcement until existing discarded `WalkDir` errors in `pkg/cli/audit_threat_detection.go` and `pkg/cli/model_routing.go` are remediated.
+- `timeurlparseignorederror` is registered but excluded from CI enforcement until existing discarded parse errors are remediated.
 - `ignoredlocalerror` is registered but excluded from CI enforcement until existing ignored local errors are reviewed.
 - `excessivefuncparams` exposes a `-max-params` analyzer flag and defaults to `8` parameters (`DefaultMaxParams`).
 - `largefunc` exposes a `-max-lines` analyzer flag, defaults to `60` lines (`DefaultMaxLines`), and skips `_test.go` files.
@@ -488,9 +560,9 @@ This appendix is generated from the current non-test Go source files in this pac
 | Category | Count |
 |----------|------:|
 | Types | 0 |
-| Constants | 0 |
+| Constants | 3 |
 | Variables | 1 |
-| Functions and methods | 1 |
+| Functions and methods | 3 |
 | Additional symbols documented in this appendix | 0 |
 
 The sections above already mention every exported top-level symbol in the current source tree.

@@ -8,6 +8,7 @@ const { getAWFRoutingModel, getAWFRoutingModelAmbiguityError } = require("./awf_
 const { redactDiagnosticText } = require("./diagnostic_sanitization.cjs");
 
 const WIRE_ENDPOINTS = { responses: "/responses", completions: "/chat/completions" };
+const DEFAULT_COPILOT_CLI_WIRE_API = "completions";
 const MODEL_ENDPOINT_FIX = "Pin a compatible model, remove the COPILOT_PROVIDER_WIRE_API override, or upgrade gh-aw.";
 
 function getSupportedEndpoints(reflectData, model) {
@@ -33,7 +34,8 @@ function recordModelEndpointMismatch(record, env = process.env) {
 
 /**
  * Prefer complete AWF endpoint metadata, retaining the catalog/name preference
- * only when supported or when endpoint metadata is unavailable.
+ * only when supported or when endpoint metadata is unavailable. Returns the API
+ * the CLI session will use, even when relying on the CLI's own default.
  * @param {{modelsJson: Record<string, unknown>|null, awfReflectData?: any, configuredModel?: string, overrideSource?: string, logger?: (msg: string) => void}} options
  */
 function applyCopilotWireAPI({ modelsJson, awfReflectData = null, configuredModel = process.env.COPILOT_MODEL || "", overrideSource = "override", logger = () => {} }) {
@@ -42,13 +44,14 @@ function applyCopilotWireAPI({ modelsJson, awfReflectData = null, configuredMode
   const supported = getSupportedEndpoints(awfReflectData, model);
   const catalog = getCatalogModelEntry(modelsJson, model, "github-copilot");
   const catalogAPI = typeof catalog?.wire_api === "string" ? catalog.wire_api : null;
-  const nameAPI = /^gpt-(?:[5-9]|\d{2,})(?:[.-]|$)/i.test(model.split("?")[0]) ? "responses" : null;
+  // Copilot advertises Chat Completions for MAI Code 2 models but does not serve it.
+  const nameAPI = /^(?:gpt-(?:[5-9]|\d{2,})(?:[.-]|$)|mai-code-2(?:-flash)?$)/i.test(model.split("?")[0]) ? "responses" : null;
   let wireAPI = override || catalogAPI || nameAPI;
   let source = override ? overrideSource : catalogAPI ? "catalog" : nameAPI ? "model-name rule" : "CLI default";
   if (supported !== null) {
     const usable = Object.keys(WIRE_ENDPOINTS).filter(api => supported.includes(WIRE_ENDPOINTS[api]));
     if (!override) {
-      const preferred = wireAPI || "completions";
+      const preferred = wireAPI || DEFAULT_COPILOT_CLI_WIRE_API;
       if (usable.includes(preferred)) {
         wireAPI = preferred;
       } else {
@@ -72,6 +75,8 @@ function applyCopilotWireAPI({ modelsJson, awfReflectData = null, configuredMode
   } else {
     logger(`COPILOT_PROVIDER_WIRE_API unset — source=CLI default`);
   }
+  // Copilot CLI 1.0.103 sends Chat Completions if no OpenAI BYOK wire API is set.
+  return process.env.COPILOT_PROVIDER_TYPE === "anthropic" ? "messages" : process.env.COPILOT_PROVIDER_WIRE_API || DEFAULT_COPILOT_CLI_WIRE_API;
 }
 
 /**
@@ -80,7 +85,7 @@ function applyCopilotWireAPI({ modelsJson, awfReflectData = null, configuredMode
 function warnCopilotSubagentEndpoints({ awfReflectData, agentsDir = path.join(process.env.GITHUB_WORKSPACE || process.cwd(), ".github", "agents"), logger = () => {} }) {
   const mainModel = process.env.COPILOT_MODEL || "";
   const mainEndpoints = getSupportedEndpoints(awfReflectData, mainModel);
-  const endpoint = WIRE_ENDPOINTS[process.env.COPILOT_PROVIDER_WIRE_API || "completions"];
+  const endpoint = WIRE_ENDPOINTS[process.env.COPILOT_PROVIDER_WIRE_API || DEFAULT_COPILOT_CLI_WIRE_API];
   if (!mainEndpoints || !mainEndpoints.includes(endpoint)) return;
   try {
     for (const file of fs.readdirSync(agentsDir, { withFileTypes: true })) {

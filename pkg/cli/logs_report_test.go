@@ -273,6 +273,7 @@ func TestBuildToolUsageSummaryPopulatesDisplay(t *testing.T) {
 
 // TestBuildMissingToolsSummaryPopulatesDisplay tests that display fields are populated
 func TestBuildMissingToolsSummaryPopulatesDisplay(t *testing.T) {
+	t.Parallel()
 	processedRuns := []ProcessedRun{
 		{
 			Run: WorkflowRun{
@@ -309,6 +310,7 @@ func TestBuildMissingToolsSummaryPopulatesDisplay(t *testing.T) {
 
 // TestBuildMCPFailuresSummaryPopulatesDisplay tests that display fields are populated
 func TestBuildMCPFailuresSummaryPopulatesDisplay(t *testing.T) {
+	t.Parallel()
 	processedRuns := []ProcessedRun{
 		{
 			Run: WorkflowRun{
@@ -341,6 +343,7 @@ func TestBuildMCPFailuresSummaryPopulatesDisplay(t *testing.T) {
 
 // TestAddUniqueWorkflow tests the workflow deduplication helper
 func TestAddUniqueWorkflow(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		workflows []string
@@ -381,6 +384,7 @@ func TestAddUniqueWorkflow(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			result := sliceutil.MergeUnique(tt.workflows, tt.workflow)
 			if len(result) != len(tt.expected) {
 				t.Errorf("Expected length %d, got %d", len(tt.expected), len(result))
@@ -396,6 +400,7 @@ func TestAddUniqueWorkflow(t *testing.T) {
 
 // TestBuildMissingToolsSummaryDeduplication tests that workflow deduplication works correctly
 func TestBuildMissingToolsSummaryDeduplication(t *testing.T) {
+	t.Parallel()
 	processedRuns := []ProcessedRun{
 		{
 			Run: WorkflowRun{
@@ -477,6 +482,7 @@ func TestBuildMissingToolsSummaryDeduplication(t *testing.T) {
 
 // TestBuildMCPFailuresSummaryDeduplication tests that workflow deduplication works correctly
 func TestBuildMCPFailuresSummaryDeduplication(t *testing.T) {
+	t.Parallel()
 	processedRuns := []ProcessedRun{
 		{
 			Run: WorkflowRun{
@@ -550,6 +556,7 @@ func TestBuildMCPFailuresSummaryDeduplication(t *testing.T) {
 
 // TestAggregateSummaryItems tests the generic aggregation helper function
 func TestAggregateSummaryItems(t *testing.T) {
+	t.Parallel()
 	// Test with MissingToolReport data using the generic helper
 	processedRuns := []ProcessedRun{
 		{
@@ -650,6 +657,7 @@ func TestAggregateSummaryItems(t *testing.T) {
 
 // TestAggregateDomainStats tests the shared domain aggregation helper
 func TestAggregateDomainStats(t *testing.T) {
+	t.Parallel()
 	t.Run("aggregates domains correctly", func(t *testing.T) {
 		processedRuns := []ProcessedRun{
 			{
@@ -779,6 +787,7 @@ func TestAggregateDomainStats(t *testing.T) {
 
 // TestConvertDomainsToSortedSlices tests the domain conversion helper
 func TestConvertDomainsToSortedSlices(t *testing.T) {
+	t.Parallel()
 	t.Run("converts and sorts domains", func(t *testing.T) {
 		allowedMap := map[string]struct {
 		}{
@@ -835,6 +844,7 @@ func TestConvertDomainsToSortedSlices(t *testing.T) {
 
 // TestBuildAccessLogSummaryWithSharedHelper tests access log summary with shared helper
 func TestBuildAccessLogSummaryWithSharedHelper(t *testing.T) {
+	t.Parallel()
 	processedRuns := []ProcessedRun{
 		{
 			Run: WorkflowRun{
@@ -908,6 +918,7 @@ func TestBuildAccessLogSummaryWithSharedHelper(t *testing.T) {
 }
 
 func TestAccessLogSummaryJSONUsesEmbeddedBaseFields(t *testing.T) {
+	t.Parallel()
 	summary := AccessLogSummary{
 		FirewallSummaryBase: FirewallSummaryBase{
 			TotalRequests:   3,
@@ -947,13 +958,14 @@ func TestAccessLogSummaryJSONUsesEmbeddedBaseFields(t *testing.T) {
 // a run genuinely recorded zero tokens, making "field absent" indistinguishable from
 // "no tokens recorded". Marshaling a zero-metric RunData must still surface both keys.
 func TestRunDataJSONIncludesZeroTokenUsageAndAIC(t *testing.T) {
+	t.Parallel()
 	run := RunData{
 		RunID:        1,
 		WorkflowName: "wf-1",
 		WorkflowPath: ".github/workflows/wf-1.md",
 		Status:       "completed",
 		TokenUsage:   0,
-		AIC:          0,
+		AIC:          new(float64(0)),
 	}
 
 	data, err := json.Marshal(run)
@@ -998,6 +1010,7 @@ func TestBuildLogsDataIncludesLedgerActivity(t *testing.T) {
 
 // TestBuildFirewallLogSummaryWithSharedHelper tests firewall log summary with shared helper
 func TestBuildFirewallLogSummaryWithSharedHelper(t *testing.T) {
+	t.Parallel()
 	processedRuns := []ProcessedRun{
 		{
 			Run: WorkflowRun{
@@ -1134,6 +1147,7 @@ func TestBuildLogsDataIncludesDateFields(t *testing.T) {
 
 // TestDeriveRunClassification tests the classification mapping helper.
 func TestDeriveRunClassification(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		comparison *AuditComparisonData
@@ -1185,6 +1199,7 @@ func TestDeriveRunClassification(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			got := deriveRunClassification(tt.comparison)
 			if got != tt.want {
 				t.Errorf("deriveRunClassification() = %q, want %q", got, tt.want)
@@ -1286,11 +1301,109 @@ func TestBuildLogsDataAggregatesAIC(t *testing.T) {
 	}
 
 	data := buildLogsData(processedRuns, "/tmp/logs", nil)
-	if data.Summary.TotalAIC != 2.0 {
+	if data.Summary.TotalAIC == nil || *data.Summary.TotalAIC != 2.0 {
 		t.Fatalf("Expected TotalAIC = 2.0, got %v", data.Summary.TotalAIC)
 	}
-	if data.Runs[0].AIC != 1.25 {
+	if data.Runs[0].AIC == nil || *data.Runs[0].AIC != 1.25 {
 		t.Fatalf("Expected run AIC = 1.25, got %v", data.Runs[0].AIC)
+	}
+}
+
+func TestLogsJSONAICCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		inputs      []ProcessedRun
+		runCoverage []string
+		runCosts    []any
+		coverage    string
+		total       any
+	}{
+		{
+			name:     "no runs",
+			coverage: "unavailable",
+		},
+		{
+			name: "no cost evidence",
+			inputs: []ProcessedRun{
+				{Run: WorkflowRun{DatabaseID: 1}},
+				{Run: WorkflowRun{DatabaseID: 2}, TokenUsage: &TokenUsageSummary{TotalInputTokens: 100}},
+				{cachedData: &RunData{RunID: 3}},
+			},
+			runCoverage: []string{"unavailable", "unavailable", "unavailable"},
+			runCosts:    []any{nil, nil, nil},
+			coverage:    "unavailable",
+		},
+		{
+			name: "recorded zero",
+			inputs: []ProcessedRun{
+				{Run: WorkflowRun{DatabaseID: 1}, TokenUsage: &TokenUsageSummary{AICFound: true}},
+				{cachedData: &RunData{RunID: 2, AIC: new(float64(0)), AICCoverage: "available"}},
+			},
+			runCoverage: []string{"available", "available"},
+			runCosts:    []any{float64(0), float64(0)},
+			coverage:    "available",
+			total:       float64(0),
+		},
+		{
+			name: "mixed cost evidence",
+			inputs: []ProcessedRun{
+				{Run: WorkflowRun{DatabaseID: 1}, TokenUsage: &TokenUsageSummary{AICFound: true, TotalAIC: 1}},
+				{cachedData: &RunData{RunID: 2, AIC: new(float64(2))}},
+				{Run: WorkflowRun{DatabaseID: 3}},
+			},
+			runCoverage: []string{"available", "available", "unavailable"},
+			runCosts:    []any{float64(1), float64(2), nil},
+			coverage:    "partial",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := buildLogsData(tc.inputs, t.TempDir(), nil)
+			var output bytes.Buffer
+			require.NoError(t, renderLogsJSONToWriter(&output, data, false))
+			var decoded struct {
+				Summary map[string]any
+				Runs    []map[string]any
+			}
+			require.NoError(t, json.Unmarshal(output.Bytes(), &decoded))
+			assert.Equal(t, tc.coverage, decoded.Summary["aic_coverage"])
+			assert.Contains(t, decoded.Summary, "total_aic")
+			assert.Equal(t, tc.total, decoded.Summary["total_aic"])
+			require.Len(t, decoded.Runs, len(tc.runCoverage))
+			for i, coverage := range tc.runCoverage {
+				assert.Equal(t, coverage, decoded.Runs[i]["aic_coverage"])
+				assert.Contains(t, decoded.Runs[i], "aic")
+				assert.Equal(t, tc.runCosts[i], decoded.Runs[i]["aic"])
+			}
+		})
+	}
+}
+
+func TestLogsAICCachedJSONRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		input    string
+		coverage string
+		cost     any
+	}{
+		{"legacy missing", `{"run_id":1}`, "unavailable", nil},
+		{"legacy zero", `{"run_id":1,"aic":0}`, "unavailable", nil},
+		{"legacy positive", `{"run_id":1,"aic":2}`, "available", float64(2)},
+		{"recorded zero", `{"run_id":1,"aic":0,"aic_coverage":"available"}`, "available", float64(0)},
+		{"unknown", `{"run_id":1,"aic":null,"aic_coverage":"unavailable"}`, "unavailable", nil},
+		{"inconsistent", `{"run_id":1,"aic":null,"aic_coverage":"available"}`, "unavailable", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cached RunData
+			require.NoError(t, json.Unmarshal([]byte(tc.input), &cached))
+			data := buildLogsData([]ProcessedRun{{cachedData: &cached}}, t.TempDir(), nil)
+			encoded, err := json.Marshal(data.Runs[0])
+			require.NoError(t, err)
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			assert.Equal(t, tc.coverage, decoded["aic_coverage"])
+			assert.Contains(t, decoded, "aic")
+			assert.Equal(t, tc.cost, decoded["aic"])
+		})
 	}
 }
 
@@ -1436,6 +1549,7 @@ func TestBuildLogsDataDriverExitFailureClassification(t *testing.T) {
 }
 
 func TestIsSafeOutputsFailureAfterSuccessfulAgentIgnoresCancelled(t *testing.T) {
+	t.Parallel()
 	jobDetails := []JobInfoWithDuration{
 		{JobInfo: JobInfo{Name: "agent", Conclusion: "success"}},
 		{JobInfo: JobInfo{Name: "safe_outputs", Conclusion: "cancelled"}},

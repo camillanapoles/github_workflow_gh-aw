@@ -242,6 +242,40 @@ fmt.Println(console.FormatInfoMessage("Processing workflow..."))
 fmt.Fprintln(os.Stderr, console.FormatErrorMessage(err.Error()))
 ```
 
+#### Lock-file inventory
+
+Use `pkg/workflow/lockmanifest` to read or write the version 1
+`gh-aw-manifest` comment. Keeping normalization, metadata references and JSON
+encoding together lets audit and conformance checks read the inventory without
+loading the compiler.
+
+The compiler collects inventory before adding headers, even when header output
+is disabled. It passes the existing metadata header and Markdown records to
+`Manifest.Header` and assembles the document. Safe update chooses the baseline
+and applies approval policy: a missing manifest in an older lock skips comparison,
+while an explicitly empty baseline treats every secret and action as new.
+
+**Go migration:** This is a source-breaking package move, not a lock-file or
+CLI change. Import `github.com/github/gh-aw/pkg/workflow/lockmanifest` and
+replace `workflow.GHAWManifest`, `workflow.NewGHAWManifest` and
+`workflow.ExtractGHAWManifestFromLockFile` with `lockmanifest.Manifest`,
+`lockmanifest.New` and `lockmanifest.Extract`. Record types drop the
+`GHAWManifest` prefix (for example, `lockmanifest.Action`). Pass Markdown
+records to `Manifest.Header` instead of attaching the catalog to the manifest.
+
+#### Action pinning and lint
+
+For a generated step, use `c.getCachedActionPin("actions/checkout")` with
+the action's repository name. It uses the current build's cache and policy
+without a workflow or engine run. Pass the lookup to helpers that only need
+a reference. Leave repository redirects to final rendering and explicit
+author versions and SHA comments to source pinning.
+
+Use the parsed source and the current build's pin evidence for lint. The lock
+manifest records each distinct failure once, so it cannot tell whether an author
+and the compiler both chose the same unresolved reference. Lint must still check
+the author's reference, even when the compiler's fallback is exempt.
+
 #### File Organization
 
 The agent follows these principles:
@@ -428,6 +462,40 @@ This structure is useful context when writing your agentic plan, so the core tea
 └── Makefile             # Build automation (agent uses this)
 ```
 
+### Checkout replay
+
+Keep declared credentials, including `detection-github-token` and
+`detection-github-app`, on the checkout request. Threat detection selects its
+credentials on a copy. Pass recorded repository lists and the sparse cone mode
+from authored checkout steps only when rendering replay. Neither should affect
+the agent or trusted publishing jobs.
+
+### Workflow triggers
+
+Use `triggers.Summarize` on frontmatter for facts about what the author
+declared, such as required inputs and fork settings. Use the compiler's
+effective events for generated jobs: a command can add webhook events that
+the author did not list. For just the `on` names, `triggers.RawNames` preserves
+list order, while `triggers.Names` sorts for forecasts. Both include gh-aw
+options in mappings.
+
+Keep shorthand rules in `pkg/workflow/triggers` so the editor and compiler can
+share and test them without importing the compiler. `ParseShorthand` returns
+event data and condition fragments, not rendered YAML. For example, `push to main`
+adds a branch filter and manual dispatch, while `push` falls through to the caller.
+
+The compiler calls `ExpandSpecialShorthand` first for slash commands, label
+commands and label events. It handles source diagnostics, merges conditions
+with an existing `if`, and tries schedules after shorthand. The editor tries
+schedules first and rejects expansions that would discard conditions.
+
+### MCP server expressions
+
+Keep expression diagnostics and runner bindings in [mcpconfig](pkg/workflow/mcpconfig/README.md).
+The package returns references, not secret values. The compiler renders the
+configuration, and startup substitutes runner values after parsing JSON.
+Escaped gateway references stay deferred to the gateway.
+
 ## 📋 Dependency License Policy
 
 This project uses an MIT license and only accepts dependencies with compatible licenses.
@@ -563,18 +631,25 @@ including slow Go tests, security checks, linters, conformance, builds, fuzzing,
 and both macOS and Windows. The fast Go unit suite and its integration compilation
 prerequisite always run. Main-branch pushes,
 manual runs, and the weekly scheduled control run all applicable suites without
-calling the Decision API. CJS and Windows CI are unchanged.
+calling the Decision API. The Go coverage canary runs only on non-PR events,
+after both Go unit suites succeed. CJS and Windows CI are unchanged.
 
 Benchmarks run separately in `.github/workflows/benchmarks.yml`, only on main
 pushes, weekly schedules, or manual main-branch runs, never on PRs. CLI,
-workflow, workqueue, and other benchmark packages run in parallel. Workqueue
-replay uses one iteration per size instead of three; all sizes are retained.
+workflow, workqueue, and other benchmark packages run in parallel. Most shards
+target 100 ms per sample to reduce timing noise. Workqueue replay uses one
+iteration per sample and retains every ledger size.
 Routine benchmarks exclude external Zizmor/Poutine scanner invocations, which
 can measure container startup or timeouts rather than Go performance; the
 separate CGO security scan is unchanged. `make bench` still runs the full set
-locally. Use `BENCH_PACKAGES`, `BENCH_TIME`, and `BENCH_SKIP` to narrow a run.
+locally. Use `BENCH_PACKAGES`, `BENCH_TIME`, `BENCH_COUNT`, and `BENCH_SKIP` to
+configure a run.
 Each shard publishes its own results and compares with its previous main-branch
-baseline; the first run establishes the new shard baseline.
+baseline. The time-based shards use separate artifacts from the old
+fixed-iteration runs, so their first run establishes a fresh baseline.
+CI takes six samples per benchmark and fails on statistically significant
+increases above 10% in time, bytes allocated, or allocations per operation.
+Geomeans are reported but do not fail the gate.
 
 The selector uses GitHub Decisions at
 `https://api.githubcopilot.com/v1/decisions` with model `gpt-6-luna-decisions`.
@@ -590,12 +665,12 @@ trusted selector is skipped and older trusted versions fall back to all suites;
 the PR implementation is never used to bootstrap credential-bearing execution.
 No endpoint variable or PAT is needed, and credentials are never sent to another
 host. Missing tokens or denied inference permissions, including restricted fork
-PRs, run all suites.
+PRs, run all PR-eligible suites.
 A configured token makes one POST containing the diff summary and a named
 safe-to-omit predicate for every catalog job. The model decides relevance;
 there is no path allowlist or mandatory check-job list. Invalid inputs,
 empty/unavailable/incomplete evidence, and selector-policy changes bypass
-inference and retain all jobs.
+inference and retain all PR-eligible suites.
 There are no retries or redirects. Diff-evidence API requests are counted
 separately. Checkout, existing CI cache/artifact
 actions, and timing collection are outside this selector boundary.
@@ -625,12 +700,12 @@ malformed JSON, non-200 status, 10-second deadline, or more than 16 KiB of respo
 data forces all suites. The adapter preserves normalized replay responses such
 as `{"suite_ids":["build-wasm"],"confidence":0.95}`. Selected jobs retain
 their direct and transitive prerequisites: `test` and `test-slow` require
-`verify-integration-build`, `canary-go` requires both unit suites, and `security`,
+`verify-integration-build`, and `security`,
 `security-scan`, and `cross-platform-build` require `build`.
 Invalid IDs or missing prerequisites are rejected before reaching downstream job
 conditions. A skipped or failed decision job, step failure, or missing outputs
-also runs all check jobs. Selection runs independently of the checkout
-cache; all check jobs wait for its validated output on PRs. Cross-platform
+also runs all PR-eligible check jobs. Selection runs independently of the checkout
+cache; PR check jobs wait for its validated output. Cross-platform
 selection enables or omits both macOS and Windows together.
 Pushes and other non-PR events skip the decision job without suppressing
 any suite.
@@ -654,6 +729,56 @@ The `test` suite is mandatory; its prerequisite is included by the runtime.
 IDs match CGO check jobs.
 Adding a suite requires updating both the catalog and the runtime's fixed ID
 list, plus job wiring and tests. Never invent historical durations.
+
+### LSP integration jobs
+
+`cgo.yml` runs one `lsp-integration-<language>` job per built-in LSP language.
+Each job compiles fixture workflows with the real compiler and replays the rendered
+install steps. Jobs with native tests set `GH_AW_LSP_INTEGRATION_REQUIRED`, so a
+missing server fails instead of skipping.
+
+| Job | Native tests | Structural replay | MCP replay |
+|---|---|---|---|
+| `go` | yes | yes | yes |
+| `typescript`, `javascript` (shared server) | yes | yes | yes |
+| `python` | yes | yes | yes |
+| `yaml`, `markdown` | yes | yes | yes |
+| `java` | yes (JDT LS) | not supported | yes |
+| `rust` | yes (`rustup`), plus pinned offline sandbox acceptance | not supported | yes |
+| `csharp` | not supported | yes (Roslyn) | yes |
+
+Structural and MCP replays need Linux and Docker. The front door can add these
+jobs but never removes them: `node scripts/lsp-integration.cjs select` maps the
+PR diff to languages, and each job also runs when its language is selected.
+Shared LSP runtime, fixture, package, compiler LSP configuration, pin, driver,
+and workflow changes select every language. MCP routing selects the MCP
+languages, and language-specific files select only their language. Test-only Go
+files and unrelated paths select none. Non-PR events and diff failures select
+all languages.
+
+The JavaScript and TypeScript MCP replay steps set
+`DEBUG=lsp:workspace`. To opt in on Linux locally, prefix the
+`node scripts/lsp-integration.cjs mcp typescript` command with the same setting.
+The replay forwards at most 64 allowlisted `lsp:workspace` phase/outcome lines
+from container stderr to the Actions step's stdout, where runner masking applies.
+Nonzero container exits are reported as fixed categories.
+For example, `readiness_unconfirmed` means project startup completed without
+confirmation from every opened anchor; `exit_137` does not establish an OOM.
+The diagnostics do not include source, paths, queries, payloads, raw stderr,
+or exception text, and are off in normal workflow containers.
+
+To run locally, use `plan`, `provision` and `run` with a language:
+
+```bash
+node scripts/lsp-integration.cjs plan go
+node scripts/lsp-integration.cjs provision go
+# Use the two paths printed by provision:
+export GH_AW_TEST_GOPLS=/path/to/gopls GH_AW_TEST_GO_ROOT=/path/to/go
+node scripts/lsp-integration.cjs run go
+```
+
+Replays check that the runner's Go and Node versions match the compiled
+`go-version` and `node-version`.
 
 ### CGO unit-test timing
 
@@ -692,8 +817,8 @@ the manifest from complete CGO artifacts when timings change. Move a whole
 top-level test, including all subtests, and keep its shard unique.
 
 The front door retains the fast suite (including new or unmeasured tests).
-It can omit the slow suite only when its coverage is unaffected. Selecting the
-coverage canary retains both. Main pushes, scheduled controls, and invalid/missing
+It can omit the slow suite only when its coverage is unaffected. The coverage
+canary does not run on PRs. Main pushes, scheduled controls, and invalid/missing
 decisions still run both. The researcher mines cached test and job timing to
 identify candidates with critical-path savings rather than treating every slow
 test as skippable. Split-suite runner durations remain `null` in the
@@ -701,6 +826,11 @@ catalog until measured: per-test times and old shard times cannot establish
 split-suite runner-minutes or a guaranteed fast-suite wall-clock budget.
 Local `test-unit-fast` and `test-unit-slow` retain the full suite's `-short`
 behavior; CI retains its existing non-short behavior.
+
+Scheduled CI runs `make test-race` in four jobs: the four non-workflow
+packages run together, and `pkg/workflow` is split by top-level test name so
+each shard has its own 30-minute Go timeout. Local `make test-race` still runs
+all five packages without sharding.
 
 Download existing artifacts and rank tests without double-counting subtests:
 
@@ -811,6 +941,8 @@ The PR must document:
    Go to [Actions → Release](https://github.com/github/gh-aw/actions/workflows/release.lock.yml) and click **Run workflow**. Select the release type (`patch`, `minor`, or `major`) and start the run.
 
    The workflow will build the release binaries, push a new git tag, and then pause — waiting for a required manual step before publishing.
+
+   Do not use **Re-run jobs** to retry a release. The workflow rejects reruns to avoid creating another tag or repeating publication. Before starting a new release run, check whether the previous run already pushed a tag or published a prerelease.
 
 2. **Complete the sync in `github/gh-aw-actions`**
 

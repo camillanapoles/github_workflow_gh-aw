@@ -23,6 +23,10 @@ Base persona-to-trigger/tool/output facts are canonical in the [Persona-to-Patte
 | Designer or design-governance review | `pull_request` with `paths:` scoped to UI, design-token, copy, or asset files | `github` (`gh-proxy`); optional `playwright`; `add-comment` on the PR | State the review rubric (for example accessibility, token consistency, asset policy), and call `noop` when scoped files are unchanged |
 | Legal / compliance / documentation-policy review | `pull_request` with scoped `paths:` or `schedule` for recurring audits | `github` (`gh-proxy`); `add-comment` for findings; `create-issue` only for violations needing follow-up | Classify findings against the policy, search for existing open issues before escalating, and call `noop` when there is no in-scope change or violation |
 
+Load only the matching section below: milestone slip / dependency escalation, backend review, PR analyzer escalation, incident dedup-key templates (`workflow_run`, `deployment_status`), compliance review (with scheduled-audit example), or coverage analysis. Apply its trigger choice, safe-output and `noop` rules instead of the defaults above when the request matches.
+
+<!-- instruction-prefix-end -->
+
 ## Milestone slip / dependency-escalation trigger decision
 
 Coordination-style requests (for example "tell me when a milestone is slipping" or "flag blocked cross-team dependencies") are often ambiguous between a recurring digest and an event-driven alert. Use this decision order:
@@ -40,6 +44,8 @@ Coordination-style requests (for example "tell me when a milestone is slipping" 
 Call `noop` when the window has no slipped milestones or newly blocked dependencies, and search for an existing open issue with the same dedup key before creating a new one.
 
 GitHub's [issue trigger documentation](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#issues) describes `milestoned` for when an issue is added to a milestone, but does not specify that creating an issue already assigned to a milestone emits that activity. Do not rely on `milestoned` alone: include `opened` and process that event only when `github.event.issue.milestone != null`. Continue using `milestoned` for later assignments and `demilestoned` for removals.
+
+The GitHub MCP toolsets do not expose milestone reads. If the workflow is configured with a `steps:` prefetch and an `issues: read` token, use `actions/github-script` with `github.paginate(github.rest.issues.listMilestones, {owner: context.repo.owner, repo: context.repo.repo, state: "all"})` and provide each milestone's `due_on` value to the agent. Otherwise, report milestone due dates unavailable; do not infer them.
 
 ## Backend review guidance
 

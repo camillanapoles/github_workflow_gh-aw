@@ -52,7 +52,7 @@ safe-outputs:
   create-issue:
     expires: 2h
     close-older-issues: true
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
   add-comment:
     hide-older-comments: true
     max: 2
@@ -68,7 +68,7 @@ imports:
   - shared/smoke-test-brevity.md
   - shared/reporting.md
 features:
-  gh-aw-detection: false
+  system-prompt: lazy
 ---
 
 # Smoke Test: Cross-Repo Pull Request Creation

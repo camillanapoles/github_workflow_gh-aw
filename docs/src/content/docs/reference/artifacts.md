@@ -30,7 +30,7 @@ Artifact names and checksums identify selected content, not whether that content
 | `agent-output-fallback` | `constants.AgentOutputFallbackArtifactName` | Multi-file | Small dedicated copy of processed agent output, raw safe-output NDJSON, execution evidence, token usage, and model-routing records, used when the larger `agent` upload fails or times out |
 | `activation` | `constants.ActivationArtifactName` | Multi-file | Activation job output (`aw_info.json`, `prompt.txt`, rate limits) |
 | `firewall-audit-logs` | `constants.FirewallAuditArtifactName`<br/>Source: `pkg/constants/constants.go` | Multi-file | AWF firewall audit/observability logs (token usage, network policy, audit trail) |
-| `detection` | `constants.DetectionArtifactName` | Conditional | Legacy inline engine (`features.gh-aw-detection: false`): single-file `detection.log`. The default external `gh-aw-detection` engine: multi-file `detection_result.json` + `step-summary.md`; `detection.log` is intentionally **not** uploaded (see below) |
+| `detection` | `constants.DetectionArtifactName` | Conditional | Bundled JavaScript detector: structured verdict, execution evidence, usage records, and firewall logs; `detection.log` is intentionally **not** uploaded (see below) |
 | `safe-output` | `constants.SafeOutputArtifactName` | Legacy/back-compat | Historical standalone safe output artifact (`safe_output.jsonl`); in current compiled workflows this content is included in the unified `agent` artifact instead |
 | `agent-output` | `constants.AgentOutputArtifactName` | Legacy/back-compat | Historical standalone agent output artifact (`agent_output.json`); in current compiled workflows this content is included in the unified `agent` artifact instead |
 | `info` | `constants.InfoArtifactName` | Single-file | Standalone copy of the workflow run information (`aw_info.json`), uploaded by the activation job in addition to the copy bundled in the `activation` artifact |
@@ -38,6 +38,7 @@ Artifact names and checksums identify selected content, not whether that content
 | `prompt` | — | Legacy/back-compat | Historical standalone prompt artifact (`prompt.txt`); in current compiled workflows `prompt.txt` is included in the `activation` artifact instead |
 | `experiment` | `constants.ExperimentArtifactName` | Multi-file | A/B experiment state (`state.json`) uploaded by the activation job when experiments are declared in the frontmatter |
 | `usage` | `constants.UsageArtifactName` | Multi-file | Compact conclusion-job artifact with workflow-run metadata and token-usage files used by lightweight reporting and forecasting paths |
+| `uas.jsonl` | `constants.UnifiedSessionArtifactName` | Unarchived | Redacted unified agentic session, available as a direct download from the workflow run |
 | `graders` | `constants.GradersArtifactName` | Conditional | Combined built-in and custom JavaScript results and data-only manifest from the separate `graders` job |
 | `evals` | `constants.EvalsArtifactName` | Single-file | BinEval evaluation results (`evals.jsonl`) uploaded by the evals job when `evals` are declared in the workflow frontmatter |
 | `safe-outputs-items` | `constants.SafeOutputItemsArtifactName` | Multi-file | Safe output items manifest (`safe-output-items.jsonl`), temporary ID map (`temporary-id-map.json`), and failure diagnostics (`safe-output-errors.json`, written only when the `Process Safe Outputs` step fails) |
@@ -58,7 +59,7 @@ The `gh aw logs` and `gh aw audit` commands support `--artifacts` to download on
 
 | Set Name | Artifacts Downloaded | Use Case |
 |----------|---------------------|----------|
-| `all` | Everything | Full analysis |
+| `all` | All ZIP artifacts | Full analysis |
 | `agent` | `agent`, `agent-output-fallback` | Agent logs and outputs |
 | `activation` | `activation` | Activation data (`aw_info.json`, `prompt.txt`) |
 | `info` | `info` | Compact workflow-run information (`aw_info.json`) |
@@ -178,11 +179,12 @@ The `activation` artifact contains activation job outputs:
 
 The `detection` artifact is conditional:
 
-- Inline engine (default): `detection.log`, the threat-detection analysis output. Legacy name: `threat-detection.log`.
-- External `gh-aw-detection` engine (the default, or `features.gh-aw-detection: true`): `detection_result.json` and `step-summary.md`.
+- Bundled JavaScript detector: `detection_result.json`, execution evidence, available `detection_usage.json` / `detection_usage.jsonl` and `detection_harness_retry.json` files, and firewall logs when the firewall is enabled.
+
+The [external detector was replaced in gh-aw v1.4.1](/gh-aw/reference/threat-detection/). Newly compiled workflows use the detector bundled with the setup action. `features.gh-aw-detection` is deprecated and ignored, including when set to `false`. Older locks may still upload inline `detection.log` (historically `threat-detection.log`); recompilation migrates them to structured verdicts. Update custom artifact readers accordingly.
 
 > [!IMPORTANT]
-> When the external `gh-aw-detection` engine is used (the default, or `features.gh-aw-detection: true`), `detection.log` is not uploaded: it can contain content derived from the untrusted agent transcript that was passed to the detection engine (including secrets the agent may have echoed), so uploading it as a downloadable artifact would be a secret-exfiltration path. On that path the `detection` artifact contains `detection_result.json` (the structured verdict) and `step-summary.md`.
+> When the bundled JavaScript detector is used, `detection.log` is not uploaded: it can contain content derived from the untrusted agent transcript that was passed to the detection engine (including secrets the agent may have echoed), so uploading it as a downloadable artifact would be a secret-exfiltration path.
 
 ## `experiment`
 
@@ -355,6 +357,29 @@ gh aw logs <run-id> --artifacts usage
 # or: gh run download <run-id> -n usage
 ```
 
+## `uas.jsonl`
+
+When the conclusion job generates a unified agentic session, it uploads `uas.jsonl` as a plain JSON Lines file, not a ZIP. Download it from the **Artifacts** section of the workflow run summary. Reusable workflows prefix the filename with `call-<activation-check-run-id>-` to distinguish invocations.
+
+The same session remains available as `aw_session.jsonl` inside the `usage` ZIP for `gh aw logs`, `gh aw audit`, and GitHub Enterprise Server, where the separate unarchived upload is not supported.
+
+### Download from the command line
+
+`gh run download RUN_ID -n uas.jsonl` fails because GitHub CLI tries to unzip the file ([cli/cli#13012](https://github.com/cli/cli/issues/13012)). To retrieve the session from the `usage` ZIP, run:
+
+```bash
+gh aw sessions download RUN_ID --repo OWNER/REPO -o aw_session.jsonl
+```
+
+To download the unarchived artifact itself, look up its ID with the REST API. For a reusable workflow invocation, replace `uas.jsonl` in the filter with the full `call-<activation-check-run-id>-uas.jsonl` artifact name. Despite the `/zip` suffix, the download endpoint returns raw JSON Lines for this artifact.
+
+```bash
+id=$(gh api --paginate repos/OWNER/REPO/actions/runs/RUN_ID/artifacts \
+  --jq '.artifacts[] | select(.name == "uas.jsonl") | .id') &&
+  test -n "$id" &&
+  gh api "repos/OWNER/REPO/actions/artifacts/$id/zip" > uas.jsonl
+```
+
 ## `evals`
 
 The `evals` artifact is uploaded by the evals job only when the workflow frontmatter declares one or more `evals` entries. It is not present on runs without evals and contains:
@@ -404,7 +429,7 @@ contributes zero answers. Keep `UNKNOWN` separate from both `YES` and `NO`.
 
 ## Grader files
 
-The conclusion job computes fast built-in graders by default after collecting
+The conclusion job computes [default built-in graders](/gh-aw/experimental/trace-graders/#default-graders) after collecting
 the redacted unified session. Results live under `graders/` in the `usage`
 artifact, alongside `aw_session.jsonl`. Custom JavaScript, including reserved
 operational-value JavaScript, runs only in a separate downstream job, publishing
@@ -447,9 +472,9 @@ Artifact names changed between upload-artifact v4 and v5. The `gh aw logs` and `
 | `safe_output.jsonl` | `safe-output` | `safe_output.jsonl` |
 | `agent_output.json` | `agent-output` | `agent_output.json` |
 | `prompt.txt` | `prompt` | `prompt.txt` |
-| `threat-detection.log` | `detection` | `detection.log` (inline engine only) |
+| `threat-detection.log` | `detection` | `detection.log` (historical inline runs only) |
 
-Single-file artifacts are automatically flattened to root level regardless of their artifact directory name. Multi-file artifacts (`firewall-audit-logs`, `agent`, `activation`, `experiment`, and `detection` when the external `gh-aw-detection` engine is enabled) retain their directory structure.
+Single-file artifacts are automatically flattened to root level regardless of their artifact directory name. Multi-file artifacts (`firewall-audit-logs`, `agent`, `activation`, `experiment`, and `detection` when the bundled JavaScript detector is enabled) retain their directory structure.
 
 ## Workflow Call Prefixes
 

@@ -55,6 +55,8 @@ tools:
     mode: local
     toolsets: [default, issues]
 safe-outputs:
+  request-continuation:
+    max: 1
   steer: false
   create-pull-request:
     draft: true
@@ -81,8 +83,6 @@ jobs:
   pre-activation:
     outputs:
       has_changes: ${{ steps.changes.outputs.has_changes }}
-features:
-  gh-aw-detection: true
 sandbox:
   agent:
     id: awf

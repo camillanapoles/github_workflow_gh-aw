@@ -84,6 +84,7 @@ steps:
     run: npm ci --ignore-scripts --no-audit --no-fund
 
 imports:
+  - shared/reporting.md
   - uses: shared/meta-analysis-base.md
     with:
       toolsets: [default, repos, pull_requests]
@@ -104,7 +105,7 @@ imports:
 
   - shared/otlp.md
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 sandbox:
   agent:
     id: awf
@@ -168,7 +169,7 @@ Use the agentic-workflows MCP "logs" tool with:
 - artifacts: ["agent", "usage"]
 ```
 
-The tool returns a JSON response with a `file_path` field pointing to a summary JSON in `/tmp/gh-aw/logs-cache/`.
+The tool returns a JSON response with a `file_path` field pointing to a summary JSON in an owner-only temporary directory.
 Record this `file_path` for use in Phase 2.
 If the MCP call appears to hang or times out, run a single `sleep 60`, then read the `file_path` result directly (no repeated polling loops).
 

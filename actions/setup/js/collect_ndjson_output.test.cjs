@@ -119,6 +119,7 @@ describe("collect_ndjson_output.cjs", () => {
               body: { required: !0, type: "string", sanitize: !0, maxLength: 65e3 },
               start_line: { optionalPositiveInteger: !0 },
               side: { type: "string", enum: ["LEFT", "RIGHT"] },
+              temporary_id: { type: "string", pattern: "^#?aw_[A-Za-z0-9_]{3,12}$" },
             },
           },
           link_sub_issue: { defaultMax: 5, customValidation: "parentAndSubDifferent", fields: { parent_issue_number: { required: !0, issueNumberOrTemporaryId: !0 }, sub_issue_number: { required: !0, issueNumberOrTemporaryId: !0 } } },
@@ -208,6 +209,49 @@ describe("collect_ndjson_output.cjs", () => {
       expect(output.items[0].body.includes("<details>")).toBe(collapseData);
       expect(output.items[0].body.includes("Structured data:")).toBe(!collapseData);
     }),
+    it("does not log raw issue artifact bodies", async () => {
+      const outputFile = "/tmp/gh-aw/test-ndjson-output.txt";
+      const body = "The quoted text is ##[error]not an annotation.";
+      vi.stubEnv("GH_AW_SAFE_OUTPUTS", outputFile);
+      const validationPath = process.env.GH_AW_VALIDATION_CONFIG_PATH;
+      const validation = JSON.parse(fs.readFileSync(validationPath, "utf8"));
+      validation.create_issue_artifact = { defaultMax: 1, fields: { artifact: { required: true, type: "object" }, issue_number: { issueNumberOrTemporaryId: true } } };
+      fs.writeFileSync(validationPath, JSON.stringify(validation));
+      fs.writeFileSync(outputFile, JSON.stringify({ type: "create_issue_artifact", issue_number: 42, artifact: { name: "Notes", body } }));
+      fs.writeFileSync(process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH, JSON.stringify({ create_issue_artifact: { max: 1, target: "*" } }));
+
+      await eval(`(async () => { ${collectScript}; await main(); })()`);
+
+      expect(mockCore.info).toHaveBeenCalledWith(`[INGESTION] Output file size: ${Buffer.byteLength(fs.readFileSync(outputFile, "utf8"), "utf8")} bytes`);
+      expect(mockCore.info).toHaveBeenCalledWith("[INGESTION] Processing line 1");
+      expect(mockCore.info.mock.calls.flat().join("\n")).not.toContain("##[");
+      expect(mockCore.info.mock.calls.flat().join("\n")).not.toContain(body);
+      const output = JSON.parse(mockCore.setOutput.mock.calls.find(([key]) => key === "output")[1]);
+      expect(output.errors).toEqual([]);
+      expect(output.items[0].artifact.body).toBe(body);
+    }),
+    it("neutralizes untrusted output types in warnings and info without changing collected data", async () => {
+      const outputFile = "/tmp/gh-aw/test-ndjson-output.txt";
+      const unknownType = "unknown##[error]quoted\n  ::warning::quoted";
+      const configuredType = "custom##[error]quoted\n  ::error::quoted";
+      vi.stubEnv("GH_AW_SAFE_OUTPUTS", outputFile);
+      fs.writeFileSync(outputFile, [JSON.stringify({ type: unknownType }), JSON.stringify({ type: configuredType })].join("\n"));
+      fs.writeFileSync(process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH, JSON.stringify({ [configuredType]: { max: 1 } }));
+
+      await eval(`(async () => { ${collectScript}; await main(); })()`);
+
+      const warnings = mockCore.warning.mock.calls.flat().join("\n");
+      expect(warnings).toContain("unknown##\\[error]quoted\n  : :warning::quoted");
+      expect(warnings).not.toContain("##[");
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("[INGESTION] Line 1: Type 'unknown##\\[error]"));
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("  - Line 1: Unexpected output type 'unknown##\\[error]"));
+      const info = mockCore.info.mock.calls.flat().join("\n");
+      expect(info).toContain("custom##\\[error]quoted\n  : :error::quoted");
+      expect(info).not.toContain("##[");
+      const output = JSON.parse(mockCore.setOutput.mock.calls.find(([key]) => key === "output")[1]);
+      expect(output.errors[0]).toContain(unknownType);
+      expect(output.items).toEqual([{ type: configuredType }]);
+    }),
     it("should handle missing GH_AW_SAFE_OUTPUTS environment variable", async () => {
       (delete process.env.GH_AW_SAFE_OUTPUTS,
         await eval(`(async () => { ${collectScript}; await main(); })()`),
@@ -225,6 +269,50 @@ describe("collect_ndjson_output.cjs", () => {
         expect(mockCore.setOutput).toHaveBeenCalledWith("has_patch", "false"),
         expect(mockCore.info).toHaveBeenCalledWith(`Output file does not exist: ${missingFile}`),
         expect(mockCore.exportVariable).toHaveBeenCalledWith("GH_AW_AGENT_OUTPUT", path.join(TMP_GH_AW_PATH, AGENT_OUTPUT_FILENAME)));
+    }),
+    it("stamps continuation requests before upload without treating them as terminal output", async () => {
+      const testFile = "/tmp/gh-aw/test-ndjson-output.txt";
+      fs.writeFileSync(testFile, JSON.stringify({ type: "request_continuation", message: "Follow-up work remains", timestamp: "agent-supplied" }));
+      process.env.GH_AW_SAFE_OUTPUTS = testFile;
+      fs.writeFileSync(process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH, JSON.stringify({ request_continuation: { max: 1 } }));
+      fs.writeFileSync(process.env.GH_AW_VALIDATION_CONFIG_PATH, JSON.stringify({ request_continuation: { defaultMax: 1, fields: { message: { required: true, type: "string", sanitize: true, maxLength: 1024 } } } }));
+
+      await eval(`(async () => { ${collectScript}; await main(); })()`);
+
+      const output = JSON.parse(fs.readFileSync(path.join(TMP_GH_AW_PATH, AGENT_OUTPUT_FILENAME), "utf8"));
+      const request = output.items.find(item => item.type === "request_continuation");
+      expect(request.timestamp).not.toBe("agent-supplied");
+      expect(Number.isNaN(Date.parse(request.timestamp))).toBe(false);
+      expect(output.collectorFailureCause).toBe("missing_terminal_safe_output");
+      expect(output.items.some(item => item.type === "report_incomplete")).toBe(true);
+    }),
+    it("rejects oversized or field-carrying routed requests before truncation and keeps advisory limits", async () => {
+      const testFile = "/tmp/gh-aw/test-ndjson-output.txt";
+      const oversized = "😀".repeat(4097);
+      const lines = [
+        { type: "request_continuation", message: oversized },
+        { type: "request_continuation", message: "Continue", route: "dispatch", remaining: 15 },
+        { type: "request_continuation", message: "   " },
+        { type: "request_continuation", message: "Summarize page 2" },
+      ];
+      fs.writeFileSync(testFile, lines.map(line => JSON.stringify(line)).join("\n"));
+      process.env.GH_AW_SAFE_OUTPUTS = testFile;
+      fs.writeFileSync(process.env.GH_AW_VALIDATION_CONFIG_PATH, JSON.stringify({ request_continuation: { defaultMax: 4, fields: { message: { required: true, type: "string", sanitize: true, maxLength: 65536 } } } }));
+      fs.writeFileSync(process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH, JSON.stringify({ request_continuation: { max: 4, route: "dispatch" } }));
+
+      await eval(`(async () => { ${collectScript}; await main(); })()`);
+
+      let output = JSON.parse(fs.readFileSync(path.join(TMP_GH_AW_PATH, AGENT_OUTPUT_FILENAME), "utf8"));
+      expect(output.items.filter(item => item.type === "request_continuation").map(item => item.message)).toEqual(["Summarize page 2"]);
+      expect(output.errors).toEqual([expect.stringMatching(/^Line 1: .*exceeds 16384 UTF-8 bytes/), expect.stringMatching(/^Line 2: .*agent-supplied field\(s\): remaining, route/), expect.stringMatching(/^Line 3: /)]);
+
+      // The advisory form keeps its existing validation for the same input.
+      fs.writeFileSync(testFile, JSON.stringify({ type: "request_continuation", message: oversized }));
+      fs.writeFileSync(process.env.GH_AW_SAFE_OUTPUTS_CONFIG_PATH, JSON.stringify({ request_continuation: { max: 1 } }));
+      await eval(`(async () => { ${collectScript}; await main(); })()`);
+      output = JSON.parse(fs.readFileSync(path.join(TMP_GH_AW_PATH, AGENT_OUTPUT_FILENAME), "utf8"));
+      expect(output.items.some(item => item.type === "request_continuation")).toBe(true);
+      expect(output.errors).toEqual([]);
     }),
     it("should fail with infra error when safeoutputs gateway-empty flag exists and outputs file is missing", async () => {
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "collect-gateway-empty-"));
@@ -245,6 +333,7 @@ describe("collect_ndjson_output.cjs", () => {
         const output = JSON.parse(mockCore.setOutput.mock.calls.find(call => call[0] === "output")[1]);
         expect(output.items[0].type).toBe("report_incomplete");
         expect(output.items[0].details).toContain("Safe-output tools: unavailable (gateway registered zero tools)");
+        expect(output.collectorInfrastructureCause).toBe("safeoutputs_gateway_empty");
         expect(fs.existsSync(path.join(TMP_GH_AW_PATH, AGENT_OUTPUT_FILENAME))).toBe(true);
       } finally {
         if (originalRunnerTemp === undefined) {
@@ -751,7 +840,7 @@ describe("collect_ndjson_output.cjs", () => {
     it("should validate optional fields for create-pull-request-review-comment type", async () => {
       const testFile = "/tmp/gh-aw/test-ndjson-output.txt",
         ndjsonContent =
-          '{"type": "create_pull_request_review_comment", "path": "src/file.js", "line": 20, "start_line": 15, "side": "LEFT", "body": "Multi-line comment"}\n{"type": "create_pull_request_review_comment", "path": "src/file.js", "line": 25, "side": "INVALID", "body": "Invalid side"}';
+          '{"type": "create_pull_request_review_comment", "path": "src/file.js", "line": 20, "start_line": 15, "side": "LEFT", "body": "Multi-line comment", "temporary_id": "aw_find1"}\n{"type": "create_pull_request_review_comment", "path": "src/file.js", "line": 25, "side": "INVALID", "body": "Invalid side"}';
       (fs.writeFileSync(testFile, ndjsonContent), (process.env.GH_AW_SAFE_OUTPUTS = testFile));
       const __config = '{"create_pull_request_review_comment": {"max": 10}}',
         configPath = "/tmp/gh-aw/safeoutputs/config.json";
@@ -763,6 +852,7 @@ describe("collect_ndjson_output.cjs", () => {
       (expect(parsedOutput.items).toHaveLength(1),
         expect(parsedOutput.items[0].side).toBe("LEFT"),
         expect(parsedOutput.items[0].start_line).toBe(15),
+        expect(parsedOutput.items[0].temporary_id).toBe("aw_find1"),
         expect(parsedOutput.errors).toHaveLength(1),
         expect(parsedOutput.errors[0]).toContain("side' must be 'LEFT' or 'RIGHT'"));
     }),
@@ -1627,14 +1717,14 @@ describe("collect_ndjson_output.cjs", () => {
         }),
         it("should defer mention filtering for trusted output processing", async () => {
           const testFile = "/tmp/gh-aw/test-ndjson-output.txt",
-            ndjsonContent = '{"type": "create_issue", "title": "@mention Test", "body": "Hey @username and @org/team, check this out! But preserve email@domain.com"}';
+            ndjsonContent = '{"type": "create_issue", "title": "@mention Test", "body": "Hey @username and @org/team, check this out! Contact email@domain.com"}';
           (fs.writeFileSync(testFile, ndjsonContent), (process.env.GH_AW_SAFE_OUTPUTS = testFile));
           const __config = '{"create_issue": true}',
             configPath = "/tmp/gh-aw/safeoutputs/config.json";
           (fs.mkdirSync("/tmp/gh-aw/safeoutputs", { recursive: !0 }), fs.writeFileSync(configPath, __config), await eval(`(async () => { ${collectScript}; await main(); })()`));
           const outputCall = mockCore.setOutput.mock.calls.find(call => "output" === call[0]),
             parsedOutput = JSON.parse(outputCall[1]);
-          expect(parsedOutput.items[0].body).toBe("Hey @username and @org/team, check this out! But preserve email@domain.com");
+          expect(parsedOutput.items[0].body).toBe("Hey @username and @org/team, check this out! Contact email(at)domain.com");
           expect(global.github.rest.repos.listCollaborators).not.toHaveBeenCalled();
         }),
         it("does not query collaborators during untrusted ingestion", async () => {
@@ -1744,6 +1834,18 @@ describe("collect_ndjson_output.cjs", () => {
           const outputCall = mockCore.setOutput.mock.calls.find(call => "output" === call[0]),
             parsedOutput = JSON.parse(outputCall[1]);
           expect(parsedOutput.items[0].body).toBe("This fixes #123 and closes #456, also resolves #789");
+        }),
+        it.each(["invalid", 0])("neutralizes bot triggers when max-bot-mentions is %s", async maxBotMentions => {
+          const testFile = "/tmp/gh-aw/test-ndjson-output.txt";
+          fs.writeFileSync(testFile, JSON.stringify({ type: "noop", message: "fixes #123" }));
+          process.env.GH_AW_SAFE_OUTPUTS = testFile;
+          fs.writeFileSync("/tmp/gh-aw/safeoutputs/config.json", JSON.stringify({ "max-bot-mentions": maxBotMentions, noop: true }));
+
+          await eval(`(async () => { ${collectScript}; await main(); })()`);
+
+          const outputCall = mockCore.setOutput.mock.calls.find(call => call[0] === "output");
+          const parsedOutput = JSON.parse(outputCall[1]);
+          expect(parsedOutput.items[0].message).toBe("`fixes #123`");
         }),
         it("should remove ANSI escape sequences", async () => {
           const testFile = "/tmp/gh-aw/test-ndjson-output.txt",

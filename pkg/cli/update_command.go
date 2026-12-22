@@ -1,13 +1,16 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
@@ -39,14 +42,14 @@ By default, the update performs a 3-way merge to preserve your local changes.
 Use --no-merge to override local changes with the upstream version.
 
 By default, update also bumps all referenced GitHub Actions to their latest major version.
-Use --no-release-bump to restrict auto-bumping to core actions/* actions only.
+Use --no-release-bump to restrict automatic major version bumps to core actions/* actions only.
 
 For workflow updates, it fetches the latest version based on the current ref:
 - If the ref is a tag, it updates to the latest release (use --major for major version updates)
 - If the ref is a branch, it fetches the latest commit from that branch
 - If the ref is a commit SHA, it fetches the latest commit from the default branch
 
-For extension updates, action updates, agent files, and codemods, use 'gh aw upgrade'.
+For extension updates, action updates, repository setup, and codemods, use 'gh aw upgrade'.
 
 Note: In GitHub Enterprise repos, shorthand source specs resolve on your enterprise host by default.
       For github/*, githubnext/*, and microsoft/* sources, shorthand resolves on github.com.
@@ -67,7 +70,7 @@ Note: In GitHub Enterprise repos, shorthand source specs resolve on your enterpr
   ` + string(constants.CLIExtensionPrefix) + ` update --no-merge         # Override local changes with upstream
   ` + string(constants.CLIExtensionPrefix) + ` update repo-assist --major # Allow major version updates
   ` + string(constants.CLIExtensionPrefix) + ` update --force            # Force update even if no changes
-  ` + string(constants.CLIExtensionPrefix) + ` update --no-release-bump     # Disable force-bumping non-core actions (core actions/* are still force-updated)
+  ` + string(constants.CLIExtensionPrefix) + ` update --no-release-bump     # Skip automatic major version bumps for non-core actions
   ` + string(constants.CLIExtensionPrefix) + ` update --no-compile           # Update without regenerating lock files
   ` + string(constants.CLIExtensionPrefix) + ` update --no-redirect          # Refuse workflows that use redirect frontmatter
   ` + string(constants.CLIExtensionPrefix) + ` update --dir custom/workflows  # Update workflows in custom directory
@@ -221,7 +224,7 @@ Note: In GitHub Enterprise repos, shorthand source specs resolve on your enterpr
 	cmd.Flags().Bool("auto-merge", false, "Enable auto-merge on the created pull request (requires --create-pull-request)")
 	addPRMessageFlag(cmd)
 	cmd.Flags().Bool("create-issue", false, "Open a GitHub issue in each org repository that has pending workflow updates (requires --org)")
-	cmd.Flags().BoolP("yes", "y", false, "Auto-accept org-mode update confirmations (required in CI)")
+	cmd.Flags().BoolP("yes", "y", false, "Auto-accept update confirmations (required in CI for org mode)")
 	cmd.Flags().String("cool-down", "7d", coolDownFlagUsage)
 	_ = cmd.Flags().MarkHidden("pr") // Hide the short alias from help output
 
@@ -229,6 +232,7 @@ Note: In GitHub Enterprise repos, shorthand source specs resolve on your enterpr
 	cmd.ValidArgsFunction = CompleteWorkflowNames
 	RegisterEngineFlagCompletion(cmd)
 	RegisterDirFlagCompletion(cmd, "dir")
+	cmd.Flags().BoolP("json", "j", false, "Report update events as a JSON array on stdout after completion")
 	addUpdateJSONLFlag(cmd)
 
 	return cmd
@@ -237,6 +241,11 @@ Note: In GitHub Enterprise repos, shorthand source specs resolve on your enterpr
 // RunUpdateWorkflows updates workflows from their source repositories.
 // Each workflow is compiled immediately after update.
 func RunUpdateWorkflows(ctx context.Context, opts UpdateWorkflowsOptions) (runErr error) { //nolint:largefunc
+	ctx = ctxutil.OrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	splitOnly := onlySplitCallers(opts.WorkflowsDir, opts.WorkflowNames)
 	var snapshotTargets []string
 	if updateReporter(ctx) != nil {
 		var err error
@@ -260,10 +269,15 @@ func RunUpdateWorkflows(ctx context.Context, opts UpdateWorkflowsOptions) (runEr
 	var firstErr error
 	actionDeps := defaultActionUpdateDeps()
 
-	if err := UpdateWorkflows(ctx, opts); err != nil {
-		// Preserved sources have no conflict markers, so scanning later phases
-		// cannot prevent them from rewriting a workflow whose update failed.
-		return fmt.Errorf("workflow update failed: %w", err)
+	if !splitOnly {
+		if err := UpdateWorkflows(ctx, opts); err != nil {
+			// Preserved sources have no conflict markers, so scanning later phases
+			// cannot prevent them from rewriting a workflow whose update failed.
+			return errors.Join(fmt.Errorf("workflow update failed: %w", err), ctx.Err())
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	// Update GitHub Actions versions in actions-lock.json.
@@ -271,36 +285,46 @@ func RunUpdateWorkflows(ctx context.Context, opts UpdateWorkflowsOptions) (runEr
 	// Pass --no-release-bump to revert to only forcing updates for core (actions/*) actions.
 	updateLog.Printf("Updating GitHub Actions versions in actions-lock.json: allowMajor=%v, disableReleaseBump=%v", opts.AllowMajor, opts.DisableReleaseBump)
 	if err := updateActions(ctx, actionDeps, opts.AllowMajor, opts.Verbose, opts.DisableReleaseBump, opts.CoolDown); err != nil {
+		firstErr = errors.Join(firstErr, fmt.Errorf("failed to update actions-lock.json: %w", err))
 		reportUpdateWarning(ctx, "actions", err)
-		// Non-fatal: warn but don't fail the update
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Could not update actions-lock.json: %v", err)))
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(firstErr, err)
 	}
 
 	// Update action references in user-provided steps within workflow .md files.
 	// By default all org/repo@version references are updated to the latest major version.
-	updateLog.Print("Updating action references in workflow .md files")
-	if err := updateActionsInWorkflowFiles(ctx, actionDeps, updateActionsOptions{
-		workflowsDir:       opts.WorkflowsDir,
-		engineOverride:     opts.EngineOverride,
-		verbose:            opts.Verbose,
-		disableReleaseBump: opts.DisableReleaseBump,
-		noCompile:          opts.NoCompile,
-		coolDown:           opts.CoolDown,
-		approve:            opts.Approve,
-	}); err != nil {
+	var actionRefsErr error
+	if !splitOnly {
+		updateLog.Print("Updating action references in workflow .md files")
+		actionRefsErr = updateActionsInWorkflowFiles(ctx, actionDeps, updateActionsOptions{
+			workflowsDir:       opts.WorkflowsDir,
+			engineOverride:     opts.EngineOverride,
+			verbose:            opts.Verbose,
+			disableReleaseBump: opts.DisableReleaseBump,
+			noCompile:          opts.NoCompile,
+			coolDown:           opts.CoolDown,
+			approve:            opts.Approve,
+		})
+	}
+	if actionRefsErr != nil {
 		var compilationErr *updateCompilationError
-		if errors.As(err, &compilationErr) {
-			compileErr := fmt.Errorf("workflow compilation after action reference update failed: %w", err)
+		if errors.As(actionRefsErr, &compilationErr) {
+			compileErr := fmt.Errorf("workflow compilation after action reference update failed: %w", actionRefsErr)
 			if firstErr == nil {
 				firstErr = compileErr
 			} else {
 				firstErr = errors.Join(firstErr, compileErr)
 			}
 		} else {
-			reportUpdateWarning(ctx, "workflow_actions", err)
-			// Non-fatal: warn but don't fail the update
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Could not update action references in workflow files: %v", err)))
+			firstErr = errors.Join(firstErr, fmt.Errorf("failed to update action references: %w", actionRefsErr))
+			reportUpdateWarning(ctx, "workflow_actions", actionRefsErr)
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Could not update action references in workflow files: %v", actionRefsErr)))
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(firstErr, err)
 	}
 
 	// Resolve and store SHA-256 digest pins for container images referenced in lock files.
@@ -320,14 +344,17 @@ func RunUpdateWorkflows(ctx context.Context, opts UpdateWorkflowsOptions) (runEr
 		newContainerPins, err = updateContainerPins(ctx, defaultContainerPinUpdateDeps(), opts.WorkflowsDir, opts.Verbose, containerPinUpdateOptions{refreshExisting: true})
 	}
 	if err != nil {
+		firstErr = errors.Join(firstErr, fmt.Errorf("failed to update container pins: %w", err))
 		reportUpdateWarning(ctx, "containers", err)
-		// Non-fatal: Docker may not be available in all environments.
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Could not update container pins: %v", err)))
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Join(firstErr, err)
 	}
 
 	// Recompile all workflows when new container pins were added so that the
 	// lock files embed the digest-pinned image references (image:tag@sha256:…).
-	if newContainerPins && !opts.NoCompile {
+	if newContainerPins && !opts.NoCompile && !splitOnly {
 		updateLog.Print("Recompiling workflows to embed new container digest pins")
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Recompiling workflows to embed container digest pins..."))
 		recompileErr := recompileAllWorkflows(ctx, opts.WorkflowsDir, opts.EngineOverride, opts.Verbose, opts.Approve)
@@ -356,7 +383,7 @@ func RunUpdateWorkflows(ctx context.Context, opts UpdateWorkflowsOptions) (runEr
 	}
 
 	updateLog.Printf("Update process complete: had_error=%v", firstErr != nil)
-	return firstErr
+	return errors.Join(firstErr, ctx.Err())
 }
 
 // recompileAllWorkflows recompiles all .md workflow files in the given directory.
@@ -511,6 +538,9 @@ func ensureUpdateTargetRepoGitignore(gitRoot string) (string, error) {
 }
 
 func shallowCloneTargetRepo(ctx context.Context, repo, destination string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.RemoveAll(destination); err != nil {
 		return fmt.Errorf("failed to clean previous checkout %s: %w", destination, err)
 	}
@@ -518,9 +548,9 @@ func shallowCloneTargetRepo(ctx context.Context, repo, destination string) error
 	// Use a sparse shallow clone to minimize bandwidth and disk usage when update mode
 	// needs a temporary checkout solely for workflow and agent files.
 	cmd := exec.CommandContext(ctx, "gh", "repo", "clone", repo, destination, "--", "--depth=1", "--filter=blob:none", "--sparse")
-	output, err := cmd.CombinedOutput()
+	output, err := runMaintenanceCheckoutCommand(ctx, cmd)
 	if err != nil {
-		trimmed := strings.TrimSpace(string(output))
+		trimmed := string(bytes.TrimSpace(output))
 		if trimmed == "" {
 			return fmt.Errorf("failed to shallow clone %s: %w", repo, err)
 		}
@@ -529,15 +559,32 @@ func shallowCloneTargetRepo(ctx context.Context, repo, destination string) error
 
 	sparseArgs := []string{"-C", destination, "sparse-checkout", "set", ".github"}
 	sparseCmd := exec.CommandContext(ctx, "git", sparseArgs...)
-	output, err = sparseCmd.CombinedOutput()
+	output, err = runMaintenanceCheckoutCommand(ctx, sparseCmd)
 	if err != nil {
-		trimmed := strings.TrimSpace(string(output))
+		trimmed := string(bytes.TrimSpace(output))
 		if trimmed == "" {
 			return fmt.Errorf("failed to configure sparse checkout for %s: %w", repo, err)
 		}
 		return fmt.Errorf("failed to configure sparse checkout for %s: %w: %s", repo, err, trimmed)
 	}
 	return nil
+}
+
+// Stream checkout diagnostics while retaining them in actionable failure messages.
+func runMaintenanceCheckoutCommand(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
+	// Rollout workers already belong to the supervisor's process group.
+	// Keeping checkout in that group lets the supervisor terminate the whole tree.
+	rollout := orgRolloutFromContext(ctx)
+	configureMaintenanceCheckoutProcess(cmd, rollout != nil && rollout.worker)
+	cmd.Env = append(cmd.Environ(), "GH_PROMPT_DISABLED=1", "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=Never", "SSH_ASKPASS_REQUIRE=never")
+	cmd.Stdin = nil
+	cmd.WaitDelay = 5 * time.Second
+	var output bytes.Buffer
+	writer := io.MultiWriter(os.Stderr, &output)
+	cmd.Stdout = writer
+	cmd.Stderr = writer
+	err := cmd.Run()
+	return output.Bytes(), errors.Join(err, ctx.Err())
 }
 
 func sanitizeRepoPath(repo string) string {

@@ -9,8 +9,6 @@ import (
 )
 
 func TestTrialModeIssueDetection(t *testing.T) {
-	compiler := NewCompiler()
-
 	testCases := []struct {
 		name      string
 		onSection string
@@ -64,7 +62,7 @@ func TestTrialModeIssueDetection(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			result := compiler.hasIssueTrigger(tc.onSection)
+			result := hasIssueTrigger(tc.onSection)
 			if result != tc.expected {
 				t.Errorf("hasIssueTrigger() = %v, expected %v for %s", result, tc.expected, tc.onSection)
 			}
@@ -114,8 +112,6 @@ func TestWorkflowDispatchInjection(t *testing.T) {
 }
 
 func TestIssueNumberReplacement(t *testing.T) {
-	compiler := NewCompiler()
-
 	testCases := []struct {
 		name     string
 		input    string
@@ -178,7 +174,7 @@ func TestIssueNumberReplacement(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			result := compiler.replaceIssueNumberReferences(tc.input)
+			result := replaceIssueNumberReferences(tc.input)
 			if result != tc.expected {
 				t.Errorf("replaceIssueNumberReferences() mismatch\nGot:\n%s\nExpected:\n%s", result, tc.expected)
 			}
@@ -226,8 +222,8 @@ Process the issue ${{ github.event.issue.number }} and create a response.
 	// Test trial mode compilation with issue triggers
 	t.Run("Trial Mode with Issue Triggers", func(t *testing.T) {
 		compiler := NewCompiler()
-		compiler.SetTrialMode(true)      // Trial mode
-		compiler.SetSkipValidation(true) // Skip validation for test
+		compiler.trialMode = true      // Trial mode
+		compiler.skipValidation = true // Skip validation for test
 
 		// Parse the workflow file to get WorkflowData
 		workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())
@@ -269,8 +265,8 @@ Process the issue ${{ github.event.issue.number }} and create a response.
 	// Test normal mode (no injection)
 	t.Run("Normal Mode with Issue Triggers", func(t *testing.T) {
 		compiler := NewCompiler()
-		compiler.SetTrialMode(false)     // Normal mode
-		compiler.SetSkipValidation(true) // Skip validation for test
+		compiler.trialMode = false     // Normal mode
+		compiler.skipValidation = true // Skip validation for test
 
 		// Parse the workflow file to get WorkflowData
 		workflowData, err := compiler.ParseWorkflowFile(tmpFile.Name())

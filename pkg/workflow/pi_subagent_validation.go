@@ -6,12 +6,13 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
 
 var piSubagentToolNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_*-]+$`)
 
 func validatePiSubagents(data *WorkflowData) error {
-	if data == nil || data.EngineConfig == nil || data.EngineConfig.ID != "pi" {
+	if data == nil || data.Engine == nil || data.Engine.ID != "pi" {
 		return nil
 	}
 	provider := piConfiguredProvider(data)
@@ -25,7 +26,7 @@ func validatePiSubagents(data *WorkflowData) error {
 		if value, ok := parsed.Frontmatter["name"]; ok {
 			explicitName, valid := value.(string)
 			if !valid || explicitName != name {
-				return fmt.Errorf("pi sub-agent %q name must match its agent marker", name)
+				return fmt.Errorf("pi sub-agent %q name must match its ## agent: heading marker", name)
 			}
 		}
 		if _, duplicate := seen[name]; duplicate {
@@ -45,9 +46,9 @@ func validatePiSubagents(data *WorkflowData) error {
 			return err
 		}
 	}
-	if len(data.SubAgents) > 0 && data.EngineConfig.Driver != "" &&
-		data.EngineConfig.Driver != "pi_agent_core_driver.cjs" && data.EngineConfig.Driver != "pi_rpc_driver.cjs" {
-		return fmt.Errorf("pi inline sub-agents require the built-in CLI, SDK, or RPC driver; custom driver %q does not load managed delegation", data.EngineConfig.Driver)
+	if len(data.SubAgents) > 0 && data.Engine.Driver != "" &&
+		data.Engine.Driver != "pi_agent_core_driver.cjs" && data.Engine.Driver != "pi_rpc_driver.cjs" {
+		return fmt.Errorf("pi inline sub-agents require the built-in CLI, SDK, or RPC driver; custom driver %q does not load managed delegation", data.Engine.Driver)
 	}
 	return nil
 }
@@ -57,8 +58,12 @@ func validatePiSubagentModel(name string, value any, provider string) error {
 	if !valid || strings.TrimSpace(model) == "" {
 		return fmt.Errorf("pi sub-agent %q model must be a non-empty string", name)
 	}
-	if containsExpression(model) || strings.ContainsAny(model, "*[]") {
+	if conditions.ContainsExpression(model) || strings.ContainsAny(model, "*[]") {
 		return fmt.Errorf("pi sub-agent %q model must be a literal model or alias, not a glob or expression", name)
+	}
+	if isReservedRouterModelName(model) {
+		_, err := routerModelMode(fmt.Sprintf("pi sub-agent %q model", name), strings.TrimSpace(model))
+		return err
 	}
 	identifier, err := ParseModelIdentifier(model)
 	if err != nil {
@@ -74,7 +79,7 @@ func validatePiSubagentModel(name string, value any, provider string) error {
 		switch value {
 		case "none", "minimal", "low", "medium", "high", "xhigh", "max":
 		default:
-			return fmt.Errorf("pi sub-agent %q has unsupported thinking effort %q", name, value)
+			return fmt.Errorf("pi sub-agent %q has unsupported thinking effort %q; valid values are none, minimal, low, medium, high, xhigh, max", name, value)
 		}
 	}
 	return nil
@@ -93,11 +98,11 @@ func validatePiSubagentTools(name string, value any) error {
 	case []any:
 		tools = typed
 	default:
-		return fmt.Errorf("pi sub-agent %q tools must be a list of tool names", name)
+		return fmt.Errorf("pi sub-agent %q tools must be a list of tool names, got %T", name, value)
 	}
-	for _, tool := range tools {
+	for i, tool := range tools {
 		if toolName, ok := tool.(string); !ok || !piSubagentToolNamePattern.MatchString(toolName) {
-			return fmt.Errorf("pi sub-agent %q tools must be a list of tool names", name)
+			return fmt.Errorf("pi sub-agent %q tools must be a list of tool names; entry %d is invalid: %v", name, i+1, tool)
 		}
 	}
 	return nil

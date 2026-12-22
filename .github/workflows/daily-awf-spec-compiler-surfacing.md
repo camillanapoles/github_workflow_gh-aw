@@ -10,6 +10,8 @@ permissions:
   contents: read
   issues: read
   pull-requests: read
+checkout:
+  fetch-depth: 200
 tracker-id: daily-awf-spec-compiler-surfacing
 model: copilot/gpt-6-sol
 engine:
@@ -58,8 +60,7 @@ safe-outputs:
     expires: 7d
     max: 1
     allowed-files:
-      - ".github/aw/triggers.md"
-      - ".github/aw/syntax*.md"
+      - ".github/aw/**"
       - "pkg/parser/schemas/*.json"
       - "docs/src/content/docs/**"
     protected-files:
@@ -69,8 +70,6 @@ strict: true
 imports:
   - shared/otlp.md
   - shared/reporting.md
-features:
-  gh-aw-detection: true
 evals:
   - id: spec_updates_reviewed
     question: Did the agent review AWF specification and compiler updates for features that should be surfaced in gh-aw?

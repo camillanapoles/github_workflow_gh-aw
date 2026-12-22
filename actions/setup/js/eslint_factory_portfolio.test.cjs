@@ -1,64 +1,109 @@
 // @ts-check
 import { describe, expect, it } from "vitest";
 import fs from "node:fs";
-import { randomUUID } from "node:crypto";
-import path from "node:path";
-import { ESLINT_WORKERS, buildESLintFactoryPlan, buildESLintFactoryPolicy } from "./eslint_factory_portfolio.cjs";
-import { normalizeDispatchParameters, normalizeSubmitParameters, stagePlanIntents } from "./work_queue_intents.cjs";
-import { newState, newRequest, generateRequestOperations, replayTransactions } from "./work_queue_replay.cjs";
-import { frozenResourceScope } from "./work_queue_resource_scope.cjs";
-import { validateDeliveryContract } from "./work_queue_delivery.cjs";
-import { main as processControls } from "./work_queue_control_adapter.cjs";
-import { main as snapshotQueue } from "./write_work_queue_snapshot.cjs";
-import { fakeGitHub } from "./work_queue_store_checks.cjs";
-import { queueFixture, DISPATCHER, REF, REPOSITORY } from "./work_queue_lifecycle.test_helpers.cjs";
-import { readWorkQueuePolicyConfig } from "./work_queue_policy_config.cjs";
-import { bindWorkerAssignment } from "./work_queue_binding.cjs";
-import { authorizeWorkerClaim, reconcileWorkerClaim } from "./finish_work_queue_claim.cjs";
-import { reconcileDispatch } from "./work_queue_reconciler.cjs";
-import { compiledFactoryPolicyEnvironments, installFactoryNativeAPI } from "./eslint_factory_native.test_helpers.cjs";
+import { createRequire } from "node:module";
+import { ESLINT_WORKERS, FACTORY_POOL, RULE_WORKERS, RULES_PER_DAY, buildESLintFactoryPlan, parseESLintRuleIds, rulesForDay } from "./eslint_factory_portfolio.cjs";
 import { checkFileProtection, checkFileProtectionPostApply } from "./manifest_file_helpers.cjs";
 
+const require = createRequire(import.meta.url);
+const { compiledDispatcherPolicy, dispatcher, policyAllowsWorker, policyFromEnv, testLedger, workerWorkflow } = require("./work_queue_client.test_helpers.cjs");
 const repository = "owner/repo";
-const planOptions = { date: "2026-10-08", repository, repositoryId: "7" };
+const indexSource = fs.readFileSync(new URL("../../../eslint-factory/src/index.ts", import.meta.url), "utf8");
+const rules = parseESLintRuleIds(indexSource);
+const registryRevision = "a".repeat(40);
+const planOptions = { date: "2026-10-08", repository, repositoryId: "7", registryRevision, rules };
+const DAILY_NODES = 1 + 2 * RULES_PER_DAY;
 const settings = JSON.parse(fs.readFileSync(new URL("../../../.github/workflows/aw.json", import.meta.url), "utf8")).work_queue;
-const policyOptions = { repository, ref: "a".repeat(40), settings };
+const compiledPolicy = compiledDispatcherPolicy("eslint-factory-dispatcher", repository);
 
-function ledger() {
-  let state = newState();
-  const transactions = [];
-  let at = 1000;
-  const append = (kind, parameters, actor) => {
-    const request = newRequest(`factory:${transactions.length}:${++at}`, kind, actor, parameters);
-    const id = `commit:${at}`;
-    const decision = generateRequestOperations(state, request, actor, at, id);
-    if (decision.operations.length) {
-      transactions.push({ version: 3, id, previous: state.tip || null, request, actor, policy_epoch: "factory-v1", at, operations: decision.operations });
-      state = replayTransactions(transactions);
-    }
-    return state;
-  };
-  const policy = buildESLintFactoryPolicy(policyOptions);
-  append("policy", { operations: [{ kind: "Policy", epoch: "factory-v1", policy }] }, { role: "administrator", repository, principal: "11" });
-  return { append, policy, state: () => state };
+/** Admit the plan's new Work (existing Work IDs are idempotent no-ops). */
+function admit(queue, plan, policy) {
+  queue.admit(plan.nodes, policy);
+  return queue;
+}
+
+/** Commit a pool dispatcher dispatch_next for one pool with the compiled pool limits. */
+function dispatch(queue, plan, policy, runId = "15", poolName = FACTORY_POOL, maxClaims = plan.nodes.length) {
+  const profiles = Object.fromEntries(ESLINT_WORKERS.map(worker => [worker, { workflow: workerWorkflow(worker) }]));
+  const pool = policy.pools[poolName];
+  const request = { pool: poolName, max_claims: maxClaims, max_dispatches: maxClaims };
+  queue.dispatchNext({ ...request, concurrency: pool.concurrency, profiles }, { ...dispatcher, run_id: runId });
+  return queue;
+}
+
+/** Record counts of the replayed projection. */
+const sizes = queue => {
+  const { works, claims, dispatches } = queue.state();
+  return { works: Object.keys(works).length, claims: Object.keys(claims).length, dispatches: Object.keys(dispatches).length };
+};
+
+/** Decoded GH_AW_WORK_QUEUE_POLICY environments (chunked or not) of a compiled lock file. */
+function compiledPolicyEnvironments(compiled) {
+  return [...compiled.matchAll(/(?:^ +GH_AW_WORK_QUEUE_POLICY(?:_PARTS|_[0-9]+)?: "[^\n]+"\n)+/gm)].map(([block]) =>
+    Object.fromEntries([...block.matchAll(/(GH_AW_WORK_QUEUE_POLICY(?:_PARTS|_[0-9]+)?): ("[^\n]+")/g)].map(([, name, value]) => [name, JSON.parse(value)]))
+  );
 }
 
 describe("ESLint factory producer and dispatcher", () => {
-  it("prepares three independent date-keyed tasks with actual worker contracts", () => {
+  it("prepares a date-keyed miner task plus a refiner and monster task per rotating rule with actual worker contracts", () => {
     const plan = buildESLintFactoryPlan(planOptions);
     expect(buildESLintFactoryPlan(planOptions)).toEqual(plan);
-    expect(plan.nodes.map(node => node.worker_profile)).toEqual(ESLINT_WORKERS);
-    expect(plan.dispatch).toEqual({ pool: "default", max_claims: 3, max_dispatches: 3 });
-    expect(Buffer.byteLength(JSON.stringify(plan))).toBeLessThan(8192);
-    for (const node of plan.nodes) {
-      expect(node).toMatchObject({ graph_id: "eslint-factory-cohort:2026-10-08", node_key: node.worker_profile, priority: 3, fairness_key: "", pool: "default", depends_on: [] });
-      expect(frozenResourceScope(node.payload)).toEqual({ version: 1, resources: [{ host: "github.com", repository, repository_id: "7" }] });
-      expect(validateDeliveryContract(node.payload.effect_contract)).toEqual(node.payload.effect_contract);
+    expect(plan.nodes).toHaveLength(DAILY_NODES);
+    expect(plan.rules).toEqual(rulesForDay(planOptions.date, rules));
+    expect(plan.nodes[0]).toMatchObject({ node_key: "eslint-miner", worker_profile: "eslint-miner" });
+    expect(plan.nodes.slice(1).map(node => [node.worker_profile, node.payload.rule.id])).toEqual(plan.rules.flatMap(rule => RULE_WORKERS.map(profile => [profile, rule])));
+    for (const node of plan.nodes.slice(1)) {
+      const rule = node.payload.rule.id;
+      expect(node.node_key).toBe(`${node.worker_profile}:${rule}`);
+      expect(node.payload.rule).toEqual({ id: rule, source: `eslint-factory/src/rules/${rule}.ts`, test: `eslint-factory/src/rules/${rule}.test.ts`, config_id: `gh-aw-custom/${rule}` });
+      expect(node.payload.plan).toContain(node.worker_profile === "eslint-refiner" ? node.payload.rule.source : node.payload.rule.config_id);
     }
-    expect(plan.nodes[0].payload.effect_contract.outputs).toContainEqual({ type: "create_pull_request", min: 0, max: 1 });
-    expect(plan.nodes.every(node => node.payload.plan.includes("cancel the Claim"))).toBe(true);
-    expect(plan.nodes[1].payload.effect_contract.outputs).toContainEqual({ type: "persist_eslint_memory", min: 1, max: 1 });
-    expect(plan.nodes[2].payload.effect_contract.outputs).toContainEqual({ type: "assign_to_agent", min: 0, max: 3 });
+    expect(plan.registry_revision).toBe(registryRevision);
+    expect(Object.keys(plan).sort()).toEqual(["date", "nodes", "registry_revision", "rules", "version"]);
+    expect(Buffer.byteLength(JSON.stringify(plan))).toBeLessThan(16384);
+    for (const node of plan.nodes) {
+      expect(node).toMatchObject({ graph_id: "eslint-factory-cohort:2026-10-08", priority: 3, pool: "eslint-factory", depends_on: [] });
+      expect(node.payload.registry_revision).toBe(registryRevision);
+      expect(node.payload.resource_scope).toEqual({ version: 1, resources: [{ host: "github.com", repository, repository_id: "7" }] });
+      expect(node.payload.effect_contract.version).toBe(1);
+    }
+    const contract = profile => plan.nodes.find(node => node.worker_profile === profile).payload.effect_contract.outputs;
+    expect(contract("eslint-miner")).toContainEqual({ type: "create_pull_request", min: 0, max: 1 });
+    expect(plan.nodes.every(node => node.payload.plan.includes("finish the Claim as failed instead of completing this write-capable Work with only noop"))).toBe(true);
+    expect(contract("eslint-refiner")).toContainEqual({ type: "persist_eslint_memory", min: 1, max: 1 });
+    expect(contract("eslint-monster").map(output => output.type)).not.toContain("assign_to_agent");
+    expect(contract("eslint-monster")).toContainEqual({ type: "create_issue", min: 0, max: 1 });
+  });
+
+  it("parses the rule registry and rejects empty or repeated registrations", () => {
+    expect(rules).toEqual([...rules].sort());
+    const fixture = `rules: {
+    "no-throw-plain-object": noThrowPlainObjectRule,
+    "require-fetch-timeout": requireFetchTimeoutRule,
+  }`;
+    expect(parseESLintRuleIds(fixture)).toEqual(["no-throw-plain-object", "require-fetch-timeout"]);
+    expect(() => parseESLintRuleIds("")).toThrow(/no rules/);
+    const entry = '    "no-throw-plain-object": noThrowPlainObjectRule,\n';
+    expect(() => parseESLintRuleIds(`rules: {\n${entry}${entry}}`)).toThrow(/repeats/);
+  });
+
+  it("keeps rule-less fatal parse errors out of the clean diagnostic gate", () => {
+    const source = fs.readFileSync(new URL("../../../.github/workflows/eslint-monster.md", import.meta.url), "utf8");
+    expect(source).toContain("(.fatal == true) or (.ruleId == null and .severity == 2)");
+    expect(source).toContain('echo "ESLint scan encountered a fatal or rule-less error"');
+  });
+
+  it("rotates every rule through the daily cohort", () => {
+    const days = Math.ceil(rules.length / RULES_PER_DAY);
+    const seen = new Set();
+    for (let day = 0; day < days; day++) {
+      const date = new Date(Date.parse("2026-10-08T00:00:00.000Z") + day * 86400000).toISOString().slice(0, 10);
+      const cohort = rulesForDay(date, rules);
+      expect(new Set(cohort).size).toBe(RULES_PER_DAY);
+      for (const rule of cohort) seen.add(rule);
+    }
+    expect([...seen].sort()).toEqual(rules);
+    expect(rulesForDay("2026-10-08", ["a", "b"])).toEqual(["a", "b"]);
   });
 
   it("allows the miner's rule README without bypassing other file protections", () => {
@@ -89,49 +134,64 @@ describe("ESLint factory producer and dispatcher", () => {
     expect(() => buildESLintFactoryPlan({ ...planOptions, date })).toThrow(/date/);
   });
 
-  it("requires canonical repository identity and immutable AW routes without enrollment", () => {
+  it("requires canonical repository identity and rules, and routes every worker through the eslint-factory pool", () => {
     for (const repositoryId of ["0", "007", "github-actions[bot]"]) expect(() => buildESLintFactoryPlan({ ...planOptions, repositoryId })).toThrow(/identity/);
     expect(() => buildESLintFactoryPlan({ ...planOptions, repository: "not-a-repo" })).toThrow();
-    expect(() => buildESLintFactoryPolicy({ ...policyOptions, ref: "main" })).toThrow();
-    const policy = buildESLintFactoryPolicy(policyOptions);
-    expect(policy.authorization).toBe("aw");
-    expect(policy.producers).toEqual({});
-    expect(policy.pools.default).toMatchObject({ logical_limit: 3, native_limit: 3, retry: { max_attempts: 3, backoff_ms: 30000 } });
-    for (const profile of ESLINT_WORKERS) {
-      expect(policy.pools.default.profiles[profile]).toMatchObject({ ref: policyOptions.ref, max_claims: 1, share_keys: false });
-      expect(policy.pools.default.profiles[profile]).not.toHaveProperty("principal");
-    }
+    expect(() => buildESLintFactoryPlan({ ...planOptions, rules: [] })).toThrow(/rules/);
+    expect(compiledPolicy.pools["eslint-factory"]).toMatchObject({ concurrency: settings.pools["eslint-factory"].concurrency, max_attempts: 3 });
+    for (const worker of ESLINT_WORKERS) expect(policyAllowsWorker(compiledPolicy, "eslint-factory", worker), worker).toBe(true);
   });
 
-  it("admits three tasks once per UTC day, then grants three singleton worker assignments", () => {
-    const queue = ledger();
+  it("admits seven tasks once per UTC day and preserves dispatch capacity for retries", () => {
+    const policy = compiledPolicy;
     const plan = buildESLintFactoryPlan(planOptions);
-    const producer = { role: "producer", repository, principal: "11" };
-    const dispatcher = { role: "dispatcher", repository, principal: "11", workflow: ".github/workflows/eslint-factory-dispatcher.lock.yml", run_id: "15", run_attempt: 1 };
-    queue.append("submit", normalizeSubmitParameters({ nodes: plan.nodes }, queue.policy, 2000, queue.state()), producer);
-    const original = [...queue.state().works.values()];
-    queue.append("submit", normalizeSubmitParameters({ nodes: plan.nodes }, queue.policy, 3000, queue.state()), producer);
-    expect([...queue.state().works.values()]).toEqual(original);
-    expect(queue.state().works.size).toBe(3);
-    queue.append("dispatch_next", normalizeDispatchParameters(plan.dispatch, queue.policy, 3), dispatcher);
-    expect(queue.state().claims.size).toBe(3);
-    expect(queue.state().dispatches.size).toBe(3);
-    for (const dispatch of queue.state().dispatches.values()) expect(dispatch.claims).toHaveLength(1);
-    queue.append("submit", normalizeSubmitParameters({ nodes: plan.nodes }, queue.policy, 4000, queue.state()), producer);
-    queue.append("dispatch_next", normalizeDispatchParameters(plan.dispatch, queue.policy, 3), dispatcher);
-    expect(queue.state().claims.size).toBe(3);
+    const queue = admit(testLedger(), plan, policy);
+    const original = queue.works();
+    admit(queue, plan, policy);
+    expect(queue.works()).toEqual(original);
+    expect(original).toHaveLength(DAILY_NODES);
+    dispatch(queue, plan, policy);
+    expect(sizes(queue)).toMatchObject({ claims: DAILY_NODES, dispatches: DAILY_NODES });
+    for (const record of Object.values(queue.state().dispatches)) expect(record.claims).toHaveLength(1);
+    dispatch(admit(queue, plan, policy), plan, policy, "16");
+    expect(sizes(queue).claims).toBe(DAILY_NODES);
     const tomorrow = buildESLintFactoryPlan({ ...planOptions, date: "2026-10-09" });
-    queue.append("submit", normalizeSubmitParameters({ nodes: tomorrow.nodes }, queue.policy, 5000, queue.state()), producer);
-    expect(queue.state().works.size).toBe(6);
-    queue.append("dispatch_next", normalizeDispatchParameters(tomorrow.dispatch, queue.policy, 3), { ...dispatcher, run_id: "16" });
-    expect(queue.state().claims.size).toBe(3);
+    dispatch(admit(queue, tomorrow, policy), tomorrow, policy, "17");
+    expect(sizes(queue)).toMatchObject({ works: 2 * DAILY_NODES, claims: 2 * DAILY_NODES });
   });
 
-  it("admits another trusted AW identity without producer enrollment", () => {
-    const queue = ledger();
+  it("dispatches pre-cutover default-pool Work to compatible legacy ESLint workers", () => {
+    const queue = testLedger();
+    queue.admit(
+      [
+        {
+          graph_id: "legacy-eslint-scan",
+          node_key: "root",
+          pool: "default",
+          worker_profile: "eslint-monster",
+          payload: {
+            plan: "legacy broad scan",
+            effect_contract: {
+              version: 1,
+              outputs: [
+                { type: "create_issue", min: 0, max: 3 },
+                { type: "assign_to_agent", min: 0, max: 3 },
+              ],
+            },
+          },
+        },
+      ],
+      compiledPolicy
+    );
     const plan = buildESLintFactoryPlan(planOptions);
-    queue.append("submit", normalizeSubmitParameters({ nodes: plan.nodes }, queue.policy, 2000, queue.state()), { role: "producer", repository, principal: "13" });
-    expect(queue.state().works.size).toBe(3);
+    dispatch(queue, plan, compiledPolicy, "15", "default", 3);
+    const state = queue.state();
+    const claimed = Object.values(state.claims)
+      .map(claim => state.works[claim.work_id])
+      .filter(work => work.pool === "default");
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0]).toMatchObject({ pool: "default", worker_profile: "eslint-monster", payload: { plan: "legacy broad scan" } });
+    expect(fs.readFileSync(new URL("../../../.github/workflows/eslint-monster.md", import.meta.url), "utf8")).toContain("legacy-unscoped");
   });
 
   it("wires trusted plan preparation, submission before dispatch, and immutable run dates", () => {
@@ -139,37 +199,26 @@ describe("ESLint factory producer and dispatcher", () => {
     expect(source).toContain("actions: read");
     expect(source).toContain("buildESLintFactoryPlan");
     expect(source).toContain("run.created_at");
+    expect(source).toContain("repos.listCommits");
+    expect(source).toContain("registryRevision");
     expect(source).toContain("cat /tmp/gh-aw/agent/eslint-factory-plan.json");
-    expect(source).toContain("stagePlanIntents(");
+    expect(source).toContain('work_queue_scripts.cjs")).stagePlan("/tmp/gh-aw/agent/eslint-factory-plan.json");');
     expect(source).toContain("shared/work-queue-staged-plan.md");
-    expect(source).toContain("will atomically bootstrap the branch with its compiler-approved Policy and Work.");
-    expect(source).toContain("Safe-output processing uses only the compiler-approved Policy proposal; never");
-    expect(source).toContain("no administrator seed is required.");
-    expect(source).not.toContain("producers:");
     expect(source).not.toContain("work-queue-policy:");
-    expect(source).not.toMatch(/branch protection|queue-branch protections/i);
   });
 
-  it("embeds the complete factory bootstrap Policy in activation and trusted control processing", () => {
+  it("compiles the v6 policy environment and the built-in token into the dispatcher controls", () => {
     const source = fs.readFileSync(new URL("../../../.github/workflows/eslint-factory-dispatcher.md", import.meta.url), "utf8");
     const compiled = fs.readFileSync(new URL("../../../.github/workflows/eslint-factory-dispatcher.lock.yml", import.meta.url), "utf8");
-    const environments = compiledFactoryPolicyEnvironments(compiled);
-    const proposals = environments.map(environment => JSON.parse(readWorkQueuePolicyConfig(environment).replaceAll("${{ github.repository }}", "github/gh-aw").replaceAll("${{ github.sha }}", policyOptions.ref)));
-    expect(proposals.length).toBeGreaterThanOrEqual(2);
+    const environments = compiledPolicyEnvironments(compiled).map(environment => Object.fromEntries(Object.entries(environment).map(([name, value]) => [name, value.replaceAll("${{ github.repository }}", repository)])));
+    expect(environments.length).toBeGreaterThanOrEqual(1);
     for (const environment of environments) {
-      expect(Object.values(environment).every(value => Buffer.byteLength(value) < 21 * 1024)).toBe(true);
-    }
-    for (const proposal of proposals) {
-      expect(proposal).toEqual(proposals[0]);
-      expect(proposal.authorization).toBe("aw");
-      expect(proposal.producers).toEqual({});
-      expect(proposal.limits.pending_nodes).toBe(settings.pending_limit);
-      expect(proposal.pools.default.logical_limit).toBe(settings.concurrency);
-      for (const worker of ESLINT_WORKERS) {
-        expect(proposal.pools.default.profiles[worker]).toMatchObject({ workflow: `.github/workflows/${worker}.lock.yml`, ref: policyOptions.ref, max_claims: 1 });
-        expect(proposal.pools.default.profiles[worker]).not.toHaveProperty("principal");
-        expect(proposal.pools.default.profiles[worker].logical_contract).toMatch(/^[a-f0-9]{64}$/);
-      }
+      const policy = policyFromEnv(environment);
+      expect(policy).toMatchObject({ version: 6, pending_limit: settings.pending_limit });
+      expect(policy.pools.default.concurrency).toBe(settings.concurrency);
+      expect(policy.pools["eslint-factory"].concurrency).toBe(settings.pools["eslint-factory"].concurrency);
+      for (const worker of ESLINT_WORKERS) expect(policyAllowsWorker(policy, "eslint-factory", worker), worker).toBe(true);
+      expect(policy.effect_scope).toBe(repository);
     }
     expect(source).toContain("github-token: ${{ secrets.GITHUB_TOKEN }}");
     expect(source).not.toMatch(/secrets\.(?!GITHUB_TOKEN\b)/);
@@ -179,159 +228,16 @@ describe("ESLint factory producer and dispatcher", () => {
     });
     expect(configs.length).toBeGreaterThan(1);
     for (const config of configs) {
-      expect(config["github-token"]).toBe("${{ secrets.GITHUB_TOKEN }}");
-      expect(config.work_queue_dispatch_credential).toEqual({ kind: "github_token" });
+      // Dispatch reuses the control step's built-in token; no separate launch credential is compiled.
+      expect(config).not.toHaveProperty("github-token");
+      expect(config).not.toHaveProperty("work_queue_dispatch_credential");
       expect([...config.work_queue_workflows].sort()).toEqual([...ESLINT_WORKERS].sort());
     }
-    const controls = compiled.match(/      - name: Process trusted work queue controls\n([\s\S]*?)(?=      - name:)/);
-    expect(controls).not.toBeNull();
-    expect(controls[1]).toContain("github-token: ${{ secrets.GITHUB_TOKEN }}");
-    expect(controls[1]).not.toContain("secrets.GH_AW_GITHUB_TOKEN");
+    const controls = compiled.slice(compiled.indexOf("- name: Process trusted work queue controls"));
+    expect(controls).toContain("GH_AW_WORK_QUEUE_TOKEN: ${{ secrets.GITHUB_TOKEN }}");
   });
 
-  it.each(["completed", "cancelled"])("bootstraps, launches, executes and finishes all three workers (%s) without duplicate launches", async outcome => {
-    const directory = path.resolve(`.gh-aw-eslint-dispatch-${randomUUID()}`);
-    fs.mkdirSync(directory);
-    const fixture = queueFixture({ granted: false, workerPrincipal: "12" });
-    const fake = fakeGitHub();
-    const { runs, tagCreations, posts, fileReads, workerFiles } = installFactoryNativeAPI(fake, fixture);
-    const failures = [];
-    const compiled = fs.readFileSync(new URL("../../../.github/workflows/eslint-factory-dispatcher.lock.yml", import.meta.url), "utf8");
-    const configMatch = compiled.match(/GH_AW_WORK_QUEUE_CONTROL_CONFIG: ("[^\n]+")/);
-    expect(configMatch).not.toBeNull();
-    const dispatchConfig = JSON.parse(JSON.parse(configMatch[1]));
-    const [environment] = compiledFactoryPolicyEnvironments(compiled);
-    expect(environment).toBeDefined();
-    const policy = JSON.parse(readWorkQueuePolicyConfig(environment).replaceAll("${{ github.repository }}", REPOSITORY).replaceAll("${{ github.sha }}", REF));
-    const core = { setOutput: () => {}, info: () => {}, setFailed: message => failures.push(message) };
-    const options = {
-      githubClient: fake.githubClient,
-      context: fixture.dispatcherContext,
-      workflowRef: `${REPOSITORY}/${DISPATCHER}@${REF}`,
-      role: "dispatcher",
-      policyProposal: policy,
-      core,
-      env: {},
-      sleepFn: async () => {},
-    };
-    try {
-      const snapshot = await snapshotQueue({ ...options, snapshotPath: path.join(directory, "snapshot.json") });
-      expect(snapshot.sha).toBeNull();
-      expect(fake.refs.has("work-queue")).toBe(false);
-      const plan = buildESLintFactoryPlan(planOptions);
-      const intentPath = path.join(directory, "intents.jsonl");
-      stagePlanIntents(intentPath, plan);
-      const controls = {
-        ...options,
-        intentOrigin: snapshot.origin,
-        intentPath,
-        getOctokit: token => {
-          expect(token).toBe("fixture-token");
-          return fake.githubClient;
-        },
-        config: {
-          ...dispatchConfig,
-          "github-token": "fixture-token",
-        },
-      };
-      const result = await processControls(controls);
-      expect(result.success, JSON.stringify({ result, failures })).toBe(true);
-      expect(result.receipts.map(receipt => receipt.status)).toEqual(["durable", "durable"]);
-      expect(result.status).toBe("activation_pending");
-      expect(result.receipts[1].launches).toMatchObject([
-        { state: "activation_pending", run_id: "42", dispatched: true, released: false },
-        { state: "activation_pending", run_id: "43", dispatched: true, released: false },
-        { state: "activation_pending", run_id: "44", dispatched: true, released: false },
-      ]);
-      expect(posts).toHaveLength(3);
-      expect(tagCreations).toHaveLength(1);
-      expect(new Set(posts.map(post => post.workflow_id))).toEqual(new Set(ESLINT_WORKERS.map(profile => `${profile}.lock.yml`)));
-      const state = replayTransactions(fake.log());
-      expect(new Set(fileReads)).toEqual(new Set(workerFiles));
-      expect(fake.log()[0].operations.map(operation => operation.kind)).toEqual(["Policy", "Work", "Work", "Work"]);
-      expect(state.policy).toEqual(policy);
-      expect(state.works.size).toBe(3);
-      expect(state.claims.size).toBe(3);
-      expect(state.dispatches.size).toBe(3);
-      for (const dispatch of state.dispatches.values()) {
-        expect(dispatch.state).toBe("started");
-        expect(dispatch.run).toBeUndefined();
-      }
-      const workers = posts.map((post, index) => {
-        const assignment = JSON.parse(post.inputs.work_queue_assignment);
-        const runId = String(42 + index);
-        const workerContext = {
-          ...fixture.workerContext,
-          runId,
-          payload: { repository: { id: 7 }, inputs: post.inputs },
-        };
-        const finishIntentPath = path.join(directory, `${assignment.worker_profile}.finish.jsonl`);
-        return {
-          ...options,
-          context: workerContext,
-          workflowRef: `${REPOSITORY}/.github/workflows/${assignment.worker_profile}.lock.yml@${REF}`,
-          assignment,
-          logicalContract: policy.pools.default.profiles[assignment.worker_profile].logical_contract,
-          role: "worker",
-          requireAssignment: true,
-          finishIntentPath,
-        };
-      });
-      for (const worker of workers) {
-        const { assignment, context } = worker;
-        const runId = context.runId;
-        const activated = await bindWorkerAssignment(worker);
-        expect(activated.binding).toEqual({
-          run_id: runId,
-          run_attempt: 1,
-          repository: REPOSITORY,
-          workflow: `.github/workflows/${assignment.worker_profile}.lock.yml`,
-          ref: REF,
-          principal: "12",
-          event: "workflow_dispatch",
-        });
-        expect(replayTransactions(fake.log()).dispatches.get(assignment.dispatch_id)).toMatchObject({ state: "bound", run: activated.binding });
-      }
-      expect([...replayTransactions(fake.log()).dispatches.values()].every(dispatch => dispatch.state === "bound")).toBe(true);
-      const readsBeforeReplay = [...fileReads];
-      expect((await processControls(controls)).success).toBe(true);
-      expect(fileReads).toEqual(readsBeforeReplay);
-      expect(posts).toHaveLength(3);
-      expect(tagCreations).toHaveLength(1);
-      expect(replayTransactions(fake.log()).works.size).toBe(3);
-      for (const worker of workers) {
-        const { assignment, finishIntentPath, context } = worker;
-        const member = assignment.claims[0];
-        const runId = context.runId;
-        expect(await authorizeWorkerClaim({ ...worker, claim_handle: member.handle, requireCompletion: false })).toMatchObject({ authorized: true, state: "open", work_id: member.work_id });
-        expect(await authorizeWorkerClaim({ ...worker, claim_handle: member.handle })).toMatchObject({ authorized: false, state: "open" });
-        fs.writeFileSync(finishIntentPath, JSON.stringify({ version: 3, kind: "finish", intent_id: `factory-finish:${assignment.worker_profile}`, claim_handle: member.handle, parameters: { outcome } }) + "\n");
-        const finished = await reconcileWorkerClaim(worker);
-        expect(finished.claims[member.handle]).toMatchObject({ state: outcome, authorized: outcome === "completed" });
-        expect(await authorizeWorkerClaim({ ...worker, claim_handle: member.handle })).toMatchObject({ authorized: outcome === "completed", state: outcome });
-        const updates = fake.state.updates;
-        expect((await reconcileWorkerClaim(worker)).claims[member.handle].state).toBe(outcome);
-        expect(fake.state.updates).toBe(updates);
-        expect(posts).toHaveLength(3);
-        const work = replayTransactions(fake.log()).works.get(member.work_id);
-        expect(work.barrier).toBe(outcome === "completed" ? "pending" : "none");
-        expect(
-          fake
-            .log()
-            .flatMap(transaction => transaction.operations)
-            .some(operation => operation.kind === "Result")
-        ).toBe(false);
-        runs.set(runId, { ...runs.get(runId), status: "completed", conclusion: "success" });
-        expect(await reconcileDispatch({ ...options, assignment })).toMatchObject({ released: true });
-      }
-      expect([...replayTransactions(fake.log()).dispatches.values()].every(dispatch => dispatch.released)).toBe(true);
-      expect(failures).toEqual([]);
-    } finally {
-      fs.rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
-  it("executes the actual preparation step with only two metadata reads and no ambient filesystem or credentials", async () => {
+  it("reuses the immutable pre-date registry revision when the default branch changes", async () => {
     const source = fs.readFileSync(new URL("../../../.github/workflows/eslint-factory-dispatcher.md", import.meta.url), "utf8");
     const block = source.match(/      script: \|\n((?:        .*\n)+)/);
     expect(block).not.toBeNull();
@@ -340,6 +246,7 @@ describe("ESLint factory producer and dispatcher", () => {
     const calls = [];
     const files = new Map();
     const intents = [];
+    let liveRegistrySource = indexSource;
     const fakeRequire = name => {
       if (name === "node:fs")
         return {
@@ -347,12 +254,12 @@ describe("ESLint factory producer and dispatcher", () => {
           writeFileSync: (filename, content) => files.set(filename, content),
         };
       if (name === "node:path") return { join: (...parts) => parts.join("/") };
-      if (name === "/fixture/gh-aw/actions/eslint_factory_portfolio.cjs") return { buildESLintFactoryPlan };
-      if (name === "/fixture/gh-aw/actions/work_queue_intents.cjs")
+      if (name === "/fixture/gh-aw/actions/eslint_factory_portfolio.cjs") return { buildESLintFactoryPlan, parseESLintRuleIds };
+      if (name === "/fixture/gh-aw/actions/work_queue_scripts.cjs")
         return {
-          stagePlanIntents: (filename, plan) => {
-            expect(filename).toBe("/fixture/gh-aw/safeoutputs/work-queue/work-queue.intents.jsonl");
-            intents.push(plan);
+          stagePlan: file => {
+            intents.push(JSON.parse(files.get(file)));
+            return { intent_id: "plan" };
           },
         };
       throw new Error(`Unreviewed preparation dependency: ${name}`);
@@ -370,24 +277,29 @@ describe("ESLint factory producer and dispatcher", () => {
           get: async parameters => {
             expect(parameters).toEqual({ owner: "owner", repo: "repo" });
             calls.push("repository");
-            return { data: { full_name: repository, id: 7 } };
+            return { data: { full_name: repository, id: 7, default_branch: "main" } };
+          },
+          listCommits: async parameters => {
+            expect(parameters).toEqual({ owner: "owner", repo: "repo", path: "eslint-factory/src/index.ts", sha: "main", until: "2026-10-07T23:59:59.999Z", per_page: 1 });
+            calls.push("registry-commit");
+            return { data: [{ sha: registryRevision }] };
+          },
+          getContent: async parameters => {
+            expect(parameters).toEqual({ owner: "owner", repo: "repo", path: "eslint-factory/src/index.ts", ref: registryRevision });
+            calls.push("registry");
+            const source = parameters.ref === registryRevision ? indexSource : liveRegistrySource;
+            return { data: { type: "file", encoding: "base64", content: Buffer.from(source).toString("base64") } };
           },
         },
       },
     };
-    await new AsyncFunction("require", "github", "context", "process", "core", script)(fakeRequire, github, { repo: { owner: "owner", repo: "repo" }, runId: 15 }, { env: { RUNNER_TEMP: "/fixture" } }, { info: () => {} });
-    expect(calls).toEqual(["run", "repository"]);
+    const prepare = () => new AsyncFunction("require", "github", "context", "process", "core", script)(fakeRequire, github, { repo: { owner: "owner", repo: "repo" }, runId: 15 }, { env: { RUNNER_TEMP: "/fixture" } }, { info: () => {} });
+    await prepare();
+    liveRegistrySource = `${indexSource}\n    "new-rule": newRuleRule,`;
+    await prepare();
+    expect(calls).toEqual(["run", "repository", "registry-commit", "registry", "run", "repository", "registry-commit", "registry"]);
     expect(files.size).toBe(1);
     expect(JSON.parse(files.get("/tmp/gh-aw/agent/eslint-factory-plan.json"))).toEqual(buildESLintFactoryPlan(planOptions));
-    expect(intents).toEqual([buildESLintFactoryPlan(planOptions)]);
-  });
-
-  it("keeps clean scans and absent rule ideas from claiming write-capable no-write Results", () => {
-    for (const name of ["eslint-miner", "eslint-monster"]) {
-      const source = fs.readFileSync(new URL(`../../../.github/workflows/${name}.md`, import.meta.url), "utf8");
-      expect(source).toContain('`kind: "none"` or `no_writes: true`');
-      expect(source).toContain("cancel");
-      expect(source).toContain("cannot settle Result from `noop` alone");
-    }
+    expect(intents).toEqual([buildESLintFactoryPlan(planOptions), buildESLintFactoryPlan(planOptions)]);
   });
 });

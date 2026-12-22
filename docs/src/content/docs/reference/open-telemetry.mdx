@@ -5,12 +5,17 @@ sidebar:
   order: 340
 ---
 
+import { Image } from 'astro:assets';
+import openTelemetryFlow from '../../../assets/diagrams/open-telemetry-2026-12-14.svg';
+
 OpenTelemetry is the observability layer for GitHub Agentic Workflows. It lets workflows export traces and spans to an external backend, and it gives workflows a way to read that telemetry back when they need to inspect behavior across runs.
 
 This guide covers the two ways gh-aw uses OpenTelemetry:
 
 - [Write-side OTLP](#write-telemetry-through-otlp) sends new workflow spans to a backend such as Sentry.
 - [Read-side MCP](#read-telemetry-through-mcp) lets a workflow query traces and spans that already exist in that backend.
+
+<Image src={openTelemetryFlow} alt="A workflow run writes spans through the OTLP exporter to a telemetry backend, and the workflow later reads those traces back through MCP." />
 
 Keep reusable telemetry setup in [shared workflow files](/gh-aw/reference/imports/) when multiple workflows use the same configuration.
 
@@ -36,7 +41,7 @@ Once configured, gh-aw exports built-in workflow spans such as setup and conclus
 
 Use the bare secret expression for authorization headers, as shown above, rather than adding an authentication scheme prefix. For Sentry endpoints, gh-aw automatically rewrites `Authorization` to `x-sentry-auth`, so no prefix is needed.
 
-OTLP header credentials of at least four characters are masked before setup exports spans, including encoded Basic-auth credentials, decoded passwords, and JSON-escaped values. Artifact and step-summary redaction also derives these values from the configured headers rather than relying on setup logs or recognizable token prefixes. OTLP endpoint and header environment variables, including multi-endpoint aggregated headers, are excluded from the eval agent sandbox.
+OTLP header credentials of at least four characters are masked before setup exports spans, including encoded Basic-auth credentials, decoded passwords, and JSON-escaped values. Artifact and step-summary redaction also derives these values from the configured headers rather than relying on setup logs or recognizable token prefixes. For the effective AWF version v0.25.3 or later, OTLP endpoint and header environment variables, including multi-endpoint aggregated headers, are excluded from the agent, engine, and detection sandboxes. Older AWF pins may inherit them; see [Copilot CLI spans in AWF-sandboxed runs](#copilot-cli-spans-in-awf-sandboxed-runs).
 
 If a credential was exposed in an earlier run, revoke or rotate it and remove the affected logs and artifacts. Updated redaction does not sanitize retained output from previous runs.
 
@@ -84,6 +89,22 @@ https://<logs-dce-domain>/datacollectionRules/<dcr-immutable-id>/streams/Microso
 
 The exporter retains a complete `/v1/traces` path, including query parameters. For base endpoints, it appends `/v1/traces`. Set `AZURE_MONITOR_OTLP_AUTHORIZATION` to the complete `Bearer <access-token>` header value for a Microsoft Entra identity authorized to write to the DCR (typically **Monitoring Metrics Publisher**). Provision and refresh that token outside this helper; protobuf encoding does not provide Azure authentication or make an Application Insights connection string an OTLP endpoint.
 
+For Azure Monitor metrics, use a separate metrics endpoint for the `Microsoft-OTLP-Metrics` stream:
+
+```yaml wrap
+env:
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+observability:
+  otlp:
+    endpoint:
+      url: https://<logs-dce-domain>/datacollectionRules/<dcr-immutable-id>/streams/Microsoft-OTLP-Traces/otlp/v1/traces
+      headers:
+        Authorization: ${{ secrets.AZURE_MONITOR_OTLP_AUTHORIZATION }}
+      metrics-url: https://<name>.metrics.ingest.monitor.azure.com/datacollectionRules/<dcr-immutable-id>/streams/Microsoft-OTLP-Metrics/otlp/v1/metrics
+```
+
+The separate metrics endpoint is preferred for Azure Monitor. With the backward-compatible string `endpoint` form, set top-level `metrics-endpoint` instead. Metrics without a separate endpoint continue to use the configured trace endpoints.
+
 When compact session logs are enabled, the exporter selects the independent `Microsoft-OTLP-Logs` stream for the same DCE and DCR, preserving query parameters:
 
 ```text wrap
@@ -107,7 +128,16 @@ When a workflow does not configure `observability.otlp` (in its own frontmatter 
 | `GH_AW_DEFAULT_OTLP_ENDPOINT` | Secret or variable | OTLP endpoint URL used when no endpoint is configured in frontmatter |
 | `GH_AW_DEFAULT_OTLP_HEADERS` | Secret | Exporter headers (`key=value` pairs, comma-separated) sent to that endpoint |
 
-Because these values are resolved at run time, setting defaults at the repository or organization level enables telemetry for every agentic workflow without editing each workflow file.
+Because these values are resolved at run time, setting defaults at the repository or organization level enables telemetry for agentic workflows that have not opted out.
+
+To opt out, set `observability.otlp: false` in the main workflow's frontmatter and recompile:
+
+```aw wrap
+observability:
+  otlp: false
+```
+
+The compiler omits its OTLP endpoint and credential environment variables, even if an import configures OTLP. This does not change variables you define explicitly in `env:`, trace-context propagation, or local telemetry artifacts. The opt-out applies only in the main workflow; `observability.otlp: false` in an imported workflow has no effect.
 
 Behavior:
 
@@ -159,6 +189,12 @@ GitHub settings updates are not transactional. The command first replaces the en
 
 Multiple targets do not mean multiple default collectors: runtime defaults support one endpoint/header pair. Use the frontmatter endpoint list for [multiple exporters](/gh-aw/reference/frontmatter/#observability-observability).
 
+### Identity permissions
+
+For Google or Azure workload identity, gh-aw grants `id-token: write` to jobs that include the generated token exchange. You don't need to declare it in workflow permissions. For a direct OIDC token (`github-app: {}` or `github-app` with only an `audience`), declare `permissions.id-token: write` in the workflow.
+
+Declare identity access for your own steps in the job's permissions. Reusing a generated step ID doesn't grant access.
+
 ### Google Workload Identity Federation
 
 For Google Cloud Telemetry, configure Google Workload Identity Federation instead of a static authorization header. gh-aw mints and exchanges a GitHub OIDC token in every span-emitting job, and automatically grants those jobs `id-token: write`. The workload identity principal needs permission to write telemetry and, when `service-account` is set, permission to impersonate that service account.
@@ -177,6 +213,35 @@ observability:
       audience: ${{ vars.GCP_WIF_PROVIDER }}
       service-account: ${{ vars.GCP_SA_EMAIL }}
 ```
+
+### Azure Workload Identity Federation
+
+Azure Monitor OTLP export can exchange a GitHub Actions OIDC token for a Microsoft Entra access token. Configure `provider: azure`, the Entra tenant and application client IDs, and the cloud:
+
+```yaml wrap
+env:
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+observability:
+  otlp:
+    endpoint:
+      url: https://<ingest-name>.ingest.monitor.azure.com/datacollectionRules/<dcr-id>/streams/Microsoft-OTLP-Traces/otlp/v1/traces
+      metrics-url: https://<name>.metrics.ingest.monitor.azure.com/datacollectionRules/<dcr-id>/streams/Microsoft-OTLP-Metrics/otlp/v1/metrics
+    workload-identity:
+      provider: azure
+      azure-tenant-id: ${{ vars.AZURE_TENANT_ID }}
+      azure-client-id: ${{ vars.AZURE_CLIENT_ID }}
+      azure-cloud: public
+```
+
+`azure-tenant-id` and `azure-client-id` are required UUIDs. Literal values are checked at compile time; `${{ }}` expressions are checked at runtime. gh-aw uses the pinned Azure Monitor scope for the selected cloud: `https://monitor.azure.com/.default` (Public), `https://monitor.azure.us/.default` (US Government), or `https://monitor.azure.cn/.default` (China). `azure-cloud` accepts `public`, `usgovernment`, or `china` and defaults to `public`. `audience` is optional and defaults to `api://AzureADTokenExchange`.
+
+The configured trace and metrics endpoints must use HTTPS hosts in the selected Azure Monitor ingestion domain; HTTP loopback collectors are permitted for local testing. A separate `metrics-url` is recommended so traces and metrics use the correct Azure Monitor stream. The workload identity principal must be federated for the GitHub Actions repository and authorized to publish OTLP telemetry to the DCR. Static OTLP headers remain supported. When no `Authorization` header is configured, gh-aw adds the exchanged identity token as an authorization bearer header; an existing `Authorization` header is preserved.
+
+The in-process exporter does not follow redirects for bearer-authenticated requests. Configure the final ingestion URL directly.
+
+:::caution[Token lifetime]
+Each job exchanges the token before setup. Entra access tokens typically last 60–90 minutes, so later exports, including the final conclusion span, logs, and metrics, refresh the token automatically when it is within five minutes of expiry, and retry once with a fresh token after HTTP 401. Refresh requests a new GitHub OIDC token, so it only works in steps that have the GitHub OIDC request environment. The agent sandbox and MCP servers cannot refresh, so their exports after expiry are dropped with a warning. Refresh failures never fail the job: the exporter keeps the current token and drops telemetry that Azure Monitor rejects.
+:::
 
 ## Read telemetry through MCP
 
@@ -238,6 +303,8 @@ observability:
 
 Use static strings or GitHub Actions expressions. Do **not** use `secrets.*` or `vars.*` values in `resource-attributes` because resource attributes are exported to external observability backends and are not treated as secret values.
 
+The MCP gateway inherits the workflow's `OTEL_RESOURCE_ATTRIBUTES`, including `service.namespace`, unless `sandbox.mcp.env.OTEL_RESOURCE_ATTRIBUTES` overrides it. This does not change how the gateway sets `service.name`.
+
 ## Built-in telemetry emitted by gh-aw
 
 gh-aw emits a small set of built-in spans and trace artifacts once OTLP is configured.
@@ -246,21 +313,38 @@ These fields are a compatibility contract. gh-aw may add OpenTelemetry-standard 
 
 The built-in agent span uses OpenTelemetry [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/) for standard model, token, and finish-reason fields. gh-aw also adds a small number of gh-aw-specific fields.
 
-By default, gh-aw keeps its existing GenAI names and span shape while adding current standard aliases. Set `OTEL_SEMCONV_STABILITY_OPT_IN` to `gen_ai_v1` in workflow `env:` to use the current experimental GenAI span names and meanings; compatibility-only GenAI names are then omitted. The opt-in does not rename or remove `gh-aw.*` attributes or `gh_aw.*` metrics. The compatibility output remains the default during the staged migration.
+By default, gh-aw emits the current experimental GenAI span names and meanings: the built-in agent span is `invoke_agent <workflow>` (`INTERNAL`), and compatibility-only GenAI names are omitted. To keep the earlier names and span shape (`gh-aw.<job>.agent`, `gen_ai.system`, `gen_ai.client.token.usage`, and the other compatibility names), set `OTEL_SEMCONV_STABILITY_OPT_IN` to `gen_ai_compat` in workflow `env:`:
 
-`gen_ai_v1` identifies the gh-aw opt-in contract; it does not imply a stable upstream GenAI release.
+```yaml wrap
+env:
+  OTEL_SEMCONV_STABILITY_OPT_IN: gen_ai_compat
+```
 
-For deprecated and superseded notation, use the specification's [GenAI migration map](https://github.com/github/gh-aw/blob/main/specs/otel-observability-spec.md#671-deprecated-and-superseded-genai-notation-informative). It maps legacy span names, attributes, provider values and token metrics to their replacements, including changed input-token semantics and span parentage. Upstream deprecation does not remove gh-aw compatibility support; migrate queries before enabling the opt-in.
+`gen_ai_compat` takes precedence over other GenAI values in the comma-separated list. The earlier opt-in value `gen_ai_v1` and OpenTelemetry's `gen_ai_latest_experimental` are accepted but not required. Earlier releases ignored `gen_ai_latest_experimental`, so workflows that set only that value change on upgrade. Neither mode renames or removes `gh-aw.*` attributes or `gh_aw.*` metrics. The current GenAI conventions are still experimental upstream, so their output can change when those conventions change.
+
+For deprecated and superseded notation, use the specification's [GenAI migration map](https://github.com/github/gh-aw/blob/main/specs/otel-observability-spec.md#671-deprecated-and-superseded-genai-notation-informative). It maps legacy span names, attributes, provider values and token metrics to their replacements, including changed input-token semantics and span parentage. Migrate queries that depend on the legacy shape, or set `gen_ai_compat` until they are migrated. For step-by-step instructions, see [Migrating to GenAI Semantic Conventions](/gh-aw/guides/opentelemetry-genai-migration/).
 
 You usually do not need to configure or memorize these built-in attributes. They are mainly useful when building backend queries, dashboards, or deeper debugging workflows. For the exhaustive built-in inventory, see the [OpenTelemetry attribute reference](/gh-aw/reference/open-telemetry-attributes/).
 
-**Trace files and artifacts**
+### Trace files and artifacts
 
 When observability is enabled, trace data is also mirrored to local JSONL files and uploaded in the `agent` artifact:
 
 - `otel.jsonl` for spans emitted by gh-aw JavaScript helpers
 
-Copilot CLI inherits the standard OpenTelemetry environment variables (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`) and exports its own spans directly to the configured OTLP backend. Query them there, filtered by the `github.run_id` resource attribute (see [ADR-34450](https://github.com/github/gh-aw/blob/main/docs/adr/34450-inject-otel-resource-attributes-for-child-otel-sdk-correlation.md)).
+### Copilot CLI spans in AWF-sandboxed runs
+
+In default/current AWF-sandboxed Copilot runs with OTLP configured (for example, `OTEL_EXPORTER_OTLP_ENDPOINT` in workflow `env:`), gh-aw exports its own workflow and agent spans, such as the `invoke_agent` span and gh-aw metrics. With an effective AWF version of v0.25.3 or later, gh-aw excludes OTLP endpoint and header variables from the sandboxed agent, engine, and detection steps. Copilot CLI still receives `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, and `TRACEPARENT`, but not the endpoint or headers needed to export its own spans.
+
+This exclusion depends on AWF's `--exclude-env` support, introduced in v0.25.3. If a workflow pins an older effective AWF version, the builder skips those flags and OTLP endpoint and header variables may remain available in the sandbox. Unsandboxed runs are not subject to this AWF exclusion. In either case, Copilot CLI spans can be sent directly to the configured backend when CLI telemetry is enabled and endpoint configuration is available, but export depends on the CLI and workflow configuration and is not guaranteed. When such spans are present, search the backend for Copilot CLI spans such as `chat` and `execute_tool`, correlating with `github.run_id` where available.
+
+Do not expect these in default/current AWF-sandboxed Copilot runs using AWF v0.25.3 or later:
+
+- Per-call `chat` and `execute_tool` spans.
+- Copilot token metrics and `github.copilot.*` metrics.
+- A separate local Copilot trace file.
+
+Setting `COPILOT_OTEL_ENABLED` alone does not restore export in these sandboxed runs because the endpoint and headers are still removed. Query the gh-aw spans that do export, filtered by the `github.run_id` resource attribute (see [ADR-34450](https://github.com/github/gh-aw/blob/main/docs/adr/34450-inject-otel-resource-attributes-for-child-otel-sdk-correlation.md)).
 
 See [Artifacts](/gh-aw/reference/artifacts/) for artifact download details.
 
@@ -368,7 +452,7 @@ await otlp.logSpan('my-scanner', {
 
 Attribute values are sanitized automatically before the payload is exported or mirrored. Matching secret-like keys are redacted, and very long string values are truncated. The same sanitization is applied to both OTLP export and the local JSONL mirror.
 
-For debugging, every span emitted by `logSpan` is appended as a sanitized JSON line to `/tmp/gh-aw/otel.jsonl`, even when `OTEL_EXPORTER_OTLP_ENDPOINT` is not set. This file is included in the `agent` artifact when OTLP is enabled. Copilot CLI spans are not mirrored to a local file; they are exported directly to the configured OTLP backend and should be queried there.
+For debugging, every span emitted by `logSpan` is appended as a sanitized JSON line to `/tmp/gh-aw/otel.jsonl`, even when `OTEL_EXPORTER_OTLP_ENDPOINT` is not set. This file is included in the `agent` artifact when OTLP is enabled. Copilot CLI spans are not mirrored to a local file; for export conditions, see the [Copilot CLI sandbox note](#copilot-cli-spans-in-awf-sandboxed-runs).
 
 ```bash
 # Download agent artifacts for a run
@@ -438,11 +522,15 @@ env:
   GH_AW_OTEL_METRICS: "false"
 ```
 
-The compiler injects `${{ vars.GH_AW_OTEL_METRICS || 'true' }}` unless the workflow defines `GH_AW_OTEL_METRICS` itself. To manage the Actions variable by repository, organization, or enterprise scope, use `gh aw env get` and `gh aw env update` with `default_otel_metrics: false`; deleting the variable restores the default-on behavior. Only the literal value `true` enables metrics. When enabled, metrics are sent to `/v1/metrics` as OTLP/HTTP JSON by default, or as protobuf when `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` or `OTEL_EXPORTER_OTLP_PROTOCOL` selects `http/protobuf` (see [Protobuf encoding](#protobuf-encoding-and-azure-monitor)), using the configured OTLP endpoints and their per-endpoint headers, and are mirrored to `/tmp/gh-aw/otel-metrics.jsonl` before export. The unified artifact includes the metrics mirror only when the effective runtime value is `true`. It contains metrics recorded in the agent job before artifact upload, including that job's built-in metrics; built-in metrics from other jobs are exported at post-job time and are not included in an artifact.
+The compiler injects `${{ vars.GH_AW_OTEL_METRICS || 'true' }}` unless the workflow defines `GH_AW_OTEL_METRICS` itself. To manage the Actions variable by repository, organization, or enterprise scope, use `gh aw env get` and `gh aw env update` with `default_otel_metrics: false`; deleting the variable restores the default-on behavior. Only the literal value `true` enables metrics.
+
+When enabled, metrics are sent to `/v1/metrics` as OTLP/HTTP JSON by default, or as protobuf when `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` or `OTEL_EXPORTER_OTLP_PROTOCOL` selects `http/protobuf` (see [Protobuf encoding](#protobuf-encoding-and-azure-monitor)). Set top-level `metrics-endpoint` with the backward-compatible string `endpoint` form, or `metrics-url` on an object or array endpoint entry. Specify the complete metrics URL, including its path; gh-aw sends to it unchanged. When no separate metrics endpoint is configured, metrics use all configured OTLP endpoints and their per-endpoint headers. Metrics are mirrored to `/tmp/gh-aw/otel-metrics.jsonl` before export. The unified artifact includes the metrics mirror only when the effective runtime value is `true`. It contains metrics recorded in the agent job before artifact upload, including that job's built-in metrics; built-in metrics from other jobs are exported at post-job time and are not included in an artifact.
+
+The separate metrics endpoint is honored by gh-aw's in-process JavaScript metrics exporter. Child engines and the MCP gateway retain their own exporter configuration and do not honor this separate metrics endpoint setting.
 
 The GenAI input counter includes cache-read and cache-write tokens exactly once when the source's cache semantics are known. Data points include `gen_ai.operation.name`, `gen_ai.provider.name`, and `gen_ai.token.modality` (`unknown` when modality is unavailable); zero or unavailable token values are omitted. `gen_ai.invoke_agent.duration` identifies the in-process agent invocation.
 
-Without the GenAI opt-in, `gen_ai.client.token.usage` with `gen_ai.token.type` is retained alongside the standard inference counters. OpenTelemetry removed this compatibility metric from its GenAI conventions; gh-aw does not deprecate it in this version. With the opt-in, that compatibility metric is omitted and its `gh_aw.tokens.*` aliases remain without `gen_ai.token.type`.
+With `gen_ai_compat`, `gen_ai.client.token.usage` with `gen_ai.token.type` is retained alongside the standard inference counters. OpenTelemetry removed this compatibility metric from its GenAI conventions. By default, that compatibility metric is omitted and its `gh_aw.tokens.*` aliases remain without `gen_ai.token.type`.
 
 Built-in metrics are emitted at job completion. Counters and histograms use delta temporality; durations and counts are job-level measurements.
 Unless noted, built-in metrics include `gh-aw.job.name` and `gh-aw.workflow.name` when available. Run metrics use the run conclusion for `cicd.pipeline.task.run.result`. The `gh_aw.job.errors` unit is `{job}`, while the `gh_aw.run.errors` compatibility metric uses `{run}`.
@@ -452,7 +540,7 @@ Unless noted, built-in metrics include `gh-aw.job.name` and `gh-aw.workflow.name
 | `gh_aw.job.duration` | Histogram, `s` | `cicd.pipeline.task.run.result` (job result), `gh-aw.job.name`, `gh-aw.workflow.name`, and (when known) `gh-aw.engine.id` and `gen_ai.request.model`; emitted for each completed job. |
 | `gh_aw.job.errors` | Counter, `{job}` | `cicd.pipeline.task.run.result` (job result), `gh-aw.job.name`, and `gh-aw.workflow.name`; emitted for `failure`, `timed_out`, or `cancelled` jobs. |
 | `gen_ai.client.inference.usage.input_tokens`, `gen_ai.client.inference.usage.output_tokens`, `gen_ai.client.inference.usage.cache_read.input_tokens`, `gen_ai.client.inference.usage.cache_write.input_tokens` | Counter, `{token}` | `gen_ai.operation.name`, `gen_ai.provider.name`, and `gen_ai.token.modality` (`unknown` when unavailable); emitted for available, positive token counts. The input count includes cache-read and cache-write tokens once when cache semantics are known. |
-| `gen_ai.client.token.usage` | Compatibility counter, `{token}` | Emitted by default with `gen_ai.token.type` set to `input`, `output`, `input_cache_read`, or `input_cache_write`; omitted with the GenAI opt-in. This superseded metric is not deprecated by this version. |
+| `gen_ai.client.token.usage` | Compatibility counter, `{token}` | Emitted only with `gen_ai_compat`, with `gen_ai.token.type` set to `input`, `output`, `input_cache_read`, or `input_cache_write`; omitted by default. |
 | `gen_ai.invoke_agent.duration` | Histogram, `s` | `gen_ai.operation.name=invoke_agent`; emitted for the in-process agent invocation. |
 | `gh_aw.agent.turns` | Histogram, `{turn}` | Job and workflow names; emitted when a non-negative agent turn count is available. |
 | `gh_aw.tool_calls` | Counter, `{call}` | `gh-aw.tool.status` is `ok` or `error`; emitted for nonzero tool-call counts. |

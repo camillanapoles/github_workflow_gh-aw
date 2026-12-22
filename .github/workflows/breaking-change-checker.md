@@ -95,11 +95,12 @@ imports:
     with:
       title-prefix: "[breaking-change] "
       expires: "2d"
-      labels: [breaking-change, automated-analysis, cookie]
-      assignees: [copilot]
+      labels: [breaking-change, automated-analysis, scooby-snack]
   - shared/otlp.md
   - shared/graders.md
 safe-outputs:
+  request-continuation:
+    max: 1
   messages:
     footer: "> ⚠️ *Compatibility report by [{workflow_name}]({run_url})*{ai_credits_suffix}{history_link}"
     footer-workflow-recompile: "> 🛠️ *Workflow maintenance by [{workflow_name}]({run_url}) for {repository}*"
@@ -107,8 +108,6 @@ safe-outputs:
     run-success: "✅ [{workflow_name}]({run_url}) finished. See its coverage ledger and compatibility report for the reviewed scope."
     run-failure: "🔬 [{workflow_name}]({run_url}) {status}. A partial report may be available; complete compatibility coverage is not established."
 timeout-minutes: 10
-features:
-  gh-aw-detection: true
 evals:
   - id: analysis-completed
     question: Did the agent enumerate all pages of pinned-window commits and merged PRs, account for every relevant changed file with reviewed evidence or an explicit justified exclusion, and resolve all missing or oversized evidence before claiming complete coverage? Answer NO when coverage is partial.
@@ -337,7 +336,7 @@ Do not replace an incomplete signal with `noop`, and do not mutate old reports.
 
 {{#if experiments.tone_variant == 'urgent' }}
 Use an urgent but evidence-based tone. Use phrases like "high compatibility risk", "immediate maintainer action recommended", and "user-facing impact likely" when supported by evidence. Emphasize user impact, compatibility risk, and the need for immediate maintainer review while keeping all claims tied to observed code changes.
-{{else}}
+{{#else}}
 Use a neutral engineering tone. Prefer phrasing like "potential compatibility concern", "review recommended", and "migration guidance provided". Emphasize factual compatibility analysis, concrete evidence, and migration guidance without urgency-heavy wording.
 {{/if}}
 
@@ -355,7 +354,7 @@ Use a neutral engineering tone. Prefer phrasing like "potential compatibility co
 - **Coverage Ledger**: [commits/PRs/files enumerated, reviewed, excluded with reasons, and remaining identifiers]
 {{#if experiments.tone_variant == 'urgent' }}
 - **Status**: ⚠️ Requires Immediate Review
-{{else}}
+{{#else}}
 - **Status**: Review Recommended
 {{/if}}
 
@@ -401,7 +400,7 @@ Complete the following items to address these breaking changes:
 
 {{#if experiments.tone_variant == 'urgent' }}
 [Prioritized migration steps, version bump guidance, explicit owner action items, and a short statement of end-user risk.]
-{{else}}
+{{#else}}
 [Migration steps, version bump guidance, and action items - always visible]
 {{/if}}
 

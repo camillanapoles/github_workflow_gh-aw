@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 func serviceNowCompilerFixture(t *testing.T, name string) (*Compiler, string, string) {
@@ -26,7 +26,7 @@ func serviceNowCompilerFixture(t *testing.T, name string) (*Compiler, string, st
 	}
 	compiler := NewCompiler(WithNoEmit(true), WithSkipValidation(true))
 	compiler.gitRoot = root
-	compiler.SetActionMode(ActionModeDev)
+	compiler.actionMode = ActionModeDev
 	compiler.version = "v0.0.0-1-gabcdef0"
 	return compiler, path, string(content)
 }
@@ -48,7 +48,7 @@ func TestServiceNowWorkflowCompilation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			config := data.Connectors["servicenow"]
+			config := data.Connectors.Resolved["servicenow"]
 			if config == nil || (config.Agent != nil) != test.tools || (config.Context != nil) != test.context || (config.SafeOutputs != nil) != test.write {
 				t.Fatal("omitted connector capabilities must remain disabled")
 			}

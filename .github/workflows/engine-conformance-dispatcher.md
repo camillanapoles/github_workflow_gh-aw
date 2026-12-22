@@ -1,6 +1,6 @@
 ---
 name: Engine Conformance Dispatcher
-description: Prioritize supported engines, recent changes, and rotating conformance coverage through a bounded work queue
+description: Prioritize supported engines, recent changes, and rotating conformance coverage by admitting a bounded cohort to the engine-conformance work-queue pool
 intent: Detect engine configuration regressions with host-verified conformance checks across the supported and sample engine fleet.
 on:
   schedule: daily around 09:00
@@ -39,7 +39,7 @@ safe-outputs:
       - engine-conformance-pi
       - engine-conformance-pydantic-ai
     target-ref: ${{ github.event.repository.default_branch }}
-    max: 3
+    max: 1
   noop:
     report-as-issue: false
 steps:
@@ -50,7 +50,6 @@ steps:
         const fs = require("node:fs");
         const path = require("node:path");
         const { buildEngineConformancePlan, ENGINES } = require(path.join(process.env.RUNNER_TEMP, "gh-aw/actions/engine_conformance_portfolio.cjs"));
-        const { stagePlanIntents } = require(path.join(process.env.RUNNER_TEMP, "gh-aw/actions/work_queue_intents.cjs"));
         const { data: run } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: context.runId });
         const { data: repository } = await github.rest.repos.get(context.repo);
         const date = new Date(run.created_at).toISOString().slice(0, 10);
@@ -70,7 +69,7 @@ steps:
         });
         fs.mkdirSync("/tmp/gh-aw/agent", { recursive: true });
         fs.writeFileSync("/tmp/gh-aw/agent/engine-conformance-plan.json", JSON.stringify(plan));
-        stagePlanIntents(path.join(process.env.RUNNER_TEMP, "gh-aw/safeoutputs/work-queue/work-queue.intents.jsonl"), plan);
+        require(path.join(process.env.RUNNER_TEMP, "gh-aw/actions/work_queue_scripts.cjs")).stagePlan("/tmp/gh-aw/agent/engine-conformance-plan.json");
         core.info(`Engine conformance cohort ${date}: ${plan.selected.join(", ")}`);
 timeout-minutes: 15
 strict: true
@@ -86,22 +85,22 @@ is a scheduling signal, not a new conformance requirement.
 
 Read the queue with `work_queue_read` using
 `{"pool":"engine-conformance","limit":32}`. An uninitialized queue is an empty
-backlog; the first trusted submission atomically installs Policy and Work.
-An existing policyless ledger is a failure. Surface tool failures instead of
-claiming an empty queue, and never dispatch ordinary workflows.
+backlog; the first trusted submission creates it with its Work. Surface tool
+failures instead of claiming an empty queue, and never dispatch ordinary
+workflows.
 
 The staged submission contains `{"nodes": <plan.nodes>}`. Date-keyed Work
-identities make a same-day repeat idempotent. The staged
-dispatch request contains the exact `plan.dispatch`:
-`{"pool":"engine-conformance","max_claims":3,"max_dispatches":3}`. Use only
-the advertised work-queue MCP tools or their CLI wrappers. Do not choose the
-winning Work, worker, revision, or target: the installed Policy does that.
+identities make a same-day repeat idempotent. This workflow only admits Work:
+the scheduled `wq-engine-conformance.yml` dispatcher workflow claims eligible
+Work and launches the workers. Use
+only the advertised work-queue MCP tools or their CLI wrappers. Do not choose
+the winning Work, worker, revision, or target: the scheduler and compiled queue
+policy do that.
 Staged intents are not evidence of native launches or successful checks.
 
-Global scheduling for the `engine-conformance` pool and its fairness keys lives
-in `.github/workflows/aw.json` under `work_queue`. AW handles authorization,
-approved worker routes and actual native-run binding; no producer enrollment,
-worker-principal configuration or administrator seeding is required.
-The three-launch cap may produce fewer launches if capacity is unavailable.
-Report only the staged request; do not infer a grant or empty live queue from
-the activation snapshot.
+Global scheduling for the `engine-conformance` pool and its dispatcher
+`frequency` lives in `.github/workflows/aw.json` under `work_queue`.
+AW handles authorization, approved worker routes and actual native-run binding;
+no producer enrollment, worker-principal configuration or administrator seeding
+is required. Report only the staged submission; do not infer a grant or empty
+live queue from the activation snapshot.

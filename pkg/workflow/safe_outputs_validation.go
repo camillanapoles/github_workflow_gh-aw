@@ -8,11 +8,45 @@ import (
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/model"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 var safeOutputsDomainsValidationLog = logger.New("workflow:safe_outputs_domains_validation")
 
-type SafeOutputsURLsPolicy string
+type SafeOutputsURLsPolicy = model.SafeOutputsURLsPolicy
+
+func validateCreatePullRequestReview(config *SafeOutputsConfig) error {
+	if config == nil || config.CreatePullRequests == nil || config.CreatePullRequests.Review == nil {
+		return nil
+	}
+	pr := config.CreatePullRequests
+	review := pr.Review
+	hasToken := strings.TrimSpace(review.GitHubToken) != ""
+	if hasToken == (review.GitHubApp != nil) {
+		return errors.New("safe-outputs.create-pull-request.review: configure exactly one of github-token or github-app. Example:\n  safe-outputs:\n    create-pull-request:\n      review:\n        github-token: ${{ secrets.REVIEW_TOKEN }}")
+	}
+	if app := review.GitHubApp; app != nil {
+		for scope, level := range app.Permissions {
+			if scope != "pull-requests" || level != "write" {
+				return errors.New("safe-outputs.create-pull-request.review.github-app.permissions: only pull-requests: write is supported for caution reviews. Example:\n  safe-outputs:\n    create-pull-request:\n      review:\n        github-app:\n          client-id: ${{ vars.REVIEW_APP_ID }}\n          private-key: ${{ secrets.REVIEW_APP_KEY }}\n          permissions:\n            pull-requests: write")
+			}
+		}
+		for _, repo := range app.Repositories {
+			if repo == "" || strings.Trim(repo, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != "" {
+				return errors.New("safe-outputs.create-pull-request.review.github-app.repositories: use nonempty literal repository names, not expressions or wildcards. Example:\n  safe-outputs:\n    create-pull-request:\n      review:\n        github-app:\n          client-id: ${{ vars.REVIEW_APP_ID }}\n          private-key: ${{ secrets.REVIEW_APP_KEY }}\n          owner: my-org\n          repositories: [my-repo]")
+			}
+		}
+		if pr.TargetRepoSlug == "*" && strings.TrimSpace(app.Owner) == "" {
+			return errors.New("safe-outputs.create-pull-request.review.github-app.owner: configure an owner for a wildcard target-repo. Example:\n  safe-outputs:\n    create-pull-request:\n      target-repo: '*'\n      review:\n        github-app:\n          client-id: ${{ vars.REVIEW_APP_ID }}\n          private-key: ${{ secrets.REVIEW_APP_KEY }}\n          owner: my-org\n          repositories: [my-repo]")
+		}
+		if (pr.TargetRepoSlug == "*" || strings.Contains(pr.TargetRepoSlug, "${{") || len(pr.AllowedRepos) > 0) && len(app.Repositories) == 0 {
+			return errors.New("safe-outputs.create-pull-request.review.github-app.repositories: configure target repository names for a dynamic target-repo or allowed-repos. Example:\n  safe-outputs:\n    create-pull-request:\n      review:\n        github-app:\n          client-id: ${{ vars.REVIEW_APP_ID }}\n          private-key: ${{ secrets.REVIEW_APP_KEY }}\n          owner: my-org\n          repositories: [my-repo]")
+		}
+	}
+	return nil
+}
 
 const (
 	SafeOutputsURLsPolicyAllowedOnly         SafeOutputsURLsPolicy = "allowed-only"
@@ -41,7 +75,7 @@ func validateSafeOutputsURLs(config *SafeOutputsConfig) error {
 
 // validateSafeOutputsAllowedDomains validates the allowed-domains configuration in safe-outputs.
 // Supports ecosystem identifiers (e.g., "python", "node", "default-safe-outputs") like network.allowed.
-func (c *Compiler) validateSafeOutputsAllowedDomains(config *SafeOutputsConfig) error {
+func (c *compilerInputs) validateSafeOutputsAllowedDomains(config *SafeOutputsConfig) error {
 	if config == nil || len(config.AllowedDomains) == 0 {
 		return nil
 	}
@@ -110,6 +144,9 @@ func validateSafeOutputsTarget(config *SafeOutputsConfig) error {
 
 func collectIssueTargetConfigs(config *SafeOutputsConfig) []safeOutputTargetConfig {
 	var configs []safeOutputTargetConfig
+	if config.CreateIssueArtifact != nil {
+		configs = append(configs, safeOutputTargetConfig{"create-issue-artifact", config.CreateIssueArtifact.Target})
+	}
 	if config.UpdateIssues != nil {
 		configs = append(configs, safeOutputTargetConfig{"update-issue", config.UpdateIssues.Target})
 	}
@@ -143,6 +180,9 @@ func collectIssueTargetConfigs(config *SafeOutputsConfig) []safeOutputTargetConf
 	if config.UnassignFromUser != nil {
 		configs = append(configs, safeOutputTargetConfig{"unassign-from-user", config.UnassignFromUser.Target})
 	}
+	if config.SetIssueStatus != nil {
+		configs = append(configs, safeOutputTargetConfig{"set-issue-status", config.SetIssueStatus.Target})
+	}
 	if config.SetIssueType != nil {
 		configs = append(configs, safeOutputTargetConfig{"set-issue-type", config.SetIssueType.Target})
 	}
@@ -160,6 +200,9 @@ func collectIssueTargetConfigs(config *SafeOutputsConfig) []safeOutputTargetConf
 
 func collectPullRequestTargetConfigs(config *SafeOutputsConfig) []safeOutputTargetConfig {
 	var configs []safeOutputTargetConfig
+	if config.CreatePullRequestArtifact != nil {
+		configs = append(configs, safeOutputTargetConfig{"create-pull-request-artifact", config.CreatePullRequestArtifact.Target})
+	}
 	if config.UpdatePullRequests != nil {
 		configs = append(configs, safeOutputTargetConfig{"update-pull-request", config.UpdatePullRequests.Target})
 	}
@@ -212,7 +255,7 @@ func validateTargetValue(configName, target string) error {
 	}
 
 	// Check if it's a GitHub Actions expression
-	if containsExpression(target) {
+	if conditions.ContainsExpression(target) {
 		safeOutputsTargetValidationLog.Printf("Target for %s is a GitHub Actions expression", configName)
 		return nil
 	}
@@ -308,7 +351,7 @@ func validateSafeOutputsAllowWorkflows(safeOutputs *SafeOutputsConfig) error {
 	safeOutputsAllowWorkflowsValidationLog.Printf("allow-workflows: true found on: %s", strings.Join(handlers, ", "))
 
 	// Check if GitHub App is configured with required fields
-	if !safeOutputs.TokenBroker && (safeOutputs.GitHubApp == nil || safeOutputs.GitHubApp.AppID == "" || safeOutputs.GitHubApp.PrivateKey == "") {
+	if !safeOutputs.TokenBroker && !safeOutputs.GitHubApp.HasRequiredCredentials() {
 		safeOutputsAllowWorkflowsValidationLog.Print("allow-workflows requires github-app but none configured")
 		return fmt.Errorf(
 			"safe-outputs.%s.allow-workflows: requires a GitHub App to be configured.\n"+
@@ -355,7 +398,7 @@ func validateSafeOutputsApproveWorkflowRun(safeOutputs *SafeOutputsConfig) error
 			return fmt.Errorf("safe-outputs.approve-workflow-run.allowed-workflows: invalid wildcard pattern %q: %w", pattern, err)
 		}
 	}
-	if templatableBoolIsTrue(safeOutputs.Staged) || templatableBoolIsTrue(config.Staged) {
+	if safeoutputs.TemplatableBoolIsTrue(safeOutputs.Staged) || safeoutputs.TemplatableBoolIsTrue(config.Staged) {
 		return nil
 	}
 	if config.GitHubToken != "" || config.GitHubApp != nil || safeOutputs.GitHubToken != "" || safeOutputs.GitHubApp != nil || safeOutputs.TokenBroker {

@@ -2,25 +2,35 @@ package workflow
 
 import (
 	"fmt"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
-	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/contentscan"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 var promptToolImperative = regexp.MustCompile(`(?i)^(?:please\s+|you must\s+|must\s+)?(use|call|run)\s+(?:the\s+)?(?:tool\s+)?(.+)$`)
+
 var promptQualifiedTool = regexp.MustCompile(`^(mcp__([A-Za-z0-9_-]+)__([A-Za-z0-9_-]+)|([A-Za-z0-9_-]+)\(([A-Za-z0-9_-]+)\))(?:$|[^A-Za-z0-9_])`)
+
 var promptToolListSeparator = regexp.MustCompile("(?i)^`?\\s*(?:,\\s*(?:(?:and|or)\\s+)?|(?:and|or)\\s+)`?")
+
 var promptMCPToolPhrase = regexp.MustCompile(`(?i)^(?:the\s+)?\x60?([a-z][a-z0-9_-]*)\x60?\s+(?:tool\s+)?(?:of|from)\s+(?:the\s+)?\x60?([a-z][a-z0-9_-]*)\x60?\s+MCP\s+server\b`)
+
 var promptBareTool = regexp.MustCompile(`^([a-z][a-z0-9_]+)(?:$|[\s\x60.,(])`)
+
 var promptListPrefix = regexp.MustCompile(`^(?:[-*+]\s+|\d+[.)]\s+)`)
+
 var promptExecutable = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]*$`)
+
 var promptGenericShell = regexp.MustCompile(`(?i)^(?:bash|shell)\x60?(?:\s+tool)?[.!]?$`)
+
 var promptShellTaskIntro = regexp.MustCompile(`(?i)^(?:please\s+|you must\s+)?(?:find|list|count|inspect|check|query)\b`)
+
 var promptShellNonInstruction = regexp.MustCompile(`(?i)\b(?:examples?|never|not|forbidden|avoid|without)\b`)
+
 var promptNativeRead = regexp.MustCompile(`(?i)^read\([^()\n]+\)(?:$|[\s\x60.,])`)
 
 type promptToolRequirement struct {
@@ -33,17 +43,17 @@ type promptToolRequirement struct {
 
 // validatePromptTools is advisory: prompt text must never broaden security permissions.
 // Only explicit imperatives and shell fences introduced as tasks are inspected.
-func (c *Compiler) validatePromptTools(data *WorkflowData, markdownPath string) {
+func (c *compilerInputs) validatePromptTools(engines engineBinding, data *WorkflowData, markdownPath string) {
 	if data == nil {
 		return
 	}
-	contents := []string{data.MarkdownContent, data.MainWorkflowMarkdown, data.ImportedMarkdown}
-	for _, entry := range data.PromptImports {
+	contents := []string{data.Prompt.MarkdownContent, data.Prompt.MainWorkflowMarkdown, data.Prompt.ImportedMarkdown}
+	for _, entry := range data.Prompt.PromptImports {
 		contents = append(contents, entry.Markdown)
 	}
-	contents = append(contents, c.collectRuntimeImportMarkdownForCompilerAnalysis(data))
+	contents = append(contents, c.collectRuntimeImportMarkdownForCompilerAnalysis(c.markdownPath, data))
 	var capabilities EngineCapabilities
-	if engine, err := c.getAgenticEngine(ResolveEngineID(data)); err == nil {
+	if engine, err := engines.getAgenticEngine(ResolveEngineID(data)); err == nil {
 		capabilities = engine.GetCapabilities()
 	}
 	seen := make(map[promptToolRequirement]bool)
@@ -52,13 +62,12 @@ func (c *Compiler) validatePromptTools(data *WorkflowData, markdownPath string) 
 			key := requirement
 			key.nativeMCP = false
 			key.fullCommand = ""
-			if seen[key] || promptToolAvailable(data, requirement, capabilities) {
+			if seen[key] || promptToolAvailable(data, requirement, capabilities, c.effectiveUseSamples(data)) {
 				continue
 			}
 			seen[key] = true
 			message := promptToolWarning(data, requirement)
-			fmt.Fprintln(os.Stderr, formatCompilerMessage(markdownPath, "warning", message))
-			c.IncrementWarningCount()
+			c.emitCountedWarning(formatCompilerMessage(markdownPath, "warning", message))
 		}
 	}
 }
@@ -102,15 +111,8 @@ func promptKnownTools() map[string]promptToolRequirement {
 	for name := range gitHubTools {
 		knownTools[name] = promptToolRequirement{server: "github", tool: name}
 	}
-	for _, handler := range safeOutputHandlers {
-		if handler.ToolName == "" {
-			continue
-		}
-		requirement := promptToolRequirement{server: "safeoutputs", tool: handler.ToolName}
-		knownTools[handler.ToolName] = requirement
-		for _, alias := range handler.Aliases {
-			knownTools[stringutil.NormalizeSafeOutputIdentifier(alias)] = requirement
-		}
+	for name, canonical := range safeoutputs.KnownSafeOutputTools {
+		knownTools[name] = promptToolRequirement{server: "safeoutputs", tool: canonical}
 	}
 	return knownTools
 }
@@ -135,7 +137,7 @@ func (state *promptToolScanState) consumeLine(rawLine string, knownTools map[str
 	if state.fence != "" {
 		// Output templates may use same-length fences for embedded examples, regardless of language.
 		if state.nestedFence != "" {
-			if isClosingCodeFence(line, state.nestedFence) {
+			if contentscan.IsClosingCodeFence(line, state.nestedFence) {
 				state.nestedFence = ""
 			}
 			return nil
@@ -144,7 +146,7 @@ func (state *promptToolScanState) consumeLine(rawLine string, knownTools map[str
 			state.nestedFence = marker
 			return nil
 		}
-		if marker != "" && isClosingCodeFence(line, state.fence) {
+		if marker != "" && contentscan.IsClosingCodeFence(line, state.fence) {
 			var requirements []promptToolRequirement
 			if state.runFence {
 				requirements = promptShellRequirements(state.shellFence.String())
@@ -392,7 +394,7 @@ func promptToolTransportUnavailable(data *WorkflowData, requirement promptToolRe
 	return requirement.nativeMCP && slices.Contains(getMCPCLIExcludeFromAgentConfig(data), requirement.server)
 }
 
-func promptToolAvailable(data *WorkflowData, requirement promptToolRequirement, capabilities EngineCapabilities) bool {
+func promptToolAvailable(data *WorkflowData, requirement promptToolRequirement, capabilities EngineCapabilities, useSamples ...bool) bool {
 	if requirement.command != "" || (requirement.server == "bash" && requirement.tool == "") {
 		return promptShellAvailable(data, requirement.command, requirement.fullCommand, capabilities)
 	}
@@ -402,19 +404,27 @@ func promptToolAvailable(data *WorkflowData, requirement promptToolRequirement, 
 	// Framework-generated servers are not necessarily present in the tools map.
 	switch requirement.server {
 	case "native-read":
-		return ResolveEngineID(data) != "codex" || NewCodexEngine().ResolveLLMProvider(data) != LLMProviderGitHub
+		return ResolveEngineID(data) != "codex" || NewCodexEngine().ResolveLLMProvider(workflowEngineSettings(data)) != LLMProviderGitHub
 	case "safeoutputs":
-		return slices.Contains(collectSafeOutputsManifestTools(data), requirement.tool)
+		return slices.Contains(collectSafeOutputsManifestTools(data, useSamples...), requirement.tool)
 	case "mcpscripts":
-		if !IsMCPScriptsEnabled(data.MCPScripts) {
+		if !data.MCPScripts.Enabled() {
 			return false
 		}
 		tool, present := data.MCPScripts.Tools[requirement.tool]
 		return present && tool != nil
+	case "work-queue":
+		if isWorkQueueEnabled(data) {
+			return slices.Contains(workQueueMCPToolNames(data), requirement.tool)
+		}
 	case "agenticworkflows":
 		return true // Availability depends on engine runtime features, not tools.allowed.
 	}
-	value, present := data.Tools[requirement.server]
+	return configuredMCPToolAvailable(data.Tools.ToMap(), requirement.server, requirement.tool)
+}
+
+func configuredMCPToolAvailable(tools map[string]any, server, tool string) bool {
+	value, present := tools[server]
 	if !present || isToolExplicitlyFalse(value) {
 		return false
 	}
@@ -423,17 +433,17 @@ func promptToolAvailable(data *WorkflowData, requirement promptToolRequirement, 
 		return true
 	}
 	if allowed, restricted := config["allowed"]; restricted {
-		list := parseStringSliceAny(allowed, nil)
-		if requirement.server == "github" {
+		list := safeoutputs.ParseStringSliceAny(allowed, nil)
+		if server == "github" {
 			list = getGitHubAllowedTools(config)
 		}
-		if !slices.Contains(list, "*") && !slices.Contains(list, requirement.tool) {
+		if !slices.Contains(list, "*") && !slices.Contains(list, tool) {
 			return false
 		}
 	}
-	if requirement.server == "github" {
+	if server == "github" {
 		toolToToolset, _ := getGitHubToolToToolsetMap()
-		if toolset, known := toolToToolset[requirement.tool]; known {
+		if toolset, known := toolToToolset[tool]; known {
 			return slices.Contains(ParseGitHubToolsets(getGitHubToolsets(config)), toolset)
 		}
 	}
@@ -441,7 +451,7 @@ func promptToolAvailable(data *WorkflowData, requirement promptToolRequirement, 
 }
 
 func promptShellAvailable(data *WorkflowData, command, fullCommand string, capabilities EngineCapabilities) bool {
-	if data.BashDisabled || isBashExplicitlyRefused(data.Tools) {
+	if data.EffectiveTools().BashDisabled || data.Tools.BashRefused() {
 		return !capabilities.BashDisable && !capabilities.BashCommandAllowlist
 	}
 	// Engines without command allowlisting retain their native shell defaults.

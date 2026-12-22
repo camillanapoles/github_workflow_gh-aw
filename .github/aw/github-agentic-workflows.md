@@ -93,7 +93,7 @@ Use `pull_request` with `paths:` for checks that need only changed files. When a
 For exploration/persona requests, follow
 [ad hoc evaluation](create-agentic-workflow.md#ad-hoc-evaluation-mode).
 Do not create/edit workflows without an explicit implementation request.
-Address the custom agent in conversation; CLI/MCP workflow-management tools
+Use the `agentic-workflows` skill in conversation; CLI/MCP workflow-management tools
 do not accept freeform `prompt`, `scenario` or `query` parameters.
 Return trigger, scope, tools, permissions, safe outputs and `noop` criteria.
 For recurring reports, state window, grouping dimensions and a stable dedup key;
@@ -122,7 +122,7 @@ for license tiers, path scope and escalation.
 | Safe outputs index | [safe-outputs.md](safe-outputs.md) |
 | Trigger patterns | [triggers.md](triggers.md) |
 | Context expressions and `{{#if}}` templates | [context.md](context.md) |
-| Declarative engine configuration | [configure-agentic-engine.md](configure-agentic-engine.md) |
+| Define a custom engine | [Custom declarative engine](custom-declarative-agentic-engine.md) |
 | Agent runtime selection (Docker, Cloud Hypervisor, ARC DinD) | [agent-runtime-instructions.md](agent-runtime-instructions.md) |
 | Private-repository enclaves (preview) | [enclaves.md](enclaves.md) |
 | CLI commands and MCP equivalents | [cli-commands.md](cli-commands.md) |

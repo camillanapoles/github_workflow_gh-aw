@@ -781,6 +781,26 @@ function findInlineJsonPayloadArg(args) {
 }
 
 /**
+ * Explains a "Bad control character" JSON parse failure. Agents often paste a
+ * curly apostrophe (U+2019) that is corrupted into the raw control byte 0x19,
+ * which the bare parser message does not make actionable.
+ * @param {string} payload - Inline JSON payload that failed to parse
+ * @param {unknown} err - Error thrown by JSON.parse
+ * @returns {string} Leading-space hint sentence, or "" when the error is unrelated
+ */
+function describeRawControlCharacter(payload, err) {
+  const errorMessage = getErrorMessage(err);
+  if (!errorMessage.includes("Bad control character in string literal")) return "";
+  const match = /position (\d+)/.exec(errorMessage);
+  if (!match) return "";
+  const codePoint = payload.charCodeAt(Number(match[1]));
+  if (!(codePoint <= 0x1f)) return "";
+  const hex = `U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}`;
+  const likelyApostrophe = codePoint === 0x18 || codePoint === 0x19 ? ` ${hex} is usually a curly quote or apostrophe corrupted in transit.` : "";
+  return ` Raw control character ${hex} at position ${match[1]} is not allowed inside a JSON string.${likelyApostrophe} Replace apostrophes with \\u0027 (six literal characters) or rephrase to avoid them, and encode newlines as \\n.`;
+}
+
+/**
  * Parse user-provided --key value pairs into a tool arguments object.
  * Supports both --key value and --key=value styles.
  * Boolean flags (--key without a value) are set to true.
@@ -835,7 +855,10 @@ function parseToolArgs(args, schemaProperties = {}, stdinContent = null, options
     try {
       parsed = JSON.parse(inlineJsonPayload);
     } catch (err) {
-      throw new Error(`inline JSON argument is not valid JSON: ${getErrorMessage(err)}. Pass one single-quoted JSON object with newlines encoded as \\n. JSON stdin is also supported with '.'.`, { cause: err });
+      throw new Error(
+        `inline JSON argument is not valid JSON: ${getErrorMessage(err)}.${describeRawControlCharacter(inlineJsonPayload, err)} Pass one single-quoted JSON object with newlines encoded as \\n. JSON stdin is also supported with '.'.`,
+        { cause: err }
+      );
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("inline JSON argument must be a JSON object. Pass one single-quoted JSON object with newlines encoded as \\n. JSON stdin is also supported with '.'.");
@@ -1364,7 +1387,7 @@ function showToolHelp(serverName, toolName, tools) {
     ...renderToolSignature(serverName, tool).split("\n"),
     "Recommended:",
     ...renderToolRecommendedExample(serverName, tool).split("\n"),
-    `JSON mode: ${serverName} ${toolName} '{"param":"value",...}' (preferred; encode newlines as \\n, double quotes as \\", backslashes as \\\\, apostrophes as \\u0027)`,
+    `JSON mode: ${serverName} ${toolName} '{"param":"value",...}' (preferred; encode newlines as \\n, double quotes as \\", backslashes as \\\\, apostrophes as \\u0027, typed as exactly six characters: backslash, u, 0, 0, 2, 7)`,
     `Stdin is also supported: ${serverName} ${toolName} . reads a JSON object; no extra shell permissions are granted.`,
     `Per-field stdin: cat file | ${serverName} ${toolName} --<field> . substitutes that one field with the raw stdin text verbatim (no JSON escaping needed). Only use the bare '.' form above when the whole stdin is itself a JSON object; never write '.' as a value inside a quoted JSON literal.`,
   ];

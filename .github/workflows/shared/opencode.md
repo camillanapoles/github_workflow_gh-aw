@@ -4,6 +4,12 @@ engine:
   detection-engine: copilot
   version: "2.0.26"
   display-name: OpenCode
+  options:
+    model-selection:
+      endpoints: ["/chat/completions"]
+      allow-endpoint-override: false
+      supported-efforts: [none, minimal, low, medium, high, xhigh, max]
+      selector-providers: [copilot]
   description: OpenCode CLI with headless mode and multi-provider LLM support
   runtime-id: opencode
   experimental: true
@@ -13,7 +19,9 @@ engine:
     secret-strategy: universal-llm-consumer
     capabilities:
       tools-allowlist: true
+      web-fetch-fallback: true
       max-turns: true
+      task-model-routing: true
     manifest:
       files:
         - opencode.json
@@ -72,7 +80,7 @@ engine:
     mcp:
       config-path: /tmp/gh-aw/opencode-mcp.json
       config-adapter: |
-        const { loadGatewayContext, filterAndTransformServers, rewriteUrl, writeSecureOutput } = require("./convert_gateway_config_shared.cjs");
+        const { loadGatewayContext, filterAndTransformServers, rewriteUrl, writeSecureOutput, addWebFetchMCPServer } = require("./convert_gateway_config_shared.cjs");
         const context = loadGatewayContext();
         const servers = filterAndTransformServers(context.servers, context.cliServers, (name, entry) => {
           if (typeof entry.url !== "string") {
@@ -87,33 +95,39 @@ engine:
             ...(entry.headers ? { headers: entry.headers } : {}),
           };
         });
+        addWebFetchMCPServer(servers, config => ({ type: "local", command: [config.command, ...config.args], disabled: false, codemode: false }));
         writeSecureOutput("/tmp/gh-aw/opencode-mcp.json", JSON.stringify({ mcp: { servers } }, null, 2));
     harness-script: |
       const { readFileSync, existsSync } = require("fs");
       const { execFile } = require("child_process");
+      const { randomUUID } = require("crypto");
       const { runProcess } = require("./process_runner.cjs");
       const { isOpenCodeEvent, getOpenCodeMCPFailures, getOpenCodeSessionSteps } = require("./parse_opencode_log.cjs");
       const { fetchAWFReflect, deriveBaseUrlFromModelsURL, normalizeReflectProviderName, REFLECT_PROVIDER_ALIASES } = require("./awf_reflect.cjs");
+      const { resolveDeclarativeModelRouting, selectDeclarativeModelFromAWF } = require("./awf_model_routing.cjs");
 
       const [command, ...commandArgs] = process.argv.slice(2);
       const log = message => process.stderr.write(`[opencode-harness] ${message}\n`);
       const main = async () => {
         if (!command) throw new Error("OpenCode command is required");
+        const routingRequired = process.env.GH_AW_MODEL_ROUTING === "1";
         const selectedModel = process.env.OPENCODE_MODEL;
         const separator = selectedModel?.indexOf("/") ?? -1;
-        if (separator <= 0 || separator === selectedModel.length - 1) {
+        if (!routingRequired && (separator <= 0 || separator === selectedModel.length - 1)) {
           throw new Error("OPENCODE_MODEL must use provider/model format");
         }
-        const model = selectedModel.slice(separator + 1);
+        let model = routingRequired ? "" : selectedModel.slice(separator + 1);
         const rosterEnv = process.env.GH_AW_OPENCODE_MODELS || "";
         const roster = rosterEnv
           .split(",")
           .map(entry => entry.trim())
           .filter((entry, index, all) => entry && all.indexOf(entry) === index);
-        if (!roster.includes(model)) roster.unshift(model);
         const provider = process.env.GH_AW_LLM_PROVIDER;
         if (!["github", "anthropic", "openai"].includes(provider)) {
           throw new Error("GH_AW_LLM_PROVIDER must be github, anthropic, or openai");
+        }
+        if (routingRequired && (provider !== "github" || process.env.AWF_REFLECT_ENABLED !== "1")) {
+          throw new Error("OpenCode task-level routing requires GitHub Copilot inference in the AWF sandbox");
         }
         const rawMaxTurns = process.env.GH_AW_MAX_TURNS;
         const maxTurns = rawMaxTurns === undefined || rawMaxTurns === "" ? undefined : Number(rawMaxTurns);
@@ -134,6 +148,7 @@ engine:
         const toolTimeout = timeoutMs("GH_AW_TOOL_TIMEOUT");
         let baseURL;
         let apiKey;
+        let selection = null;
         if (process.env.AWF_REFLECT_ENABLED === "1") {
           const result = await fetchAWFReflect({ logger: log });
           if (!result.ok || !result.reflectData) throw new Error("Unable to discover the OpenCode LLM endpoint from /reflect");
@@ -147,20 +162,56 @@ engine:
           baseURL = deriveBaseUrlFromModelsURL(endpoint.models_url);
           // The firewall owns upstream credentials; the agent only needs a placeholder.
           apiKey = "awf-proxy";
+          const selectionResult = routingRequired
+            ? resolveDeclarativeModelRouting("opencode", result.reflectData)
+            : await selectDeclarativeModelFromAWF({
+                engine: "opencode",
+                configuredModel: selectedModel,
+                provider,
+                reflectData: result.reflectData,
+                logger: log,
+              });
+          if (selectionResult.status === "selected") {
+            selection = selectionResult;
+            model = selectionResult.selection.wire_model;
+            log(`inference routing: mode=${routingRequired ? "awf-router" : "awf-tier-selector"} model=${model} effort=${selectionResult.selection.effort || "(unset)"} endpoint=${selectionResult.selection.endpoint}`);
+          }
         } else {
           if (provider === "github") throw new Error("OpenCode Copilot routing requires the AWF sandbox");
           baseURL = isAnthropic ? process.env.ANTHROPIC_BASE_URL || "https://api.anthropic.com/v1" : process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
           apiKey = isAnthropic ? process.env.ANTHROPIC_API_KEY : process.env.OPENAI_API_KEY || process.env.CODEX_API_KEY;
           if (!apiKey) throw new Error("OpenCode provider API key is required without AWF");
         }
+        if (!routingRequired && !roster.includes(model)) roster.unshift(model);
+        const providerPackage = isAnthropic ? "@opencode/ai/providers/anthropic" : provider === "openai" ? "@opencode/ai/providers/openai-compatible/responses" : "@opencode/ai/providers/openai-compatible";
+        const providerConfig = { name: "GitHub Agentic Workflows", package: providerPackage, settings: { baseURL, apiKey } };
+        const selectedBinding = selection && { name: model, modelID: model, package: providerPackage, settings: { reasoningEffort: selection.mappedEffort } };
+        const providers = {
+          "awf-proxy": {
+            ...providerConfig,
+            models: Object.fromEntries(
+              roster.map(entry => [
+                entry,
+                !routingRequired && entry === model && selectedBinding ? selectedBinding : { name: entry },
+              ])
+            ),
+          },
+        };
+        let leadProvider = "awf-proxy";
+        if (routingRequired) {
+          // OpenCode merges repository request bodies by provider ID after binding model and effort.
+          leadProvider = `awf-router-${randomUUID()}`;
+          providers[leadProvider] = { ...providerConfig, models: { [model]: selectedBinding } };
+        }
+        const leadModel = `${leadProvider}/${model}`;
         const config = {
-          model: `awf-proxy/${model}`,
+          model: leadModel,
           update: "disable",
           share: "disabled",
           experimental: {
             policies: [
               { action: "provider.use", resource: "*", effect: "deny" },
-              { action: "provider.use", resource: "awf-proxy", effect: "allow" },
+              ...Object.keys(providers).map(resource => ({ action: "provider.use", resource, effect: "allow" })),
             ],
           },
           permissions: [{ action: "*", resource: "*", effect: "allow" }],
@@ -172,14 +223,7 @@ engine:
               ...(toolTimeout !== undefined ? { execution: toolTimeout } : {}),
             },
           },
-          providers: {
-            "awf-proxy": {
-              name: "GitHub Agentic Workflows",
-              package: isAnthropic ? "@opencode/ai/providers/anthropic" : "@opencode/ai/providers/openai-compatible",
-              settings: { baseURL, apiKey },
-              models: Object.fromEntries(roster.map(entry => [entry, { name: entry }])),
-            },
-          },
+          providers,
         };
         const mcpPath = process.env.GH_AW_MCP_CONFIG;
         if (mcpPath) {
@@ -274,9 +318,10 @@ engine:
             process.stdout.write(JSON.stringify(entry) + "\n");
           }
         };
+        selection?.publish();
         let result = await runProcess({
           ...runOptions,
-          args: [...commandArgs, "--model", `awf-proxy/${model}`],
+          args: [...commandArgs, "--model", leadModel],
           logArgs: [...commandArgs, "--model", "(configured model)"],
           attempt: 0,
           stdin: prompt,
@@ -358,13 +403,14 @@ coding agent (BYOK). Import this file and set `engine: opencode` to use it:
 ```yaml
 engine:
   id: opencode
-model: copilot/auto
+model: copilot/claude-haiku-5.5
 imports:
   - shared/opencode.md
 ```
 
 This integration is an unsupported repository sample. `model` must use
-`provider/model` format with `copilot`, `anthropic`, `openai`, or `codex`.
+`provider/model` format with `copilot`, `anthropic`, `openai`, or `codex`, or
+explicitly opt into GitHub Copilot task routing with `model: router`.
 Copilot requires AWF; direct Anthropic and OpenAI BYOK execution is available
 when the sandbox is explicitly disabled.
 
@@ -373,7 +419,28 @@ a fixed proxy address. It passes the model through `--model`, supplies the
 prompt on stdin, and requests JSONL events. `run --standalone` starts a private,
 short-lived server so the run cannot reuse a background service with different
 configuration or credentials. Provider credentials remain in AWF;
-only a placeholder key reaches the agent. `engine.max-turns` limits completed
+only a placeholder key reaches the agent. OpenAI and Codex providers use the
+bundled Responses adapter so reasoning models can call tools; GitHub retains
+the Chat Completions adapter, and Anthropic retains its native adapter.
+On GitHub Copilot inside AWF v0.29.22+ with the model catalogue enabled, an
+unshadowed automatic model such as `copilot/auto` (or `copilot/auto?effort=...`)
+uses the shared `selectDeclarativeModelFromAWF` helper (`POST /select-model`)
+with OpenCode's `/chat/completions` endpoint declared above. The
+selected lead model is bound to `@opencode/ai/providers/openai-compatible` and
+the selected reasoning effort (or `null` when omitted, overriding repository
+`reasoningEffort` settings) via `OPENCODE_CONFIG_CONTENT`, and provenance is
+recorded in `usage/aw_session.jsonl`. With `model: router` and matching AWF and
+API proxy v0.29.22 or newer, the launcher instead applies the task-routed model
+and effort to the same adapter. The routed lead uses a separate per-run provider
+ID so repository request-body overrides cannot change the routed model or effort.
+Optional roster models still use `awf-proxy`. The launcher stops if the routed
+result is missing or incompatible and does not call `/select-model`.
+
+Concrete pins, optional roster entries,
+shadowed `models.auto` aliases, non-Copilot providers, `engine.model-catalog:
+false`, and older AWF proxies without `/select-model` keep their existing
+passthrough behavior.
+`engine.max-turns` limits completed
 model steps, and a tool-calling turn at the limit fails explicitly. Before each
 empty-run continuation, the harness reconciles completed steps and configures
 OpenCode with only the remaining cumulative step budget.

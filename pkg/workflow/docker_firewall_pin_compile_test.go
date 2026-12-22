@@ -5,8 +5,11 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/stringutil"
@@ -297,7 +300,7 @@ Test workflow.`
 		t.Fatalf("Failed to read lock file: %v", err)
 	}
 
-	manifest, err := ExtractGHAWManifestFromLockFile(string(yaml))
+	manifest, err := lockmanifest.Extract(string(yaml))
 	if err != nil {
 		t.Fatalf("Failed to parse gh-aw-manifest: %v", err)
 	}
@@ -356,7 +359,12 @@ Test workflow.`
 	}
 
 	compiler := NewCompiler()
-	if err := compiler.CompileWorkflow(testFile); err != nil {
+	data, err := compiler.ParseWorkflowFile(testFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := compiler.CompileWorkflowDataWithResult(data, testFile)
+	if err != nil {
 		t.Fatalf("Failed to compile workflow: %v", err)
 	}
 
@@ -366,7 +374,7 @@ Test workflow.`
 		t.Fatalf("Failed to read lock file: %v", err)
 	}
 
-	manifest, err := ExtractGHAWManifestFromLockFile(string(yaml))
+	manifest, err := lockmanifest.Extract(string(yaml))
 	if err != nil {
 		t.Fatalf("Failed to parse gh-aw-manifest: %v", err)
 	}
@@ -374,15 +382,14 @@ Test workflow.`
 		t.Fatal("Expected a gh-aw-manifest header in the compiled lock file")
 	}
 
-	agentRepo := constants.DefaultFirewallRegistry + "/agent"
-	found := false
-	for _, f := range manifest.ResolutionFailures {
-		if f.Repo == agentRepo && f.Ref == imageTag {
-			found = true
-			break
-		}
+	failure := lockmanifest.ResolutionFailure{
+		Repo:      constants.DefaultFirewallRegistry + "/agent",
+		Ref:       imageTag,
+		ErrorType: "container_pin_not_found",
 	}
-	if !found {
-		t.Errorf("Expected a resolution failure recorded for unpinned gh-aw-firewall image %s:%s, got: %+v", agentRepo, imageTag, manifest.ResolutionFailures)
+	for _, failures := range [][]lockmanifest.ResolutionFailure{result.ActionResolutionFailures, manifest.ResolutionFailures} {
+		if !slices.Contains(failures, failure) {
+			t.Errorf("Expected resolution failure %+v, got %+v", failure, failures)
+		}
 	}
 }

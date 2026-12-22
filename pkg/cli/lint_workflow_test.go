@@ -11,9 +11,13 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/actionpins"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
 	workflowlint "github.com/github/gh-aw/pkg/workflow/lint"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,6 +27,7 @@ func TestDefaultWorkflowLintCommand(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test binaries use a POSIX shell")
 	}
+	t.Setenv(localScannerTrustEnv, "true")
 	dir := actionlintTestDir(t)
 	script := `#!/bin/sh
 if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
@@ -35,9 +40,9 @@ exit "$ACTIONLINT_TEST_EXIT"
 `
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "actionlint"), []byte(script), 0o755))
 	t.Setenv("PATH", dir)
-	originalVersion, originalStats := actionlintVersion, actionlintStats
-	actionlintVersion, actionlintStats = "", nil
-	t.Cleanup(func() { actionlintVersion, actionlintStats = originalVersion, originalStats })
+	originalVersion := actionlintVersion
+	actionlintVersion = ""
+	t.Cleanup(func() { actionlintVersion = originalVersion })
 	for _, tt := range []struct {
 		name           string
 		run            string
@@ -262,6 +267,157 @@ func TestBuiltInSourcePolicyRulesCLI(t *testing.T) {
 			assert.Equal(t, tt.ruleID, diagnostics[0].RuleID)
 			assert.Equal(t, tt.path, diagnostics[0].Path)
 			assert.Equal(t, tt.level, diagnostics[0].Severity)
+		})
+	}
+}
+
+func TestDangerousTriggersIntegrityCLI(t *testing.T) {
+	t.Parallel()
+	for _, trigger := range []string{"issue_comment", "pull_request_review", "pull_request_review_comment"} {
+		for _, policy := range []struct {
+			name, roles, threshold string
+			warning                bool
+		}{
+			{"default roles", "", "none", false},
+			{"trusted roles", ", roles: [admin, maintain, write]", "none", false},
+			{"all roles", ", roles: all", "none", true},
+			{"read role", ", roles: read", "none", true},
+			{"triage role", ", roles: [write, triage]", "unapproved", true},
+			{"approved", ", roles: all", "approved", false},
+			{"unknown filtering", ", roles: all", "", false},
+		} {
+			for _, extension := range []string{".md", ".lock.yml"} {
+				t.Run(trigger+"/"+policy.name+extension, func(t *testing.T) {
+					dir := t.TempDir()
+					threshold := ""
+					if policy.threshold != "" {
+						threshold = "min-integrity: " + policy.threshold
+					}
+					source := "---\non: {" + trigger + ": null" + policy.roles + "}\ntools: {github: {" + threshold + "}}\n---\nReview.\n"
+					require.NoError(t, os.WriteFile(filepath.Join(dir, "test.md"), []byte(source), 0o600))
+					file := filepath.Join(dir, "test"+extension)
+					if extension != ".md" {
+						graph := "on: {" + trigger + ": null}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: [{run: echo safe}]\n"
+						require.NoError(t, os.WriteFile(file, []byte(graph), 0o600))
+					}
+					cmd := NewLintCommand()
+					var output bytes.Buffer
+					cmd.SetOut(&output)
+					cmd.SetErr(&output)
+					cmd.SetArgs([]string{"--rules=dangerous-triggers", "--json", file})
+					require.NoError(t, cmd.Execute())
+					var diagnostics []workflowLintDiagnostic
+					require.NoError(t, json.NewDecoder(&output).Decode(&diagnostics))
+					if !policy.warning {
+						require.Empty(t, diagnostics)
+					} else {
+						require.Len(t, diagnostics, 1)
+						assert.Equal(t, "dangerous-triggers", diagnostics[0].RuleID)
+						assert.Equal(t, "CTR-039", diagnostics[0].ThreatRuleID)
+						assert.Equal(t, workflowlint.Warning, diagnostics[0].Severity)
+						assert.Equal(t, "on."+trigger, diagnostics[0].Path)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDangerousTriggersSourceAndCompanionCLI(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, trigger, graph, github, path string
+	}{
+		{"comment", "issue_comment: null", "issue_comment: null", "{min-integrity: none}", "on.issue_comment"},
+		{"review", "pull_request_review: null", "pull_request_review: null", "{min-integrity: none}", "on.pull_request_review"},
+		{"target", "pull_request_target: null", "pull_request_target: null", "default", "on.pull_request_target"},
+		{"inline command", "slash_command: {name: review, events: [issue_comment]}", "issue_comment: null", "{min-integrity: none}", "on.slash_command"},
+		{"centralized command", "slash_command: {name: review, strategy: centralized}", "workflow_dispatch: null", "{min-integrity: none}", "on.slash_command"},
+		{"legacy centralized command", "command: {name: review, strategy: centralized}", "workflow_dispatch: null", "{min-integrity: none}", "on.command"},
+		{"string shorthand", "issue_comment: null", "issue_comment: null", "default", ""},
+		{"bare lockdown", "issue_comment: null", "issue_comment: null", "{lockdown: true}", ""},
+		{"lockdown override", "issue_comment: null", "issue_comment: null", "{lockdown: true, min-integrity: merged}", "on.issue_comment"},
+	} {
+		for _, suppressed := range []bool{false, true} {
+			suffix := ""
+			if suppressed {
+				suffix = "/ignored"
+			}
+			for _, extension := range []string{".md", ".lock.yml"} {
+				t.Run(tt.name+"/"+extension+suffix, func(t *testing.T) {
+					dir := t.TempDir()
+					ignore := ""
+					if suppressed {
+						ignore = "  # gh-aw: ignore[dangerous-triggers] -- Reviewed this authored entry point.\n"
+					}
+					source := "---\non:\n" + ignore + "  " + tt.trigger + "\n  roles: all\ntools: {github: " + tt.github + "}\n---\nReview.\n"
+					authored := filepath.Join(dir, "test.md")
+					require.NoError(t, os.WriteFile(authored, []byte(source), 0o600))
+					file := filepath.Join(dir, "test"+extension)
+					if extension == ".lock.yml" {
+						require.NoError(t, os.WriteFile(file, []byte("on: {"+tt.graph+"}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps: [{run: echo safe}]\n"), 0o600))
+					}
+					cmd := NewLintCommand()
+					var output bytes.Buffer
+					cmd.SetOut(&output)
+					cmd.SetErr(&output)
+					cmd.SetArgs([]string{"--rules=dangerous-triggers", "--json", file})
+					require.NoError(t, cmd.Execute())
+					var diagnostics []workflowLintDiagnostic
+					require.NoError(t, json.NewDecoder(&output).Decode(&diagnostics))
+					if suppressed || tt.path == "" {
+						require.Empty(t, diagnostics)
+					} else {
+						require.Len(t, diagnostics, 1)
+						assert.Equal(t, tt.path, diagnostics[0].Path)
+						assert.Equal(t, file, diagnostics[0].File)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDangerousTriggersCompiledCentralizedCommand(t *testing.T) {
+	for _, suppressed := range []bool{false, true} {
+		name := "warning"
+		if suppressed {
+			name = "ignored"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "test.md")
+			ignore := ""
+			if suppressed {
+				ignore = "  # gh-aw: ignore[dangerous-triggers] -- Reviewed command admission.\n"
+			}
+			source := "---\nstrict: false\non:\n" + ignore + "  slash_command: {name: review, strategy: centralized}\n  roles: all\ntools: {github: {min-integrity: none}}\n---\nReview.\n"
+			require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
+			compiler := workflow.NewCompiler(workflow.WithLint(true))
+			var compileErr error
+			stderr := testutil.CaptureStderr(t, func() { compileErr = compiler.CompileWorkflow(path) })
+			require.NoError(t, compileErr)
+			assert.Equal(t, !suppressed, strings.Contains(stderr, "CTR-039:"), stderr)
+			lock := filepath.Join(dir, "test.lock.yml")
+			content, err := os.ReadFile(lock)
+			require.NoError(t, err)
+			assert.Contains(t, string(content), "workflow_dispatch:")
+			assert.NotContains(t, string(content), "issue_comment:")
+			cmd := NewLintCommand()
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+			cmd.SetArgs([]string{"--rules=dangerous-triggers", "--json", lock})
+			require.NoError(t, cmd.Execute())
+			var diagnostics []workflowLintDiagnostic
+			require.NoError(t, json.NewDecoder(&output).Decode(&diagnostics))
+			if suppressed {
+				require.Empty(t, diagnostics)
+			} else {
+				require.Len(t, diagnostics, 1)
+				assert.Equal(t, "on.slash_command", diagnostics[0].Path)
+				assert.Equal(t, lock, diagnostics[0].File)
+			}
 		})
 	}
 }
@@ -493,4 +649,101 @@ func TestWorkflowLintPreservesDiagnosticsOnRuleFailure(t *testing.T) {
 	assert.Equal(t, "independent-check", diagnostics[0].RuleID)
 	assert.Equal(t, "partial-check", diagnostics[1].RuleID)
 	assert.NotContains(t, output.String(), "threat_rule_id", "unmapped extension rules do not invent compiler threat references")
+}
+
+func TestWorkflowLintAdvisoriesUsesRepositoryActionCache(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".git"), 0o700))
+	const sha = "0e58ed8671d6b60d0890c21b07f8835ace038e67"
+	workflowsDir := filepath.Join(root, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".github", "aw"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".github", "aw", actioncache.CacheFileName), []byte(`{"entries":{
+  "tj-actions/changed-files@v45.0.7": {"repo": "tj-actions/changed-files", "version": "v45.0.7", "sha": "`+sha+`"}
+}}`), 0o644))
+	file := filepath.Join(workflowsDir, "ci.yml")
+	require.NoError(t, os.WriteFile(file, []byte("jobs:\n  a:\n    steps:\n      - uses: tj-actions/changed-files@"+sha+"\n"), 0o644))
+
+	checker := actioncache.NewActionAdvisoryChecker(func(context.Context, string) ([]actioncache.GitHubActionAdvisory, error) {
+		var advisories []actioncache.GitHubActionAdvisory
+		err := json.Unmarshal([]byte(`[{"ghsa_id": "GHSA-mrrh-fwg8-r2c3", "severity": "high", "vulnerabilities": [{
+  "package": {"ecosystem": "actions", "name": "tj-actions/changed-files"}, "vulnerable_version_range": "<= 45.0.7"
+}]}]`), &advisories)
+		return advisories, err
+	})
+	caches := make(map[string]*actioncache.ActionCache)
+	index, err := workflowLintAdvisories(context.Background(), file, checker, caches)
+	require.NoError(t, err)
+	require.Len(t, index["tj-actions/changed-files@"+sha], 1, "uncommented SHA resolves through the repository's actions-lock.json")
+	assert.Len(t, caches, 1, "the repository cache is loaded once and memoized")
+}
+
+func TestWorkflowLintAdvisoriesPreservesCompilerWarning(t *testing.T) {
+	checker := actioncache.NewActionAdvisoryChecker(func(context.Context, string) ([]actioncache.GitHubActionAdvisory, error) {
+		return nil, errors.New("offline")
+	})
+	runner, err := workflowlint.New(workflowlint.KnownVulnerableActionsRule())
+	require.NoError(t, err)
+	dir := t.TempDir()
+	files := []string{filepath.Join(dir, "first.yml"), filepath.Join(dir, "second.yml")}
+	for _, file := range files {
+		require.NoError(t, os.WriteFile(file, []byte("on: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: example/lint@v1.2.3\n"), 0o600))
+	}
+	warnings := testutil.CaptureStderr(t, func() {
+		var output bytes.Buffer
+		require.NoError(t, runWorkflowLint(t.Context(), files, runner, &output, false, workflowLintOptions{Advisories: checker}))
+	})
+	require.Equal(t, 1, strings.Count(warnings, "skipped GitHub Security Advisory checks"))
+	require.Contains(t, warnings, "first.yml")
+	_, err = checker.Index(t.Context(), nil, "steps:\n  - uses: example/compile@v1.2.3\n")
+	require.ErrorContains(t, err, "example/compile: offline")
+}
+
+func TestWorkflowLintActionCacheFindsRepositoryRootForCustomPath(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".git"), 0o700))
+	actionCacheDir := filepath.Join(root, ".github", "aw")
+	require.NoError(t, os.MkdirAll(actionCacheDir, 0o755))
+	cachePath := filepath.Join(actionCacheDir, actioncache.CacheFileName)
+	require.NoError(t, os.WriteFile(cachePath, []byte(`{"entries":{"owner/action@v1.2.3":{"repo":"owner/action","version":"v1.2.3","sha":"1111111111111111111111111111111111111111"}}}`), 0o600))
+	customDir := filepath.Join(root, "nested", "custom-workflows")
+	require.NoError(t, os.MkdirAll(customDir, 0o755))
+	file := filepath.Join(customDir, "ci.lock.yml")
+	require.NoError(t, os.WriteFile(file, []byte("jobs: {}\n"), 0o600))
+
+	cache := workflowLintActionCache(file, make(map[string]*actioncache.ActionCache))
+	require.NotNil(t, cache)
+	assert.Equal(t, cachePath, cache.GetCachePath())
+	require.Contains(t, cache.Entries, "owner/action@v1.2.3")
+}
+
+func TestRunWorkflowLintAttributesGeneratedLockSitesPerUse(t *testing.T) {
+	pin, ok := actionpins.GetLatestActionPinByRepo("actions/checkout")
+	require.True(t, ok)
+	authoredSHA := strings.Repeat("a", 40)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ci.md"), []byte("---\non: push\nsteps:\n  - uses: actions/checkout@v4\n---\nBody\n"), 0o600))
+	lock := filepath.Join(dir, "ci.lock.yml")
+	require.NoError(t, os.WriteFile(lock, []byte("on: push\njobs:\n  agent:\n    runs-on: ubuntu-latest\n    steps:\n"+
+		"      - uses: actions/checkout@"+pin.SHA+" # "+pin.Version+"\n"+
+		"      - uses: actions/checkout@"+authoredSHA+" # v4.2.2\n"), 0o600))
+	checker := actioncache.NewActionAdvisoryChecker(func(context.Context, string) ([]actioncache.GitHubActionAdvisory, error) {
+		var advisories []actioncache.GitHubActionAdvisory
+		err := json.Unmarshal([]byte(`[{"ghsa_id": "GHSA-xxxx-xxxx-xxxx", "severity": "high", "vulnerabilities": [{
+  "package": {"ecosystem": "actions", "name": "actions/checkout"}, "vulnerable_version_range": "< 999.0.0"
+}]}]`), &advisories)
+		return advisories, err
+	})
+	runner, err := workflowlint.New(workflowlint.KnownVulnerableActionsRule())
+	require.NoError(t, err)
+	var output bytes.Buffer
+	err = runWorkflowLint(context.Background(), []string{lock}, runner, &output, true, workflowLintOptions{Advisories: checker})
+	require.ErrorContains(t, err, "workflow lint found 1 error")
+	var diagnostics []workflowLintDiagnostic
+	require.NoError(t, json.Unmarshal(output.Bytes(), &diagnostics))
+	require.Len(t, diagnostics, 2)
+	assert.Equal(t, workflowlint.Warning, diagnostics[0].Severity, "the generated checkout pin points to a gh-aw upgrade")
+	assert.Contains(t, diagnostics[0].Message, "upgrade gh-aw and recompile")
+	assert.Equal(t, workflowlint.Error, diagnostics[1].Severity, "the authored checkout keeps its severity")
+	assert.NotContains(t, diagnostics[1].Message, "upgrade gh-aw")
 }

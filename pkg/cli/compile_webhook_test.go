@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
 	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/stretchr/testify/assert"
@@ -112,14 +114,14 @@ Inspect the batch in aw_context.webhook.deliveries and unique aw_context.items.
 	assert.Contains(t, string(output), `"conditions":[{"filter":"field.name"`)
 	assert.NotContains(t, string(output), `"trusted_actors"`)
 	assert.Contains(t, string(output), `"any_of"`)
-	assert.NotContains(t, result.workflowData.On, "projects-item")
-	assert.NotContains(t, result.workflowData.On, "workflow_dispatch")
-	assert.NotContains(t, result.workflowData.On, "gateway-dispatch")
-	assert.Equal(t, []string{"admin", "maintainer", "write"}, result.workflowData.Roles)
-	assert.Equal(t, []string{"cao-gateway"}, result.workflowData.Bots)
+	assert.NotContains(t, result.workflowData.Triggers.YAML, "projects-item")
+	assert.NotContains(t, result.workflowData.Triggers.YAML, "workflow_dispatch")
+	assert.NotContains(t, result.workflowData.Triggers.YAML, "gateway-dispatch")
+	assert.Equal(t, []string{"admin", "maintainer", "write"}, result.workflowData.Triggers.TriggerAccess.Roles)
+	assert.Equal(t, []string{"cao-gateway"}, result.workflowData.Triggers.TriggerAccess.Bots)
 	lock, err := os.ReadFile(filepath.Join(dir, "webhook-test.lock.yml"))
 	require.NoError(t, err)
-	manifest, err := workflow.ExtractGHAWManifestFromLockFile(string(lock))
+	manifest, err := lockmanifest.Extract(string(lock))
 	require.NoError(t, err)
 	require.NotNil(t, manifest)
 	assert.Equal(t, result.validationResult.WebhookSubscriptions, manifest.WebhookSubscriptions)
@@ -158,7 +160,7 @@ Notifications: ${{ toJSON(gateway.events) }}
 	assert.Contains(t, string(output), `"remove_label":true`)
 	lock, err := os.ReadFile(filepath.Join(dir, "gateway-commands.lock.yml"))
 	require.NoError(t, err)
-	manifest, err := workflow.ExtractGHAWManifestFromLockFile(string(lock))
+	manifest, err := lockmanifest.Extract(string(lock))
 	require.NoError(t, err)
 	require.NotNil(t, manifest)
 	assert.Equal(t, result.validationResult.WebhookSubscriptions, manifest.WebhookSubscriptions)
@@ -262,10 +264,10 @@ Triage the alert without logging secret values.
 			require.Len(t, sub.Conditions, 1)
 			assert.Equal(t, tt.path, sub.Conditions[0].Path)
 			assert.Equal(t, []any{tt.value}, sub.Conditions[0].Values)
-			assert.NotContains(t, result.workflowData.On, "security-alert")
-			assert.NotContains(t, result.workflowData.On, tt.kind)
-			assert.NotContains(t, result.workflowData.On, "gateway")
-			assert.Equal(t, []string{"admin", "maintainer", "write"}, result.workflowData.Roles)
+			assert.NotContains(t, result.workflowData.Triggers.YAML, "security-alert")
+			assert.NotContains(t, result.workflowData.Triggers.YAML, tt.kind)
+			assert.NotContains(t, result.workflowData.Triggers.YAML, "gateway")
+			assert.Equal(t, []string{"admin", "maintainer", "write"}, result.workflowData.Triggers.TriggerAccess.Roles)
 		})
 	}
 }
@@ -291,12 +293,12 @@ func TestCompileSecurityAlertRepositories(t *testing.T) {
 			}
 			lock, err := os.ReadFile(filepath.Join(root, "security-repos.lock.yml"))
 			require.NoError(t, err)
-			manifest, err := workflow.ExtractGHAWManifestFromLockFile(string(lock))
+			manifest, err := lockmanifest.Extract(string(lock))
 			require.NoError(t, err)
 			assert.Equal(t, subscriptions, manifest.WebhookSubscriptions)
 			assert.Contains(t, string(lock), `"repos":["bar/baz","foo/*"]`)
-			assert.NotContains(t, result.workflowData.On, "security-alert")
-			assert.Contains(t, result.workflowData.On, "repository_dispatch")
+			assert.NotContains(t, result.workflowData.Triggers.YAML, "security-alert")
+			assert.Contains(t, result.workflowData.Triggers.YAML, "repository_dispatch")
 		})
 	}
 }

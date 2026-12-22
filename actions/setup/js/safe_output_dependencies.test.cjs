@@ -68,6 +68,13 @@ describe("safe-output runtime dependencies", () => {
     expect(sortMessageIndicesByTemporaryIdDependencies(messages)).toEqual([2, 0, 1]);
   });
 
+  it("orders inline artifact references after their producers without depending on the PR itself", () => {
+    const messages = [{ ...message(1, undefined, "create_pull_request"), temporary_id: "aw_pr1", artifacts: [{ content: "See #aw_issue and #aw_pr1" }] }, { ...message(2, id(3), "create_issue"), temporary_id: "aw_issue" }, message(3)];
+    const plan = buildSafeOutputDependencyPlan(messages);
+    expect(plan.cyclic).toBe(false);
+    expect(plan.order).toEqual([2, 1, 0]);
+  });
+
   it("requires every prerequisite, not just one successful member", async () => {
     const handler = vi.fn(async msg => ({ success: msg.output_id !== id(2) }));
     const result = await processMessages(new Map([["add_comment", handler]]), [message(3, [id(1), id(2)]), message(1), message(2), message(4)]);
@@ -351,6 +358,81 @@ describe("safe-output runtime dependencies", () => {
     expect(checkSafeOutputDependencies(plan, 1, [record], true, new Set([0])).state).not.toBe("ready");
   });
 
+  it("publishes a review and its inline comments together when the review depends on them", async () => {
+    const calls = [];
+    const review = vi.fn(async () => {
+      calls.push("review");
+      return { success: true, repo: "owner/repo", pull_request_number: 42, deferred_manifest: true };
+    });
+    review.getReviewTarget = () => ({ repo: "owner/repo", pull_request_number: 42 });
+    const comment = vi.fn(async msg => {
+      calls.push(msg.output_id);
+      return { success: true, repo: "owner/repo", pull_request_number: 42, buffered: true, deferred_manifest: true, metadata: { path: "file.js", line: Number(msg.output_id.slice(-1)), side: "RIGHT" } };
+    });
+    const dependent = vi.fn(async () => {
+      calls.push("dependent");
+      return { success: true };
+    });
+    const finalize = vi.fn(async (records, protectedTargets, requiredComments) => {
+      expect(protectedTargets.has("owner/repo#42")).toBe(false);
+      expect(requiredComments.get("owner/repo#42")).toEqual([
+        { path: "file.js", line: 1, side: "RIGHT" },
+        { path: "file.js", line: 2, side: "RIGHT" },
+      ]);
+      expect(dependent).not.toHaveBeenCalled();
+      calls.push("publish");
+      finalizeBufferedReviewExecutions(records, "owner/repo", 42, {
+        success: true,
+        review_url: "https://github.com/owner/repo/pull/42#pullrequestreview-1",
+        comment_count: 2,
+        review_comments: requiredComments.get("owner/repo#42").map(metadata => ({ metadata })),
+      });
+    });
+    const result = await processMessages(
+      new Map([
+        ["create_pull_request_review_comment", comment],
+        ["submit_pull_request_review", review],
+        ["add_comment", dependent],
+      ]),
+      [message(3, [id(1), id(2)], "submit_pull_request_review"), message(1, undefined, "create_pull_request_review_comment"), message(2, undefined, "create_pull_request_review_comment"), message(4, id(3))],
+      null,
+      finalize
+    );
+    expect(calls).toEqual([id(1), id(2), "review", "publish", "dependent"]);
+    expect(result.results.every(item => classifySafeOutputResult(item) === "success")).toBe(true);
+  });
+
+  it("does not submit a review when its comment prerequisite was skipped", async () => {
+    const comment = vi.fn(async () => ({ success: false, skipped: true, reason: "PR is closed" }));
+    const review = vi.fn(async () => ({ success: true }));
+    review.getReviewTarget = () => ({ repo: "owner/repo", pull_request_number: 42 });
+    const result = await processMessages(
+      new Map([
+        ["create_pull_request_review_comment", comment],
+        ["submit_pull_request_review", review],
+      ]),
+      [message(1, undefined, "create_pull_request_review_comment"), message(2, id(1), "submit_pull_request_review")]
+    );
+    expect(review).not.toHaveBeenCalled();
+    expect(result.results.find(item => item.output_id === id(2))).toMatchObject({ success: false, errorCode: "safe_output_dependency_failed", error: expect.stringContaining("PR is closed") });
+  });
+
+  it("still blocks a review when a separate prerequisite fails", async () => {
+    const comment = vi.fn(async () => ({ success: true, repo: "owner/repo", pull_request_number: 42, buffered: true, deferred_manifest: true }));
+    const review = vi.fn(async () => ({ success: true }));
+    review.getReviewTarget = () => ({ repo: "owner/repo", pull_request_number: 42 });
+    const result = await processMessages(
+      new Map([
+        ["create_pull_request_review_comment", comment],
+        ["submit_pull_request_review", review],
+        ["add_comment", async () => ({ success: false })],
+      ]),
+      [message(1, undefined, "create_pull_request_review_comment"), message(2), message(3, [id(1), id(2)], "submit_pull_request_review")]
+    );
+    expect(review).not.toHaveBeenCalled();
+    expect(result.results.find(item => item.output_id === id(3))).toMatchObject({ success: false, errorCode: "safe_output_dependency_failed" });
+  });
+
   it("fails a skipped review prerequisite immediately with its skip reason", () => {
     const plan = buildSafeOutputDependencyPlan([message(1), message(2, id(1))]);
     const record = { messageIndex: 0, success: true, skipped: true, skipReason: "PR is closed", result: { deferred_manifest: true } };
@@ -385,7 +467,7 @@ describe("safe-output runtime dependencies", () => {
     );
     expect(calls).toEqual(["link", "create", "link", "comment"]);
     expect(result.results.every(item => item.success)).toBe(true);
-    expect(result.temporaryIdMap.aw_parent).toEqual({ repo: "owner/repo", number: 42 });
+    expect(result.temporaryIdMap.aw_parent).toEqual({ repo: "owner/repo", number: 42, producerType: "create_issue" });
   });
 
   it("preserves temporary-ID deferral and cyclic ordering without explicit dependencies", async () => {

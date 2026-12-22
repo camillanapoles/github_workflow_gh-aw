@@ -10,7 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
@@ -178,6 +178,8 @@ func buildZizmorCommand(lockFiles []string) (cmd *exec.Cmd, relPaths []string, d
 
 	if localPath := localScannerPath(context.Background(), "zizmor"); localPath != "" {
 		args := append([]string{"--persona", "auditor", "--format", "json"}, containerPaths...)
+		// #nosec G204 -- localPath is a validated, explicitly trusted scanner;
+		// scan paths are confined to the repository and prefixed with "./".
 		cmd = exec.Command(localPath, args...)
 		cmd.Dir = gitRoot
 		return cmd, relPaths, append([]string{localPath}, args...), nil
@@ -409,7 +411,7 @@ func parseAndDisplayZizmorOutputWithOptions(stdout, stderr string, verbose bool,
 			extraFiles = append(extraFiles, fp)
 		}
 	}
-	sort.Strings(extraFiles)
+	slices.Sort(extraFiles)
 	displayFiles := append(completedFiles, extraFiles...)
 
 	// Display reformatted output for each file with findings

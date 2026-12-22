@@ -45,6 +45,41 @@ func TestLoadCachedLogsJSON(t *testing.T) {
 	assert.Equal(t, "cached-workflow", runs.runs[42].WorkflowName)
 }
 
+func TestCachedLogsJSONLAICRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "logs.jsonl")
+	var lines []byte
+	for _, run := range []RunData{
+		{RunID: 1, AIC: new(float64(0)), AICCoverage: logsAICAvailable},
+		{RunID: 2, AICCoverage: logsAICUnavailable},
+	} {
+		record, err := json.Marshal(cachedLogsJSONLRecord{
+			SchemaVersion: cachedLogsJSONLSchemaVersion,
+			Kind:          cachedLogsJSONLKindRun,
+			Run:           &cachedLogsJSONLRunData{RunData: run, EngineVersion: "test"},
+		})
+		require.NoError(t, err)
+		lines = append(lines, record...)
+		lines = append(lines, '\n')
+	}
+	lines = append(lines, `{"schema_version":7,"kind":"run","run":{"run_id":3,"aic":0}}`...)
+	lines = append(lines, '\n')
+	require.NoError(t, os.WriteFile(path, lines, 0o600))
+	cache, err := loadCachedLogsJSONL(path)
+	require.NoError(t, err)
+	require.Len(t, cache.runs, 3)
+	zero := cache.runs[1]
+	missing := cache.runs[2]
+	legacy := cache.runs[3]
+	assert.Equal(t, "test", zero.EngineVersion)
+	data := buildLogsData([]ProcessedRun{{cachedData: &zero.RunData}, {cachedData: &missing.RunData}, {cachedData: &legacy.RunData}}, t.TempDir(), nil)
+	require.NotNil(t, data.Runs[0].AIC)
+	assert.Zero(t, *data.Runs[0].AIC)
+	assert.Nil(t, data.Runs[1].AIC)
+	assert.Nil(t, data.Runs[2].AIC)
+	assert.Equal(t, logsAICPartial, data.Summary.AICCoverage)
+	assert.Nil(t, data.Summary.TotalAIC)
+}
+
 func TestBuildCachedLogsJSONLRunDataUsesEffectiveRoutedModel(t *testing.T) {
 	routing := &ModelRoutingSummary{Status: "selected", SelectedModel: "gpt-5.6-luna", WireModel: "gpt-5.6-luna", SelectedEffort: "high"}
 	info := &AwInfo{Model: "auto", RequestedModel: "auto"}
@@ -589,7 +624,8 @@ func TestLoadCachedLogsJSONLIgnoresIncompatibleSchema(t *testing.T) {
 	runs, err := loadCachedLogsJSONL(path)
 
 	require.NoError(t, err)
-	require.Len(t, runs.runs, 1)
+	require.Len(t, runs.runs, 2)
+	assert.Contains(t, runs.runs, int64(legacyCachedLogsJSONLSchemaVersion+1))
 	assert.Contains(t, runs.runs, int64(cachedLogsJSONLSchemaVersion+1))
 }
 
@@ -982,7 +1018,9 @@ func TestBuildLogsDataPreservesCachedRunRecord(t *testing.T) {
 
 	data := buildLogsData([]ProcessedRun{processedRun}, outputDir, nil)
 
-	require.Equal(t, []RunData{cached}, data.Runs)
+	expected := cached
+	expected.AICCoverage = logsAICUnavailable
+	require.Equal(t, []RunData{expected}, data.Runs)
 	assert.Equal(t, 1, data.Summary.TotalRuns)
 	assert.Equal(t, "2.0m", data.Summary.TotalDuration)
 	assert.Equal(t, 2, data.Summary.TotalSteeringEvents)
@@ -1005,6 +1043,59 @@ func TestBuildLogsDataPreservesCachedRunRecord(t *testing.T) {
 	assert.Equal(t, "partial", data.Episodes[0].Coverage.Status)
 	assert.Equal(t, []int64{41}, data.Episodes[0].Coverage.MissingParentRunIDs)
 	assert.False(t, data.Episodes[0].Coverage.CollectionTruncated, "coverage is recomputed from this selection, not cached globally")
+}
+
+func TestProcessedRunFromCachedDataPreservesModelRouting(t *testing.T) {
+	routing := &ModelRoutingSummary{
+		Status:          "selected",
+		Mode:            "economy",
+		Labels:          ModelRoutingLabels{TaskType: "triage", Scope: "pr", TaskComplexity: "low"},
+		SelectedModel:   "github-copilot/claude-haiku-5.5",
+		SelectedEffort:  "low",
+		SelectionSource: "router",
+		RouterVersion:   "v2",
+		RoutedCounts:    map[string]int{"as_selected": 11},
+		SelectedModelCost: ModelRoutingCost{
+			Requests:     11,
+			InputTokens:  12000,
+			OutputTokens: 1500,
+			AIC:          0.42,
+		},
+		Observation: &RoutingObservation{Outcome: "success"},
+	}
+	cached := RunData{
+		RunID:        46182212592,
+		WorkflowName: "PR Sous Chef",
+		Status:       "completed",
+		Conclusion:   "success",
+		ModelRouting: routing,
+	}
+
+	outputDir := t.TempDir()
+	processedRun := processedRunFromCachedData(cached, nil, outputDir)
+	require.Equal(t, routing, processedRun.ModelRouting)
+
+	data := buildLogsData([]ProcessedRun{processedRun}, outputDir, nil)
+	require.Len(t, data.Runs, 1)
+	require.Equal(t, routing, data.Runs[0].ModelRouting)
+	require.NotNil(t, data.ModelRouting)
+	assert.Equal(t, 11, data.ModelRouting.TotalRequests)
+	require.Len(t, data.ModelRouting.Routes, 1)
+	assert.Equal(t, "github-copilot/claude-haiku-5.5", data.ModelRouting.Routes[0].Model)
+	assert.Equal(t, "router", data.ModelRouting.Routes[0].SelectionSource)
+	assert.InDelta(t, 0.42, data.ModelRouting.Routes[0].TotalAIC, 0.0001)
+
+	for _, verbose := range []bool{false, true} {
+		var buf bytes.Buffer
+		require.NoError(t, renderLogsJSONToWriter(&buf, data, verbose))
+
+		var decoded LogsData
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &decoded))
+		require.Len(t, decoded.Runs, 1)
+		require.Equal(t, routing, decoded.Runs[0].ModelRouting)
+		require.NotNil(t, decoded.ModelRouting)
+		assert.Equal(t, 11, decoded.ModelRouting.TotalRequests)
+	}
 }
 
 func TestHydrateProcessedRunWithCachedAuditLedger(t *testing.T) {

@@ -5,6 +5,7 @@ package workflow
 import (
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -12,7 +13,7 @@ import (
 func TestBuildDetectionAcceptedCondition(t *testing.T) {
 	condition := RenderCondition(buildDetectionAcceptedCondition())
 	assert.Equal(t, "needs.detection.result == 'success' && needs.detection.outputs.detection_success == 'true'", condition)
-	node, err := ParseExpression(condition)
+	node, err := conditions.ParseExpression(condition)
 	require.NoError(t, err)
 	for _, result := range []string{"success", "failure", "cancelled", "skipped", ""} {
 		for _, accepted := range []string{"true", "false", ""} {

@@ -1,3 +1,7 @@
+---
+name: aw-mcp-cli
+description: "MCP command-line tools"
+---
 <mcp-clis>
 The following servers are available as CLI executables on `PATH`. Invoke them from bash when you need CLI transport. Unless a server is explicitly listed in another prompt section as an MCP tool (for example `<safe-output-tools>`), do not call these via an MCP tool interface.
 
@@ -7,9 +11,9 @@ For `mcpscripts`, prefer its native functions when they are explicitly exposed i
 
 For `safeoutputs`, every successful call is a real write-intent declaration - do not use it for probing, auth checks, or placeholder payloads. Use `noop` or `report_incomplete` if not ready to emit the final action.
 
-Check availability with the metadata-only command `safeoutputs --help`, by itself, in the agent's shell; runner setup logs do not establish sandbox availability. Helper commands and compound commands can be denied independently of an allowed CLI: a helper denial does not mean all Bash commands are unavailable. Do not repeat a denied command or bypass its restriction; use only the separately authorized CLI commands. If the CLI itself is missing or denied, use a configured native safe-output function only if it is explicitly exposed in your tool inventory. Report unavailable functionality with `report_missing_tool` when configured and reachable; reserve `report_incomplete` for failed write attempts. If no supported transport is available, stop and report the limitation in the final response; do not claim the action was emitted or use authenticated GitHub commands as a substitute.
+Check availability with the metadata-only command `safeoutputs --help`, by itself, in the agent's shell; runner setup logs do not establish sandbox availability. Helper commands and compound commands can be denied independently of an allowed CLI: a helper denial does not mean all Bash commands are unavailable. Do not repeat a denied command or bypass its restriction; use only the separately authorized CLI commands. If the CLI itself is missing or denied, use a configured native safe-output function only if it is explicitly exposed in your tool inventory. Report unavailable functionality with `report_missing_tool` when configured and reachable. Use `report_incomplete` when configured and reachable for failed write attempts, blocked mandatory reads, or insufficient required sample coverage; include the blocker and do not fabricate results or emit an unsupported final action. If no supported transport is available, stop and report the limitation in the final response; do not claim the action was emitted or use authenticated GitHub commands as a substitute.
 
-Pass the complete JSON object inline as one single-quoted shell argument. Inside JSON strings, encode newlines as `\n`, double quotes as `\"`, backslashes as `\\`, and apostrophes as `\u0027` so they do not end the shell quote. Unicode can remain literal. The binary comes first, so a malformed payload still runs the CLI and reports an error:
+Pass the complete JSON object inline as one single-quoted shell argument. Inside JSON strings, encode newlines as `\n`, double quotes as `\"`, backslashes as `\\`, and apostrophes as `\u0027` so they do not end the shell quote. Type `\u0027` as exactly six literal characters (backslash, `u`, `0`, `0`, `2`, `7`); never `\x27`, `\u00027`, or a raw/curly apostrophe (U+2019 can be corrupted into an invalid raw 0x19 byte, failing with "Bad control character"). Never put raw control characters (U+0000-U+001F) in inline JSON. If unsure, rephrase to avoid apostrophes (write "the PR description", not a possessive). Other Unicode can remain literal. The binary comes first, so a malformed payload still runs the CLI and reports an error:
 ```bash
 safeoutputs add_comment '{"item_number":42,"body":"### Result\n\nIt\u0027s ready.\nQuoted text: \"hello\".\nLiteral path: C:\\temp\\file.txt"}'
 ```

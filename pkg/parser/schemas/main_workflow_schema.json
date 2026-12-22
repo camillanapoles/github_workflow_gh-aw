@@ -24,6 +24,10 @@
     }
   ],
   "properties": {
+    "constants": {
+      "type": "object",
+      "description": "Compile-time literal values. YAML anchors declared here can be referenced by aliases in this workflow and workflows that import it. Constants are resolved before validation and are not emitted as a GitHub Actions field."
+    },
     "connectors": {
       "description": "Experimental. Declare third-party endpoints, credential secret names, resource grants and capability definitions directly in AW Markdown. Import normally and select capabilities from the main workflow.",
       "type": "object",
@@ -61,147 +65,6 @@
         { "properties": { "copilot-request": { "const": true } }, "required": ["copilot-request"] },
         { "properties": { "copilot-task": { "const": true } }, "required": ["copilot-task"] }
       ]
-    },
-    "work-queue-policy": {
-      "description": "Deprecated legacy version-3 Policy proposal. Use scheduling-only work_queue in .github/workflows/aw.json and AW-approved dispatch targets. Cannot be combined with repository work_queue settings. Installed Policy remains authoritative and historical ledgers remain readable.",
-      "deprecated": true,
-      "x-deprecation-message": "Move scheduling configuration to the repository-level work_queue in .github/workflows/aw.json and retain only AW-approved dispatch targets in the workflow. Installed Policies remain authoritative and historical ledgers remain readable.",
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "mode": { "enum": ["weighted-priority", "strict-priority"] },
-        "class-weights": {
-          "type": "array",
-          "minItems": 5,
-          "maxItems": 5,
-          "items": { "type": "integer", "minimum": 1, "maximum": 1000 }
-        },
-        "accounting-weights": {
-          "type": "object",
-          "maxProperties": 1024,
-          "propertyNames": { "maxLength": 128 },
-          "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 1000 }
-        },
-        "outstanding": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "claims": { "type": "integer", "minimum": 1, "maximum": 4096 },
-            "dispatches": { "type": "integer", "minimum": 1, "maximum": 4096 },
-            "per-account-claims": { "type": "integer", "minimum": 1, "maximum": 4096 }
-          }
-        },
-        "worker-profiles": {
-          "type": "object",
-          "minProperties": 1,
-          "maxProperties": 256,
-          "additionalProperties": { "$ref": "#/$defs/work_queue_worker_profile" }
-        },
-        "pools": {
-          "type": "object",
-          "minProperties": 1,
-          "maxProperties": 64,
-          "additionalProperties": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["default-profile", "profiles", "logical-limit", "native-limit"],
-            "properties": {
-              "default-profile": { "type": "string", "minLength": 1, "maxLength": 256 },
-              "profiles": {
-                "type": "object",
-                "minProperties": 1,
-                "maxProperties": 256,
-                "additionalProperties": { "$ref": "#/$defs/work_queue_worker_profile" }
-              },
-              "logical-limit": { "type": "integer", "minimum": 1, "maximum": 4096 },
-              "native-limit": { "type": "integer", "minimum": 1, "maximum": 4096 },
-              "per-account-limit": { "type": "integer", "minimum": 1, "maximum": 4096 },
-              "allowed-repositories": { "type": "array", "maxItems": 64, "items": { "type": "string", "anyOf": [{ "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" }, { "const": "${{ github.repository }}" }] } },
-              "max-observation-age-ms": { "type": "integer", "minimum": 1, "maximum": 3600000 },
-              "retry": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["max-attempts", "backoff-ms"],
-                "properties": {
-                  "max-attempts": { "type": "integer", "minimum": 1, "maximum": 16 },
-                  "backoff-ms": { "type": "integer", "minimum": 1, "maximum": 3600000 }
-                }
-              },
-              "reconciliation": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["max-attempts", "deadline-ms"],
-                "properties": {
-                  "max-attempts": { "type": "integer", "minimum": 1, "maximum": 64 },
-                  "deadline-ms": { "type": "integer", "minimum": 1, "maximum": 3600000 }
-                }
-              }
-            }
-          }
-        },
-        "producers": {
-          "type": "object",
-          "maxProperties": 1024,
-          "additionalProperties": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["pools", "priorities", "fairness-keys"],
-            "properties": {
-              "pools": { "type": "array", "minItems": 1, "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
-              "priorities": { "type": "array", "minItems": 1, "maxItems": 5, "items": { "type": "integer", "minimum": 1, "maximum": 5 } },
-              "fairness-keys": { "type": "array", "minItems": 1, "maxItems": 1024, "items": { "type": "string", "maxLength": 128 } }
-            }
-          }
-        },
-        "projectors": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 256,
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["principal", "workflow", "ref", "pools", "repositories"],
-            "properties": {
-              "principal": { "type": "string", "pattern": "^[1-9][0-9]*$", "maxLength": 256 },
-              "workflow": { "type": "string", "pattern": "^\\.github/workflows/[^\\s]+\\.lock\\.yml$" },
-              "ref": { "type": "string", "pattern": "^[a-f0-9]{40}$|^[a-f0-9]{64}$" },
-              "pools": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "type": "string", "minLength": 1 } },
-              "repositories": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" } }
-            }
-          }
-        },
-        "dependencies": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "repositories": { "type": "array", "maxItems": 64, "items": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" } },
-            "max-observation-age": { "type": "string", "pattern": "^[1-9][0-9]*(ms|s|m)$" },
-            "read-credentials": {
-              "description": "Separate read-only repository credentials, never part of a Policy proposal or snapshot. Credential-only configuration uses the installed Policy's allowed repositories.",
-              "type": "object",
-              "maxProperties": 64,
-              "additionalProperties": { "type": "string", "pattern": "^\\$\\{\\{ secrets\\.[A-Za-z_][A-Za-z0-9_]* \\}\\}$" }
-            }
-          }
-        },
-        "limits": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "ledger-bytes": { "type": "integer", "minimum": 1, "maximum": 67108864 },
-            "recovery-bytes": { "type": "integer", "minimum": 1, "maximum": 16777216 },
-            "payload-bytes": { "type": "integer", "minimum": 1, "maximum": 16384 },
-            "graph-nodes": { "type": "integer", "minimum": 1, "maximum": 4096 },
-            "predecessors": { "type": "integer", "minimum": 1, "maximum": 64 },
-            "pending-nodes": { "type": "integer", "minimum": 1, "maximum": 4096 },
-            "operations": { "type": "integer", "minimum": 1, "maximum": 256 },
-            "assignment-bytes": { "type": "integer", "minimum": 1, "maximum": 49152 },
-            "result-bytes": { "type": "integer", "minimum": 1, "maximum": 4096 },
-            "evidence-bytes": { "type": "integer", "minimum": 1, "maximum": 1024 },
-            "observation-writes": { "type": "integer", "minimum": 1, "maximum": 4096 }
-          }
-        }
-      }
     },
     "name": {
       "type": "string",
@@ -324,6 +187,10 @@
             "required": ["skill"],
             "additionalProperties": false,
             "properties": {
+              "enabled": {
+                "description": "Enable this skill (default true). Compare a declared experiment assignment, e.g. ${{ experiments.review == 'treatment' }}.",
+                "oneOf": [{ "type": "boolean" }, { "type": "string", "pattern": "^\\$\\{\\{[\\s\\S]+\\}\\}$" }]
+              },
               "skill": {
                 "oneOf": [
                   {
@@ -817,6 +684,7 @@
               "propertyNames": {
                 "enum": [
                   "gateway-dispatch",
+                  "activation-context",
                   "admission",
                   "allow-bot-authored-trigger-comment",
                   "bots",
@@ -1517,7 +1385,43 @@
               "description": "Issues event trigger that runs when repository issues are created, updated, or managed",
               "type": "object",
               "additionalProperties": false,
+              "allOf": [
+                {
+                  "if": {
+                    "anyOf": [{ "required": ["status-ids"] }, { "required": ["status-categories"] }]
+                  },
+                  "then": {
+                    "required": ["types"],
+                    "properties": {
+                      "types": {
+                        "contains": { "const": "status_changed" }
+                      }
+                    }
+                  }
+                }
+              ],
               "properties": {
+                "status-ids": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  },
+                  "description": "Match captured event.status.id on status_changed before activation. Requires explicit types including status_changed. Values are ORed; combined with status-categories using AND. Other activity types are unaffected."
+                },
+                "status-categories": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "enum": ["backlog", "planned", "started", "completed", "not_planned", "duplicate"]
+                  },
+                  "description": "Match captured event.status.category on status_changed before activation, not issue.status. Requires explicit types including status_changed. Values are ORed; combined with status-ids using AND. Other activity types are unaffected."
+                },
                 "types": {
                   "type": "array",
                   "description": "Types of issue events",
@@ -1628,7 +1532,7 @@
                 {
                   "type": "string",
                   "minLength": 1,
-                  "description": "Shorthand schedule string using fuzzy or cron format. Examples: 'daily', 'daily around 14:00', 'daily between 9:00 and 17:00', 'weekly', 'weekly on monday', 'weekly on friday around 5pm', 'hourly', 'every 2h', 'every 10 minutes', 'every 2 days', 'every 2w', 'every 2mo', '0 9 * * 1'. Fuzzy schedules distribute execution times to prevent load spikes; day, week, and month intervals scatter execution times, and month intervals also scatter the day of month. For fixed times, use standard cron syntax. Minimum interval is 5 minutes."
+                  "description": "Shorthand schedule string using fuzzy or cron format. Examples: 'daily', 'daily around 14:00', 'daily between 9:00 and 17:00', 'weekly', 'weekly on monday', 'weekly on friday around 5pm', 'hourly', 'every 2h', 'every 10 minutes', 'every 2 days', 'every 2w', 'every 2mo', '0 9 * * 1'. Fuzzy schedules distribute execution times to prevent load spikes; day, week, and month intervals scatter execution times, and month intervals also scatter the day of month. For fixed times, use standard cron syntax. Minimum interval is 5 minutes. Fuzzy minute intervals must divide 60 evenly; fuzzy hour intervals must divide 24 evenly. Day-of-month steps reset each month."
                 },
                 {
                   "type": "array",
@@ -1639,7 +1543,7 @@
                     "properties": {
                       "cron": {
                         "type": "string",
-                        "description": "Cron expression using standard format (e.g., '0 9 * * 1') or fuzzy format (e.g., 'daily', 'daily around 14:00', 'daily between 9:00 and 17:00', 'weekly', 'weekly on monday', 'weekly on friday around 5pm', 'hourly', 'every 2h', 'every 10 minutes', 'every 2 days', 'every 2w', 'every 2mo'). Fuzzy formats support: daily/weekly schedules with optional time windows, hourly intervals with scattered minutes, day/week/month intervals with scattered execution times (month intervals also scatter the day of month), interval schedules (minimum 5 minutes), short duration units (m/h/d/w/mo), and UTC timezone offsets (utc+N or utc+HH:MM)."
+                        "description": "Cron expression using standard format (e.g., '0 9 * * 1') or fuzzy format (e.g., 'daily', 'daily around 14:00', 'daily between 9:00 and 17:00', 'weekly', 'weekly on monday', 'weekly on friday around 5pm', 'hourly', 'every 2h', 'every 10 minutes', 'every 2 days', 'every 2w', 'every 2mo'). Fuzzy formats support: daily/weekly schedules with optional time windows, hourly intervals with scattered minutes, day/week/month intervals with scattered execution times (month intervals also scatter the day of month), interval schedules (minimum 5 minutes), short duration units (m/h/d/w/mo), and UTC timezone offsets (utc+N or utc+HH:MM). Fuzzy minute intervals must divide 60 evenly; fuzzy hour intervals must divide 24 evenly. Day-of-month steps reset each month."
                       },
                       "timezone": {
                         "type": "string",
@@ -2362,7 +2266,7 @@
               "oneOf": [
                 {
                   "type": "string",
-                  "description": "GitHub search query string to check before running workflow (implies max=1). If the search returns any results, the workflow will be skipped. Query is automatically scoped to the current repository. Example: 'is:issue is:open label:bug'"
+                  "description": "GitHub search query string to check before running workflow (implies max=1). If the search returns any results, the workflow will be skipped. Query is automatically scoped to the current repository. Simple queries using only is:/type:/state:, label:, author:, assignee:, mentions:, and sort: qualifiers are evaluated via GraphQL/REST instead of the rate-limited search API; free text, in:, negation, and comma label lists require search. Example: 'is:issue is:open label:bug'"
                 },
                 {
                   "type": "object",
@@ -2402,7 +2306,7 @@
               "oneOf": [
                 {
                   "type": "string",
-                  "description": "GitHub search query string to check before running workflow (implies min=1). If the search returns no results, the workflow will be skipped. Query is automatically scoped to the current repository. Example: 'is:pr is:open label:ready-to-deploy'"
+                  "description": "GitHub search query string to check before running workflow (implies min=1). If the search returns no results, the workflow will be skipped. Query is automatically scoped to the current repository. Simple queries using only is:/type:/state:, label:, author:, assignee:, mentions:, and sort: qualifiers are evaluated via GraphQL/REST instead of the rate-limited search API; free text, in:, negation, and comma label lists require search. Example: 'is:pr is:open label:ready-to-deploy'"
                 },
                 {
                   "type": "object",
@@ -2551,7 +2455,7 @@
             },
             "bots": {
               "type": "array",
-              "description": "Allow list of bot identifiers that can trigger the workflow even if they don't meet the required role permissions. When the actor is in this list, the bot must be active (installed) on the repository to trigger the workflow.",
+              "description": "Allow list of bot identifiers that can trigger the workflow even if they don't meet the required role permissions. Only actors whose GitHub account type is Bot are matched against this list. When the actor is in this list, the bot must be active (installed) on the repository to trigger the workflow.",
               "items": {
                 "type": "string",
                 "minLength": 1,
@@ -2664,6 +2568,10 @@
                   "type": "boolean"
                 },
                 {
+                  "type": "string",
+                  "const": "failure-only"
+                },
+                {
                   "type": "object",
                   "additionalProperties": false,
                   "properties": {
@@ -2682,10 +2590,11 @@
                   }
                 }
               ],
-              "description": "Whether to post status comments (started/completed) on the triggering item. Boolean form enables/disables status comments globally. Object form implies enabled status comments and supports optional `issues`, `pull-requests`, and `discussions` fields to control trigger groups independently. Automatically enabled for slash_command and label_command triggers when not explicitly configured.",
+              "description": "Whether to post status comments on the triggering item. Boolean form enables/disables started/completed status comments. The `failure-only` mode posts a run link only when a slash_command or label_command workflow fails. Object form enables started/completed comments and supports optional `issues`, `pull-requests`, and `discussions` fields to control trigger groups independently. Automatically enabled for slash_command and label_command triggers when not explicitly configured.",
               "examples": [
                 true,
                 false,
+                "failure-only",
                 {
                   "issues": false
                 },
@@ -2872,6 +2781,13 @@
               "default": true,
               "description": "Controls whether the activation job creates or updates a notification issue when the workflow is compiled with a blocked compile-agentic version. Set to false to suppress only that notification issue while keeping the blocked-version check itself (and its hard failure) active. This is independent of 'check-for-updates' (which disables the whole check) and 'safe-outputs.report-failure-as-issue' (which also gates the notification).",
               "examples": [true, false]
+            },
+            "activation-context": {
+              "type": "string",
+              "enum": ["base", "current"],
+              "default": "base",
+              "description": "Selects the commit the activation job checks out to load the workflow prompt, runtime imports, skills, and agent configuration on pull_request, pull_request_review, and pull_request_review_comment events. 'base' (default) pins the checkout to the pull request base SHA so pull request authors cannot change the instructions used to process their own pull request. 'current' uses the run's own commit (the pull request merge commit), matching where GitHub Actions loads the workflow file; use it when the workflow or its configuration is introduced by the pull request, such as in stacked pull requests. 'current' lets pull request authors supply the agent's instructions and the base configuration restored in the agent job. Other events are unaffected.",
+              "examples": ["base", "current"]
             }
           },
           "additionalProperties": false,
@@ -3130,6 +3046,12 @@
                     }
                   ]
                 },
+                "network": {
+                  "$ref": "#/$defs/runStepNetwork"
+                },
+                "sandbox": {
+                  "$ref": "#/$defs/runStepSandbox"
+                },
                 "timeout-minutes": {
                   "description": "The maximum number of minutes to run the step before killing the process.",
                   "oneOf": [
@@ -3150,7 +3072,7 @@
                 "$ref": "#/properties/jobs/additionalProperties/properties/steps"
               }
             ],
-            "description": "Optional steps inserted after setup-injected steps and before any checkout step in this custom job. Uses the same schema as `steps`."
+            "description": "Optional steps that run after framework setup on built-in jobs that have it, and after admission on activation when enabled. In custom jobs, run after setup and before checkout. Uses the same schema as `steps`."
           },
           "setup-steps": {
             "allOf": [
@@ -3158,7 +3080,7 @@
                 "$ref": "#/properties/jobs/additionalProperties/properties/steps"
               }
             ],
-            "description": "Optional setup steps inserted after setup-injected steps and before any token-mint or checkout steps in this job. Uses the same schema as `steps`. Not supported for jobs.activation, jobs.pre_activation, or jobs.pre-activation; compilation fails for those protected jobs because setup-steps could short-circuit protections."
+            "description": "Optional steps that run first on built-in jobs that allow them, before framework setup. Uses the same schema as `steps`. Not supported for jobs.activation, jobs.pre_activation, or jobs.pre-activation; compilation fails for those protected jobs because setup-steps could short-circuit protections."
           },
           "if": {
             "type": "string",
@@ -3200,26 +3122,82 @@
             "$ref": "#/$defs/templatable_integer",
             "description": "Job timeout in minutes"
           },
+          "cancel-timeout-minutes": {
+            "oneOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "pattern": "^\\$\\{\\{.*\\}\\}$"
+              }
+            ],
+            "description": "Maximum time to wait for a job to cancel before forcefully terminating it"
+          },
           "strategy": {
             "$ref": "#/$defs/job_strategy",
             "description": "Matrix strategy for the job. Defines multiple job configurations using matrix variables."
+          },
+          "cache-mode": {
+            "type": "string",
+            "enum": ["read", "write", "write-only", "none"],
+            "description": "Cache access mode for this job"
           },
           "continue-on-error": {
             "type": "boolean",
             "description": "Continue workflow on job failure"
           },
-          "container": {
+          "defaults": {
             "type": "object",
-            "description": "Container to run the job in",
-            "additionalProperties": false
+            "properties": {
+              "run": {
+                "type": "object",
+                "properties": {
+                  "shell": {
+                    "type": "string"
+                  },
+                  "working-directory": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false,
+            "description": "Default settings for run steps in this job"
+          },
+          "snapshot": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "image-name": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "if": {
+                    "type": "string"
+                  },
+                  "version": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": ["image-name"],
+                "additionalProperties": false
+              }
+            ],
+            "description": "Custom image to create or update from a snapshot of the runner after the job succeeds"
+          },
+          "container": {
+            "$ref": "#/properties/container"
           },
           "services": {
-            "type": "object",
-            "description": "Service containers for the job",
-            "additionalProperties": {
-              "type": "object",
-              "additionalProperties": false
-            }
+            "$ref": "#/properties/services"
           },
           "outputs": {
             "type": "object",
@@ -3359,7 +3337,7 @@
     },
     "runs-on-slim": {
       "$ref": "#/$defs/github_actions_runs_on",
-      "description": "Runner for all framework/generated jobs (activation, pre-activation, safe-outputs, unlock, APM, etc.). Provides a compile-stable override for generated job runners without requiring a safe-outputs section. Supports the same string, array, and runner-group object forms as runs-on. Overridden by safe-outputs.runs-on when both are set. Defaults to 'ubuntu-slim'. Use this when your infrastructure does not provide the default runner or when you need consistent runner selection across all jobs.",
+      "description": "Runner for supported framework jobs (activation, pre-activation, safe-outputs, unlock, APM, etc.). Supports the same string, array, and runner-group object forms as runs-on. Overridden by safe-outputs.runs-on for safe-output jobs. Defaults to 'ubuntu-slim'. Does not apply to detection (use safe-outputs.threat-detection.runs-on) or the main evals job (use evals.runs-on), which default to 'ubuntu-latest'. Custom graders and drive-memory update jobs use fixed 'ubuntu-latest' runners without an override. Drive memory also requires the agent job to use 'ubuntu-latest' during the private preview.",
       "examples": [
         "self-hosted",
         "ubuntu-latest",
@@ -3383,7 +3361,7 @@
         },
         "installation": {
           "type": "string",
-          "description": "Installation privilege for Copilot CLI and threat-detect in the agent and detection jobs. Rootless installs to ~/.local/bin without sudo. Defaults to rootless for arc-dind and privileged (/usr/local/bin via sudo) otherwise. Privileged is not supported with arc-dind. Does not change AWF runtime privileges or enable split-filesystem handling.",
+          "description": "Installation privilege for Copilot CLI in the agent and detection jobs. Rootless installs to the job-scoped $RUNNER_TEMP/gh-aw/bin without sudo. Defaults to rootless for arc-dind or when sudo is unavailable to a non-root runner. Privileged is not supported with arc-dind. Does not change AWF runtime privileges or enable split-filesystem handling.",
           "enum": ["rootless", "privileged"]
         }
       }
@@ -3472,15 +3450,32 @@
       ]
     },
     "features": {
-      "description": "Feature flags and configuration options for experimental or optional features in the workflow. Each feature can be a boolean flag or a string value. The 'action-tag' feature (string) specifies the tag or SHA to use when referencing actions/setup in compiled workflows (for testing purposes only). The 'intentional-failure' feature (boolean) marks the workflow as one that is intentionally expected to fail (e.g., guardrail stress-tests); such workflows are excluded from fleet-health and prod-main success-rate rollups.",
+      "description": "Feature flags and configuration options for experimental or optional features in the workflow. Each feature can be a boolean flag or a string value. The 'action-tag' feature (string) specifies the tag or SHA to use when referencing actions/setup in compiled workflows (for testing purposes only). The 'intentional-failure' feature (boolean) marks the workflow as one that is intentionally expected to fail (e.g., guardrail stress-tests); such workflows are excluded from fleet-health and prod-main success-rate rollups. The 'gh-aw-detection' flag is deprecated and ignored; remove it. Omitted, true, and false all select bundled threat detection after recompilation.",
       "type": "object",
       "additionalProperties": true,
+      "propertyNames": { "not": { "pattern": "^[Cc][Oo][Dd][Ee][Xx]-" } },
       "properties": {
+        "gh-aw-detection": {
+          "deprecated": true,
+          "x-deprecation-message": "features.gh-aw-detection is deprecated and ignored. Remove this flag; to disable detection, use safe-outputs.threat-detection: false.",
+          "description": "Deprecated and ignored. Omitted, true, and false all use bundled threat detection after recompilation. Remove this flag; a future compiler version will reject it. To disable detection, use safe-outputs.threat-detection: false.",
+          "examples": [true, false]
+        },
+        "system-prompt": {
+          "type": "string",
+          "anyOf": [{ "enum": ["eager", "lazy"] }, { "pattern": "^\\$\\{\\{[\\s\\S]+\\}\\}$" }],
+          "description": "Experimental AW system prompt mode: eager (default) or lazy. A whole GitHub Actions expression can choose the mode at runtime."
+        },
         "intentional-failure": {
           "type": "boolean",
           "default": false,
           "description": "Mark the workflow as one that is intentionally expected to fail (e.g., guardrail stress-tests). Workflows tagged with features.intentional-failure: true are excluded from fleet-health and prod-main success-rate rollups so they do not depress real-regression baselines.",
           "examples": [true, false]
+        },
+        "draft-issues": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the experimental Draft repository issue status for create-issue and set-issue-status. Set this flag in the main workflow, not an import."
         },
         "samples": {
           "type": "boolean",
@@ -4044,6 +4039,14 @@
                   "type": "string"
                 }
               },
+              "entrypoint": {
+                "type": "string",
+                "description": "Override the default ENTRYPOINT in the service container image"
+              },
+              "command": {
+                "type": "string",
+                "description": "Override the default CMD in the service container image"
+              },
               "options": {
                 "type": "string",
                 "description": "Additional Docker container options"
@@ -4154,9 +4157,11 @@
     },
     "enclaves": {
       "type": "array",
-      "description": "AWF-owned private-repository executors exposed only through the compiler-launched MCP gateway. Omit this field to disable enclaves.",
+      "description": "AWF-owned repository executors or one standalone job-scoped HTTP server exposed only through the compiler-launched MCP gateway. Omit this field to disable enclaves.",
       "minItems": 1,
       "maxItems": 2,
+      "if": { "contains": { "type": "object", "required": ["server"] } },
+      "then": { "maxItems": 1 },
       "items": {
         "oneOf": [
           {
@@ -4273,6 +4278,15 @@
               "tmpfs-limit": { "type": "string", "pattern": "^[1-9][0-9]*[bkmgBKMG]$", "default": "64m" },
               "max-output-bytes": { "type": "integer", "minimum": 1, "maximum": 8192, "default": 8192 },
               "max-invocations": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 8 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["server"],
+            "properties": {
+              "server": { "$ref": "#/$defs/enclave-server" },
+              "timeout": { "type": "integer", "minimum": 1, "maximum": 4740, "default": 600, "description": "Server lifetime in seconds." }
             }
           }
         ]
@@ -4856,7 +4870,15 @@
               },
               {
                 "type": "object",
-                "additionalProperties": true
+                "additionalProperties": true,
+                "properties": {
+                  "network": {
+                    "$ref": "#/$defs/runStepNetwork"
+                  },
+                  "sandbox": {
+                    "$ref": "#/$defs/runStepSandbox"
+                  }
+                }
               }
             ]
           },
@@ -4903,7 +4925,15 @@
               },
               {
                 "type": "object",
-                "additionalProperties": true
+                "additionalProperties": true,
+                "properties": {
+                  "network": {
+                    "$ref": "#/$defs/runStepNetwork"
+                  },
+                  "sandbox": {
+                    "$ref": "#/$defs/runStepSandbox"
+                  }
+                }
               }
             ]
           },
@@ -4938,7 +4968,15 @@
               },
               {
                 "type": "object",
-                "additionalProperties": true
+                "additionalProperties": true,
+                "properties": {
+                  "network": {
+                    "$ref": "#/$defs/runStepNetwork"
+                  },
+                  "sandbox": {
+                    "$ref": "#/$defs/runStepSandbox"
+                  }
+                }
               }
             ]
           },
@@ -4969,7 +5007,15 @@
               },
               {
                 "type": "object",
-                "additionalProperties": true
+                "additionalProperties": true,
+                "properties": {
+                  "network": {
+                    "$ref": "#/$defs/runStepNetwork"
+                  },
+                  "sandbox": {
+                    "$ref": "#/$defs/runStepSandbox"
+                  }
+                }
               }
             ]
           },
@@ -5015,7 +5061,7 @@
     },
     "max-turns": {
       "$ref": "#/$defs/templatable_integer",
-      "description": "AWF turn cap (`max_turns`) applied consistently across all agentic engines. Supports GitHub Actions expressions (e.g. '${{ inputs.max-turns }}') for reusable workflow_call workflows.",
+      "description": "AWF turn cap (`max_turns`) for supported agentic engines. Experimental Agy does not support this field. Supports GitHub Actions expressions (e.g. '${{ inputs.max-turns }}') for reusable workflow_call workflows.",
       "examples": [15, "${{ inputs.max-turns }}"]
     },
     "max-tool-denials": {
@@ -5026,7 +5072,7 @@
     },
     "max-tool-calls": {
       "$ref": "#/$defs/templatable_positive_integer",
-      "description": "Maximum aggregate number of tool dispatches for the workflow run, including nested calls. Enforced before execution by the built-in Copilot SDK driver and Pi CLI, SDK, and RPC drivers. Supports GitHub Actions expressions. Custom drivers cannot enforce this contract.",
+      "description": "Maximum aggregate number of tool dispatches for the workflow run, including nested calls. Enforced before execution by the built-in Copilot SDK driver and Pi CLI, SDK, and RPC drivers. The built-in Copilot SDK driver requires a literal positive integer; Pi supports GitHub Actions expressions. Copilot CLI and custom Copilot drivers or harnesses cannot enforce this contract.",
       "examples": [100, "${{ inputs.max-tool-calls }}"]
     },
     "max-ai-credits": {
@@ -5248,25 +5294,10 @@
                   ]
                 },
                 "repos": {
-                  "description": "Deprecated. Use 'allowed-repos' instead.",
+                  "description": "Unsupported. Use 'allowed-repos' instead.",
                   "deprecated": true,
-                  "x-deprecation-message": "'tools.github.repos' is deprecated. Use 'tools.github.allowed-repos' instead. Run 'gh aw fix' to automatically migrate.",
-                  "oneOf": [
-                    {
-                      "type": "string",
-                      "enum": ["all", "public", "${{ github.repository }}"],
-                      "description": "Allow access to all repositories ('all'), only public repositories ('public'), or the current repository ('${{ github.repository }}')"
-                    },
-                    {
-                      "type": "array",
-                      "description": "Allow access to specific repositories using patterns (e.g., 'owner/repo', 'owner/*', 'owner/prefix*')",
-                      "items": {
-                        "type": "string",
-                        "description": "Repository pattern in the format 'owner/repo', 'owner/*' (all repos under owner), or 'owner/prefix*' (repos with name prefix)"
-                      },
-                      "minItems": 1
-                    }
-                  ]
+                  "not": {},
+                  "x-deprecation-message": "'tools.github.repos' is no longer supported. Use 'tools.github.allowed-repos' instead. Run 'gh aw fix' to automatically migrate."
                 },
                 "min-integrity": {
                   "type": "string",
@@ -5516,6 +5547,93 @@
             }
           ]
         },
+        "lsp": {
+          "type": "object",
+          "description": "Language Server Protocol (LSP) settings for the agent, MCP, and structural diffs",
+          "properties": {
+            "languages": {
+              "type": "array",
+              "description": "Language identifiers from the built-in LSP registry",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "agent": {
+              "type": "boolean",
+              "description": "Set to false to disable native agent LSP. Explicit true is deprecated; omit this field to keep native agent LSP enabled by default.",
+              "default": true,
+              "x-doc-example": false
+            },
+            "mcp": {
+              "type": "boolean",
+              "description": "Expose bounded symbol navigation tools through a separate MCP server",
+              "default": false
+            },
+            "refactor": {
+              "type": "boolean",
+              "description": "Opt in to guarded semantic refactoring. Does not enable MCP by itself. A configured sandbox filesystem policy or the Cloud Hypervisor runtime keeps MCP read-only.",
+              "default": false
+            },
+            "structural-diffs": {
+              "type": "boolean",
+              "description": "Use the configured language servers to generate structural diffs",
+              "default": false
+            },
+            "structural-diff": {
+              "type": "object",
+              "description": "Enable structural diffs with optional checkout-relative path filters and cross-run fingerprints",
+              "properties": {
+                "includes": {
+                  "type": "array",
+                  "description": "Capture only matching files. An empty or omitted list includes all eligible files.",
+                  "items": { "type": "string", "minLength": 1 }
+                },
+                "excludes": {
+                  "type": "array",
+                  "description": "Skip matching files even when included.",
+                  "items": { "type": "string", "minLength": 1 }
+                },
+                "cross-run-fingerprints": {
+                  "type": "boolean",
+                  "description": "Publish unkeyed structural edit fingerprints that can be correlated across runs and repositories.",
+                  "default": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "pins": {
+              "type": "object",
+              "description": "Literal version and SHA-256 overrides for built-in language-server assets and the isolated Node image",
+              "properties": {
+                "image": { "$ref": "#/$defs/lspInstallPin" },
+                "java": { "$ref": "#/$defs/lspInstallPin" },
+                "typescript": { "$ref": "#/$defs/lspInstallPin" },
+                "markdown": {
+                  "type": "object",
+                  "properties": {
+                    "version": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+                    "sha256": {
+                      "type": "object",
+                      "minProperties": 1,
+                      "propertyNames": { "enum": ["linux-x64", "linux-arm64", "macos"] },
+                      "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                    }
+                  },
+                  "required": ["version", "sha256"],
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            },
+            "servers": {
+              "description": "Advanced language server overrides and custom server definitions",
+              "type": "object",
+              "allOf": [{ "$ref": "#/$defs/lspServers" }]
+            }
+          },
+          "additionalProperties": false
+        },
         "playwright": {
           "description": "Playwright CLI browser automation tool for web scraping, testing, and UI interactions",
           "oneOf": [
@@ -5594,7 +5712,7 @@
           "examples": [true, null]
         },
         "work-queue": {
-          "description": "Read the immutable version-3 activation snapshot. Nonworkers without approved dispatch targets are read-only observers; workers and approved dispatchers may stage scoped queue intents. The installed ledger Policy is authoritative. Only Git storage is supported.",
+          "description": "Read the version-6 activation snapshot of the Git-backed work queue. Observers have read-only access. Workers and dispatchers can stage queue intents for trusted steps to publish. Pool limits come from work_queue in aw.json at compile time.",
           "oneOf": [
             {
               "type": "boolean",
@@ -5615,10 +5733,33 @@
                 },
                 "worker": {
                   "type": "boolean",
-                  "description": "Declare this workflow as a work-queue worker eligible to receive trusted queue claims."
+                  "description": "Declare this workflow as a work-queue worker. Any pool can dispatch it with a work_queue_assignment containing the protocol version and dispatch_id. The activation snapshot contains its Claim."
+                },
+                "allow-submit": {
+                  "type": "boolean",
+                  "default": true,
+                  "description": "Allow a worker to submit child Work. Set to false for a leaf worker that can read the queue and finish its Claim but cannot submit Work. Requires worker: true."
+                },
+                "schedule-pool": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+                  "default": "default",
+                  "description": "Pool that receives the Work a scheduled run of this worker submits. Requires worker: true and on.schedule; the pool must be configured in aw.json work_queue.pools."
+                },
+                "backoff-size": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4096,
+                  "description": "Producer backoff threshold. While this workflow has at least this many pending (available or claimed) Work items it submitted in the queue, its scheduled runs produce on the schedule with twice the interval. Requires exactly one fuzzy on.schedule entry and a scheduled worker or dispatcher."
+                },
+                "backoff-step": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 4096,
+                  "description": "Pending Work beyond backoff-size per further doubling of the schedule interval. Requires backoff-size; without it the interval doubles once."
                 },
                 "issues": {
-                  "description": "Mirror only this run's admitted Work and original authenticated Claims to GitHub Issues. Git remains authoritative; requires installed projector rules.",
+                  "description": "Workflow-level Issue projection setting; conflicts with aw.json work_queue.issues, which is preferred. Git remains authoritative; projection is best-effort.",
                   "oneOf": [
                     { "type": "boolean" },
                     {
@@ -5631,7 +5772,7 @@
                           "maxLength": 33,
                           "pattern": "\\S",
                           "default": "work",
-                          "description": "Repository label prefix; GitHub labels are limited to 50 characters, leaving at most 33 bytes for the prefix before the longest status suffix, ': Needs attention'."
+                          "description": "Base label for projected Issues (at most 33 UTF-8 bytes); project-mode task Issues also carry <label>:<pool>."
                         }
                       }
                     }
@@ -5641,11 +5782,11 @@
                   "type": "object",
                   "additionalProperties": false,
                   "description": "Declare one schema-validated JSON memory snapshot per Claim. The compiler supplies credential-free preparation and protected immutable git-tree delivery.",
-                  "required": ["path", "target-repo", "base-revision", "branch-prefix", "schema"],
+                  "required": ["path", "target-repo", "branch-prefix", "schema"],
                   "properties": {
                     "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z_0-9]*$", "maxLength": 64, "default": "persist_work_queue_memory" },
                     "path": { "type": "string", "minLength": 1, "maxLength": 256, "description": "Fixed relative JSON file path in the snapshot tree." },
-                    "target-repo": { "type": "string", "description": "Fixed repository also authorized by the installed immutable Work scope." },
+                    "target-repo": { "type": "string", "description": "Fixed repository that receives the memory snapshot; it must equal the worker profile's effect scope." },
                     "base-revision": { "type": "string", "pattern": "^[a-f0-9]{40}$|^[a-f0-9]{64}$" },
                     "branch-prefix": { "type": "string", "minLength": 1 },
                     "max-bytes": { "type": "integer", "minimum": 1, "maximum": 262144, "default": 262144 },
@@ -5704,7 +5845,7 @@
                   "items": {
                     "type": "string"
                   },
-                  "description": "List of allowed file extensions (e.g., [\".json\", \".txt\"]). Default: [\".json\", \".jsonl\", \".txt\", \".md\", \".csv\"]"
+                  "description": "List of allowed file extensions (e.g., [\".json\", \".txt\"]). By default, all extensions are allowed."
                 },
                 "validation": {
                   "type": "object",
@@ -5791,7 +5932,7 @@
                     "items": {
                       "type": "string"
                     },
-                    "description": "List of allowed file extensions (e.g., [\".json\", \".txt\"]). Default: [\".json\", \".jsonl\", \".txt\", \".md\", \".csv\"]"
+                    "description": "List of allowed file extensions (e.g., [\".json\", \".txt\"]). By default, all extensions are allowed."
                   },
                   "validation": {
                     "type": "object",
@@ -6033,6 +6174,7 @@
             {
               "type": "object",
               "description": "Configuration for persisting memory in a managed issue/PR comment. Memory is materialized to files for agent editing and synchronized back after execution.",
+              "not": { "required": ["github-app", "github-token"] },
               "properties": {
                 "max": {
                   "description": "Maximum number of comment_memory updates to process (default: 1). Supports integer or GitHub Actions expression.",
@@ -6078,6 +6220,10 @@
                   "$ref": "#/$defs/github_token_same_job",
                   "description": "GitHub token to use for comment-memory operations. Overrides global github-token if specified."
                 },
+                "github-app": {
+                  "$ref": "#/$defs/github_app",
+                  "description": "Mint an installation token for managed comment writes instead of using github-token."
+                },
                 "staged": {
                   "$ref": "#/$defs/templatable_boolean",
                   "description": "When true, emit step summary messages instead of making GitHub API calls for this specific output type (preview mode)",
@@ -6085,7 +6231,7 @@
                 },
                 "issue-intent": {
                   "type": "boolean",
-                  "description": "Enable issue-intent metadata support (rationale/confidence/suggest) for this output type."
+                  "description": "Experimental: Enable issue-intent metadata support (rationale/confidence/suggest) for this output type. Disabled by default; set to true to opt in (makes rationale and confidence required)."
                 },
                 "samples": {
                   "description": "Internal hidden feature. Optional list of declarative sample payloads that exercise this safe-output handler. Used by the hidden `gh aw compile --use-samples` flag to replace the agentic step with a deterministic replay through the safe-outputs MCP server. Each entry should conform to the corresponding MCP tool inputSchema; recognized sidecar keys (currently `patch` for create-pull-request and push-to-pull-request-branch) are stripped before schema validation and consumed by the replay driver.",
@@ -6537,44 +6683,8 @@
       "additionalProperties": false
     },
     "lsp": {
-      "type": "object",
-      "description": "\u26a0\ufe0f Experimental. Top-level Language Server Protocol (LSP) configuration for Copilot CLI. Each key is a language identifier and each value defines the server command, args, and file extension mappings. Using this field emits a compile-time warning.",
-      "patternProperties": {
-        "^[a-zA-Z0-9_-]+$": {
-          "type": "object",
-          "properties": {
-            "command": {
-              "type": "string",
-              "minLength": 1,
-              "description": "Executable command for the language server"
-            },
-            "args": {
-              "type": "array",
-              "description": "Optional command-line arguments passed to the language server executable",
-              "items": {
-                "type": "string"
-              }
-            },
-            "fileExtensions": {
-              "type": "object",
-              "description": "Map of file extension to language id, for example {\".ts\": \"typescript\"}",
-              "minProperties": 1,
-              "additionalProperties": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
-            "version": {
-              "type": "string",
-              "minLength": 1,
-              "description": "Package version to install for this language server (e.g. \"5.8.3\"). Overrides the built-in pinned default. Has no effect for custom servers not in the built-in install spec table."
-            }
-          },
-          "required": ["command", "fileExtensions"],
-          "additionalProperties": false
-        }
-      },
-      "additionalProperties": false
+      "description": "Legacy top-level Language Server Protocol (LSP) configuration for Copilot CLI. Use tools.lsp.servers instead. Run gh aw fix to migrate.",
+      "allOf": [{ "$ref": "#/$defs/lspServers" }]
     },
     "cache": {
       "description": "Cache configuration for workflow (uses actions/cache syntax)",
@@ -6719,7 +6829,7 @@
     },
     "safe-outputs": {
       "type": "object",
-      "$comment": "Required if workflow creates or modifies GitHub resources. Operations requiring safe-outputs: approve-workflow-run, autofix-code-scanning-alert, add-comment, add-labels, add-reviewer, assign-milestone, assign-to-agent, assign-to-user, close-discussion, close-issue, close-pull-request, create-agent-session, create-agent-task (deprecated, use create-agent-session), create-check-run, create-code-scanning-alert, create-discussion, create-issue, create-project, create-project-status-update, create-pull-request, create-pull-request-review-comment, dispatch-workflow, hide-comment, link-sub-issue, mark-pull-request-as-ready-for-review, merge-pull-request, report-missing-data, report-missing-tool, noop, push-to-pull-request-branch, remove-labels, reply-to-pull-request-review-comment, resolve-pull-request-review-thread, set-issue-field, set-issue-type, submit-pull-request-review, threat-detection, unassign-from-user, update-discussion, update-issue, update-project, update-pull-request, update-release, upload-artifact, upload-asset, upload-code-coverage. See documentation for complete details.",
+      "$comment": "Required if workflow creates or modifies GitHub resources. Operations requiring safe-outputs: approve-workflow-run, autofix-code-scanning-alert, add-comment, add-labels, add-reviewer, assign-milestone, assign-to-agent, assign-to-user, close-discussion, close-issue, close-pull-request, create-agent-session, create-agent-task (deprecated, use create-agent-session), create-check-run, create-code-scanning-alert, create-discussion, create-issue, create-project, create-project-status-update, create-pull-request, create-pull-request-artifact, create-pull-request-review-comment, dispatch-workflow, hide-comment, link-sub-issue, mark-pull-request-as-ready-for-review, merge-pull-request, report-missing-data, report-missing-tool, noop, push-to-pull-request-branch, remove-labels, reply-to-pull-request-review-comment, resolve-pull-request-review-thread, set-issue-field, set-issue-status, set-issue-type, submit-pull-request-review, threat-detection, unassign-from-user, update-discussion, update-issue, update-project, update-pull-request, update-release, upload-artifact, upload-asset, upload-code-coverage. See documentation for complete details.",
       "description": "Safe output processing configuration that automatically creates GitHub issues, comments, and pull requests from AI workflow output without requiring write permissions in the main job",
       "examples": [
         {
@@ -6823,6 +6933,21 @@
                   "items": {
                     "type": "string"
                   }
+                },
+                "draft": {
+                  "type": "boolean",
+                  "description": "Enforce creation with the native Draft issue status when true, or disallow that status when false. True requires features.draft-issues: true in the main workflow. When omitted, planning-status and allowed-statuses control status selection."
+                },
+                "planning-status": {
+                  "$ref": "#/$defs/issuePlanningStatus",
+                  "description": "Default native planning status for newly created issues. Only open-category statuses (backlog, planned, started) are accepted."
+                },
+                "allowed-statuses": {
+                  "type": "array",
+                  "items": { "$ref": "#/$defs/issuePlanningStatus" },
+                  "minItems": 1,
+                  "maxItems": 50,
+                  "description": "Allowed native planning status names or integer IDs for created issues, including the configured default."
                 },
                 "max-issue-artifacts": {
                   "type": "integer",
@@ -6956,7 +7081,7 @@
                 },
                 "issue-intent": {
                   "type": "boolean",
-                  "description": "Enable issue-intent metadata support (rationale/confidence/suggest) for this output type."
+                  "description": "Experimental: Enable issue-intent metadata support (rationale/confidence/suggest) for this output type. Disabled by default; set to true to opt in (makes rationale and confidence required)."
                 },
                 "samples": {
                   "description": "Internal hidden feature. Optional list of declarative sample payloads that exercise this safe-output handler. Used by the hidden `gh aw compile --use-samples` flag to replace the agentic step with a deterministic replay through the safe-outputs MCP server. Each entry should conform to the corresponding MCP tool inputSchema; recognized sidecar keys (currently `patch` for create-pull-request and push-to-pull-request-branch) are stripped before schema validation and consumed by the replay driver.",
@@ -7068,7 +7193,7 @@
                 },
                 "issue-intent": {
                   "type": "boolean",
-                  "description": "Enable issue-intent metadata support (rationale/confidence/suggest) for this output type."
+                  "description": "Experimental: Enable issue-intent metadata support (rationale/confidence/suggest) for this output type. Disabled by default; set to true to opt in (makes rationale and confidence required)."
                 },
                 "samples": {
                   "description": "Internal hidden feature. Optional list of declarative sample payloads that exercise this safe-output handler. Used by the hidden `gh aw compile --use-samples` flag to replace the agentic step with a deterministic replay through the safe-outputs MCP server. Each entry should conform to the corresponding MCP tool inputSchema; recognized sidecar keys (currently `patch` for create-pull-request and push-to-pull-request-branch) are stripped before schema validation and consumed by the replay driver.",
@@ -7332,10 +7457,12 @@
               "additionalProperties": false,
               "examples": [
                 {
+                  "project": "https://github.com/orgs/myorg/projects/123",
                   "max": 15
                 },
                 {
                   "github-token": "${{ secrets.PROJECT_GITHUB_TOKEN }}",
+                  "project": "https://github.com/orgs/myorg/projects/123",
                   "max": 15
                 }
               ]
@@ -7511,7 +7638,7 @@
                 },
                 "project": {
                   "type": "string",
-                  "description": "Target project URL for status update operations. This is required in the configuration for documentation purposes. Agent messages MUST explicitly include the project field in their output - the configured value is not used as a fallback. Must be a valid GitHub Projects v2 URL.",
+                  "description": "Target project URL for status update operations. This is required in the configuration and selects project/token setup, but is not a fallback for agent messages, which MUST explicitly include the project field. Must be a valid GitHub Projects v2 URL.",
                   "pattern": "^https://github\\.com/(users|orgs)/([^/]+|<[A-Z_]+>)/projects/(\\d+|<[A-Z_]+>)$",
                   "examples": ["https://github.com/orgs/myorg/projects/123", "https://github.com/users/username/projects/456"]
                 },
@@ -7544,10 +7671,12 @@
               "additionalProperties": false,
               "examples": [
                 {
+                  "project": "https://github.com/orgs/myorg/projects/123",
                   "max": 1
                 },
                 {
                   "github-token": "${{ secrets.GH_AW_PROJECT_GITHUB_TOKEN }}",
+                  "project": "https://github.com/orgs/myorg/projects/123",
                   "max": 1
                 }
               ]
@@ -8009,7 +8138,7 @@
                 },
                 "issue-intent": {
                   "type": "boolean",
-                  "description": "Enable issue-intent metadata support (rationale/confidence/suggest) for this output type."
+                  "description": "Experimental: Enable issue-intent metadata support (rationale/confidence/suggest) for this output type. Disabled by default; set to true to opt in (makes rationale and confidence required)."
                 },
                 "samples": {
                   "description": "Internal hidden feature. Optional list of declarative sample payloads that exercise this safe-output handler. Used by the hidden `gh aw compile --use-samples` flag to replace the agentic step with a deterministic replay through the safe-outputs MCP server. Each entry should conform to the corresponding MCP tool inputSchema; recognized sidecar keys (currently `patch` for create-pull-request and push-to-pull-request-branch) are stripped before schema validation and consumed by the replay driver.",
@@ -8759,6 +8888,16 @@
                   "$ref": "#/$defs/github_token_same_job",
                   "description": "Optional GitHub token used only for branch writes to head-repo. Use this when the upstream PR repository and the fork head repository require different credentials."
                 },
+                "review": {
+                  "type": "object",
+                  "description": "Separate credentials used only to publish automated REQUEST_CHANGES reviews for protected files or detection cautions. Use an identity distinct from the PR author.",
+                  "additionalProperties": false,
+                  "properties": {
+                    "github-token": { "$ref": "#/$defs/github_token_same_job" },
+                    "github-app": { "$ref": "#/$defs/github_app" }
+                  },
+                  "oneOf": [{ "required": ["github-token"] }, { "required": ["github-app"] }]
+                },
                 "head-github-app": {
                   "$ref": "#/$defs/github_app",
                   "description": "Optional GitHub App credentials to mint an ephemeral token for head-repo branch writes at runtime. When configured, the minted token takes precedence over head-github-token. The app installation must have contents: write on head-repo."
@@ -8854,6 +8993,13 @@
                   "type": "integer",
                   "description": "Maximum allowed number of unique files in a create-pull-request patch. Overrides safe-outputs max-patch-files for this output type. Defaults to 100 when unset.",
                   "minimum": 1
+                },
+                "max-artifacts": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 5,
+                  "default": 0,
+                  "description": "Maximum number of pull request artifacts the agent can publish on each created pull request through the create_pull_request artifacts field (default: 0). Set a positive value to opt in; 0 disables pull request artifacts. Artifacts are published on GitHub.com only, in the workflow repository, after threat detection succeeds."
                 },
                 "footer": {
                   "type": "boolean",
@@ -8954,7 +9100,7 @@
                 },
                 "recreate-ref": {
                   "type": "boolean",
-                  "description": "When true (and preserve-branch-name is true), allows the handler to force-delete an existing remote branch ref and recreate it from the agent's local HEAD. When false (default), if the agent-specified branch already exists on the remote with preserve-branch-name enabled, the handler falls back (e.g. opens an issue) rather than overwriting the remote ref. Useful for long-lived reusable branches whose previous PR was merged.",
+                  "description": "When true (and preserve-branch-name is true), allows the handler to replace an existing remote branch in place without deleting it. The replacement is refused if the remote head has changed. When false (default), a branch collision with preserve-branch-name enabled invokes the configured fallback instead.",
                   "default": false
                 },
                 "exclude-lock-yml": {
@@ -8984,6 +9130,12 @@
                     }
                   ],
                   "description": "Transport format for packaging changes. \"bundle\" (default) uses git bundle. \"am\" uses git format-patch/git am. Accepts a GitHub Actions expression for reusable workflows."
+                },
+                "initial-commit": {
+                  "type": "string",
+                  "enum": ["graphql", "rest"],
+                  "default": "graphql",
+                  "description": "API used for the initial signed commit on a new pull request branch. \"graphql\" (default) creates the branch before committing with GraphQL. \"rest\" creates the commit with REST before creating the branch ref."
                 },
                 "signed-commits": {
                   "type": "boolean",
@@ -9136,6 +9288,10 @@
                   "type": "string",
                   "description": "Pin the review to this specific commit SHA. When set, the review is attributed to this commit instead of the current PR head. GitHub will mark the review as outdated if the PR head has since moved."
                 },
+                "require-fresh-snapshot": {
+                  "type": "boolean",
+                  "description": "Require the triggering pull request's head and base SHAs to still match at publication, and skip duplicate submitted reviews for the same workflow and snapshot. Applies to the entire buffered review."
+                },
                 "github-app": {
                   "$ref": "#/$defs/github_app",
                   "description": "GitHub App authentication. Mints a short-lived installation access token via actions/create-github-app-token. Mutually exclusive with github-token."
@@ -9253,6 +9409,10 @@
                 "commit-id": {
                   "type": "string",
                   "description": "Pin the review to this specific commit SHA. When set, the review is attributed to this commit instead of the current PR head. GitHub will mark the review as outdated if the PR head has since moved."
+                },
+                "require-fresh-snapshot": {
+                  "type": "boolean",
+                  "description": "Require the triggering pull request's head and base SHAs to still match at publication, and skip duplicate submitted reviews for the same workflow and snapshot. Applies to the entire buffered review."
                 },
                 "github-app": {
                   "$ref": "#/$defs/github_app",
@@ -9677,6 +9837,60 @@
           ],
           "description": "Enable AI agents to create autofixes for code scanning alerts using the GitHub REST API."
         },
+        "create-pull-request-artifact": {
+          "type": ["object", "null"],
+          "description": "Experimental: Publish an artifact for the evaluated PR head in this repository after AI threat detection.",
+          "properties": {
+            "authorization": { "$ref": "#/$defs/safeOutputAuthorization" },
+            "max": {
+              "description": "Maximum artifacts to publish per run, from 1 to 5 (default: 1).",
+              "oneOf": [
+                { "type": "integer", "minimum": 1, "maximum": 5 },
+                { "type": "string", "pattern": "^\\$\\{\\{.*\\}\\}$" }
+              ]
+            },
+            "max-size": {
+              "$ref": "#/$defs/prArtifactSize",
+              "description": "Maximum UTF-8 bytes per report before and after sanitization and attachment substitution (default 32 KiB)."
+            },
+            "allowed-extensions": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^\\.[a-z0-9][a-z0-9_-]{0,126}$" },
+              "description": "Allowed lowercase extensions for local report files and PNG attachments, e.g. [.md, .html, .png]. Omit to permit any UTF-8 report filename. Attachments remain PNG only."
+            },
+            "max-attachments": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3,
+              "default": 3,
+              "description": "Maximum PNG attachments per Markdown report. Set to 0 to disable."
+            },
+            "max-attachments-size": {
+              "$ref": "#/$defs/prArtifactSize",
+              "description": "Combined PNG byte limit per report before base64 encoding (default 32 KiB)."
+            },
+            "allowed-types": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "enum": ["generic", "embedded_html"] },
+              "description": "Allowed artifact types. Omit to allow both."
+            },
+            "target": {
+              "description": "Target pull request: 'triggering' (default), '*' (agent supplies the number), or a fixed positive number.",
+              "oneOf": [
+                { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                { "type": "string", "pattern": "^(triggering|\\*|#?[1-9][0-9]*)$" }
+              ]
+            },
+            "github-token": { "$ref": "#/$defs/github_token_same_job" },
+            "github-app": { "$ref": "#/$defs/github_app" },
+            "staged": { "$ref": "#/$defs/templatable_boolean" }
+          },
+          "additionalProperties": false
+        },
         "create-check-run": {
           "oneOf": [
             {
@@ -9861,7 +10075,7 @@
                 },
                 "issue-intent": {
                   "type": "boolean",
-                  "description": "Enable issue-intent metadata support (rationale/confidence/suggest) for this output type."
+                  "description": "Experimental: Enable issue-intent metadata support (rationale/confidence/suggest) for this output type. Disabled by default; set to true to opt in (makes rationale and confidence required)."
                 },
                 "create-if-missing": {
                   "type": "boolean",
@@ -10362,7 +10576,7 @@
                 },
                 "issue-intent": {
                   "type": "boolean",
-                  "description": "Enable issue-intent metadata support (rationale/confidence/suggest) for this output type."
+                  "description": "Experimental: Enable issue-intent metadata support (rationale/confidence/suggest) for this output type. Disabled by default; set to true to opt in (makes rationale and confidence required)."
                 },
                 "samples": {
                   "description": "Internal hidden feature. Optional list of declarative sample payloads that exercise this safe-output handler. Used by the hidden `gh aw compile --use-samples` flag to replace the agentic step with a deterministic replay through the safe-outputs MCP server. Each entry should conform to the corresponding MCP tool inputSchema; recognized sidecar keys (currently `patch` for create-pull-request and push-to-pull-request-branch) are stripped before schema validation and consumed by the replay driver.",
@@ -10460,7 +10674,7 @@
                 },
                 "issue-intent": {
                   "type": "boolean",
-                  "description": "Enable issue-intent metadata support (rationale/confidence/suggest) for this output type."
+                  "description": "Experimental: Enable issue-intent metadata support (rationale/confidence/suggest) for this output type. Disabled by default; set to true to opt in (makes rationale and confidence required)."
                 },
                 "samples": {
                   "description": "Internal hidden feature. Optional list of declarative sample payloads that exercise this safe-output handler. Used by the hidden `gh aw compile --use-samples` flag to replace the agentic step with a deterministic replay through the safe-outputs MCP server. Each entry should conform to the corresponding MCP tool inputSchema; recognized sidecar keys (currently `patch` for create-pull-request and push-to-pull-request-branch) are stripped before schema validation and consumed by the replay driver.",
@@ -10711,6 +10925,53 @@
           ],
           "description": "Enable AI agents to create hierarchical relationships between issues using GitHub's sub-issue (tasklist) feature."
         },
+        "create-issue-artifact": {
+          "type": ["object", "null"],
+          "description": "Experimental. Create an artifact on a GitHub issue after AI threat detection. Configure max (1–5, default 1), max-size (default 1 MiB), and allowed-types (default all supported types).",
+          "properties": {
+            "authorization": { "$ref": "#/$defs/safeOutputAuthorization" },
+            "max": {
+              "description": "Maximum artifacts to create per run, from 1 to 5 (default: 1).",
+              "oneOf": [
+                { "type": "integer", "minimum": 1, "maximum": 5 },
+                { "type": "string", "pattern": "^\\$\\{\\{.*\\}\\}$" }
+              ]
+            },
+            "max-size": {
+              "type": ["integer", "string"],
+              "minimum": 1,
+              "maximum": 9007199254740991,
+              "maxLength": 64,
+              "pattern": "^\\s*[0-9]+(?:\\.[0-9]+)?\\s*(?:[bB]|[kKmMgGtT](?:[iI]?[bB])?)?\\s*$",
+              "default": 1048576,
+              "description": "Maximum UTF-8 bytes per artifact body (default: 1 MiB). The detector's aggregate agent-output budget also applies."
+            },
+            "allowed-types": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "enum": ["generic", "plan", "link", "embedded_html"] },
+              "description": "Allowed artifact types. Omit to allow all supported types."
+            },
+            "target": {
+              "type": "string",
+              "description": "Target issue: 'triggering' (default), '*' (agent supplies the issue number), or a fixed issue number."
+            },
+            "target-repo": {
+              "type": "string",
+              "description": "Default repository in owner/repo format."
+            },
+            "allowed-repos": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Additional repositories the agent may target."
+            },
+            "github-token": { "$ref": "#/$defs/github_token_same_job" },
+            "github-app": { "$ref": "#/$defs/github_app" },
+            "staged": { "$ref": "#/$defs/templatable_boolean" }
+          },
+          "additionalProperties": false
+        },
         "update-issue": {
           "oneOf": [
             {
@@ -10849,6 +11110,11 @@
                 "target": {
                   "type": "string",
                   "description": "Target for updates: 'triggering' (default), '*' (any PR), or explicit PR number"
+                },
+                "required-author": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Only update pull requests opened by this GitHub login, or app/<slug> for a GitHub App bot"
                 },
                 "title": {
                   "type": "boolean",
@@ -11156,6 +11422,11 @@
                 "required-title-prefix": {
                   "type": "string",
                   "description": "Required prefix for pull request title. Only pull requests with this prefix will be accepted."
+                },
+                "required-author": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Only push to pull requests opened by this GitHub login, or app/<slug> for a GitHub App bot"
                 },
                 "title-prefix": {
                   "type": "string",
@@ -11484,6 +11755,61 @@
           ],
           "description": "Enable AI agents to minimize (hide) comments on issues or pull requests based on relevance, spam detection, or moderation rules."
         },
+        "set-issue-status": {
+          "description": "Change native issue planning status, separately from legacy update-issue.status open/closed state.",
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "authorization": { "$ref": "#/$defs/safeOutputAuthorization" },
+                "allowed": {
+                  "type": "array",
+                  "items": { "$ref": "#/$defs/issuePlanningStatus" },
+                  "minItems": 1,
+                  "maxItems": 50,
+                  "description": "Allowed native planning status names or integer IDs. Omit to allow any status, subject to allow-close and allow-reopen."
+                },
+                "allow-close": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Allow transitions from open to closed status categories."
+                },
+                "allow-reopen": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Allow transitions from closed to open status categories."
+                },
+                "max": {
+                  "description": "Maximum operations (default: 5).",
+                  "oneOf": [
+                    { "type": "integer", "minimum": 1 },
+                    { "type": "string", "pattern": "^\\$\\{\\{.*\\}\\}$" }
+                  ]
+                },
+                "target": {
+                  "type": "string",
+                  "description": "Target issue: 'triggering' (default), '*' (any issue), or an explicit issue number."
+                },
+                "target-repo": { "type": "string", "description": "Target repository in owner/repo format." },
+                "allowed-repos": { "type": "array", "items": { "type": "string" } },
+                "required-labels": { "type": "array", "items": { "type": "string" } },
+                "required-title-prefix": { "type": "string" },
+                "github-token": { "$ref": "#/$defs/github_token_same_job" },
+                "head-github-token": { "$ref": "#/$defs/github_token_same_job" },
+                "github-app": { "$ref": "#/$defs/github_app" },
+                "staged": { "$ref": "#/$defs/templatable_boolean" },
+                "samples": {
+                  "oneOf": [
+                    { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+                    { "type": "object", "additionalProperties": true }
+                  ]
+                }
+              }
+            }
+          ]
+        },
         "set-issue-type": {
           "oneOf": [
             {
@@ -11543,7 +11869,7 @@
                 },
                 "issue-intent": {
                   "type": "boolean",
-                  "description": "Enable issue-intent metadata support (rationale/confidence/suggest) for this output type."
+                  "description": "Experimental: Enable issue-intent metadata support (rationale/confidence/suggest) for this output type. Disabled by default; set to true to opt in (makes rationale and confidence required)."
                 },
                 "staged": {
                   "$ref": "#/$defs/templatable_boolean",
@@ -11640,7 +11966,7 @@
                 },
                 "issue-intent": {
                   "type": "boolean",
-                  "description": "Enable issue-intent metadata support (rationale/confidence/suggest) for this output type."
+                  "description": "Experimental: Enable issue-intent metadata support (rationale/confidence/suggest) for this output type. Disabled by default; set to true to opt in (makes rationale and confidence required)."
                 },
                 "staged": {
                   "$ref": "#/$defs/templatable_boolean",
@@ -12725,12 +13051,12 @@
                       "description": "Disable AI engine for threat detection (only run custom steps)"
                     },
                     {
-                      "$ref": "#/$defs/engine_config"
+                      "$ref": "#/$defs/detection_engine_config"
                     }
                   ]
                 },
                 "engine-config": {
-                  "$ref": "#/$defs/engine_config",
+                  "$ref": "#/$defs/detection_engine_config",
                   "description": "Extended engine configuration for threat detection."
                 },
                 "model": {
@@ -12780,7 +13106,7 @@
                 },
                 "runs-on": {
                   "$ref": "#/$defs/github_actions_runs_on",
-                  "description": "Runner specification for the detection job. Overrides agent.runs-on for the detection job only. Supports string, array, or runner-group object forms. Defaults to agent.runs-on.",
+                  "description": "Runner specification for the detection job. Applies only to the detection job and does not inherit `agent.runs-on`. Supports string, array, or runner-group object forms. Defaults to GitHub-hosted `ubuntu-latest`.",
                   "examples": [
                     "ubuntu-latest",
                     ["self-hosted", "linux", "x64"],
@@ -12794,6 +13120,14 @@
                   "type": "string",
                   "description": "GitHub Actions environment override for the detection job."
                 },
+                "npm-lockfile-packages": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 8,
+                  "uniqueItems": true,
+                  "items": { "type": "string", "maxLength": 214, "pattern": "^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$" },
+                  "description": "Public npm packages whose lockfile updates the bundled detector should compare with registry metadata. Requires explicit network.allowed access to node or registry.npmjs.org."
+                },
                 "ca-cert": {
                   "oneOf": [
                     {
@@ -12806,13 +13140,6 @@
                   ],
                   "description": "Absolute host path to an additional CA certificate for the detection job's API proxy upstream TLS verification. Defaults to sandbox.agent.ca-cert when unset or empty and the detection engine matches the agent engine; set to false to disable inheritance. The file must exist on the detection runner before engine execution; use threat-detection.steps to create it. Requires AWF v0.28.10 or later.",
                   "examples": ["/tmp/detection-ca.pem", false]
-                },
-                "artifact-base-url": {
-                  "type": "string",
-                  "format": "uri",
-                  "pattern": "^https://\\S+$",
-                  "description": "Optional HTTPS base URL for a mirror of pinned threat-detect release assets. The compiler appends the pinned release tag and asset name; compiler-supplied SHA-256 digests remain authoritative.",
-                  "examples": ["https://artifacts.example.com/gh-aw-threat-detection/releases/download"]
                 },
                 "continue-on-error": {
                   "$ref": "#/$defs/templatable_boolean",
@@ -12836,6 +13163,7 @@
             "^[a-zA-Z_][a-zA-Z0-9_-]*$": {
               "type": "object",
               "description": "Custom safe-output job configuration. The job name will be normalized to use underscores instead of dashes.",
+              "not": { "required": ["github-app", "github-token"] },
               "properties": {
                 "authorization": { "$ref": "#/$defs/safeOutputAuthorization" },
                 "staged": { "$ref": "#/$defs/templatable_boolean" },
@@ -13460,6 +13788,11 @@
           "default": false,
           "examples": [false, true]
         },
+        "report-issues": {
+          "type": "boolean",
+          "description": "Set to false to disable issue reporting and issues: write in the conclusion job, overriding other reporting settings. Incompatible conclusion features must be disabled.",
+          "default": true
+        },
         "report-failure-as-issue": {
           "oneOf": [
             {
@@ -13470,7 +13803,7 @@
               "description": "List of failure categories that should trigger issue creation. Categories can be prefixed with '!' to exclude them (e.g., '!inference_access_error'). If only non-prefixed categories are specified, only those categories trigger issues. If only prefixed (excluded) categories are specified, all categories except those trigger issues. If both are specified, categories must match included AND not match excluded. Common categories: agent_failure, activation_failed, timed_out, transport_wedge, missing_safe_outputs, report_incomplete, missing_tool, missing_data, inference_access_error, model_endpoint_mismatch, mcp_policy_error, ai_credits_rate_limit_error, max_ai_credits_exceeded, daily_ai_credits_unknown.",
               "items": {
                 "type": "string",
-                "pattern": "^!?(agent_failure|activation_failed|timed_out|transport_wedge|missing_safe_outputs|report_incomplete|agent_startup_failure|engine_driver_failure|secret_redaction_failure|safeoutputs_cli_error|invalid_safe_outputs|missing_terminal_safe_output|missing_tool|missing_data|tool_denials_exceeded|cache_miss_misconfiguration|secret_verification_failed|inference_access_error|copilot_org_billing_error|mcp_policy_error|model_not_supported_error|model_endpoint_mismatch|ai_credits_rate_limit_error|unknown_model_ai_credits|max_ai_credits_exceeded|app_token_minting_failed|lockdown_check_failed|stale_lock_file_failed|daily_ai_credits_exceeded|daily_ai_credits_unknown|assignment_errors|assign_copilot_failures|skill_install_failures|create_discussion_errors|code_push_failures|repo_memory_validation_errors|push_repo_memory_failure)$"
+                "pattern": "^!?(agent_failure|activation_failed|timed_out|transport_wedge|missing_safe_outputs|report_incomplete|agent_startup_failure|engine_driver_failure|secret_redaction_failure|safeoutputs_cli_error|invalid_safe_outputs|missing_terminal_safe_output|missing_tool|missing_data|tool_denials_exceeded|cache_miss_misconfiguration|secret_verification_failed|inference_access_error|authentication_failed|copilot_org_billing_error|mcp_policy_error|model_not_supported_error|model_endpoint_mismatch|ai_credits_rate_limit_error|unknown_model_ai_credits|max_ai_credits_exceeded|app_token_minting_failed|lockdown_check_failed|stale_lock_file_failed|daily_ai_credits_exceeded|daily_ai_credits_unknown|assignment_errors|assign_copilot_failures|skill_install_failures|create_discussion_errors|code_push_failures|repo_memory_validation_errors|push_repo_memory_failure)$"
               },
               "minItems": 1,
               "uniqueItems": true
@@ -13670,6 +14003,59 @@
               "additionalProperties": false
             }
           }
+        },
+        "request-continuation": {
+          "description": "Opt-in request for follow-up work. Without route it is metadata only and does not resume work or dispatch a workflow. With route, one accepted request starts one new task: a dependent queue successor (workqueue), a queue successor gated on operator approval of a new issue (issue), or a dispatch of another workflow in this repository (dispatch).",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "authorization": { "$ref": "#/$defs/safeOutputAuthorization" },
+                "max": {
+                  "description": "Maximum number of continuation requests (default: 1). A routed continuation accepts exactly one request: omit max or set max: 1.",
+                  "oneOf": [
+                    { "type": "integer", "minimum": 1 },
+                    { "type": "string", "pattern": "^\\$\\{\\{.*\\}\\}$" }
+                  ]
+                },
+                "route": {
+                  "description": "Hand an accepted request to a new task. workqueue and issue require a work-queue worker (tools.work-queue.worker: true); dispatch requires an ordinary workflow.",
+                  "type": "string",
+                  "enum": ["workqueue", "issue", "dispatch"]
+                },
+                "workflow": {
+                  "description": "Workflow ID (file basename without extension) in this repository to dispatch. Required for route: dispatch only. The target must declare a workflow_dispatch string input named gh_aw_continuation.",
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+                },
+                "max-depth": {
+                  "description": "Maximum number of automatic continuation hops in one chain (default: 1). Valid for route: workqueue or dispatch.",
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16
+                }
+              },
+              "additionalProperties": false,
+              "allOf": [
+                {
+                  "if": { "required": ["route"] },
+                  "then": { "properties": { "max": { "const": 1 } } },
+                  "else": { "not": { "anyOf": [{ "required": ["workflow"] }, { "required": ["max-depth"] }] } }
+                },
+                {
+                  "if": { "properties": { "route": { "const": "dispatch" } }, "required": ["route"] },
+                  "then": { "required": ["workflow"] },
+                  "else": { "not": { "required": ["workflow"] } }
+                },
+                {
+                  "if": { "properties": { "route": { "const": "issue" } }, "required": ["route"] },
+                  "then": { "not": { "required": ["max-depth"] } }
+                }
+              ]
+            },
+            { "type": "null" },
+            { "type": "boolean" }
+          ]
         },
         "report-incomplete": {
           "oneOf": [
@@ -13921,8 +14307,35 @@
       "description": "Optional observability output settings for workflow runs.",
       "properties": {
         "otlp": {
+          "oneOf": [
+            { "$ref": "#/properties/observability/$defs/otlp_config" },
+            {
+              "type": "boolean",
+              "const": false,
+              "description": "Disable compiler-managed OTLP configuration, including defaults and imported settings, when set in the main workflow."
+            }
+          ]
+        }
+      },
+      "$defs": {
+        "otlp_config": {
           "type": "object",
           "description": "OTLP (OpenTelemetry Protocol) trace export configuration.",
+          "allOf": [
+            {
+              "if": {
+                "required": ["metrics-endpoint"]
+              },
+              "then": {
+                "required": ["endpoint"],
+                "properties": {
+                  "endpoint": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          ],
           "properties": {
             "endpoint": {
               "description": "OTLP endpoint configuration. Accepts a plain URL string (backward-compat), a single {url, headers} object, or an array of {url, headers} objects for multi-endpoint concurrent fan-out. Encoded as GH_AW_OTLP_ENDPOINTS (JSON array).",
@@ -13939,6 +14352,10 @@
                     "url": {
                       "type": "string",
                       "description": "OTLP collector endpoint URL (e.g. 'https://traces.example.com:4317'). Supports GitHub Actions expressions such as ${{ secrets.OTLP_ENDPOINT }}. When a static URL is provided, its hostname is automatically added to the network firewall allowlist."
+                    },
+                    "metrics-url": {
+                      "type": "string",
+                      "description": "Optional provider-independent OTLP metrics URL for this endpoint. Metrics are sent here instead of deriving the metrics signal URL from url."
                     },
                     "headers": {
                       "oneOf": [
@@ -13970,6 +14387,10 @@
                         "type": "string",
                         "description": "OTLP collector endpoint URL (e.g. 'https://traces.example.com:4317'). Supports GitHub Actions expressions such as ${{ secrets.OTLP_ENDPOINT }}. When a static URL is provided, its hostname is automatically added to the network firewall allowlist."
                       },
+                      "metrics-url": {
+                        "type": "string",
+                        "description": "Optional provider-independent OTLP metrics URL for this endpoint. Metrics are sent here instead of deriving the metrics signal URL from url."
+                      },
                       "headers": {
                         "oneOf": [
                           {
@@ -13990,6 +14411,10 @@
                   }
                 }
               ]
+            },
+            "metrics-endpoint": {
+              "type": "string",
+              "description": "Optional provider-independent OTLP metrics collector URL. Supports GitHub Actions expressions. When omitted, metrics continue to use each endpoint's metrics-url or the legacy trace endpoint."
             },
             "headers": {
               "description": "HTTP headers for the backward-compat string endpoint form. Only used when endpoint is a plain string; object/array endpoint entries carry their own per-endpoint headers.",
@@ -14028,9 +14453,12 @@
               }
             },
             "github-app": {
-              "description": "Optional runtime authentication for OTLP export. Supports GitHub App credentials (client-id/app-id + private-key) for token minting, or implicit GitHub OIDC mode when the github-app object is present without credentials.",
+              "description": "Mint an installation token with a private key or workload federation. An empty object selects direct GitHub OIDC instead.",
               "type": "object",
+              "if": { "required": ["workload-federation"] },
+              "then": { "$ref": "#/$defs/federated_github_app" },
               "properties": {
+                "workload-federation": { "$ref": "#/$defs/github_app/properties/workload-federation" },
                 "app-id": {
                   "type": "string",
                   "description": "Deprecated alias for client-id. GitHub App ID/client ID (e.g., '${{ vars.APP_ID }}')."
@@ -14056,12 +14484,12 @@
             },
             "workload-identity": {
               "type": "object",
-              "description": "Exchange a GitHub Actions OIDC token for a cloud access token before OTLP export. Google Workload Identity Federation is currently supported.",
-              "required": ["provider", "audience"],
+              "description": "Exchange a GitHub Actions OIDC token for a cloud access token before OTLP export.",
+              "required": ["provider"],
               "properties": {
                 "provider": {
                   "type": "string",
-                  "enum": ["google"],
+                  "enum": ["google", "azure"],
                   "description": "Cloud workload identity provider."
                 },
                 "audience": {
@@ -14071,8 +14499,55 @@
                 "service-account": {
                   "type": "string",
                   "description": "Optional Google service account email to impersonate after STS token exchange."
+                },
+                "azure-tenant-id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Azure tenant ID used for workload identity token exchange."
+                },
+                "azure-client-id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Azure application client ID used for workload identity token exchange."
+                },
+                "azure-cloud": {
+                  "description": "Azure cloud environment. Accepts public, usgovernment, or china; supports GitHub Actions expressions. Defaults to public Azure.",
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "enum": ["public", "usgovernment", "china"]
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\$\\{\\{.*\\}\\}$"
+                    }
+                  ]
                 }
               },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "provider": { "const": "google" }
+                    },
+                    "required": ["provider"]
+                  },
+                  "then": {
+                    "required": ["audience"]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "provider": { "const": "azure" }
+                    },
+                    "required": ["provider"]
+                  },
+                  "then": {
+                    "required": ["azure-tenant-id", "azure-client-id"]
+                  }
+                }
+              ],
               "additionalProperties": false
             }
           },
@@ -14485,6 +14960,16 @@
                   "type": "string"
                 }
               },
+              "maxLength": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum Unicode code points in a string input."
+              },
+              "pattern": {
+                "type": "string",
+                "maxLength": 1024,
+                "description": "Go RE2 regular expression, at most 1024 bytes, that a provided string input must match. Anchor it with ^ and $ to constrain the whole value. Defaults are not checked."
+              },
               "items": {
                 "type": "object",
                 "description": "Schema for individual array elements. Typically {\"type\": \"string\"}.",
@@ -14600,7 +15085,7 @@
       "examples": ["gpt-5.4", "claude-3-5-sonnet-20241022", "gpt-4"]
     },
     "model-routing": {
-      "description": "Set false to disable implicit main-agent routing without pinning a model, or give a shortlist for an explicit router model value. The shortlist changes no other model requests.",
+      "description": "Set false to disable implicit main-agent routing without pinning a model, or configure the router shortlist and adaptive routing. Adaptive routing does not itself enable model routing.",
       "oneOf": [
         {
           "type": "boolean",
@@ -14610,11 +15095,15 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["allowed-models"],
+          "minProperties": 1,
           "properties": {
             "allowed-models": {
               "$ref": "#/$defs/engine_config/oneOf/1/properties/model-routing/oneOf/0/properties/allowed-models",
-              "description": "Specify at least one exact model name or gh-aw alias. Declare one list across the workflow and its imports. The engine's capabilities and models.allowed/blocked still apply."
+              "description": "For a literal router model value, specify at least one exact model name or gh-aw alias. Declare one list across the workflow and its imports. The engine's capabilities and models.allowed/blocked still apply."
+            },
+            "adaptive": {
+              "type": "boolean",
+              "description": "Set true to record outcomes and use the workflow's history to adapt model selection. Requires a routed main agent on Copilot, Claude, Codex, or Pi and AWF v0.29.24 or newer with a compatible apiProxy image. Set false to override an import or repository default without disabling model routing."
             }
           }
         }
@@ -14749,6 +15238,14 @@
     }
   },
   "additionalProperties": false,
+  "not": {
+    "required": ["lsp", "tools"],
+    "properties": {
+      "tools": {
+        "required": ["lsp"]
+      }
+    }
+  },
   "allOf": [
     {
       "if": {
@@ -14838,6 +15335,69 @@
     }
   ],
   "$defs": {
+    "prArtifactSize": {
+      "type": ["integer", "string"],
+      "minimum": 1,
+      "maximum": 32768,
+      "maxLength": 64,
+      "pattern": "^\\s*[0-9]+(?:\\.[0-9]+)?\\s*(?:[bB]|[kKmMgGtT](?:[iI]?[bB])?)?\\s*$",
+      "default": 32768
+    },
+    "lspInstallPin": {
+      "type": "object",
+      "properties": {
+        "version": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "required": ["version", "sha256"],
+      "additionalProperties": false
+    },
+    "lspServers": {
+      "type": "object",
+      "patternProperties": {
+        "^[a-zA-Z0-9_-]+$": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Executable command for the language server"
+            },
+            "args": {
+              "type": "array",
+              "description": "Optional command-line arguments passed to the language server executable",
+              "items": {
+                "type": "string"
+              }
+            },
+            "fileExtensions": {
+              "type": "object",
+              "description": "Map of file extension to language id, for example {\".ts\": \"typescript\"}",
+              "minProperties": 1,
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Package version to install for built-in language servers that support overrides. The built-in TypeScript server accepts only its bundled lockfile version. Has no effect for custom servers."
+            }
+          },
+          "required": ["command", "fileExtensions"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "issuePlanningStatus": {
+      "description": "Native issue planning status name or positive integer ID.",
+      "oneOf": [
+        { "type": "string", "minLength": 1, "maxLength": 256, "pattern": ".*\\S.*" },
+        { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+      ]
+    },
     "safeOutputAuthorization": {
       "type": "object",
       "additionalProperties": false,
@@ -14878,6 +15438,8 @@
         "resources": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
         "github-apps": { "type": "object", "additionalProperties": { "$ref": "#/$defs/connectorGitHubApp" } },
         "oidc-tokens": { "type": "object", "additionalProperties": { "$ref": "#/$defs/connectorGitHubOIDC" } },
+        "azure-oidc": { "type": "object", "additionalProperties": { "$ref": "#/$defs/connectorAzureOIDC" } },
+        "selected-inference": { "$ref": "#/$defs/connectorInferenceSelection" },
         "on": { "$ref": "#/$defs/connectorCapabilities" },
         "tools": { "$ref": "#/$defs/connectorCapabilities" },
         "safe-outputs": { "$ref": "#/$defs/connectorCapabilities" },
@@ -14932,13 +15494,14 @@
             "required": ["phase", "header", "scheme", "scopes"],
             "additionalProperties": false,
             "properties": {
-              "phase": { "enum": ["agent", "safe-output"] },
+              "phase": { "enum": ["agent", "safe-output", "inference"] },
               "header": { "enum": ["Authorization", "X-API-Key", "PRIVATE-TOKEN"] },
               "scheme": { "enum": ["bearer", "token", "basic", "raw"] },
               "scopes": { "type": "array", "minItems": 1, "items": { "type": "string" } },
               "secret": { "type": "string", "minLength": 1, "description": "GitHub Actions secret name, not a credential value or expression." },
               "github-app": { "$ref": "#/$defs/connectorGitHubApp" },
               "github-oidc": { "$ref": "#/$defs/connectorGitHubOIDC" },
+              "azure-oidc": { "$ref": "#/$defs/connectorAzureOIDC" },
               "token": {
                 "type": "object",
                 "required": ["secret"],
@@ -14949,6 +15512,28 @@
           }
         },
         "resources": { "type": "object", "additionalProperties": { "type": "array", "items": { "type": "string" } } },
+        "inference": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/connectorName" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["endpoint", "path", "protocol", "credential", "models"],
+            "properties": {
+              "endpoint": { "$ref": "#/$defs/connectorName" },
+              "path": { "type": "string", "minLength": 1, "maxLength": 2048 },
+              "protocol": { "enum": ["openai-responses", "openai-chat-completions"] },
+              "credential": { "$ref": "#/$defs/connectorName" },
+              "models": { "$ref": "#/$defs/connectorName" },
+              "model-catalog": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether the provider exposes a live model catalogue (/models). False sets engine.model-catalog: false on consumers so engine.model is passed through verbatim instead of being resolved as a gh-aw alias."
+              }
+            }
+          }
+        },
         "triggers": { "$ref": "#/$defs/connectorTriggers" },
         "tools": { "$ref": "#/$defs/connectorDefinitions" },
         "mcp-servers": { "$ref": "#/$defs/connectorDefinitions" },
@@ -14958,15 +15543,49 @@
     "connectorGitHubApp": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["private-key", "permissions"],
-      "anyOf": [{ "required": ["client-id"] }, { "required": ["app-id"] }],
+      "required": ["permissions"],
+      "if": { "required": ["workload-federation"] },
+      "then": { "$ref": "#/$defs/federated_github_app" },
+      "else": { "anyOf": [{ "required": ["client-id", "private-key"] }, { "required": ["app-id", "private-key"] }] },
       "properties": {
+        "workload-federation": { "$ref": "#/$defs/github_app/properties/workload-federation" },
         "client-id": { "type": "string", "minLength": 1 },
         "app-id": { "type": "string", "minLength": 1 },
         "private-key": { "type": "string", "minLength": 1 },
         "owner": { "type": "string" },
         "repositories": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string" } },
         "permissions": { "type": "object", "additionalProperties": { "enum": ["read", "write", "none"] } }
+      }
+    },
+    "connectorInferenceSelection": {
+      "description": "Explicit workflow inference selection. Model is an exact granted wire alias, separate from engine.model metadata. Initially supports Copilot OpenAI-compatible BYOK only.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["connector", "profile", "model"],
+      "properties": {
+        "connector": { "$ref": "#/$defs/connectorName" },
+        "profile": { "$ref": "#/$defs/connectorName" },
+        "model": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "connectorAzureOIDC": {
+      "description": "Phase-specific Azure Entra federation. Inference uses the AWF engine transport. Agent readers and live safe outputs use a runner-owned broker; tenant and client IDs must be UUIDs or standalone vars references, with a single literal resource /.default scope.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["azure-tenant-id", "azure-client-id", "azure-scope"],
+      "properties": {
+        "azure-tenant-id": { "type": "string", "minLength": 1, "maxLength": 2048, "pattern": "\\S" },
+        "azure-client-id": { "type": "string", "minLength": 1, "maxLength": 2048, "pattern": "\\S" },
+        "azure-scope": { "type": "string", "minLength": 1, "maxLength": 2048, "pattern": "\\S" },
+        "audience": { "type": "string", "minLength": 1, "maxLength": 2048, "format": "uri" },
+        "azure-cloud": { "enum": ["public", "usgovernment", "china"] },
+        "azure-agent-id": {
+          "description": "Optional Microsoft Entra agent identity (UUID or standalone vars reference) for agent and safe-output credentials. When set, azure-client-id is the agent identity blueprint and the runner-owned broker exchanges the GitHub OIDC assertion for a token issued to this agent identity. Public cloud only.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "^(?:[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}|\\$\\{\\{\\s*vars\\.[A-Za-z_][A-Za-z0-9_]*\\s*\\}\\})$"
+        }
       }
     },
     "connectorDocumentationURLs": {
@@ -15039,6 +15658,16 @@
           "filters": { "$ref": "#/$defs/connectorEventFilters" },
           "urlIdentity": { "type": "string", "pattern": "^/" },
           "urlPathPrefix": { "type": "string", "pattern": "^/" },
+          "configSchema": {
+            "type": "object",
+            "description": "JSON Schema (draft 2020-12) validating the entire YAML subtree beneath this trigger's name under on. Absent selections validate as null. Remote $ref is rejected. Separate from the event payload contract."
+          },
+          "remediation": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Prompt printed by the compiler and recorded in remediation metadata when configSchema rejects a selection. Describe tooling, discovery commands and verification steps. Never executed by the compiler."
+          },
           "variants": {
             "type": "array",
             "maxItems": 4,
@@ -15072,16 +15701,6 @@
       "minItems": 1,
       "uniqueItems": true,
       "items": { "$ref": "#/$defs/connectorName" }
-    },
-    "webhookProviderIssueTypes": {
-      "type": "array",
-      "minItems": 1,
-      "uniqueItems": true,
-      "items": { "type": "string", "enum": ["opened", "edited", "closed", "reopened", "labeled", "unlabeled", "deleted"] },
-      "description": "Experimental. GitHub-style normalized activities, not provider-native action names. Missing transition evidence never matches lifecycle or label activities."
-    },
-    "webhookProviderSelectorValues": {
-      "oneOf": [{ "type": "string" }, { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string" } }]
     },
     "webhookSecurityAlert": {
       "type": "object",
@@ -15177,21 +15796,6 @@
         "not": { "anyOf": [{ "pattern": "/\\.{1,2}$" }, { "pattern": "\\s" }] }
       }
     },
-    "work_queue_worker_profile": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["workflow", "ref", "principal", "trust-domain", "credential-scope", "effect-scope"],
-      "properties": {
-        "workflow": { "type": "string", "pattern": "^\\.github/workflows/[A-Za-z0-9_.-]+\\.(lock\\.yml|yml|yaml)$" },
-        "ref": { "type": "string", "pattern": "^[a-f0-9]{40}$|^[a-f0-9]{64}$" },
-        "principal": { "type": "string", "pattern": "^[1-9][0-9]{0,255}$" },
-        "trust-domain": { "type": "string", "minLength": 1, "maxLength": 256 },
-        "credential-scope": { "type": "string", "minLength": 1, "maxLength": 256 },
-        "effect-scope": { "type": "string", "minLength": 1, "maxLength": 256 },
-        "max-claims-per-dispatch": { "type": "integer", "minimum": 1, "maximum": 16, "default": 1 },
-        "share-keys": { "type": "boolean", "default": false }
-      }
-    },
     "ledgerScriptRestrictions": {
       "type": "object",
       "properties": {
@@ -15273,6 +15877,141 @@
         }
       },
       "additionalProperties": false
+    },
+    "enclave-server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image", "port", "healthcheck", "sensitivity"],
+      "properties": {
+        "image": {
+          "type": "string",
+          "description": "Registry-qualified OCI image pinned by SHA-256 digest. A tag is optional.",
+          "maxLength": 500,
+          "pattern": "^([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+(:[0-9]{1,5})?|[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?:[0-9]{1,5}|localhost)/[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*(/[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[a-f0-9]{64}$"
+        },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "healthcheck": {
+          "type": "string",
+          "maxLength": 8192,
+          "pattern": "^/[!-~]*$",
+          "not": { "pattern": "^//|[#\\\\\"`]|\\$\\{" }
+        },
+        "sensitivity": {
+          "type": "string",
+          "enum": ["public", "trusted", "internal", "confidential", "sealed"]
+        },
+        "readiness_timeout": {
+          "type": "integer",
+          "description": "Maximum seconds to wait for a 2xx healthcheck response during startup, capped by the server lifetime.",
+          "minimum": 1,
+          "maximum": 300,
+          "default": 30
+        },
+        "writable_paths": {
+          "type": "array",
+          "description": "Private ephemeral tmpfs mounts, each sized by limits.tmpfs_limit.",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "pattern": "^(/[A-Za-z0-9._-]+)+$",
+            "not": { "pattern": "^/(proc|sys|dev|etc|usr|bin|sbin|lib|lib64|boot|root|tmp|busybox)(/|$)|/\\.\\.?(/|$)" }
+          }
+        },
+        "runtime": { "type": "string", "enum": ["cloud-hypervisor", "docker"], "default": "cloud-hypervisor" },
+        "receipts": { "type": "boolean", "default": false },
+        "browser": { "$ref": "#/$defs/enclave-browser" },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "memory_limit": { "type": "string", "pattern": "^[1-9][0-9]{0,8}[bkmgBKMG]$", "default": "512m" },
+            "cpu_limit": {
+              "type": "string",
+              "pattern": "^[0-9]{1,2}(\\.[0-9]{1,3})?$",
+              "not": { "pattern": "^0{1,2}(\\.0+)?$" },
+              "default": "1"
+            },
+            "pids_limit": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 128 },
+            "tmpfs_limit": { "type": "string", "pattern": "^[1-9][0-9]{0,8}[bkmgBKMG]$", "default": "64m" },
+            "max_requests": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 500 },
+            "max_request_bytes": { "type": "integer", "minimum": 1, "maximum": 131072, "default": 65536 },
+            "max_response_bytes": { "type": "integer", "minimum": 1, "maximum": 262144, "default": 65536 },
+            "requests_per_second": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 },
+            "request_timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000, "default": 10000 }
+          }
+        }
+      }
+    },
+    "enclave-browser": {
+      "type": "object",
+      "description": "Headless Chromium in a separate Cloud Hypervisor microVM paired with the server enclave. HTTP and WebSocket traffic can reach only the paired server through the host proxy.",
+      "additionalProperties": false,
+      "required": ["image"],
+      "properties": {
+        "image": { "$ref": "#/$defs/enclave-server/properties/image" },
+        "runtime": { "type": "string", "enum": ["cloud-hypervisor"], "default": "cloud-hypervisor" },
+        "readiness_timeout": {
+          "type": "integer",
+          "description": "Maximum seconds to wait for a 2xx response from the browser runner's /health endpoint, capped by the enclave timeout.",
+          "minimum": 1,
+          "maximum": 300,
+          "default": 60
+        },
+        "writable_paths": { "$ref": "#/$defs/enclave-server/properties/writable_paths" },
+        "receipts": {
+          "type": "boolean",
+          "description": "Sign receipts for proxied HTTP and WebSocket exchanges associated with browser steps.",
+          "default": true
+        },
+        "redact_headers": {
+          "type": "array",
+          "description": "Lowercase HTTP header names whose values are redacted in the host audit log.",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "default": ["authorization", "cookie", "set-cookie", "proxy-authorization"],
+          "items": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-z0-9-]+$" }
+        },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "memory_limit": { "type": "string", "pattern": "^[1-9][0-9]{0,8}[bkmgBKMG]$", "default": "2g" },
+            "cpu_limit": {
+              "type": "string",
+              "pattern": "^[0-9]{1,2}(\\.[0-9]{1,3})?$",
+              "not": { "pattern": "^0{1,2}(\\.0+)?$" },
+              "default": "2"
+            },
+            "pids_limit": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 512 },
+            "tmpfs_limit": { "type": "string", "pattern": "^[1-9][0-9]{0,8}[bkmgBKMG]$", "default": "256m" },
+            "shm_limit": {
+              "type": "string",
+              "description": "Size of Chromium's ephemeral /dev/shm tmpfs.",
+              "pattern": "^[1-9][0-9]{0,8}[bkmgBKMG]$",
+              "default": "256m"
+            },
+            "max_requests": {
+              "type": "integer",
+              "description": "Maximum proxied requests. When max_static_asset_requests is set, this counts only document, XHR and fetch requests.",
+              "minimum": 1,
+              "maximum": 10000,
+              "default": 512
+            },
+            "max_static_asset_requests": {
+              "type": "integer",
+              "description": "Separate request budget for static assets such as scripts, stylesheets, images and fonts.",
+              "minimum": 1,
+              "maximum": 10000
+            },
+            "max_request_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576, "default": 131072 },
+            "max_response_bytes": { "type": "integer", "minimum": 1, "maximum": 16777216, "default": 4194304 },
+            "requests_per_second": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+            "request_timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000, "default": 15000 }
+          }
+        }
+      }
     },
     "enclave-repos": {
       "type": "array",
@@ -15642,6 +16381,7 @@
         "extensions": { "$ref": "#/$defs/engine_config/oneOf/1/properties/extensions" },
         "command": { "$ref": "#/$defs/engine_config/oneOf/1/properties/command" },
         "bare": { "$ref": "#/$defs/engine_config/oneOf/1/properties/bare" },
+        "model-catalog": { "$ref": "#/$defs/engine_config/oneOf/1/properties/model-catalog" },
         "cooldown": { "$ref": "#/$defs/engine_config/oneOf/1/properties/cooldown" },
         "cwd": { "$ref": "#/$defs/engine_config/oneOf/1/properties/cwd" },
         "model-routing": { "$ref": "#/$defs/engine_config/oneOf/1/properties/model-routing" },
@@ -15650,7 +16390,26 @@
       },
       "additionalProperties": false
     },
+    "detection_engine_config": {
+      "description": "Detection engine override; an object without id inherits the main engine.",
+      "oneOf": [
+        { "$ref": "#/$defs/engine_config/oneOf/0" },
+        { "$ref": "#/$defs/engine_config/oneOf/1" },
+        { "$ref": "#/$defs/engine_config/oneOf/2" },
+        { "$ref": "#/$defs/engine_config/oneOf/4" },
+        { "$ref": "#/$defs/engine_config/oneOf/5" },
+        { "$ref": "#/$defs/engine_config/oneOf/6" }
+      ],
+      "not": { "type": "object", "anyOf": [{ "required": ["inference"] }, { "required": ["features"] }] }
+    },
     "engine_config": {
+      "if": {
+        "type": "object",
+        "not": {
+          "anyOf": [{ "required": ["runtime"] }, { "required": ["mcp"], "maxProperties": 1 }, { "required": ["model"], "maxProperties": 1 }, { "required": ["pi"], "maxProperties": 1 }]
+        }
+      },
+      "then": { "required": ["id"] },
       "examples": [
         "claude",
         "copilot",
@@ -15737,6 +16496,17 @@
               "type": "string",
               "description": "AI engine identifier: built-in ('claude', 'codex', 'copilot', 'gemini', 'pi') or a named catalog entry"
             },
+            "features": {
+              "type": "object",
+              "description": "Engine-specific feature flags. Codex-prefixed features require the Codex engine.",
+              "properties": {
+                "codex-daybreak-blue": {
+                  "type": "boolean",
+                  "description": "Request Daybreak Blue through the AWF OpenAI proxy. Requires a supported AWF release."
+                }
+              },
+              "additionalProperties": true
+            },
             "version": {
               "type": ["string", "number"],
               "description": "Optional version of the AI engine action (e.g., 'beta', 'stable', 20). Has sensible defaults and can typically be omitted. Numeric values are automatically converted to strings at runtime. GitHub Actions expressions (e.g., '${{ inputs.engine-version }}') are accepted and compiled with injection-safe env var handling.",
@@ -15751,7 +16521,7 @@
               "type": "integer",
               "minimum": 0,
               "default": 3,
-              "description": "Minimum release age in days for compiler-managed engine installs. Zero disables the cooldown only outside strict mode."
+              "description": "Minimum release age in days for compiler-managed engine installs. Zero disables the cooldown, including in strict mode."
             },
             "model": {
               "type": "string",
@@ -15770,7 +16540,7 @@
               "description": "Ordered alternative models after model-specific failures, supported by engines with a built-in retry harness. Each model receives its own harness retry budget. Cannot be combined with model-routing or a custom driver or harness."
             },
             "model-routing": {
-              "description": "Deprecated. Use a router model value for cost routing, or top-level model-routing: false to opt out. The cost-speed objective requires an AWF pin older than v0.29.17 and has no equivalent cost selector. See https://github.github.com/gh-aw/reference/model-routing/.",
+              "description": "Deprecated. Use a router model value for cost routing, or top-level model-routing: false to opt out. See https://github.github.com/gh-aw/reference/model-routing/.",
               "oneOf": [
                 {
                   "type": "object",
@@ -15779,8 +16549,8 @@
                   "properties": {
                     "goal": {
                       "type": "string",
-                      "enum": ["cost", "cost-speed"],
-                      "description": "Routing objective: cost prefers the cheapest model and effort that meet the mode's target; cost-speed prefers the fastest model and effort that meet it, but requires an AWF pin older than v0.29.17."
+                      "enum": ["cost"],
+                      "description": "Routing objective: cost prefers the cheapest model and effort that meet the mode's target."
                     },
                     "mode": {
                       "type": "string",
@@ -15833,7 +16603,7 @@
             "max-turns": {
               "$ref": "#/$defs/templatable_integer",
               "deprecated": true,
-              "description": "Deprecated: use the top-level 'max-turns' field instead. This engine-level alias is kept for backward compatibility but may be removed in a future major version. Migration: move 'engine.max-turns: 15' to top-level 'max-turns: 15' so the AWF turn cap applies consistently across all agentic engines.",
+              "description": "Deprecated: use the top-level 'max-turns' field instead. This engine-level alias is kept for backward compatibility but may be removed in a future major version. Migration: move 'engine.max-turns: 15' to top-level 'max-turns: 15' for supported engines. Experimental Agy does not support either field.",
               "examples": [15, "${{ inputs.max-turns }}"]
             },
             "max-continuations": {
@@ -15968,6 +16738,7 @@
                 "type": "string"
               }
             },
+            "inference": { "$ref": "#/$defs/connectorInferenceSelection" },
             "auth": {
               "type": "object",
               "description": "Engine-level authentication configuration for AWF API proxy sidecar integration (for example, Azure OpenAI via GitHub OIDC). Values are mapped to AWF_AUTH_* environment variables.",
@@ -15979,8 +16750,7 @@
                 },
                 "audience": {
                   "type": "string",
-                  "description": "OIDC audience to request from GitHub Actions for token exchange.",
-                  "format": "uri"
+                  "description": "OIDC audience to request from GitHub Actions for token exchange."
                 },
                 "azure-tenant-id": {
                   "type": "string",
@@ -16000,8 +16770,16 @@
                 },
                 "provider": {
                   "type": "string",
-                  "enum": ["azure", "anthropic", "gcp", "openai"],
-                  "description": "Optional WIF provider discriminator. Recognized values are 'azure', 'anthropic', 'gcp', and 'openai'."
+                  "enum": ["azure", "anthropic", "databricks", "gcp", "openai"],
+                  "description": "Optional WIF provider discriminator. Recognized values are 'azure', 'anthropic', 'databricks' (experimental), 'gcp', and 'openai'."
+                },
+                "databricks-host": {
+                  "type": "string",
+                  "description": "Databricks workspace HTTPS origin, without credentials, path, query, or fragment."
+                },
+                "databricks-client-id": {
+                  "type": "string",
+                  "description": "Optional Databricks service principal client ID; omit for account-wide federation policies."
                 },
                 "federation-rule-id": {
                   "type": "string",
@@ -16041,6 +16819,12 @@
                 }
               },
               "required": ["type"],
+              "allOf": [
+                {
+                  "if": { "required": ["provider"], "properties": { "provider": { "const": "databricks" } } },
+                  "else": { "properties": { "audience": { "format": "uri" } } }
+                }
+              ],
               "additionalProperties": false
             },
             "config": {
@@ -16068,6 +16852,11 @@
               "description": "When true, disables automatic loading of context and custom instructions where supported. Copilot uses --no-custom-instructions, Claude uses --bare, and Pi disables context-file, skill, prompt-template, extension, and theme discovery while retaining explicit workflow infrastructure extensions. Codex and Gemini do not support this option and emit a warning. Defaults to false.",
               "default": false
             },
+            "model-catalog": {
+              "type": "boolean",
+              "description": "Whether the engine harness resolves the configured model against the live model catalogue (/models). Defaults to true: gh-aw model aliases, including built-in aliases that look like model ids such as gpt-5-mini, are resolved and the run stops if no catalogue is available. Set to false for BYOK providers without a /models route (for example Azure AI Gateway): configured models are then passed to the engine verbatim, without alias resolution, and model routing (implicit or model: router) is disabled because it selects models from the catalogue. Not supported with engine.copilot-sdk: true, which needs the catalogue at startup.",
+              "default": true
+            },
             "dynamic-workflows": {
               "type": "boolean",
               "description": "Whether dynamic workflows are enabled for engines that support them. Defaults to false. Copilot dynamic workflows are experimental.",
@@ -16091,8 +16880,27 @@
               "additionalProperties": false
             },
             "copilot-sdk": {
-              "type": "boolean",
-              "description": "Enables the experimental GitHub Copilot SDK integration (copilot engine only). When true, the harness starts a separate headless Copilot CLI sidecar on the configured localhost port and sets COPILOT_SDK_URI on child processes."
+              "description": "Enables Copilot SDK integration. An object pins a checked-in npm project for a Node.js or TypeScript driver.",
+              "oneOf": [
+                { "type": "boolean" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["version", "sha256"],
+                  "properties": {
+                    "version": {
+                      "type": "string",
+                      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+                      "description": "Exact stable version of @microsoft/copilot-sdk, independent of engine.version."
+                    },
+                    "sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "Lowercase SHA-256 of the checked-in manifest, a NUL byte, and the npm lockfile."
+                    }
+                  }
+                }
+              ]
             },
             "driver": {
               "description": "Custom driver script, command, or inline source for the engine. String values accept a workspace-relative path or bare name. Inline object values are supported for the Copilot engine and materialize runtime files before execution. Supported inline runtimes are node, python, go, and java.",
@@ -16144,7 +16952,13 @@
               "description": "Override the working directory for the engine's spawned process. Accepts a literal path or a GitHub Actions expression (e.g. `${{ github.workspace }}/subdir`). When set, passed as GH_AW_ENGINE_CWD to the engine execution environment."
             }
           },
-          "required": ["id"],
+          "not": {
+            "anyOf": [
+              { "required": ["mcp"], "maxProperties": 1 },
+              { "required": ["model"], "maxProperties": 1 },
+              { "required": ["pi"], "maxProperties": 1 }
+            ]
+          },
           "additionalProperties": false
         },
         {
@@ -16155,7 +16969,7 @@
               "type": "integer",
               "minimum": 0,
               "default": 3,
-              "description": "Minimum release age in days for compiler-managed engine installs. Zero disables the cooldown only outside strict mode."
+              "description": "Minimum release age in days for compiler-managed engine installs. Zero disables the cooldown, including in strict mode."
             },
             "runtime": {
               "type": "object",
@@ -16275,6 +17089,11 @@
               "description": "When true, disables automatic loading of context and custom instructions where supported. Copilot uses --no-custom-instructions, Claude uses --bare, and Pi disables context-file, skill, prompt-template, extension, and theme discovery while retaining explicit workflow infrastructure extensions. Codex and Gemini do not support this option and emit a warning. Defaults to false.",
               "default": false
             },
+            "model-catalog": {
+              "type": "boolean",
+              "description": "Whether the engine harness resolves the configured model against the live model catalogue (/models). Defaults to true: gh-aw model aliases, including built-in aliases that look like model ids such as gpt-5-mini, are resolved and the run stops if no catalogue is available. Set to false for BYOK providers without a /models route (for example Azure AI Gateway): configured models are then passed to the engine verbatim, without alias resolution, and model routing (implicit or model: router) is disabled because it selects models from the catalogue. Not supported with engine.copilot-sdk: true, which needs the catalogue at startup.",
+              "default": true
+            },
             "dynamic-workflows": {
               "type": "boolean",
               "description": "Whether dynamic workflows are enabled for engines that support them. Defaults to false. Copilot dynamic workflows are experimental.",
@@ -16322,8 +17141,8 @@
             },
             "detection-engine": {
               "type": "string",
-              "enum": ["copilot", "claude", "codex"],
-              "description": "Built-in engine used to run threat detection for workflows using this engine. Required for custom engines because the threat detection analyzer only supports built-in engines; defaults to 'copilot' when omitted."
+              "pattern": "^[a-zA-Z0-9_-]+$",
+              "description": "Deprecated compatibility field; ignored. Bundled detection uses the main engine unless safe-outputs.threat-detection.engine explicitly selects a replacement."
             },
             "auth": {
               "type": "array",
@@ -16487,14 +17306,30 @@
                 "capabilities": {
                   "type": "object",
                   "properties": {
+                    "task-model-routing": {
+                      "type": "boolean",
+                      "description": "The Aider harness can bind AWF's routed main-agent model, endpoint, and effort on GitHub Copilot."
+                    },
                     "tools-allowlist": {
                       "type": "boolean"
+                    },
+                    "github-cli-proxy": {
+                      "type": "boolean",
+                      "description": "Include the GitHub CLI bridge when tools.cli-proxy is enabled, excluding it from native MCP configuration."
+                    },
+                    "auto-mcp-cli": {
+                      "type": "boolean",
+                      "description": "Augment active CLI mounts with configured GitHub, work-queue and custom MCP servers."
                     },
                     "max-turns": {
                       "type": "boolean"
                     },
                     "web-search": {
                       "type": "boolean"
+                    },
+                    "web-fetch-fallback": {
+                      "type": "boolean",
+                      "description": "Use the built-in sandboxed web-fetch MCP server when the workflow enables tools.web-fetch. Requires MCP support and a config adapter that registers the stdio server."
                     },
                     "max-continuations": {
                       "type": "boolean"
@@ -16569,7 +17404,7 @@
                     },
                     "requirements": {
                       "type": "array",
-                      "description": "pip only. Complete hash-locked dependency list, including 'package-name' at the engine version. The runtime installs binary wheels with pip --require-hashes into /tmp/gh-aw/agent/<engine-id>-python/site-packages, verifies the installed version, and exposes the directory to execution as GH_AW_PYTHON_PACKAGES.",
+                      "description": "pip only. Complete hash-locked dependency list, including 'package-name' at the engine version. The runtime installs binary wheels with --require-hashes into /tmp/gh-aw/agent/<engine-id>-python/site-packages, verifies the installed version, and exposes the directory to execution as GH_AW_PYTHON_PACKAGES.",
                       "items": {
                         "type": "object",
                         "properties": {
@@ -16590,6 +17425,15 @@
                         "required": ["name", "version", "sha256"],
                         "additionalProperties": false
                       }
+                    },
+                    "exclude-dependencies": {
+                      "type": "array",
+                      "description": "With hash-locked pip requirements, omit these transitive distributions from resolution and installation. Requires runtimes.uv with uv 0.13.14 or newer. Excluded distributions must not appear in requirements.",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                      },
+                      "uniqueItems": true
                     },
                     "step-name": {
                       "type": "string"
@@ -17004,7 +17848,7 @@
     },
     "http_mcp_auth": {
       "type": "object",
-      "description": "Upstream authentication configuration for the HTTP MCP server. When configured, the gateway dynamically acquires tokens and injects them as Authorization headers on every outgoing request to this server. Currently only GitHub Actions OIDC is supported.",
+      "description": "Upstream HTTP MCP authentication. The gateway acquires GitHub OIDC tokens directly or exchanges them for Microsoft Entra tokens. Azure federation requires MCP gateway v0.5.12 or newer.",
       "properties": {
         "type": {
           "type": "string",
@@ -17013,11 +17857,50 @@
         },
         "audience": {
           "type": "string",
-          "description": "The intended audience for the OIDC token (the 'aud' claim). If omitted, defaults to the server's url field.",
-          "format": "uri"
+          "description": "GitHub assertion audience. Defaults to the server URL for direct OIDC or api://AzureADTokenExchange for Azure. Accepts an Actions expression.",
+          "anyOf": [{ "format": "uri" }, { "pattern": "^\\$\\{\\{[\\s\\S]+\\}\\}$" }]
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["azure"],
+          "description": "Exchange the GitHub assertion for a Microsoft Entra token. Omit for direct GitHub OIDC."
+        },
+        "azure-tenant-id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Entra tenant ID. Required for provider: azure. Accepts Actions expressions."
+        },
+        "azure-client-id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Federated Entra application client ID. Required for provider: azure. Accepts Actions expressions."
+        },
+        "azure-scope": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Entra token scope. Defaults to https://cognitiveservices.azure.com/.default; Azure AI Gateway requires its own scope."
+        },
+        "azure-cloud": {
+          "type": "string",
+          "enum": ["public", "usgovernment", "china"],
+          "description": "Azure authority cloud. Defaults to public."
         }
       },
       "required": ["type"],
+      "allOf": [
+        {
+          "if": { "required": ["provider"], "properties": { "provider": { "const": "azure" } } },
+          "then": { "required": ["azure-tenant-id", "azure-client-id"] },
+          "else": {
+            "not": {
+              "anyOf": [{ "required": ["azure-tenant-id"] }, { "required": ["azure-client-id"] }, { "required": ["azure-scope"] }, { "required": ["azure-cloud"] }]
+            }
+          }
+        }
+      ],
       "additionalProperties": false
     },
     "github_token": {
@@ -17025,12 +17908,6 @@
       "pattern": "^\\$\\{\\{\\s*(secrets\\.[A-Za-z_][A-Za-z0-9_]*(\\s*\\|\\|\\s*secrets\\.[A-Za-z_][A-Za-z0-9_]*)*|needs\\.[A-Za-z_][A-Za-z0-9_]*\\.outputs\\.[A-Za-z_][A-Za-z0-9_]*)\\s*\\}\\}$",
       "description": "GitHub token expression for cross-job or activation-time contexts. Accepts a secrets expression (e.g., `${{ secrets.NAME }}` or `${{ secrets.NAME1 || secrets.NAME2 }}`) or a cross-job output expression (e.g., `${{ needs.auth.outputs.token }}`). Pattern details: secret names, job IDs, and output names in dot notation match `[A-Za-z_][A-Za-z0-9_]*` (identifiers without hyphens).",
       "examples": ["${{ secrets.GITHUB_TOKEN }}", "${{ secrets.CUSTOM_PAT }}", "${{ secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}", "${{ needs.auth.outputs.token }}"]
-    },
-    "ci_secret_expression": {
-      "type": "string",
-      "pattern": "^\\$\\{\\{\\s*secrets\\.[A-Z_][A-Z0-9_]*\\s*\\}\\}$",
-      "description": "A single GitHub Actions secret expression for a non-interactive CI credential.",
-      "examples": ["${{ secrets.ATLASSIAN_API_TOKEN }}"]
     },
     "github_token_same_job": {
       "type": "string",
@@ -17059,10 +17936,17 @@
         "${{ env.GH_TOKEN }}"
       ]
     },
+    "federated_github_app": {
+      "type": "object",
+      "required": ["client-id", "workload-federation"],
+      "properties": { "client-id": { "type": "string", "pattern": "\\S" } },
+      "not": { "anyOf": [{ "required": ["app-id"] }, { "required": ["private-key"] }, { "required": ["audience"] }] }
+    },
     "repo_memory_github_app": {
       "type": "object",
       "description": "GitHub App credentials for repo-memory. Push tokens request only contents: write; cross-repository clone tokens request only contents: read.",
       "properties": {
+        "workload-federation": { "$ref": "#/$defs/github_app/properties/workload-federation" },
         "client-id": { "$ref": "#/$defs/github_app/properties/client-id" },
         "app-id": { "$ref": "#/$defs/github_app/properties/app-id" },
         "private-key": { "$ref": "#/$defs/github_app/properties/private-key" },
@@ -17070,20 +17954,28 @@
         "repositories": { "$ref": "#/$defs/github_app/properties/repositories" },
         "ignore-if-missing": { "$ref": "#/$defs/github_app/properties/ignore-if-missing" }
       },
-      "anyOf": [
-        { "required": ["client-id", "private-key"] },
-        { "required": ["app-id", "private-key"] },
-        {
-          "required": ["ignore-if-missing"],
-          "properties": { "ignore-if-missing": { "const": true } }
-        }
-      ],
+      "if": { "required": ["workload-federation"] },
+      "then": { "$ref": "#/$defs/federated_github_app" },
+      "else": {
+        "anyOf": [
+          { "required": ["client-id", "private-key"] },
+          { "required": ["app-id", "private-key"] },
+          {
+            "required": ["ignore-if-missing"],
+            "properties": { "ignore-if-missing": { "const": true } }
+          }
+        ]
+      },
       "additionalProperties": false
     },
     "github_app": {
       "type": "object",
       "description": "GitHub App credentials for minting installation access tokens.",
       "properties": {
+        "workload-federation": {
+          "const": true,
+          "description": "Use Actions OIDC instead of a private key. Requires client-id and a GitHub App workload federation policy."
+        },
         "app-id": {
           "type": "string",
           "description": "Deprecated alias for client-id. GitHub App ID/client ID (e.g., '${{ vars.APP_ID }}').",
@@ -17096,7 +17988,7 @@
         },
         "private-key": {
           "type": "string",
-          "description": "GitHub App private key (e.g., '${{ secrets.APP_PRIVATE_KEY }}'). Required to mint a GitHub App token.",
+          "description": "GitHub App private key. Omit when using workload-federation: true.",
           "examples": ["${{ secrets.APP_PRIVATE_KEY }}"]
         },
         "ignore-if-missing": {
@@ -17119,19 +18011,83 @@
           "description": "Optional extra GitHub App-only permissions to merge into the minted token. Takes effect for tools.github.github-app and safe-outputs.github-app; ignored in on.github-app and the top-level github-app fallback. Use to add GitHub App-only scopes (e.g. members, organization-administration) not expressible via standard handler declarations."
         }
       },
-      "anyOf": [
-        {
-          "required": ["client-id", "private-key"]
-        },
-        {
-          "required": ["app-id", "private-key"]
-        }
-      ],
+      "if": { "required": ["workload-federation"] },
+      "then": { "$ref": "#/$defs/federated_github_app" },
+      "else": { "anyOf": [{ "required": ["client-id", "private-key"] }, { "required": ["app-id", "private-key"] }] },
       "additionalProperties": false,
       "examples": [
         {
           "client-id": "${{ vars.APP_ID }}",
           "private-key": "${{ secrets.APP_PRIVATE_KEY }}"
+        }
+      ]
+    },
+    "runStepNetwork": {
+      "type": "object",
+      "description": "Step-level network policy for a run step. Declaring it runs the step's script inside the Agent Workflow Firewall (AWF) through a generated custom shell. An empty object or empty allowed list blocks all network access. The top-level network configuration is not inherited.",
+      "properties": {
+        "allowed": {
+          "type": "array",
+          "description": "Domains or ecosystem identifiers (e.g., defaults, node, python) the step may reach. Omit or leave empty to block all network access.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "blocked": {
+          "type": "array",
+          "description": "Domains or ecosystem identifiers to block. Blocked domains take precedence over allowed domains.",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "firewall": {
+          "type": "object",
+          "description": "Firewall options for the step.",
+          "properties": {
+            "log-level": {
+              "type": "string",
+              "description": "AWF log level (default: info).",
+              "enum": ["debug", "info", "warn", "error"]
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "examples": [
+        {
+          "allowed": ["defaults", "node"]
+        },
+        {
+          "allowed": []
+        }
+      ]
+    },
+    "runStepSandbox": {
+      "type": "object",
+      "description": "Step-level sandbox options for a run step. Declaring it runs the step's script inside the Agent Workflow Firewall (AWF). Without a step-level network, the step may reach the defaults ecosystem.",
+      "properties": {
+        "mounts": {
+          "type": "array",
+          "description": "Additional bind mounts in host-path:container-path[:ro|rw] format, using literal absolute paths.",
+          "items": {
+            "type": "string",
+            "pattern": "^/[^:]*:/[^:]*(:(ro|rw))?$"
+          }
+        },
+        "memory": {
+          "type": "string",
+          "description": "Container memory limit (e.g., 512m, 4g).",
+          "pattern": "^[0-9]+[bkmgBKMG]?$"
+        }
+      },
+      "additionalProperties": false,
+      "examples": [
+        {
+          "memory": "4g",
+          "mounts": ["/opt/cache:/opt/cache:ro"]
         }
       ]
     },
@@ -17353,6 +18309,15 @@
           "$ref": "#/$defs/github_app",
           "description": "GitHub App authentication used only by safe_outputs checkout/fetch/push operations for this checkout target. Does not change activation/agent checkout authentication."
         },
+        "detection-github-token": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Token used only to replay this checkout in threat detection. Replaces the checkout's agent authentication without changing agent or safe-output credentials. Mutually exclusive with detection-github-app. Declared workflow-level env values are supported when independent of job-local contexts. Step outputs, runtime-created env values, github.job, and job/matrix/strategy contexts are not supported."
+        },
+        "detection-github-app": {
+          "$ref": "#/$defs/github_app",
+          "description": "GitHub App credentials used only to replay this checkout in threat detection. Mints a separate token in detection using the shared checkout machinery. Does not change agent or safe-output credentials. Mutually exclusive with detection-github-token. Authentication expressions follow the same workflow-level env and job-local context rules as detection-github-token."
+        },
         "current": {
           "type": "boolean",
           "description": "Marks this checkout as the logical current repository for the workflow. When set to true, the AI agent will treat this repository as its primary working target. Only one checkout may have current set to true. Useful for central-repo workflows targeting a different repository."
@@ -17395,6 +18360,11 @@
           "type": "string",
           "enum": ["read", "write", "none"],
           "description": "Permission for GitHub Actions workflows and runs (read: view workflows, write: manage workflows, none: no access)"
+        },
+        "artifact-metadata": {
+          "type": "string",
+          "enum": ["read", "write", "none"],
+          "description": "Permission for storage and deployment records for build artifacts"
         },
         "attestations": {
           "type": "string",
@@ -17706,6 +18676,11 @@
         "auth-header": {
           "type": "string",
           "description": "Custom authentication header name to use when forwarding requests to this provider's API. Overrides the provider default (\"Authorization\" for OpenAI, \"x-api-key\" for Anthropic). Example: \"api-key\" for Azure OpenAI gateways."
+        },
+        "auth-scheme": {
+          "type": "string",
+          "pattern": "^[!#$%&'*+.^_|~0-9A-Za-z-]+$",
+          "description": "Optional HTTP authentication scheme for static credentials, for example Bearer."
         }
       },
       "additionalProperties": false

@@ -35,7 +35,7 @@ sandboxed agent principal, even when GitHub Actions runs both in the same job.
 | Untrusted data | `AgentRequest`, `requestValid`, `target`, `request.private` | Declarative operation, schema validity, repository selection, and private-source classification remain separate from artifact origin. |
 | Jobs and steps | `status`, `step`, `started`, `safeOutputResult`, `appTokenPost`, `Dependencies` | Ordered host setup, agent execution, detection, validation, credential minting, effects, and the app-token action post step. |
 | Status-only custom job | [`StatusOnlyJob.tla`](StatusOnlyJob.tla) | A separate bounded model checks that an opted-in leaf status job waits for detection to finish, can proceed after failure or warn-mode findings, and satisfies the no-agent-data contract. The abstract capability flags do not verify the Actions expression parser or validator implementation. |
-| Artifacts | `artifacts`, `Consume`, `GoodOrigin` | Existence, producing job, run and invocation identity, naming prefix, instruction trust, secret/private labels. Current-run agent artifacts are still untrusted payloads. |
+| Artifacts | `artifacts`, `Consume`, `GoodOrigin`, `detectionIntent` | Existence, producing job, run and invocation identity, naming prefix, instruction trust, secret/private labels. Current-run agent artifacts are still untrusted payloads. Detection takes intent from the activation `context` artifact only; it is `unavailable` when no activation artifact exists and fails closed when one exists but is unusable. |
 | Outputs and logs | `transfers` | Artifact, output, and log channels carry independently tracked secret labels. This abstracts covered redaction, not arbitrary encoded-secret detection. |
 | Permissions | `grants`, `TokenPermissions`, `ValidatedEffects` | Repository read, issue write, content write, and inference capabilities are distinct. Workspace edits are not repository-resource writes. |
 | Apps and secrets | `live`, `revoked`, `appScope`, `appRepos`, `agentSecrets` | Read-only checkout credentials, authorized engine credentials, and privileged installation tokens have different consumers and lifetimes. |
@@ -45,10 +45,13 @@ sandboxed agent principal, even when GitHub Actions runs both in the same job.
 | Pull-request fork admission | [`PullRequestForkAdmission.tla`](PullRequestForkAdmission.tla) | Same-repository default, repository-pattern or explicit author-association admission, non-PR trigger preservation, and permission independence. |
 | `pull_request_target` checkout policy | [`PullRequestTargetCheckout.tla`](PullRequestTargetCheckout.tla) | Strict warning acknowledgment, explicit checkout disablement, trusted base checkout, exact allowlisted external checkout, and fail-closed `fetch` handling. |
 | PR checkout authorization | [`CommentTriggeredPRCheckout.tla`](CommentTriggeredPRCheckout.tla) | Same-repository Bot branch-event authorization for supported PR actions, including allow-listed `edited` events only when `changes` contains a non-null object-valued `body` field and no other fields; other edits and actions retain the collaborator permission floor, as does the stricter allow-listed comment/review exception. |
+| Pre-activation bot allowlist | [`BotAllowlistAdmission.tla`](BotAllowlistAdmission.tla) | `on.bots` matches only verified `Bot` accounts, User accounts fall through to `on.roles`, account-type lookups fail closed, and an uninstalled Bot is admitted only on `repository_dispatch` or, for an allowlisted Copilot identity, on `pull_request` and `pull_request_target`. |
 | Patch/bundle application | [`SafeOutputTransport.tla`](SafeOutputTransport.tla) | Captured bytes, trusted transformations, private snapshots, publication retries, sticky failures, bounded local checking cost, and finally cleanup. |
 | Issue relationships | [`IssueRelationshipAuthorization.tla`](IssueRelationshipAuthorization.tla) | Resolved repository authorization before reads, writes, or per-item mention lookups; fixed/triggering parents, staged isolation, and deferred revalidation. |
+| Discussion and dispatch targets | [`SafeOutputTargetAuthorization.tla`](SafeOutputTargetAuthorization.tla) | Wildcard-only discussion overrides and deferral, routed context, frozen authorization targets, and fail-closed, case-insensitive repository-dispatch policy. |
 | Bundle Git operations | [`SafeOutputGit.tla`](SafeOutputGit.tla) | Explicit prerequisite recovery, offline optional discovery, bounded comparison/history work, credential roles, and separate size/protection provenance. |
 | Host-side MCP compilation | [`MCPCompile.tla`](MCPCompile.tla) | Startup write capability, actor authorization, early option rejection, filesystem isolation, cached-only imports, repository-root cache selection, validation, and write-enabled emission. |
+| Post-agent host copies | [`HostArtifactCopy.tla`](HostArtifactCopy.tla) | Planted leaf, parent, and source links in agent-writable trees; no-follow copy, fail-closed refusal, `actions`-excluding consolidation, the secret-bearing trusted module load, and privacy-preserving copy diagnostics (CTR-040). |
 | Cooperative activation admission | [`ActivationAdmission.tla`](ActivationAdmission.tla) | Optional endpoint, activation/conclusion OIDC capabilities, verified identity, retry/outage classification, independently resolved runtime allowances, privacy, and caller-owned trace correlation. |
 | Admission conclusion delivery | [`AdmissionConclusion.tla`](AdmissionConclusion.tla) | Artifact-first compact delivery, hard payload bounds, upload-bound artifact references, full-artifact preservation, fresh OIDC, stable retries, outcome-preserving warnings, and durable deduplicated acceptance. |
 
@@ -102,6 +105,52 @@ TLA2TOOLS_JAR=/path/to/tla2tools.jar JAVA_BIN=/path/to/java \
 
 The checksum-pinned wrapper retains model/config hashes, state counts, logs,
 and counterexample traces, and rejects tooling failures as evidence.
+
+## Discussion, issue-artifact, and repository-dispatch authorization
+
+[`SafeOutputTargetAuthorization.tla`](SafeOutputTargetAuthorization.tla) models
+the [safe-output target contract](../../docs/src/content/docs/specs/safe-outputs-specification.md#discussion-target-policy).
+It separates discussion-number selection from repository-dispatch authorization;
+the case-sensitive issue-relationship policy above is unchanged.
+
+| Runtime boundary | Model transitions / invariants | Regression tests in `actions/setup/js/` |
+|---|---|---|
+| `safe_outputs_handlers.cjs` discussion egress | `Egress`, `EgressContextRequired`, `WildcardNumberRequired` | `safe_outputs_handlers.test.cjs` |
+| `update_context_helpers.cjs:resolveDiscussionTarget`, used by update and close handlers | `PrepareDiscussion`, `TrustedDiscussion`, `RoutedContextAvailable` | `update_discussion.test.cjs`, `close_discussion.test.cjs` |
+| `safe_output_handler_manager.cjs` effective targets and prepared invocation defaults | `Retry`, `Mutate`, `AuthorizeDiscussion`, `EffectiveDeferralOnly`, `DeferredBeforeAuthorization`, `BoundEffect` | `safe_output_handler_manager_authorization.test.cjs` |
+| `dispatch_repository.cjs` selection and policy check | `PrepareDispatch`, `DispatchContainment`, `DispatchAvailability`, `BoundEffect` | `dispatch_repository.test.cjs` |
+| Issue-artifact snapshot, threat gate, and publication | `RecordArtifact`, `GateArtifact`, `ArtifactBodyOnly`, `ArtifactCleanDetection`, `ArtifactGuardrails` | `safe_outputs_handlers.test.cjs`, `safe_output_handler_manager.test.cjs`, `issue_artifacts.test.cjs`, `threat_assessment.test.cjs` |
+
+The finite model covers update/close, triggering (including omitted), fixed and
+wildcard selectors, native/routed/missing context, missing/numeric/temporary
+references, one deferred retry, and mutation during the authority wait.
+Dispatch covers absent/concrete/wildcard/pattern defaults, five allowlist classes,
+five concrete slugs including case variants, omitted and wildcard messages, and
+staged/live execution. All effects require authorization and preserve the prepared
+target; staged and rejected operations have no effects. The authority is abstracted
+as allowing prepared discussion invocations, not as a model of its OIDC protocol.
+
+Thirteen synthetic faults test message overrides, ignored-ID deferral, egress
+bypasses, raw-context lookup, live-context/temporary-map rereads, empty-allowlist
+and wildcard/context-default authorization, case-sensitive denial, destination
+case rewriting, and staged effects. Nine witnesses establish successful update,
+close, routed and frozen-context operations, effective and ignored temporary IDs,
+authorized dispatch, wildcard-allowlist dispatch, and rejected dispatch.
+
+The issue-artifact branch adds four controls for path handoff, warning bypass, unreadable evidence, and publication guardrails, plus a witness for successful file-backed publication. It abstracts the scan verdict, repository/issue authority, count exhaustion, size checks before and after sanitization, and type allowlist; it does not model the classifier or filesystem.
+
+Slug parsing, actual glob evaluation, discussion repository policy, API lookups,
+payload construction, counters, concurrent invocations, and authority denial or
+expiry are outside this model. There is no fairness, liveness, or implementation
+refinement claim; concrete behavior remains covered by the mapped runtime tests.
+The existing checksum-pinned checker runs the model in its default `all` suite
+and supports a focused run:
+
+```bash
+TLA2TOOLS_JAR=/path/to/tla2tools.jar JAVA_BIN=/path/to/java \
+  python3 specs/workflow-security/check.py --model safe-output-targets \
+  --results /tmp/safe-output-target-results
+```
 
 ## Cache lifecycle and read-only boundaries
 
@@ -656,12 +705,68 @@ comment and review author mismatches), `"actor-bypass"`, `"allowlist-bypass"`,
 `"branch-edited-allowlist-bypass"`, and confirm TLC reports
 `NoUnauthorizedBotBypass`.
 
+## Pre-activation bot allowlist admission
+
+[`BotAllowlistAdmission.tla`](BotAllowlistAdmission.tla) models one `on.bots`
+decision in [`check_membership.cjs`](../../actions/setup/js/check_membership.cjs)
+and the allowlist fallback in
+[`compute_text.cjs`](../../actions/setup/js/compute_text.cjs). Both surfaces use
+`isBotAccount` in
+[`check_permissions_utils.cjs`](../../actions/setup/js/check_permissions_utils.cjs).
+Allowlist matching treats App slug and `[bot]` spellings as equal. The
+installation lookup reports the canonical App slug's status, not the triggering
+account's, so a name match alone cannot tell an App from a User account with the
+same login. The model therefore enumerates the following:
+
+- User and Bot account types for plain logins.
+- Reserved `[bot]` logins, which are always Bot accounts.
+- Webhook senders equal to the actor, different from it (for example
+  `github-actions[bot]` on centralized dispatches), or absent.
+- `repository_dispatch`, `pull_request` (standing for both `pull_request` and
+  `pull_request_target`), and other events, with Copilot and non-Copilot actors.
+- Users-API lookup results.
+- Installation status.
+- Role and permission-lookup outcomes.
+
+| Predicate | Required safety condition |
+|---|---|
+| `AllowlistRequiresBotAccount` | `authorized_bot`, `bot_not_active`, and the `compute_text` allowlist write fallback apply only to a matched account of type `Bot`. |
+| `NonBotUsesRoles` | A User account is decided by `on.roles` alone, whatever its login. |
+| `AllowlistAdmissionRequiresInstallation` | An allowlisted Bot is admitted without an active installation only after a conclusive absent result, and only on `repository_dispatch` (CTR-029) or, for a Copilot identity listed in `GH_AW_COPILOT_BOT_NAMES`, on `pull_request` and `pull_request_target`. |
+| `VerifiedSenderBotAdmitted` | An installed allowlisted Bot that is the event sender is still admitted. |
+| `CopilotPullRequestBotAdmitted` | A verified, allowlisted Copilot Bot that is the event sender is admitted on `pull_request` events when the installation lookup conclusively reports it absent. |
+
+```bash
+java -cp /path/to/tla2tools.jar tlc2.TLC \
+  -config specs/workflow-security/BotAllowlistAdmission.cfg \
+  specs/workflow-security/BotAllowlistAdmission.tla
+```
+
+For each negative control, set `Fault` in a temporary `.cfg` copy and confirm
+TLC reports the listed invariant:
+
+| `Fault` | Mutation | Violated invariant |
+|---|---|---|
+| `"type-check-bypass"` | Authorize on a name match alone. | `AllowlistRequiresBotAccount` |
+| `"sender-mismatch-trust"` | Trust `sender.type` when the sender is not the actor. | `AllowlistRequiresBotAccount` |
+| `"lookup-fail-open"` | Treat a failed or missing users-API lookup as a Bot. | `AllowlistRequiresBotAccount` |
+| `"install-optional-everywhere"` | Skip the installation requirement on every trigger. | `AllowlistAdmissionRequiresInstallation` |
+| `"pr-install-optional-any-actor"` | Apply the Copilot `pull_request` exception to every allowlisted actor. | `AllowlistAdmissionRequiresInstallation` |
+
+Runtime conformance vectors live in
+[`check_membership.test.cjs`](../../actions/setup/js/check_membership.test.cjs)
+and [`compute_text.test.cjs`](../../actions/setup/js/compute_text.test.cjs).
+The model does not cover the CTR-027 confused-deputy and synchronization
+provenance checks that run before the allowlist decision on `pull_request`
+events, or replay of centralized dispatch metadata.
+
 | Predicate | Required safety condition | Architecture / threat rule | Compiler/runtime evidence |
 |---|---|---|---|
 | `TypeOK` | Every modeled job, token, checkout, channel, and request has a valid shape. | Compiler typed configuration and runtime request contracts | [`WorkflowData`](../../pkg/workflow/workflow_data.go), [`Job`](../../pkg/workflow/jobs.go), [`safe_output_validator`](../../actions/setup/js/safe_output_validator.cjs). |
 | `JobIsolation` | Agent has no repository-write grants; generated prerequisites cannot be bypassed. | A:389–398 OI-01/02; CTR-001/005 | [`validateDangerousPermissions`](../../pkg/workflow/dangerous_permissions_validation.go):23–77; [`guardIfAgainstStatusFuncBypass`](../../pkg/workflow/compiler_builtin_job_augmentation.go):391–423. |
 | `NoCredentialPersistence` | No retained checkout credential is accessible once the untrusted agent begins. Trusted force-clean setup may temporarily retain credentials. | K:192–205, T-CHK-018; AR1 | [`generateCheckoutCredentialsCleanupStep`](../../pkg/workflow/checkout_step_generator.go); [`verify_git_credentials.sh`](../../actions/setup/sh/verify_git_credentials.sh). |
 | `ArtifactProvenance` | Accepted requests come from this run and this invocation's agent artifact. | AR2; OI-01/02 | [`generateUnifiedArtifactUpload`](../../pkg/workflow/compiler_yaml_artifacts.go):31–61; [`buildSafeOutputsDownloadSteps`](../../pkg/workflow/compiler_safe_outputs_job.go):246 onward. Payload validation remains necessary. |
+| `DetectionIntentProvenance` | Detection compares the agent request against intent from this run's trusted activation artifact, never the agent's copy; with no activation artifact, intent is unavailable rather than substituted. The `agent-intent` control reads the agent copy. | Safe outputs TDP1–TDP7; CTR-005 | [`buildDetectionActivationArtifactDownloadSteps`](../../pkg/workflow/threat_detection_job.go):321 onward; [`buildPrepareDetectionFilesStep`](../../pkg/workflow/threat_detection_steps.go):268 onward; [`prepare_threat_detection_files.sh`](../../actions/setup/sh/prepare_threat_detection_files.sh). Deferred runtime values are untrusted inputs, not modeled intent. |
 | `DetectionGate` | When declared policy requires a detector for this run, modeled approval precedes every effect. | A:755–759,793–797; WTD1–3 | [`buildSafeOutputsJobCondition`](../../pkg/workflow/compiler_safe_outputs_job.go):859–881; [`processMessages`](../../actions/setup/js/safe_output_handler_manager.cjs):877–963. Structural checks prove job-result gating, not threat-classification correctness. |
 | `ValidatedEffects` | Only configured, revalidated, authorized safe-output effects can mutate the target. | OI-06/07/11; CTR-005/012/015 | [`resolveAndValidateRepo`](../../actions/setup/js/repo_helpers.cjs):162–204; [`processSafeOutput`](../../actions/setup/js/safe_output_processor.cjs). |
 | `AppLeastPrivilege` | Installation repositories and permissions are explicit and within this profile's grant. | A:428–440,666–674; K:157–190 | [`buildGitHubAppTokenMintStepWithMeta`](../../pkg/workflow/safe_outputs_app_config.go):427–461; [`validateAppTokenPermissions`](../../pkg/workflow/app_token_permissions_validation.go):41–100. |
@@ -761,6 +866,37 @@ real-binary snapshots of file inventory, bytes, modes, and modification times,
 isolated temporary-directory include tests, fake-Docker regressions, and the
 implementation and unit-test mapping in compiler threat §7.3.
 
+## Post-agent host copies
+
+[`HostArtifactCopy.tla`](HostArtifactCopy.tla) models compiler threat
+[CTR-040](../compiler-threat-detection-spec.md#515-host-copy-link-following-ctr-040).
+The agent shares `/tmp`, `/tmp/gh-aw`, and `HOME` with the runner host and exits
+before post-agent host steps run. `Plant` lets it choose any combination of a
+destination leaf (absent, regular, or a link to `${RUNNER_TEMP}/gh-aw/actions`),
+a destination parent (directory or link), a session source (regular, a link to
+a host-only file, or a special file), an agent-chosen name that embeds a workflow
+command, and an `actions/` entry in a consolidated artifact tree. `Copy` is one
+`safe_copy.sh` decision, `Consolidate` is the no-clobber merge into
+`${RUNNER_TEMP}/gh-aw` that excludes `actions`, and `Load` is the next host step that
+`require()`s `redact_secrets.cjs` with GitHub and engine tokens in its environment.
+
+| Invariants | Boundary |
+|---|---|
+| `TrustedModuleIntegrity`, `TrustedHostLoad` | No host write through a planted leaf or parent link, a fallback raw copy, or unguarded consolidation reaches the action directory, so the secret-bearing step loads only setup-action bytes. |
+| `HostSecretConfinement` | Symlinked and special sources are skipped, so the host never copies a file the agent cannot read into an artifact. |
+| `RefusalStatus`, `DiagnosedRefusal` | Every refusal exits with the refused status and emits an error with its stable reason code. |
+| `PrivacyPreservingLogs`, `NoLogInjection` | Diagnostics never reveal link targets or contents, and agent-chosen names cannot inject workflow commands. |
+
+`check.py` runs the secure baseline, nine single-guard negative controls (leaf,
+parent, and source link following; fallback copy; unguarded consolidation; a
+successful exit after refusal; a silent refusal; a logged link target; and an
+unsanitized name), and four reachability witnesses (a copied artifact, a refusal,
+a trusted load, and an excluded `actions` entry), so blanket refusal cannot satisfy the
+model vacuously. The model abstracts bytes, path resolution depth, staging, and
+rename atomicity. It does not model sources swapped while an agent is still
+running, pre-agent copies, or jobs that do not share the agent filesystem. Concrete
+evidence is the local filesystem regressions listed in compiler threat §7.19.
+
 ## Run the machine
 
 Use Java 21, Python 3 (standard library only), the repository's Go toolchain,
@@ -775,7 +911,7 @@ The repository-owned [installer](../../.github/scripts/install_tla_runtime.sh)
 uses the same pin. Its digest matches the prior work-queue pin, and the verified
 bytes match the v1.7.4 publisher's historical SHA-1; SHA-256, not SHA-1, enforces
 installation integrity. The apparent v1.8.0 release is a rolling build and is
-not the supported runtime. See the [runtime provenance contract](../../.github/aw/formal-methods.md)
+not the supported runtime. See the [runtime provenance contract](../../.github/aw/tla.md)
 for the publisher evidence and pinned Linux x64 Temurin JRE.
 
 Release URLs are not immutable: replacements must fail closed. Do not derive
@@ -810,8 +946,10 @@ witnesses cover authenticated push, temporary host credentials, and a blocking
 cleanup failure. The additional runtime-checkout model exhausts both job kinds
 and verifies the controls and witnesses described above. The MCP compilation
 model adds its secure baseline, nineteen negative controls, and seven witnesses.
+The host artifact copy model adds its secure baseline, nine negative controls,
+and four witnesses.
 
-Counterexamples include raw `tlc-trace.json`, normalized `trace.json`, and
+Counterexamples include the full textual trace in `TLC.log`, normalized `trace.json`, and
 `events.txt`. `CompiledWorkflow` negative controls also generate `source.md` and
 `counterexample.json`; runtime-checkout controls generate classification reports
 without inventing source-level exploits. Only `agent-write` directly changes a supported
@@ -831,7 +969,13 @@ failed/stopped workflows are terminal; no liveness or fairness theorem is made.
 ### Connect source to compiled jobs
 
 The compile-only seed uses fictitious credentials and a fake dependency.
-Never dispatch it. Compile a copy into a new temporary directory:
+Never dispatch it.
+
+The expected checkout-token and GitHub App safe-output counts in the header of
+`fixtures/cross-repo.md` are parsed and asserted by `check.py` against the
+compiled lock. Update the counts when the fixture's expected bindings change.
+
+Compile a copy into a new temporary directory:
 
 ```bash
 make build
@@ -847,8 +991,9 @@ repository-write agent permissions, checkout credentials without immediately
 following fail-closed cleanup and verification,
 cross-run artifact downloads, missing strict detector gates, unpinned external
 actions, wrong dependency credentials, excessive app scopes, or disabled token
-revocation. Its `daily` profile omits seed-specific token/app assertions while
-still requiring detection. The `compiled` profile reads an independent
+revocation. Docker actions require a full SHA-256 image digest; other external
+actions require a full commit SHA. Its `daily` profile omits seed-specific
+token/app assertions while still requiring detection. The `compiled` profile reads an independent
 `gh-aw-manifest.threat_detection` declaration emitted by the compiler. Missing
 or unknown policy is an error; absent jobs cannot establish an opt-out. Reports
 include the effective policy so a disabled detector is never presented as
@@ -899,7 +1044,7 @@ operational and environmental refinements outside those core boundaries.
 
 | Boundary not fully modeled | Priority | Owner / tracking | Target TLA+ module | Evidence / required refinement |
 |---|---|---|---|---|
-| Pre-activation actor authorization, bots, replay | P1 | gh-aw maintainers · [#76553](https://github.com/github/gh-aw/issues/76553) | `CommentTriggeredPRCheckout.tla` | A:608–660,966–1012; CTR-027/029; model trusted event identity and separate membership/checkout gates. |
+| Pre-activation actor authorization, bots, replay | P1 | gh-aw maintainers · [#76553](https://github.com/github/gh-aw/issues/76553) | `BotAllowlistAdmission.tla` | A:608–660,966–1012; CTR-027/029; `on.bots` account-type verification and installation handling, including CTR-029 and the Copilot `pull_request` exception, are modeled. CTR-027 synchronization provenance, centralized-dispatch replay, and composition with the separate checkout gate in `CommentTriggeredPRCheckout.tla` remain. |
 | Compiler expressions and freshness | P1 | gh-aw maintainers · [#76553](https://github.com/github/gh-aw/issues/76553) | `CompiledWorkflow.tla` | CTR-010/016/018; model expression classification, manifest approvals, frontmatter/body hashes, legacy fallbacks, and status-function augmentation. |
 | Detection warning handling | P2 | gh-aw maintainers · [#76553](https://github.com/github/gh-aw/issues/76553) | `CompiledWorkflow.tla` | WTD1–3; disabled/conditional modes are modeled, but warning-mode annotated publication, push-to-PR conversion, and abort-only operations still need operation-specific refinement. |
 | Authorized custom steps/tools and augmented app grants | P1 | gh-aw maintainers · [#76553](https://github.com/github/gh-aw/issues/76553) | `CompiledWorkflow.tla` | CTR-017; agent-job host secrets and explicit tool grants are legitimate. Do not assume all job secrets or permission augmentation are forbidden. |

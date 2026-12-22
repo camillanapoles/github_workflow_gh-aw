@@ -32,8 +32,10 @@
 
 "use strict";
 
+const { mergeTerminalRetryAfterMs } = require("./copilot_retry_after.cjs");
 const { iterateJsonl, JsonlParser } = require("./jsonl_helpers.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
+const { sessionToolSuccess } = require("./agent_session.cjs");
 const { isGitHubProviderCybersecurityPolicyRejection } = require("./github_provider_policy_rejection.cjs");
 const fs = require("fs");
 const { openDurableSession, observeDurableSession } = require("./durable_native_session.cjs");
@@ -41,16 +43,9 @@ const path = require("node:path");
 const { DEFAULT_MCP_CALL_WATCHDOG_MS, MCP_CALL_TRANSPORT_GRACE_MS, TMP_GH_AW_PATH } = require("./constants.cjs");
 const { loadCompiledConfig, mergeConfig } = require("./codex_config.cjs");
 const { parseJsonPrefix } = require("./parse_json_prefix.cjs");
-const { runProcess, formatDuration, sleep, MIN_POST_RESULT_WATCHDOG_TIMEOUT_MS, DEFAULT_POST_RESULT_WATCHDOG_IDLE_TIMEOUT_MS, MAX_POST_RESULT_WATCHDOG_TIMEOUT_MS, resolvePostResultWatchdogIdleTimeoutMs } = require("./process_runner.cjs");
-const {
-  captureExecutionEvidenceConfiguration,
-  resolveHarnessRetryTelemetryPath,
-  runHarnessRetryLoop,
-  selectedHarnessStrategy,
-  shouldSkipForNoopSafeOutputs,
-  shouldStopForNoopSafeOutputs,
-  stripExecutionEvidenceEnv,
-} = require("./harness_retry_runner.cjs");
+const { runProcess, sleep, MIN_POST_RESULT_WATCHDOG_TIMEOUT_MS, DEFAULT_POST_RESULT_WATCHDOG_IDLE_TIMEOUT_MS, MAX_POST_RESULT_WATCHDOG_TIMEOUT_MS, resolvePostResultWatchdogIdleTimeoutMs } = require("./process_runner.cjs");
+const { selectedHarnessStrategy, shouldStopForNoopSafeOutputs, stripExecutionEvidenceEnv } = require("./harness_retry_runner.cjs");
+const { formatAttemptFailure, recordFailureClasses, resolveNonRetryableGuardDecision, startEngineHarness, stopAfterUnrecoverableFailure } = require("./harness_engine.cjs");
 const {
   AWF_API_PROXY_REFLECT_URL,
   AWF_REFLECT_OUTPUT_PATH,
@@ -60,34 +55,35 @@ const {
   extractModelIds,
   fetchAWFReflect,
   fetchModelsFromUrl,
+  canonicalProviderName,
   normalizeReflectProviderName,
-  REFLECT_PROVIDER_ALIASES,
+  reflectProviderAliases,
   resolveProviderEndpointFromReflect,
   hasOIDCProviderEndpoint,
 } = require("./awf_reflect.cjs");
-const { emitInfrastructureIncomplete, emitMissingToolPermissionIssue, hasExpectedSafeOutputs, hasTerminalSafeOutput, hasNoopInSafeOutputs } = require("./safeoutputs_cli.cjs");
+const { emitInfrastructureIncomplete, emitMissingToolPermissionIssue, hasExpectedSafeOutputs, hasNoopInSafeOutputs } = require("./safeoutputs_cli.cjs");
 const { countPermissionDeniedIssues, hasNumerousPermissionDeniedIssues, extractDeniedCommands, buildMissingToolPermissionIssuePayload } = require("./permission_denied_helpers.cjs");
-const {
-  createOutputPatternMatcher,
-  detectNonRetryableHarnessGuard,
-  observeInvocationBudget,
-  buildSoftTimeoutGuard,
-  emitSoftTimeoutSignal,
-  isAuthenticationFailedError,
-  parseAICreditsExceededProxyRejection,
-} = require("./harness_retry_guard.cjs");
+const { createOutputPatternMatcher, emitSoftTimeoutSignal, isAuthenticationFailedError, isHTMLResponseError } = require("./harness_retry_guard.cjs");
 const { MODEL_NOT_SUPPORTED_PATTERN: INVALID_MODEL_ERROR_PATTERN } = require("./detect_agent_errors.cjs");
 const { resolveRetryConfig } = require("./harness_retry_config.cjs");
 const { stopForPermissionDenied } = require("./harness_failure_handling.cjs");
-const { getSafeOutputsByteOffset, hasAttemptTerminalSafeOutput } = require("./harness_safe_outputs.cjs");
+const { hasAttemptTerminalSafeOutput } = require("./harness_safe_outputs.cjs");
 const { resolveHarnessPromptFileArgs } = require("./harness_prompt_input.cjs");
-const { applyModelFallback, injectModelFlagAfterExec, normalizeCodexModel, normalizeCodexModelArgs } = require("./model_fallback.cjs");
-const { resolveEngineModel } = require("./resolve_model_alias.cjs");
-const { applyCodexSubagentModels, isDetectionPhase } = require("./engine_subagent_models.cjs");
-const { parseMaxAICreditsExceededFromAuditLog } = require("./ai_credits_context.cjs");
+const { applyModelFallback, injectModelFlagAfterExec, modelFlagPrefix, normalizeCodexModel, normalizeCodexModelArgs } = require("./model_fallback.cjs");
+const { recordRoutedBaseline } = require("./routing_analytics.cjs");
+const { ModelAliasResolutionError, hasAuthoredDefaultAlias, isModelCatalogDisabled, loadModelAliasMap, recordModelResolution, resolveConfiguredModel, resolveEngineModel, splitModelIdentifier } = require("./resolve_model_alias.cjs");
+const { applyCodexSubagentModels, isDetectionPhase, modelEndpointSupport, restrictReflectToEndpoint } = require("./engine_subagent_models.cjs");
 const { calculateWorkingSetFromJSONL } = require("./working_set_metrics.cjs");
-const { resolveAWFModelRoutingSelection, mapAWFRoutingEffort, recordAWFModelRoutingOutcome, getAWFModelRoutingPolicy, getAWFModelRoutingFailureCode, resolveAWFRoutingProvider } = require("./awf_model_routing.cjs");
-const CODEX_ROUTING_POLICY = getAWFModelRoutingPolicy("codex");
+const {
+  resolveFixedEndpointAWFModelRouting,
+  mapAWFRoutingEffort,
+  recordAWFModelRoutingOutcome,
+  getAWFModelRoutingFailureCode,
+  getAWFModelRoutingPolicy,
+  canUseAWFMainModelSelector,
+  getAWFMainModelIntent,
+  selectModelFromAWF,
+} = require("./awf_model_routing.cjs");
 
 // Pattern to detect OpenAI rate-limit errors.
 // Matches the JSON error type field ("rate_limit_exceeded"), the HTTP status code
@@ -123,6 +119,20 @@ const SERVER_ERROR_PATTERN = /InternalServerError|ServiceUnavailableError|500 In
 // (e.g. `"code": "empty_array"` on `messages[N].content`), so an identical fresh run produces
 // an identical rejection: retrying only re-bills the turns that succeeded before the failure point.
 const INVALID_REQUEST_ERROR_PATTERN = /invalid_request_(?:error|body)/i;
+
+function isCodexSessionProgress(event) {
+  // Cross-engine progress means confirmed successful main-session model/tool work,
+  // not session creation, user input, diagnostics, or subagent activity.
+  if (event?.parent_thread_id || event?.parentId || event?.agentId) return false;
+  if (event?.type === "turn.completed") return true;
+  if (event?.type !== "item.completed") return false;
+  const item = event.item;
+  if (!item || sessionToolSuccess(item) === false || sessionToolSuccess(item.result ?? {}) === false || ["declined", "pending", "in_progress"].includes(item.status) || (typeof item.exit_code === "number" && item.exit_code !== 0))
+    return false;
+  if (item.type === "agent_message" || item.type === "reasoning") return true;
+  if (!["mcp_tool_call", "command_execution", "file_change", "web_search"].includes(item.type)) return false;
+  return item.success === true || ["completed", "succeeded", "success"].includes(item.status) || item.exit_code === 0 || (item.type === "web_search" && item.status === undefined);
+}
 
 function resolveMCPServerToolTimeouts(config, runtimeToolTimeoutSeconds) {
   const configuredServers = config.defaults?.mcp_servers && typeof config.defaults.mcp_servers === "object" ? config.defaults.mcp_servers : {};
@@ -244,6 +254,8 @@ function parseJsonOrUndefined(value) {
 // hitting its hard timeout when Codex hangs on exit after completing its work.
 // Constants and resolvePostResultWatchdogIdleTimeoutMs are imported from process_runner.cjs.
 const POST_RESULT_WATCHDOG_IDLE_TIMEOUT_MS = resolvePostResultWatchdogIdleTimeoutMs();
+// Codex treats missing_data and report_incomplete as terminal: either ends the agent's useful work.
+const CODEX_TERMINAL_SAFE_OUTPUT_OPTIONS = Object.freeze({ includeMissingData: true, includeReportIncomplete: true });
 
 const TOKEN_USAGE_AUDIT_PATH = "/tmp/gh-aw/sandbox/firewall-audit-logs/api-proxy-logs/token-usage.jsonl";
 const TOKEN_USAGE_AWF_AUDIT_PATH = "/tmp/gh-aw/sandbox/firewall/audit/api-proxy-logs/token-usage.jsonl";
@@ -478,28 +490,458 @@ function applyCodexRoutingEffort(args, effort) {
 }
 
 /**
- * Run the shared "resolve configured model" step for the Codex main model, then
- * Codex's provider-prefix check. `auto` keeps its Copilot gateway meaning.
- * @param {{ model: string, provider: string, reflectData?: any, refetchReflectData?: () => Promise<any>, env?: NodeJS.ProcessEnv, logger?: (message: string) => void }} options
+ * Find the index of an unescaped closing TOML triple-quote delimiter (`"""` or `'''`).
+ * Basic strings (`"""`) respect backslash escapes; literal strings (`'''`) have no escapes.
+ * @param {string} text
+ * @param {'"""' | "'''"} delimiter
+ * @param {number} [startIndex]
+ * @returns {number}
+ */
+function findUnescapedTomlTripleQuote(text, delimiter, startIndex = 0) {
+  const basic = delimiter === '"""';
+  for (let i = startIndex; i <= text.length - 3; i++) {
+    if (basic && text[i] === "\\") {
+      i++;
+      continue;
+    }
+    if (text.startsWith(delimiter, i)) return i;
+  }
+  return -1;
+}
+
+/**
+ * Parse a single-line or multiline TOML string value (basic, literal, triple-quoted, or bare token),
+ * ignoring trailing `#` comments outside quotes.
+ * @param {string} rawValue
+ * @returns {string}
+ */
+function parseTomlScalarString(rawValue) {
+  const trimmed = String(rawValue || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith('"""')) {
+    const match = /^"""\r?\n?([\s\S]*?)"""(?:\s*(?:#.*)?)?$/.exec(trimmed);
+    if (!match) return "";
+    try {
+      return JSON.parse(`"${match[1].replace(/\r?\n/g, "\\n").replace(/(?<!\\)"/g, '\\"')}"`).trim();
+    } catch {
+      return match[1].trim();
+    }
+  }
+  if (trimmed.startsWith("'''")) {
+    const match = /^'''\r?\n?([\s\S]*?)'''(?:\s*(?:#.*)?)?$/.exec(trimmed);
+    return match ? match[1].trim() : "";
+  }
+  if (trimmed.startsWith('"')) {
+    const match = /^"((?:\\.|[^"\\])*)"(?:\s*(?:#.*)?)?$/.exec(trimmed);
+    if (!match) return "";
+    try {
+      return JSON.parse(`"${match[1]}"`).trim();
+    } catch {
+      return match[1].trim();
+    }
+  }
+  if (trimmed.startsWith("'")) {
+    const match = /^'([^']*)'(?:\s*(?:#.*)?)?$/.exec(trimmed);
+    return match ? match[1].trim() : "";
+  }
+  return trimmed.replace(/\s*#.*$/, "").trim();
+}
+
+/**
+ * Extract a `-c` / `--config` key=value assignment when the key matches `keyName`.
+ * @param {string} expression
+ * @param {string} keyName
+ * @returns {string | null}
+ */
+function parseCodexConfigOverride(expression, keyName) {
+  const match = new RegExp(`^${keyName}\\s*=\\s*(.+)$`).exec(String(expression || "").trim());
+  if (!match) return null;
+  return parseTomlScalarString(match[1]);
+}
+
+/**
+ * @typedef {{ index: number, prefix: string, isConfig: boolean, value: string }} CodexCliModelMatch
+ */
+
+/**
+ * Extract top-level `model` and `model_reasoning_effort` overrides from Codex CLI args
+ * (`-m`/`--model`, `-c`/`--config model=...`, `-c`/`--config model_reasoning_effort=...`)
+ * and config.toml so concrete pins are preserved and runtime efforts feed POST /select-model.
+ * @param {string[]} args
+ * @param {string} [codexHome]
+ * @returns {{ hasCliModel: boolean, cliModel: string, cliModelMatch: CodexCliModelMatch | null, cliModelMatches: CodexCliModelMatch[], hasCliEffort: boolean, cliEffort: string, tomlModel: string, tomlEffort: string }}
+ */
+function extractCodexRuntimeOverrides(args, codexHome = "") {
+  /** @type {CodexCliModelMatch | null} */
+  let modelFlagMatch = null;
+  /** @type {CodexCliModelMatch | null} */
+  let modelConfigMatch = null;
+  /** @type {CodexCliModelMatch[]} */
+  const cliModelMatches = [];
+  let hasCliEffort = false;
+  let cliEffort = "";
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") break;
+    if ((arg === "--model" || arg === "-m") && i + 1 < args.length) {
+      const value = String(args[++i] || "").trim();
+      modelFlagMatch = { index: i, prefix: "", isConfig: false, value };
+      cliModelMatches.push(modelFlagMatch);
+      continue;
+    }
+    const prefix = modelFlagPrefix(arg);
+    if (prefix) {
+      const value = arg.slice(prefix.length).trim();
+      modelFlagMatch = { index: i, prefix, isConfig: false, value };
+      cliModelMatches.push(modelFlagMatch);
+      continue;
+    }
+    let configIndex = i;
+    let configPrefix = "";
+    let configExpr = "";
+    if ((arg === "-c" || arg === "--config") && i + 1 < args.length) {
+      configIndex = ++i;
+      configPrefix = "model=";
+      configExpr = String(args[i] || "");
+    } else if (arg.startsWith("--config=")) {
+      configPrefix = "--config=model=";
+      configExpr = arg.slice("--config=".length);
+    } else if (arg.startsWith("-c=")) {
+      configPrefix = "-c=model=";
+      configExpr = arg.slice("-c=".length);
+    }
+    if (!configExpr) continue;
+    const configModel = parseCodexConfigOverride(configExpr, "model");
+    if (configModel !== null) {
+      modelConfigMatch = { index: configIndex, prefix: configPrefix, isConfig: true, value: configModel };
+      cliModelMatches.push(modelConfigMatch);
+      continue;
+    }
+    const configEffort = parseCodexConfigOverride(configExpr, "model_reasoning_effort");
+    if (configEffort !== null) {
+      hasCliEffort = true;
+      cliEffort = configEffort;
+    }
+  }
+  let tomlModel = "";
+  let tomlEffort = "";
+  const configPath = codexHome ? path.join(codexHome, "config.toml") : "";
+  if (configPath && fs.existsSync(configPath)) {
+    try {
+      const raw = fs.readFileSync(configPath, "utf8");
+      // Walk top-level TOML keys while tracking multiline """ / ''' string boundaries so
+      // [headers] or key = value lines inside multiline strings are never misclassified.
+      const lines = raw.split(/\r?\n/);
+      /** @type {'"""' | "'''" | null} */
+      let multiline = null;
+      for (let i = 0; i < lines.length; i++) {
+        const trimmed = lines[i].trim();
+        if (multiline) {
+          if (findUnescapedTomlTripleQuote(lines[i], multiline, 0) >= 0) multiline = null;
+          continue;
+        }
+        if (/^\[\[?(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\]])+\]\]?\s*(?:#.*)?$/.test(trimmed)) break;
+        const assignment = /^((?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_.\s-])+?)\s*=\s*(.*)$/.exec(trimmed);
+        if (!assignment) continue;
+        const rawKey = assignment[1].trim();
+        const keyName = rawKey.replace(/^["']|["']$/g, "");
+        let value = assignment[2];
+        /** @type {'"""' | "'''" | null} */
+        const delimiter = value.startsWith('"""') ? '"""' : value.startsWith("'''") ? "'''" : null;
+        if (delimiter && findUnescapedTomlTripleQuote(value, delimiter, 3) < 0) {
+          if (keyName === "model" || keyName === "model_reasoning_effort") {
+            while (i + 1 < lines.length) {
+              const nextLine = lines[++i];
+              value += "\n" + nextLine;
+              if (findUnescapedTomlTripleQuote(nextLine, delimiter, 0) >= 0) break;
+            }
+          } else {
+            multiline = delimiter;
+            continue;
+          }
+        }
+        if (keyName !== "model" && keyName !== "model_reasoning_effort") continue;
+        const parsed = parseTomlScalarString(value);
+        if (!parsed) continue;
+        if (keyName === "model") tomlModel = parsed;
+        else tomlEffort = parsed;
+      }
+    } catch {
+      // Ignore unreadable TOML; downstream validation handles config errors.
+    }
+  }
+  // Codex applies its dedicated model flag after generic -c overrides.
+  const cliModelMatch = modelFlagMatch ?? modelConfigMatch;
+  return { hasCliModel: cliModelMatch !== null, cliModel: cliModelMatch?.value ?? "", cliModelMatch, cliModelMatches, hasCliEffort, cliEffort, tomlModel, tomlEffort };
+}
+
+/**
+ * Replace captured CLI model argument positions in place with the concrete wire model.
+ * @param {string[]} args
+ * @param {CodexCliModelMatch[]} matches
+ * @param {string} wireModel
+ * @returns {string[]}
+ */
+function applyCodexModelReplacement(args, matches, wireModel) {
+  const updated = [...args];
+  for (const match of matches) {
+    updated[match.index] = match.isConfig ? `${match.prefix}${JSON.stringify(wireModel)}` : `${match.prefix}${wireModel}`;
+  }
+  return updated;
+}
+
+/**
+ * Replace all `-m` / `--model` / `-c model=...` flags in place with the concrete wire model.
+ * @param {string[]} args
+ * @param {string} wireModel
+ * @returns {string[]}
+ */
+function replaceCodexModelArgInPlace(args, wireModel) {
+  return applyCodexModelReplacement(args, extractCodexRuntimeOverrides(args).cliModelMatches, wireModel);
+}
+
+/**
+ * Resolve Codex non-routed model selection: preserve concrete pins (env, CLI -m/--model/-c model=,
+ * TOML model, authored default alias), resolve authored auto aliases, and use AWF
+ * POST /select-model for unshadowed automatic selection when supported.
+ * @param {{
+ *   args: string[],
+ *   env?: NodeJS.ProcessEnv,
+ *   reflectData?: any,
+ *   codexHome?: string,
+ *   refetchReflectData?: () => Promise<any>,
+ *   fetchImpl?: typeof fetch,
+ *   logger?: (message: string) => void,
+ * }} options
+ * @returns {Promise<{ resolvedModel: string, args: string[], tierSelected: boolean }>}
+ */
+async function resolveCodexNonRoutedModelSelection(options) {
+  const env = options.env || process.env;
+  const logger = options.logger || log;
+  const provider = env.GH_AW_LLM_PROVIDER || "openai";
+  const codexModelEnvVar = getCodexModelEnvVar(env);
+  const envModel = codexModelEnvVar ? applyModelFallback(env, codexModelEnvVar, logger) : "";
+  const overrides = extractCodexRuntimeOverrides(options.args, options.codexHome ?? env.CODEX_HOME ?? "");
+  const effectiveModel = overrides.hasCliModel ? overrides.cliModel : envModel || overrides.tomlModel || "";
+  const isMainLaunch = !isDetectionPhase(env.GH_AW_PHASE);
+  const selectorEnabled = canUseAWFMainModelSelector(options.reflectData, env);
+  const aliasMap = selectorEnabled ? loadModelAliasMap({ reflectData: options.reflectData, env }) : undefined;
+
+  const intent = getAWFMainModelIntent({ configuredModel: effectiveModel, provider, aliasMap, selectorEnabled, isMainLaunch });
+  if (intent.kind === "selector") {
+    if (effectiveModel) {
+      // Preserve existing provider-prefix mismatch check (e.g. copilot/auto on native openai).
+      normalizeCodexModel(effectiveModel, provider, { env, logger });
+    }
+    const effortOverride = overrides.cliEffort || overrides.tomlEffort || intent.effortOverride || null;
+    const selected = await selectModelFromAWF({
+      engine: "codex",
+      provider,
+      effortOverride,
+      configuredModel: effectiveModel,
+      reflectData: options.reflectData,
+      env,
+      logger,
+      fetchImpl: options.fetchImpl,
+    });
+    if (selected.status === "selected") {
+      let nextArgs = overrides.hasCliModel ? replaceCodexModelArgInPlace(options.args, selected.selection.wire_model) : injectModelFlagAfterExec(options.args, selected.selection.wire_model);
+      if (!overrides.hasCliEffort && !overrides.tomlEffort && selected.mappedEffort) {
+        nextArgs = applyCodexRoutingEffort(nextArgs, selected.mappedEffort);
+      }
+      logger(`inference routing: mode=awf-tier-selector model=${selected.selection.wire_model} effort=${selected.selection.effort || "(unset)"} endpoint=${selected.selection.endpoint}`);
+      return { resolvedModel: selected.selection.wire_model, args: nextArgs, tierSelected: true };
+    }
+  }
+
+  const authoredAuto = intent.kind === "authored_auto";
+  const useDefaultAlias = isMainLaunch && !effectiveModel && !overrides.hasCliModel && hasAuthoredDefaultAlias(aliasMap);
+  let resolvedModel = "";
+  if (authoredAuto || effectiveModel || useDefaultAlias) {
+    resolvedModel = await resolveCodexConfiguredModel({
+      model: effectiveModel,
+      provider,
+      aliasMap,
+      preserveAuto: !authoredAuto,
+      reflectData: options.reflectData,
+      refetchReflectData: options.refetchReflectData,
+      env,
+      logger,
+    });
+  }
+  if (overrides.cliModelMatch) {
+    if (resolvedModel && (authoredAuto || resolvedModel !== overrides.cliModel)) {
+      return { resolvedModel, args: applyCodexModelReplacement(options.args, [overrides.cliModelMatch], resolvedModel), tierSelected: false };
+    }
+    return { resolvedModel, args: normalizeCodexModelArgs(options.args, provider, { env, logger }), tierSelected: false };
+  }
+  let nextArgs = normalizeCodexModelArgs(options.args, provider, { env, logger });
+  if (envModel || useDefaultAlias || authoredAuto || (overrides.tomlModel && resolvedModel && resolvedModel !== overrides.tomlModel)) {
+    nextArgs = injectModelFlagAfterExec(nextArgs, resolvedModel);
+  }
+  return { resolvedModel, args: nextArgs, tierSelected: false };
+}
+
+/**
+ * Run the shared "resolve configured model" step for the Codex main or detection model,
+ * filtering alias candidates to `/responses`-capable models when live per-model endpoint
+ * metadata is published and failing closed with `unsupported_endpoint` when complete
+ * metadata confirms the resolved or exact model lacks `/responses`. Legacy `auto` keeps
+ * its Copilot gateway meaning.
+ * @param {Pick<Parameters<typeof resolveEngineModel>[0], "aliasMap" | "preserveAuto" | "reflectData" | "refetchReflectData" | "env" | "logger"> & { model: string, provider: string }} options
  * @returns {Promise<string>}
  */
 async function resolveCodexConfiguredModel(options) {
   const env = options.env || process.env;
   const logger = options.logger || log;
-  if (!options.model) return "";
-  const result = await resolveEngineModel({
-    engine: "codex",
-    role: "main",
-    configuredModel: options.model,
-    provider: options.provider,
-    reflectData: options.reflectData,
-    refetchReflectData: options.refetchReflectData,
-    preserveAuto: true,
-    normalize: resolution => normalizeCodexModel(resolution.resolvedModel, options.provider, { env, logger }),
-    logger,
-    env,
-  });
-  return result.engineModel;
+  const configuredModel = String(options.model || "").trim();
+  const preserveAuto = options.preserveAuto ?? true;
+  const normalize = (/** @type {{ resolvedModel: string }} */ resolution) => normalizeCodexModel(resolution.resolvedModel, options.provider, { env, logger });
+  if (isModelCatalogDisabled(env)) {
+    const verbatim = await resolveEngineModel({
+      engine: "codex",
+      role: "main",
+      configuredModel,
+      provider: options.provider,
+      aliasMap: null,
+      reflectData: options.reflectData,
+      preserveAuto,
+      normalize,
+      logger,
+      env,
+    });
+    return verbatim.engineModel;
+  }
+
+  const wireApi = getAWFModelRoutingPolicy("codex").endpoints[0] || "";
+  const normalizedProvider = normalizeReflectProviderName(options.provider);
+  const providers = reflectProviderAliases(normalizedProvider) || new Set([normalizedProvider]);
+  const aliasMap = options.aliasMap !== undefined ? options.aliasMap : loadModelAliasMap({ reflectData: options.reflectData, env });
+  // Apply an explicit provider override before catalogue lookup so a mismatched prefix
+  // (for example copilot/gpt-5.4 on an explicitly configured openai provider) checks
+  // the active provider's catalogue instead of an unconfigured prefix provider.
+  let lookupModel = configuredModel;
+  if (env.GH_AW_LLM_PROVIDER_EXPLICIT === "1" && configuredModel) {
+    const slash = configuredModel.indexOf("/");
+    if (slash > 0 && canonicalProviderName(configuredModel.slice(0, slash)) !== canonicalProviderName(options.provider)) {
+      lookupModel = normalizeCodexModel(configuredModel, options.provider, { env, logger });
+    }
+  }
+  let reflectData = options.reflectData;
+  /** @type {Promise<any> | null} */
+  let refresh = null;
+  const refreshOnce = () => {
+    refresh ??= Promise.resolve()
+      .then(() => (options.refetchReflectData ? options.refetchReflectData() : null))
+      .then(
+        refreshed => {
+          if (refreshed) reflectData = refreshed;
+          return refreshed || null;
+        },
+        error => {
+          logger(`warning: codex model resolution: cannot refresh the awf-reflect catalogue: ${getErrorMessage(error)}`);
+          return null;
+        }
+      );
+    return refresh;
+  };
+  const resolveSnapshot = (/** @type {any} */ data) => {
+    const baseOptions = {
+      configuredModel: lookupModel,
+      aliasMap,
+      reflectData: data,
+      provider: options.provider,
+      preserveAuto,
+      noCatalog: env.AWF_REFLECT_ENABLED !== "1" && !data,
+      logger,
+    };
+    const exactOrAlias = resolveConfiguredModel({ ...baseOptions, logger: () => {} });
+    if (!wireApi || exactOrAlias.status === "exact") {
+      const engineModel = normalize(exactOrAlias);
+      const isPreservedAuto = preserveAuto && splitModelIdentifier(engineModel).base.toLowerCase() === "auto";
+      const support = wireApi && !isPreservedAuto ? modelEndpointSupport(engineModel, data, providers, wireApi) : null;
+      return { resolution: exactOrAlias, engineModel, support };
+    }
+    const restricted = restrictReflectToEndpoint(data, providers, wireApi);
+    try {
+      const resolution = resolveConfiguredModel({ ...baseOptions, reflectData: restricted });
+      const engineModel = normalize(resolution);
+      return { resolution, engineModel, support: modelEndpointSupport(engineModel, data, providers, wireApi) };
+    } catch (err) {
+      if (err instanceof ModelAliasResolutionError) {
+        const unconstrainedModel = normalize(exactOrAlias);
+        if (modelEndpointSupport(unconstrainedModel, data, providers, wireApi) === "unsupported") {
+          return { resolution: exactOrAlias, engineModel: unconstrainedModel, support: /** @type {const} */ "unsupported" };
+        }
+      }
+      throw err;
+    }
+  };
+  const recordFailure = (/** @type {InstanceType<typeof ModelAliasResolutionError>} */ err, /** @type {string} */ detail = "") => {
+    const authoredError = err.configuredModel === configuredModel ? err : new ModelAliasResolutionError(configuredModel, err.reason, { provider: err.provider || options.provider, reflectData: err.reflectData });
+    logger(`model resolution: engine=codex role=main configured=${configuredModel} failed cause=${authoredError.reason}: ${authoredError.message}${detail}`);
+    recordModelResolution(
+      {
+        engine: "codex",
+        role: "main",
+        configured_model: configuredModel,
+        resolved_model: null,
+        provider: authoredError.provider || canonicalProviderName(options.provider) || null,
+        status: "failed",
+        cause: authoredError.reason,
+      },
+      env
+    );
+    return authoredError;
+  };
+
+  let outcome;
+  try {
+    outcome = resolveSnapshot(reflectData);
+  } catch (err) {
+    if (!(err instanceof ModelAliasResolutionError)) throw err;
+    const initialReflect = reflectData;
+    logger(`model alias resolution: retrying awf-reflect model-catalog fetch once before failing for '${configuredModel}'`);
+    const refreshed = await refreshOnce();
+    if (!refreshed) throw recordFailure(err);
+    try {
+      outcome = resolveSnapshot(refreshed);
+    } catch (retryErr) {
+      if (!(retryErr instanceof ModelAliasResolutionError)) throw retryErr;
+      const keepInitial = err.reason === "model_unavailable" && (retryErr.reason !== "model_unavailable" || (initialReflect?.models_fetch_complete === true && refreshed?.models_fetch_complete !== true));
+      throw recordFailure(keepInitial ? err : retryErr);
+    }
+  }
+
+  const needsEndpointRefresh = outcome.support === "unknown" || (reflectData?.models_fetch_complete === false && (outcome.support === "unsupported" || outcome.support === null));
+  if (needsEndpointRefresh && !refresh && (await refreshOnce())) {
+    try {
+      outcome = resolveSnapshot(reflectData);
+    } catch (retryErr) {
+      if (retryErr instanceof ModelAliasResolutionError) throw recordFailure(retryErr);
+      throw retryErr;
+    }
+  }
+
+  if (outcome.support === "unsupported") {
+    const resolvedNote = outcome.engineModel && outcome.engineModel !== configuredModel ? ` (resolved to '${outcome.engineModel}')` : "";
+    throw recordFailure(new ModelAliasResolutionError(configuredModel, "unsupported_endpoint", { provider: options.provider, reflectData }), `${resolvedNote} (does not list ${wireApi} in supported_endpoints)`);
+  }
+
+  logger(`model resolution: engine=codex role=main configured=${configuredModel} resolved=${outcome.engineModel} provider=${outcome.resolution.provider || "(unscoped)"} status=${outcome.resolution.status}`);
+  recordModelResolution(
+    {
+      engine: "codex",
+      role: "main",
+      configured_model: configuredModel,
+      resolved_model: outcome.engineModel,
+      provider: outcome.resolution.provider || null,
+      status: outcome.resolution.status,
+      cause: null,
+    },
+    env
+  );
+  return outcome.engineModel;
 }
 
 /**
@@ -524,12 +966,7 @@ function getCodexRoutingFailureCode(error) {
  * @returns {{selection: any, model: string, args: string[], error: string|null}}
  */
 function resolveCodexModelRouting(reflectData, args, env = process.env) {
-  const routingProvider = resolveAWFRoutingProvider("codex", env.GH_AW_LLM_PROVIDER);
-  const result = routingProvider
-    ? routingProvider === "github"
-      ? resolveAWFModelRoutingSelection(reflectData, true, CODEX_ROUTING_POLICY.endpoints, CODEX_ROUTING_POLICY.allowEndpointOverride)
-      : resolveAWFModelRoutingSelection(reflectData, true, CODEX_ROUTING_POLICY.endpoints, CODEX_ROUTING_POLICY.allowEndpointOverride, routingProvider)
-    : { selection: null, error: `AWF model routing is not supported for Codex on provider ${env.GH_AW_LLM_PROVIDER}` };
+  const result = resolveFixedEndpointAWFModelRouting({ engine: "Codex", reflectData, env, logger: log });
   if (result.error || !result.selection) {
     recordAWFModelRoutingOutcome({
       status: reflectData?.routing?.status === "failed" ? "failed" : "rejected",
@@ -628,10 +1065,7 @@ function extractOpenAIProxyBaseURLFromToml(tomlContent) {
  */
 function getConfiguredProviderPortFromReflect(reflectData, provider = "openai") {
   const resolved = resolveProviderEndpointFromReflect({ provider, reflectData, logger: () => {} });
-  const normalizedProvider = normalizeReflectProviderName(provider, "openai");
-  const normalizedEndpointProvider = normalizeReflectProviderName(resolved?.endpointProvider);
-  const matchingProviders = REFLECT_PROVIDER_ALIASES[normalizedProvider] || new Set([normalizedProvider]);
-  if (!matchingProviders.has(normalizedEndpointProvider)) return null;
+  if (canonicalProviderName(resolved?.endpointProvider) !== canonicalProviderName(provider, "openai")) return null;
   return resolved && resolved.port != null ? resolved.port : null;
 }
 
@@ -647,9 +1081,8 @@ function getConfiguredProviderPortFromReflect(reflectData, provider = "openai") 
 function reflectHasMatchingProviderEndpoint(reflectData, provider) {
   const endpoints = Array.isArray(reflectData?.endpoints) ? reflectData.endpoints.filter(ep => ep && ep.configured === true) : [];
   if (endpoints.length === 0) return true;
-  const normalizedProvider = normalizeReflectProviderName(provider, "openai");
-  const matchingProviders = REFLECT_PROVIDER_ALIASES[normalizedProvider] || new Set([normalizedProvider]);
-  return endpoints.some(ep => matchingProviders.has(normalizeReflectProviderName(ep.provider)));
+  const canonical = canonicalProviderName(provider, "openai");
+  return endpoints.some(ep => canonicalProviderName(ep.provider) === canonical);
 }
 
 function resolveSafeCodexConfigPath(codexConfigPath, managedRoot = TMP_GH_AW_PATH) {
@@ -691,7 +1124,10 @@ function resolveRuntimeCodexConfigPath(codexConfigPath) {
   const managedPath = resolveSafeCodexConfigPath(codexConfigPath);
   if (managedPath) return managedPath;
   if (isDetectionPhase(process.env.GH_AW_PHASE) && process.env.RUNNER_TEMP) {
-    return resolveSafeCodexConfigPath(codexConfigPath, path.join(process.env.RUNNER_TEMP, "gh-aw", "threat-detection"));
+    return (
+      resolveSafeCodexConfigPath(codexConfigPath, path.join(process.env.RUNNER_TEMP, "gh-aw", "threat-detection-candidate", "codex-home")) ||
+      resolveSafeCodexConfigPath(codexConfigPath, path.join(process.env.RUNNER_TEMP, "gh-aw", "threat-detection"))
+    );
   }
   return "";
 }
@@ -897,7 +1333,7 @@ function evaluateContextRebuildCircuitBreakerForAttempt(workingSet, config, opti
   const safeOutputsPath = options && typeof options.safeOutputsPath === "string" ? options.safeOutputsPath : "";
   const safeOutputsByteOffset = options?.safeOutputsByteOffset ?? 0;
   const logger = options && options.logger ? options.logger : () => {};
-  if (hasAttemptTerminalSafeOutput(safeOutputsPath, safeOutputsByteOffset, { includeMissingData: true, includeReportIncomplete: true, logger })) {
+  if (hasAttemptTerminalSafeOutput(safeOutputsPath, safeOutputsByteOffset, { ...CODEX_TERMINAL_SAFE_OUTPUT_OPTIONS, logger })) {
     logger(`context-rebuild circuit breaker threshold exceeded after terminal safe-output was emitted — allowing Codex to exit normally`);
     return { terminate: false, reason: "" };
   }
@@ -910,25 +1346,14 @@ function evaluateContextRebuildCircuitBreakerForAttempt(workingSet, config, opti
  * Eligible retries use Codex's native exact-session resume command.
  */
 async function main() {
-  const executionEvidence = captureExecutionEvidenceConfiguration(process.env);
-  stripExecutionEvidenceEnv(process.env);
-  const driverStartTime = Date.now();
-  const [, , command, ...args] = process.argv;
-
-  if (!command) {
-    process.stderr.write("codex-harness: Usage: node codex_harness.cjs <command> [args...]\n");
-    process.exit(1);
-  }
-
-  const { maxRetries: MAX_RETRIES, initialDelayMs: INITIAL_DELAY_MS, backoffMultiplier: BACKOFF_MULTIPLIER, maxDelayMs: MAX_DELAY_MS } = resolveRetryConfig(process.env, log);
-  log(`starting: command=${command} maxRetries=${MAX_RETRIES} initialDelayMs=${INITIAL_DELAY_MS}` + ` backoffMultiplier=${BACKOFF_MULTIPLIER} maxDelayMs=${MAX_DELAY_MS}` + ` nodeVersion=${process.version} platform=${process.platform}`);
+  const harness = startEngineHarness({ engine: "codex", harnessName: "Codex harness", log, resolveRetryConfig });
+  if (!harness) return;
+  const { command, args, safeOutputsPath, softTimeoutGuard } = harness;
+  const { maxRetries: MAX_RETRIES } = harness.retryConfig;
 
   // Pre-flight: skip the agent entirely when a noop has already been written by a prior step.
-  // A noop indicates the work is complete or there is nothing to do — starting the agent
-  // would be wasteful and potentially harmful.  This check runs before API key validation so
-  // that a noop can be honoured even when credentials are absent.
-  const safeOutputsPath = process.env.GH_AW_SAFE_OUTPUTS || "";
-  if (shouldSkipForNoopSafeOutputs({ safeOutputsPath, hasNoopInSafeOutputs, log, executionEvidence })) {
+  // This check runs before API key validation so that a noop can be honoured even when credentials are absent.
+  if (harness.shouldSkipForPreexistingNoop()) {
     process.exit(0);
   }
 
@@ -964,7 +1389,6 @@ async function main() {
   }
 
   const codexModelEnvVar = getCodexModelEnvVar(process.env);
-  const modelOptions = { env: process.env, logger: log };
   const modelRoutingRequired = process.env.GH_AW_MODEL_ROUTING === "1";
   /** @type {any} */
   let reflectData = null;
@@ -990,31 +1414,41 @@ async function main() {
       process.exit(1);
       return;
     }
+    const overrides = extractCodexRuntimeOverrides(resolvedArgs, process.env.CODEX_HOME);
+    const provider = process.env.GH_AW_LLM_PROVIDER || "openai";
+    await recordRoutedBaseline({
+      engine: "codex",
+      provider,
+      runtimeModel: overrides.hasCliModel ? overrides.cliModel : (codexModelEnvVar ? process.env[codexModelEnvVar]?.trim() : "") || overrides.tomlModel || "",
+      effortOverride: overrides.cliEffort || overrides.tomlEffort,
+      reflectData: restrictReflectToEndpoint(reflectData, reflectProviderAliases(provider) || new Set([provider]), getAWFModelRoutingPolicy("codex").endpoints[0]),
+      logger: log,
+    });
     resolvedModel = result.model;
     resolvedArgs = result.args;
     const endpointOverride = result.selection.selected_endpoint && result.selection.selected_endpoint !== result.selection.endpoint ? ` selected_endpoint=${result.selection.selected_endpoint}` : "";
     log(`inference routing: mode=awf-routed model=${resolvedModel} effort=${result.selection.effort || "(unset)"} endpoint=${result.selection.endpoint}${endpointOverride}`);
   } else {
     try {
-      resolvedModel = await resolveCodexConfiguredModel({
-        model: codexModelEnvVar ? applyModelFallback(process.env, codexModelEnvVar, log) : "",
-        provider: process.env.GH_AW_LLM_PROVIDER || "openai",
+      const nonRouted = await resolveCodexNonRoutedModelSelection({
+        args: resolvedArgs,
+        env: process.env,
         reflectData,
+        codexHome: process.env.CODEX_HOME || "",
         refetchReflectData: async () => {
           if (process.env.AWF_REFLECT_ENABLED !== "1") return null;
           const refreshed = await fetchAWFReflect({ logger: log });
           return refreshed.ok && refreshed.reflectData ? refreshed.reflectData : null;
         },
-        env: process.env,
         logger: log,
       });
+      resolvedModel = nonRouted.resolvedModel;
+      resolvedArgs = nonRouted.args;
     } catch (err) {
       log(`fatal: ${getErrorMessage(err)}`);
       process.exit(1);
       return;
     }
-    resolvedArgs = normalizeCodexModelArgs(resolvedArgs, process.env.GH_AW_LLM_PROVIDER || "openai", modelOptions);
-    resolvedArgs = injectModelFlagAfterExec(resolvedArgs, resolvedModel);
   }
   if (codexModelEnvVar && resolvedModel) {
     process.env[codexModelEnvVar] = resolvedModel;
@@ -1081,14 +1515,14 @@ async function main() {
   }
 
   let lastExitCode = 1;
-  // The deadline includes preflight time and is checked both between and during attempts.
-  const softTimeoutGuard = buildSoftTimeoutGuard(driverStartTime);
+  // The shared soft deadline includes preflight time and is checked both between and during attempts.
   const contextRebuildCircuitBreaker = resolveContextRebuildCircuitBreakerConfig(process.env);
   const configuredToolTimeout = Number(codexEnv.GH_AW_TOOL_TIMEOUT);
   const fallbackToolTimeoutMs = Number.isSafeInteger(configuredToolTimeout) && configuredToolTimeout > 0 ? configuredToolTimeout * 1000 + MCP_CALL_TRANSPORT_GRACE_MS : DEFAULT_MCP_CALL_WATCHDOG_MS;
   const serverToolTimeouts = resolveMCPServerToolTimeouts(loadCompiledConfig(), configuredToolTimeout);
   const durableSession = openDurableSession("codex");
   let lastThreadId = durableSession?.id || "";
+  let sessionHasProgress = false;
   /** @type {string[] | null} */
   let resumeArgs = lastThreadId ? buildCodexResumeArgs(resolvedArgs, lastThreadId) : null;
   if (lastThreadId && !resumeArgs) throw new Error("Cannot resume the restored durable Codex session with these arguments");
@@ -1100,18 +1534,13 @@ async function main() {
       ` minCumulativeInputTokens=${contextRebuildCircuitBreaker.minCumulativeInputTokens}` +
       ` pollIntervalMs=${contextRebuildCircuitBreaker.pollIntervalMs}`
   );
-  const retryRun = await runHarnessRetryLoop({
-    telemetryPath: resolveHarnessRetryTelemetryPath(),
-    maxRetries: MAX_RETRIES,
-    initialDelayMs: INITIAL_DELAY_MS,
-    backoffMultiplier: BACKOFF_MULTIPLIER,
-    maxDelayMs: MAX_DELAY_MS,
-    driverStartTime,
-    harnessName: "Codex harness",
-    log,
-    softTimeoutGuard,
+  let attemptGuardEvidence = "";
+  let softDeadlineTriggered = false;
+  const retryRun = await harness.run({
     getRetryMode: () => (resumeArgs ? `resume ${lastThreadId}` : "fresh run"),
-    runAttempt: async (attempt, observeStrategy) => {
+    runAttempt: async (attempt, observeStrategy, { safeOutputsByteOffset }) => {
+      attemptGuardEvidence = "";
+      softDeadlineTriggered = false;
       if (durableSession?.id && !resumeArgs && attempt > 0) throw new Error("Durable Codex continuation cannot restart a recorded session as a fresh conversation");
       const strategy = selectedHarnessStrategy(resumeArgs || resolvedArgs, "codex");
       observeStrategy(strategy);
@@ -1128,9 +1557,6 @@ async function main() {
         return serverToolTimeouts[server] ? serverToolTimeouts[server] * 1000 + MCP_CALL_TRANSPORT_GRACE_MS : fallbackToolTimeoutMs;
       });
       let nextContextCheckAt = Date.now() + contextRebuildCircuitBreaker.pollIntervalMs;
-      // Track the file size before this attempt so the watchdog only arms on output
-      // written by this attempt, not by a previous retry.
-      const safeOutputsByteOffset = safeOutputsPath ? getSafeOutputsByteOffset(safeOutputsPath) : 0;
 
       const result = await runProcess({
         command,
@@ -1146,16 +1572,13 @@ async function main() {
           const event = mcpWatchdog.observe(line);
           if (!event) return;
           if (event.type === "thread.started" && typeof event.thread_id === "string") lastThreadId = event.thread_id;
-          if (event.type === "turn.failed" || event.type === "error") recordTerminalError(line);
-          const { isGitHubRetryAfterProvider, parseTerminalRetryAfterMs } = require("./copilot_retry_after.cjs");
-          if (isGitHubRetryAfterProvider(process.env.GH_AW_LLM_PROVIDER)) {
-            const delay = parseTerminalRetryAfterMs(line, "codex");
-            if (delay != null) retryAfterMs = Math.max(retryAfterMs ?? 0, delay);
-          }
+          if ((!event.thread_id || event.thread_id === lastThreadId) && isCodexSessionProgress(event)) sessionHasProgress = true;
+          if (event.type === "turn.failed" || event.type === "error" || (event.type === "item.completed" && event.item?.type === "error")) recordTerminalError(line);
+          retryAfterMs = mergeTerminalRetryAfterMs(retryAfterMs, line, "codex");
         },
         onStdoutLinePrefix: prefix => {
           const event = mcpWatchdog.observePrefix(prefix);
-          if (event?.type === "turn.failed" || event?.type === "error") recordTerminalError(prefix);
+          if (event?.type === "turn.failed" || event?.type === "error" || (event?.type === "item.completed" && event.item?.type === "error")) recordTerminalError(prefix);
         },
         onStderrLine: line => {
           if (isRateLimitError(line)) nativeStderrRateLimitError = true;
@@ -1167,7 +1590,10 @@ async function main() {
             if (decision.event) process.stdout.write(`${JSON.stringify(decision.event)}\n`);
           },
           shouldTerminate: async () => {
-            if (softTimeoutGuard && Date.now() >= softTimeoutGuard.softDeadlineMs) return { terminate: true, reason: "Codex reached the soft execution deadline; stopping to preserve structured output before the step timeout." };
+            if (softTimeoutGuard && Date.now() >= softTimeoutGuard.softDeadlineMs) {
+              softDeadlineTriggered = true;
+              return { terminate: true, reason: "Codex reached the soft execution deadline; stopping to preserve structured output before the step timeout." };
+            }
             const expiredMCPCallTimeoutMs = mcpWatchdog.expiredTimeoutMs();
             if (expiredMCPCallTimeoutMs !== null) {
               return {
@@ -1189,30 +1615,38 @@ async function main() {
             );
           },
         },
-        postResultWatchdog: safeOutputsPath
-          ? {
-              shouldArm: () =>
-                hasAttemptTerminalSafeOutput(safeOutputsPath, safeOutputsByteOffset, {
-                  includeMissingData: true,
-                  includeReportIncomplete: true,
-                  logger: log,
-                }),
-              inactivityTimeoutMs: POST_RESULT_WATCHDOG_IDLE_TIMEOUT_MS,
-            }
-          : undefined,
+        postResultWatchdog: harness.postResultWatchdog(safeOutputsByteOffset, CODEX_TERMINAL_SAFE_OUTPUT_OPTIONS),
       });
       const missingErrors = terminalErrors.filter(line => !result.output.includes(line));
       if (missingErrors.length) result.output = `${missingErrors.join("\n")}\n${result.output}`;
+      attemptGuardEvidence = [...terminalErrors, result.stderr || ""].filter(Boolean).join("\n");
       return {
         ...result,
-        safeOutputsByteOffset,
         strategy,
         nativeTerminalRateLimitError: nativeStderrRateLimitError || isRateLimitError(terminalErrors.join("\n")),
         retryAfterMs,
       };
     },
     handleFailure: async ({ attempt, result }) => {
+      /** @param {string} evidence */
+      const classifyCodexPlatformClasses = evidence => ({
+        content_filter: isGitHubProviderCybersecurityPolicyRejection(evidence, process.env.GH_AW_LLM_PROVIDER, "codex"),
+        rate_limit_error: isRateLimitError(evidence),
+        token_per_minute_rate_limit: isTokenPerMinuteRateLimitError(evidence),
+        authentication_failed: isAuthenticationFailedError(evidence),
+        transient_error: isHTMLResponseError(evidence),
+        missing_api_key: isMissingApiKeyError(evidence),
+        server_error: isServerError(evidence),
+        invalid_model: isInvalidModelError(evidence),
+        unsupported_model_tools: isUnsupportedModelToolsError(evidence),
+      });
       if (result.runtimeGuardFired) {
+        // Use attributed error events and stderr only so tool output (e.g. command_execution
+        // printing a 503) cannot turn a confirmed soft-deadline timeout into a platform outage.
+        const guardClasses = classifyCodexPlatformClasses(attemptGuardEvidence);
+        if (softDeadlineTriggered || Object.values(guardClasses).some(Boolean)) {
+          recordFailureClasses(result, { runtime_guard: true, agent_time_limit_exceeded: softDeadlineTriggered, ...guardClasses });
+        }
         const details = result.runtimeGuardReason || "Codex runtime guard terminated the run after context rebuild thresholds were exceeded.";
         emitInfrastructureIncomplete(`Codex run stopped by a runtime guard. ${details}`, { logger: log });
         log(`attempt ${attempt + 1}: ${details} — not retrying (circuit breaker)`);
@@ -1224,55 +1658,51 @@ async function main() {
       // as a success.  The agent completed its work and wrote its output — the hang on exit is
       // a cosmetic failure, not a task failure.  Check this before logging "attempt failed" so
       // the log stream does not contradict itself for what is ultimately a successful run.
-      if (result.watchdogFired === true && hasAttemptTerminalSafeOutput(safeOutputsPath, result.safeOutputsByteOffset ?? 0, { includeMissingData: true, includeReportIncomplete: true, logger: log })) {
+      if (result.watchdogFired === true && harness.attemptWroteTerminalSafeOutput(result, CODEX_TERMINAL_SAFE_OUTPUT_OPTIONS)) {
         log(`attempt ${attempt + 1}: post-result watchdog fired after terminal safe-output was emitted — treating as success (late-activity exit suppressed)`);
         return { action: "stop", exitCode: 0 };
       }
 
-      const isRateLimit = isRateLimitError(result.output);
-      const isCybersecurityPolicyRejection = isGitHubProviderCybersecurityPolicyRejection(result.output, process.env.GH_AW_LLM_PROVIDER, "codex");
-      const isTokenPerMinuteRateLimit = isTokenPerMinuteRateLimitError(result.output);
-      const isAuthenticationFailed = isAuthenticationFailedError(result.output);
-      const isMissingApiKey = isMissingApiKeyError(result.output);
-      const isServer = isServerError(result.output);
-      const isInvalidModel = isInvalidModelError(result.output);
-      const isUnsupportedModelTools = isUnsupportedModelToolsError(result.output);
-      const invalidRequestErrorCode = extractInvalidRequestErrorCode(result.output);
-      const isInvalidRequest = invalidRequestErrorCode !== null;
-      const permissionDeniedCount = countPermissionDeniedIssues(result.output);
-      const hasNumerousPermissionDenied = hasNumerousPermissionDeniedIssues(result.output);
-      result.failureClasses = Object.entries({
+      const platformClasses = classifyCodexPlatformClasses(result.output);
+      const {
         content_filter: isCybersecurityPolicyRejection,
         rate_limit_error: isRateLimit,
         token_per_minute_rate_limit: isTokenPerMinuteRateLimit,
         authentication_failed: isAuthenticationFailed,
+        transient_error: isTransientHTMLResponse,
         missing_api_key: isMissingApiKey,
         server_error: isServer,
         invalid_model: isInvalidModel,
         unsupported_model_tools: isUnsupportedModelTools,
+      } = platformClasses;
+      const invalidRequestErrorCode = extractInvalidRequestErrorCode(result.output);
+      const isInvalidRequest = invalidRequestErrorCode !== null;
+      const permissionDeniedCount = countPermissionDeniedIssues(result.output);
+      const hasNumerousPermissionDenied = hasNumerousPermissionDeniedIssues(result.output);
+      recordFailureClasses(result, {
+        ...platformClasses,
         invalid_request: isInvalidRequest,
         permission_denied: hasNumerousPermissionDenied,
-      })
-        .filter(([, detected]) => detected)
-        .map(([reason]) => reason);
+      });
       log(
-        `attempt ${attempt + 1} failed:` +
-          ` exitCode=${result.exitCode}` +
-          ` watchdogFired=${result.watchdogFired}` +
-          ` runtimeGuardFired=${result.runtimeGuardFired}` +
-          ` isRateLimitError=${isRateLimit}` +
-          ` isCybersecurityPolicyRejection=${isCybersecurityPolicyRejection}` +
-          ` isTokenPerMinuteRateLimitError=${isTokenPerMinuteRateLimit}` +
-          ` isAuthenticationFailedError=${isAuthenticationFailed}` +
-          ` isMissingApiKeyError=${isMissingApiKey}` +
-          ` isServerError=${isServer}` +
-          ` isInvalidModelError=${isInvalidModel}` +
-          ` isUnsupportedModelToolsError=${isUnsupportedModelTools}` +
-          ` isInvalidRequestError=${isInvalidRequest}` +
-          ` permissionDeniedCount=${permissionDeniedCount}` +
-          ` hasNumerousPermissionDenied=${hasNumerousPermissionDenied}` +
-          ` hasOutput=${result.hasOutput}` +
-          ` retriesRemaining=${MAX_RETRIES - attempt}`
+        formatAttemptFailure(attempt, {
+          exitCode: result.exitCode,
+          watchdogFired: result.watchdogFired,
+          runtimeGuardFired: result.runtimeGuardFired,
+          isRateLimitError: isRateLimit,
+          isCybersecurityPolicyRejection,
+          isTokenPerMinuteRateLimitError: isTokenPerMinuteRateLimit,
+          isAuthenticationFailedError: isAuthenticationFailed,
+          isMissingApiKeyError: isMissingApiKey,
+          isServerError: isServer,
+          isInvalidModelError: isInvalidModel,
+          isUnsupportedModelToolsError: isUnsupportedModelTools,
+          isInvalidRequestError: isInvalidRequest,
+          permissionDeniedCount,
+          hasNumerousPermissionDenied,
+          hasOutput: result.hasOutput,
+          retriesRemaining: MAX_RETRIES - attempt,
+        })
       );
 
       if (isCybersecurityPolicyRejection) {
@@ -1284,51 +1714,21 @@ async function main() {
         return { action: "stop", exitCode: 0 };
       }
 
-      const nonRetryableGuard = detectNonRetryableHarnessGuard(result.output);
       // Codex can omit the proxy error body and expose only a generic terminal 429.
-      await observeInvocationBudget({ guard: nonRetryableGuard, nativeTerminalRateLimitError: result.nativeTerminalRateLimitError === true, attempt, log, result });
-      if (nonRetryableGuard.apiProxyGuardRejection) {
-        const guard = nonRetryableGuard.apiProxyGuardRejection.guard;
-        emitInfrastructureIncomplete(`AWF API proxy rejected the request: ${guard}`, { logger: log });
-        log(`attempt ${attempt + 1}: ${guard} — not retrying (terminal proxy guard)`);
-        return { action: "stop" };
-      }
-      const proxyAICreditsRejection = parseAICreditsExceededProxyRejection(result.output);
-      if (proxyAICreditsRejection) {
-        log(`attempt ${attempt + 1}: AWF API proxy rejected the request with HTTP 403 max-AI-credits (${proxyAICreditsRejection.aiCredits}/${proxyAICreditsRejection.maxAICredits}) — trusted budget-abort evidence`);
-      }
-      const trustedAICreditsExceeded = nonRetryableGuard.aiCreditsExceeded && (!!proxyAICreditsRejection || parseMaxAICreditsExceededFromAuditLog());
-      if (nonRetryableGuard.aiCreditsExceeded && !trustedAICreditsExceeded) {
-        log(`attempt ${attempt + 1}: AI credits marker found in CLI output without trusted firewall audit confirmation — preserving normal failure handling`);
-      }
-      // Some CLIs surface the proxy's budget rejection as an authentication failure (e.g. Claude Code
-      // reports `error: authentication_failed` for "403 Maximum AI credits exceeded"). When the trusted
-      // proxy signature is present that veto must not mask intentional budget enforcement.
-      const shouldTreatAICreditsExceededAsSuccess = trustedAICreditsExceeded && (!isAuthenticationFailed || !!proxyAICreditsRejection) && !isMissingApiKey;
-      if (shouldTreatAICreditsExceededAsSuccess || nonRetryableGuard.awfAPIProxyBlockingRequests || nonRetryableGuard.goalAlreadyActive || nonRetryableGuard.maxRunsExceeded) {
-        const reasons = [];
-        if (shouldTreatAICreditsExceededAsSuccess) reasons.push("AI credits budget exceeded");
-        if (nonRetryableGuard.awfAPIProxyBlockingRequests) reasons.push("AWF API proxy is blocking requests");
-        if (nonRetryableGuard.goalAlreadyActive) reasons.push("goal is already active for this thread (use update_goal when the current goal is complete)");
-        if (nonRetryableGuard.maxRunsExceeded) reasons.push("maximum LLM invocations exceeded");
-        log(`attempt ${attempt + 1}: ${reasons.join(" and ")} — not retrying (non-retryable guard condition)`);
-        if (shouldTreatAICreditsExceededAsSuccess) {
-          log(`attempt ${attempt + 1}: AI credits budget enforced — exiting 0 (budget control, not an error)`);
-          return { action: "stop", exitCode: 0 };
-        }
-        if (nonRetryableGuard.maxRunsExceeded && safeOutputsPath && hasExpectedSafeOutputs(safeOutputsPath, { logger: log }) && hasTerminalSafeOutput(safeOutputsPath, { excludePartialReviewComments: true, logger: log })) {
-          log(`attempt ${attempt + 1}: invocation cap saturated but safe-outputs already contain expected output — suppressing terminal verdict (false-red: core work succeeded)`);
-          return { action: "stop", exitCode: 0 };
-        }
-        if (nonRetryableGuard.maxRunsExceeded) {
-          emitInfrastructureIncomplete("AWF shared per-run invocation budget exhausted, including sub-agents, before a completed task output was staged. Partial findings are preserved. Retrying cannot restore this budget.", {
-            logger: log,
-          });
-        }
-        return { action: "stop" };
-      }
+      const guardDecision = await resolveNonRetryableGuardDecision({
+        attempt,
+        result,
+        log,
+        safeOutputsPath,
+        isAuthenticationFailed,
+        vetoAICreditsSuccess: isMissingApiKey,
+        stopOnGoalAlreadyActive: true,
+        requireTerminalSafeOutputForInvocationCap: true,
+        invocationCapIncompleteReason: "AWF shared per-run invocation budget exhausted, including sub-agents, before a completed task output was staged. Partial findings are preserved. Retrying cannot restore this budget.",
+      });
+      if (guardDecision) return guardDecision;
 
-      if (attempt === 0 && isAuthenticationFailed) {
+      if (attempt === 0 && isAuthenticationFailed && !sessionHasProgress) {
         log(`attempt ${attempt + 1}: authentication failed — not retrying (first-attempt auth failure is non-retryable)`);
         return { action: "stop" };
       }
@@ -1379,7 +1779,7 @@ async function main() {
         return { action: "stop" };
       }
 
-      const isTransient = isRateLimit || isServer;
+      const isTransient = isRateLimit || isServer || isTransientHTMLResponse;
       // An interrupted run may already have staged irreversible work. Neither a fresh
       // prompt nor a model continuation can guarantee that those outputs are not repeated.
       if (safeOutputsPath && hasExpectedSafeOutputs(safeOutputsPath, { logger: log })) {
@@ -1389,18 +1789,12 @@ async function main() {
       }
       if (attempt < MAX_RETRIES && (result.hasOutput || isTransient)) {
         resumeArgs = lastThreadId ? buildCodexResumeArgs(resolvedArgs, lastThreadId) : null;
-        const reason = isRateLimit ? "rate_limit_exceeded (transient)" : isServer ? "server_error (transient)" : "partial execution";
+        const reason = isRateLimit ? "rate_limit_exceeded (transient)" : isServer ? "server_error (transient)" : isTransientHTMLResponse ? "HTML API response (transient)" : "partial execution";
         log(`attempt ${attempt + 1}: ${reason} — will retry as ${resumeArgs ? `resume ${lastThreadId}` : "fresh run"} (attempt ${attempt + 2}/${MAX_RETRIES + 1})`);
         return { action: "retry" };
       }
 
-      if (attempt >= MAX_RETRIES) {
-        log(`all ${MAX_RETRIES} retries exhausted — giving up (exitCode=${result.exitCode})`);
-      } else {
-        log(`attempt ${attempt + 1}: no output produced — not retrying` + ` (possible causes: binary not found, permission denied, auth failure, or silent startup crash)`);
-      }
-
-      return { action: "stop" };
+      return stopAfterUnrecoverableFailure({ attempt, maxRetries: MAX_RETRIES, exitCode: result.exitCode, log });
     },
   });
   lastExitCode = retryRun.exitCode;
@@ -1411,9 +1805,8 @@ async function main() {
     await fetchAWFReflect({ logger: log });
   }
 
-  log(`done: exitCode=${lastExitCode} totalDuration=${formatDuration(Date.now() - driverStartTime)}`);
   // Let queued parent stdout/stderr writes drain instead of truncating large transcripts.
-  process.exitCode = lastExitCode;
+  process.exitCode = harness.finish(lastExitCode);
 }
 
 if (typeof module !== "undefined" && module.exports) {
@@ -1425,6 +1818,7 @@ if (typeof module !== "undefined" && module.exports) {
     isRateLimitError,
     isTokenPerMinuteRateLimitError,
     isAuthenticationFailedError,
+    isCodexSessionProgress,
     isMissingApiKeyError,
     isServerError,
     isInvalidModelError,
@@ -1438,6 +1832,9 @@ if (typeof module !== "undefined" && module.exports) {
     buildMissingToolPermissionIssuePayload,
     emitMissingToolPermissionIssue,
     buildCodexChildEnv,
+    extractCodexRuntimeOverrides,
+    replaceCodexModelArgInPlace,
+    resolveCodexNonRoutedModelSelection,
     resolveCodexConfiguredModel,
     resolveSafeCodexConfigPath,
     hasCodexOIDCProxy,

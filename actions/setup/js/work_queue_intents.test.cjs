@@ -1,257 +1,266 @@
 // @ts-check
-import { afterEach, describe, expect, it } from "vitest";
-import fs from "fs";
-import path from "path";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import fs from "node:fs";
 import os from "node:os";
-import { defaultPolicy } from "./work_queue_policy.cjs";
-import { newRequest, generateRequestOperations } from "./work_queue_replay.cjs";
-import { queueFixture } from "./work_queue_lifecycle.test_helpers.cjs";
-import { digest } from "./work_queue_codec.cjs";
-import { nodeId } from "./work_queue_graph.cjs";
-import {
-  MAX_INTENTS,
-  MAX_INTENT_BYTES,
-  readIntentLines,
-  readStagedIntentBatch,
-  readStagedIntents,
-  requestIdForIntent,
-  requestForIntent,
-  normalizeDispatchParameters,
-  normalizeSubmitParameters,
-  stageIntent,
-  stagePlanIntents,
-} from "./work_queue_intents.cjs";
-import { buildESLintFactoryPlan } from "./eslint_factory_portfolio.cjs";
-import { buildDailyReportPlan } from "./daily_report_portfolio.cjs";
-import { buildEngineConformancePlan } from "./engine_conformance_portfolio.cjs";
-import { main as collectIntents } from "./collect_work_queue_intents.cjs";
+import path from "node:path";
+import { createRequire } from "node:module";
 
-const directories = [];
-const origin = { authenticated: true, roles: ["dispatcher"], role: "dispatcher", principal: "11", repository: "owner/repo", workflow: ".github/workflows/dispatcher.lock.yml", run_id: "15", run_attempt: 1 };
-const policy = defaultPolicy({ repository: "owner/repo", principal: "11", ref: "a".repeat(40) });
-function filename() {
-  const directory = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "gh-aw-queue-intents-"));
-  directories.push(directory);
-  return path.join(directory, "intents.jsonl");
-}
+const require = createRequire(import.meta.url);
+const intents = require("./work_queue_intents.cjs");
+const { validatePolicy } = require("./work_queue_runtime.cjs");
+const { nodeId } = require("./work_queue_codec.cjs");
+const { LIMITS } = require("./work_queue_schema.cjs");
+const { LIMITS: RUNTIME_LIMITS } = require("./work_queue_runtime_schema.cjs");
+const { expectGolden, oracleResult } = require("./work_queue_golden.test_helpers.cjs");
+
+const POLICY = `{"version":6,"pending_limit":8,"issues":false,"effect_scope":"owner/repo","workers":["alpha","worker"],"pools":{"default":{"concurrency":2,"max_attempts":3},"timed":{"concurrency":1,"max_attempts":2,"deadline":60}}}`;
+
+let dir = "";
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "wq-intents-"));
+});
 afterEach(() => {
-  for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
-describe("trusted stable intent ingestion", () => {
-  it("iterates intent lines lazily with split-compatible physical positions", () => {
-    const file = filename();
-    const lines = readIntentLines(file);
-    expect(lines[Symbol.iterator]()).toBe(lines);
-    fs.writeFileSync(file, '{"first":1}\n\n{"last":2}\n');
-    expect([...lines]).toEqual(['{"first":1}', "", '{"last":2}', ""]);
+/**
+ * fn on a fresh file holding content (absent when content is null).
+ * @param {unknown} content
+ * @param {(file: string) => unknown} fn
+ */
+function withFile(content, fn) {
+  const file = path.join(fs.mkdtempSync(path.join(dir, "case-")), "work-queue.jsonl");
+  if (typeof content === "string") {
+    fs.writeFileSync(file, content);
+  }
+  return fn(file);
+}
+
+/**
+ * Golden lines of compute over every JSON case text.
+ * @param {string} family
+ * @param {string[]} texts
+ * @param {(input: any) => unknown} compute
+ */
+function expectCases(family, texts, compute) {
+  expectGolden(
+    family,
+    "cases",
+    texts.map(text => oracleResult(() => compute(JSON.parse(text)))),
+    texts
+  );
+}
+
+const nodes = (/** @type {string[]} */ ...values) => `{"policy":${POLICY},"parameters":{"nodes":[${values.join(",")}]}}`;
+const submit = `{"version":6,"intent_id":"intent:a","kind":"submit","parameters":{"nodes":[{"payload":{"a":1}}]}}`;
+const dispatch = `{"version":6,"intent_id":"intent:b","kind":"dispatch_next","parameters":{"pool":"default","max_claims":1,"max_dispatches":1},"claim_handle":"h"}`;
+const contentCases = (/** @type {string[]} */ contents) => [`{"content":null}`, ...contents.map(content => `{"content":${JSON.stringify(content)}}`)];
+
+describe("work_queue_intents goldens", () => {
+  it("normalizeSubmitParameters", () => {
+    const many = Array.from({ length: 257 }, (_, index) => `{"payload":{"n":${index}}}`);
+    const blockers = Array.from({ length: LIMITS.predecessors + 1 }, (_, index) => `"b${index}"`);
+    const cases = [
+      nodes(`{"payload":{"task":"one"}}`),
+      nodes(`{"payload":{"task":"one"},"graph_id":"g","node_key":"a","priority":1,"worker_profile":"worker"}`),
+      nodes(`{"payload":{"task":"one"},"priority":null,"depends_on":null}`),
+      nodes(`{"payload":{"task":"one"},"subject":null,"tracker":null,"replacement_of":null}`),
+      nodes(`{"payload":{"task":"one"},"pool":"timed"}`),
+      nodes(`{"payload":{"task":"one"},"pool":"missing"}`),
+      nodes(`{"payload":{"task":"one"},"worker_profile":"stranger"}`),
+      nodes(`{"payload":{"task":"one"},"graph_id":"g","node_key":"a","work_id":"wrong"}`),
+      nodes(`{"payload":{"task":"one"},"graph_id":"g","node_key":"a","work_id":"${nodeId("g", "a")}"}`),
+      nodes(`{"payload":[1]}`),
+      nodes(`{"task":"one"}`),
+      nodes(`{"payload":{},"extra":true}`),
+      nodes(`{"payload":{},"graph_id":7}`),
+      nodes(`{"payload":{},"node_key":""}`),
+      nodes(`{"payload":{},"depends_on":[{"kind":"work","work_id":"w"}],"subject":{"kind":"issue"}}`),
+      nodes(`{"payload":{"a":1}}`, `{"payload":{"b":2},"node_key":"b"}`),
+      nodes(),
+      nodes(...many),
+      `{"policy":${POLICY},"parameters":{"nodes":{}}}`,
+      `{"policy":${POLICY},"parameters":{"nodes":[],"extra":1}}`,
+      `{"policy":${POLICY},"parameters":[]}`,
+      `{"policy":${POLICY},"parameters":null}`,
+      nodes(`{"payload":{"task":"one"},"blocked_by":["w1","w2"]}`),
+      nodes(`{"payload":{},"depends_on":[{"kind":"work","work_id":"w"}],"blocked_by":["x"]}`),
+      nodes(`{"payload":{"task":"one"},"blocked_by":null}`),
+      nodes(`{"payload":{"task":"one"},"blocked_by":[]}`),
+      nodes(`{"payload":{},"blocked_by":"w1"}`),
+      nodes(`{"payload":{},"blocked_by":[7]}`),
+      nodes(`{"payload":{},"blocked_by":[""]}`),
+      nodes(`{"payload":{},"blocked_by":[${blockers.join(",")}]}`),
+      nodes(`{"payload":{},"depends_on":{},"blocked_by":["x"]}`),
+    ];
+    expectCases("normalizeSubmitParameters", cases, input => intents.normalizeSubmitParameters(input.parameters, validatePolicy(input.policy)));
+  });
+
+  it("normalizeDispatchParameters", () => {
+    const cases = [
+      `{"parameters":{"pool":"default","max_claims":2,"max_dispatches":1}}`,
+      `{"parameters":{"pool":"default","max_claims":256,"max_dispatches":256}}`,
+      `{"parameters":{"pool":"default","max_claims":0,"max_dispatches":1}}`,
+      `{"parameters":{"pool":"default","max_claims":257,"max_dispatches":1}}`,
+      `{"parameters":{"pool":"default","max_claims":"2","max_dispatches":1}}`,
+      `{"parameters":{"pool":"","max_claims":1,"max_dispatches":1}}`,
+      `{"parameters":{"pool":3,"max_claims":1,"max_dispatches":1}}`,
+      `{"parameters":{"pool":"default","max_claims":1}}`,
+      `{"parameters":{"pool":"default","max_claims":1,"max_dispatches":1,"concurrency":2}}`,
+      `{"parameters":[]}`,
+      `{"parameters":"default"}`,
+    ];
+    expectCases("normalizeDispatchParameters", cases, input => intents.normalizeDispatchParameters(input.parameters));
+  });
+
+  it("readIntents", () => {
+    const contents = [
+      "",
+      "\n \n",
+      submit,
+      `${submit}\n${dispatch}\n`,
+      `${submit}\r\n${submit}\n`,
+      `${submit}\n${submit.replace(`"a":1`, `"a":2`)}\n${submit}`,
+      `{not json\n${dispatch}`,
+      submit.replace(`"version":6`, `"version":5`),
+      submit.replace(`"version":6`, `"version":6.0`),
+      submit.replace(`"submit"`, `"cancel"`),
+      dispatch.replace(`"claim_handle":"h"`, `"claim_handle":""`),
+      submit.replace(`"intent_id":"intent:a",`, ""),
+      submit.replace(`"kind"`, `"extra":1,"kind"`),
+      `[1,2]`,
+      `"text"`,
+      `{"intent_id":"x"}\n{"intent_id":"x"}`,
+      `${dispatch}\n`.repeat(257),
+    ];
+    expectCases("readIntents", contentCases(contents), input => withFile(input.content, file => intents.readStagedIntentBatch(file)));
+  });
+
+  it("readFinishIntents", () => {
+    const completed = `{"version":6,"claim_handle":"h1","outcome":"completed"}`;
+    const contents = [
+      "",
+      completed,
+      `${completed}\n${completed}\n`,
+      `${completed}\n{"version":6,"claim_handle":"h2","outcome":"failed"}`,
+      `${completed}\n{"version":6,"claim_handle":"h1","outcome":"failed"}`,
+      `{"version":6,"claim_handle":"h1","outcome":"done"}`,
+      `{"version":5,"claim_handle":"h1","outcome":"failed"}`,
+      `{"version":6,"claim_handle":"","outcome":"failed"}`,
+      `{"version":6,"claim_handle":"h1","outcome":"failed","extra":1}`,
+      "not json",
+      `${completed}\n`.repeat(257),
+    ];
+    expectCases("readFinishIntents", contentCases(contents), input => withFile(input.content, file => intents.readFinishIntents(file).map((/** @type {any} */ intent) => [intent.claim_handle, intent.outcome])));
+  });
+
+  it("stagePlanIntents", () => {
+    const plan = `{"version":1,"nodes":[{"payload":{"task":"a"},"node_key":"a"},{"payload":{"task":"b"},"node_key":"b","depends_on":[{"kind":"work","work_id":"w"}]}]}`;
+    const id = intents.planSubmitIntentID({ nodes: JSON.parse(plan).nodes });
+    const staged = `{"intent_id":"${id}","kind":"submit","parameters":{"nodes":[{"node_key":"a","payload":{"task":"a"}},{"depends_on":[{"kind":"work","work_id":"w"}],"node_key":"b","payload":{"task":"b"}}]},"version":6}\n`;
+    const cases = [
+      `{"existing":null,"plan":${plan}}`,
+      `{"existing":${JSON.stringify(staged)},"plan":${plan}}`,
+      `{"existing":${JSON.stringify(`${submit}\n`)},"plan":${plan}}`,
+      `{"existing":${JSON.stringify(`${staged}${submit}\n`)},"plan":${plan}}`,
+      `{"existing":${JSON.stringify("garbage\n")},"plan":${plan}}`,
+      `{"existing":null,"plan":{"version":2,"nodes":[{"payload":{}}]}}`,
+      `{"existing":null,"plan":{"version":1,"nodes":[]}}`,
+      `{"existing":null,"plan":{"version":1,"nodes":[{"payload":{},"pool":""}]}}`,
+      `{"existing":null,"plan":{"version":1,"nodes":[{"task":"x"}]}}`,
+      `{"existing":null,"plan":null}`,
+    ];
+    expectCases("stagePlanIntents", cases, input =>
+      withFile(input.existing, file => {
+        const staged = intents.stagePlanIntents(file, input.plan);
+        return { intents: staged, file: fs.readFileSync(file, "utf8") };
+      })
+    );
+  });
+});
+
+describe("work_queue_intents staging", () => {
+  it("stages a plan file once and reports its intent ID", () => {
+    const plan = path.join(dir, "plan.json");
+    fs.writeFileSync(plan, `{"version":1,"nodes":[{"payload":{"n":1},"node_key":"a"}]}`);
+    const env = { RUNNER_TEMP: dir };
+    const first = intents.stagePlanFile(plan, { env });
+    expect(intents.stagePlanFile(plan, { env })).toEqual(first);
+    const lines = fs.readFileSync(intents.controlIntentPath(env), "utf8").trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0])).toMatchObject({ intent_id: first.intent_id, kind: "submit", version: 6 });
+  });
+
+  it("stages Claim outcomes idempotently and rejects a conflicting outcome", () => {
+    const file = path.join(dir, "finish.jsonl");
+    expect(intents.stageFinishIntent(file, "h1", "completed")).toBe(true);
+    expect(intents.stageFinishIntent(file, "h1", "completed")).toBe(false);
+    expect(() => intents.stageFinishIntent(file, "h1", "failed")).toThrow("work_queue_finish_conflict");
+    expect(() => intents.stageFinishIntent(file, "h2", "done")).toThrow("outcome must be completed or failed");
+    expect(fs.readFileSync(file, "utf8")).toBe(`{"claim_handle":"h1","outcome":"completed","version":6}\n`);
+  });
+
+  it("rejects staging past the intent bound", () => {
+    const file = path.join(dir, "intents.jsonl");
+    fs.writeFileSync(file, Array.from({ length: 256 }, (_, index) => submit.replace("intent:a", `intent:${index}`)).join("\n"));
+    expect(() => intents.stageIntent(file, JSON.parse(dispatch))).toThrow("work_queue_intent_limit");
   });
 
   it.each([
-    '{"version":3,"intent_id":"bad","intent_id":"other","kind":"dispatch_next","parameters":{}}',
-    '{"version":3,"intent_id":"bad","kind":"dispatch_next","parameters":{"max_claims":1e0}}',
-    '\ufeff{"version":3,"intent_id":"bad","kind":"dispatch_next","parameters":{}}',
-    '\u00a0{"version":3,"intent_id":"bad","kind":"dispatch_next","parameters":{}}',
-  ])("keeps strict validation and physical error positions for %j", invalid => {
-    const file = filename();
-    const sibling = { version: 3, intent_id: "sibling", kind: "dispatch_next", parameters: {} };
-    fs.writeFileSync(file, `\n${invalid}\n\n${JSON.stringify(sibling)}\n`);
-    expect(readStagedIntentBatch(file)).toEqual({ intents: [sibling], errors: [{ line: 2, reason: "work_queue_intent_invalid" }] });
+    ["is not valid UTF-8", (/** @type {string} */ file) => fs.writeFileSync(file, Buffer.from([0x7b, 0xff, 0x7d, 0x0a])), "work_queue_intent_transport_invalid"],
+    ["is a directory", (/** @type {string} */ file) => fs.mkdirSync(file), "work_queue_intent_limit"],
+    ["exceeds the byte bound", (/** @type {string} */ file) => fs.writeFileSync(file, " ".repeat(RUNTIME_LIMITS.intentBytes + 1)), "work_queue_intent_limit"],
+  ])("rejects staging onto a file that %s", (_, prepare, message) => {
+    const file = path.join(dir, "intents.jsonl");
+    prepare(file);
+    expect(() => intents.stageIntent(file, JSON.parse(dispatch))).toThrow(message);
+  });
+});
+
+describe("work_queue_intents collection", () => {
+  /** @returns {{core: {error: (message: string) => void}, errors: string[]}} */
+  const runtime = () => {
+    /** @type {string[]} */
+    const errors = [];
+    return { core: { error: message => errors.push(message) }, errors };
+  };
+
+  it("copies present staged files and skips absent ones", () => {
+    const source = path.join(dir, "source");
+    const output = path.join(dir, "output");
+    fs.mkdirSync(source);
+    fs.writeFileSync(path.join(source, "work-queue.intents.jsonl"), `${submit}\n`);
+    const host = runtime();
+    expect(intents.collectIntents(host, source, output)).toEqual([{ filename: "work-queue.intents.jsonl", bytes: submit.length + 1, status: "collected" }]);
+    expect(fs.readFileSync(path.join(output, "work-queue.intents.jsonl"), "utf8")).toBe(`${submit}\n`);
+    expect(fs.statSync(path.join(output, "work-queue.intents.jsonl")).mode & 0o777).toBe(0o600);
+    expect(host.errors).toEqual([]);
   });
 
-  it.each([buildESLintFactoryPlan, buildDailyReportPlan, buildEngineConformancePlan])("stages the exact portfolio submission before dispatch without an agent or credentials", buildPlan => {
-    const file = filename();
-    const plan = buildPlan({ date: "2026-10-08", repository: "owner/repo", repositoryId: "7" });
-    const staged = stagePlanIntents(file, plan);
-    expect(staged.map(intent => intent.kind)).toEqual(["submit", "dispatch_next"]);
-    expect(staged[0].parameters).toEqual({ nodes: plan.nodes });
-    expect(staged[1].parameters).toEqual(plan.dispatch);
-    expect(readStagedIntents(file)).toEqual(staged);
-    const original = fs.readFileSync(file, "utf8");
-    expect(stagePlanIntents(file, plan)).toEqual(staged);
-    expect(fs.readFileSync(file, "utf8")).toBe(original);
-    expect(staged.every(intent => !Object.hasOwn(intent, "claim_handle"))).toBe(true);
+  it("rejects a symbolic link and an oversized file", () => {
+    const source = path.join(dir, "source");
+    const output = path.join(dir, "output");
+    fs.mkdirSync(source);
+    fs.writeFileSync(path.join(dir, "target"), submit);
+    fs.symlinkSync(path.join(dir, "target"), path.join(source, "work-queue.intents.jsonl"));
+    fs.writeFileSync(path.join(source, "work-queue.finish.jsonl"), "{}\n".repeat(257));
+    const host = runtime();
+    expect(intents.collectIntents(host, source, output)).toEqual([
+      { filename: "work-queue.intents.jsonl", status: "rejected" },
+      { filename: "work-queue.finish.jsonl", status: "rejected" },
+    ]);
+    expect(host.errors).toEqual(["Work queue intent collection rejected work-queue.intents.jsonl", "Work queue intent collection rejected work-queue.finish.jsonl"]);
   });
 
-  it("rejects invalid or conflicting prepared plans without replacing staged work", () => {
-    const file = filename();
-    const plan = buildESLintFactoryPlan({ date: "2026-10-08", repository: "owner/repo", repositoryId: "7" });
-    for (const invalid of [
-      null,
-      {},
-      { ...plan, version: 3 },
-      { ...plan, nodes: [] },
-      { ...plan, nodes: [{ ...plan.nodes[0], payload: null }] },
-      { ...plan, nodes: [{ ...plan.nodes[0], payload: [] }] },
-      { ...plan, nodes: [{ ...plan.nodes[0], unexpected: true }] },
-      { ...plan, dispatch: { ...plan.dispatch, max_claims: 0 } },
-      { ...plan, dispatch: { ...plan.dispatch, pool: "other" } },
-    ]) {
-      expect(() => stagePlanIntents(file, invalid)).toThrow();
-      expect(fs.existsSync(file)).toBe(false);
-    }
-    stagePlanIntents(file, plan);
-    const original = fs.readFileSync(file, "utf8");
-    expect(() => stagePlanIntents(file, { ...plan, nodes: plan.nodes.slice(0, 1) })).toThrow(/conflict/);
-    expect(fs.readFileSync(file, "utf8")).toBe(original);
+  it("fails the collect step when a staged file is rejected", async () => {
+    const env = { RUNNER_TEMP: path.join(dir, "runner") };
+    fs.mkdirSync(path.join(intents.stagedIntentPath(env, ""), "work-queue.intents.jsonl"), { recursive: true });
+    const host = runtime();
+    expect(await intents.runCollectIntentsStep({ ...host, env })).toBe(1);
+    expect(host.errors).toEqual(["Work queue intent collection rejected work-queue.intents.jsonl"]);
   });
 
-  it("recovers a staged submission prefix but rejects dispatch-before-submission", () => {
-    const file = filename();
-    const plan = buildESLintFactoryPlan({ date: "2026-10-08", repository: "owner/repo", repositoryId: "7" });
-    const intents = stagePlanIntents(file, plan);
-    fs.writeFileSync(file, `${JSON.stringify(intents[0])}\n`);
-    expect(stagePlanIntents(file, plan)).toEqual(intents);
-    expect(readStagedIntents(file)).toEqual(intents);
-    const outOfOrder = `${JSON.stringify(intents[1])}\n`;
-    fs.writeFileSync(file, outOfOrder);
-    expect(() => stagePlanIntents(file, plan)).toThrow(/conflict/);
-    expect(fs.readFileSync(file, "utf8")).toBe(outOfOrder);
-    fs.writeFileSync(file, intents.map(intent => JSON.stringify(intent)).join("\n") + "\n");
-    stageIntent(file, { version: 3, intent_id: "extra", kind: "dispatch_next", parameters: plan.dispatch });
-    expect(() => stagePlanIntents(file, plan)).toThrow(/conflict/);
-  });
-
-  it("collects prepared intents from the same directory as the queue MCP server", () => {
-    const file = filename();
-    const sourceDir = path.dirname(file);
-    const outputDir = path.join(sourceDir, "collected");
-    const intentPath = path.join(sourceDir, "work-queue.intents.jsonl");
-    const plan = buildESLintFactoryPlan({ date: "2026-10-08", repository: "owner/repo", repositoryId: "7" });
-    const staged = stagePlanIntents(intentPath, plan);
-    expect(
-      collectIntents({
-        sourceDir,
-        outputDir,
-        core: {
-          setFailed: message => {
-            throw new Error(message);
-          },
-        },
-      })
-    ).toEqual([{ filename: "work-queue.intents.jsonl", bytes: fs.statSync(intentPath).size, status: "collected" }]);
-    expect(readStagedIntents(path.join(outputDir, "work-queue.intents.jsonl"))).toEqual(staged);
-  });
-
-  it("binds request identities to native origin, never agent authority", () => {
-    const parameters = { pool: "default", max_claims: 1, max_dispatches: 1, max_bytes: 1000 };
-    const request = requestForIntent(origin, "intent1", "dispatch_next", parameters);
-    expect(requestForIntent(origin, "intent1", "dispatch_next", parameters)).toEqual(request);
-    expect(requestForIntent({ ...origin, publisher_attempt: 2 }, "intent1", "dispatch_next", parameters)).toEqual(request);
-    const laterOrigin = requestForIntent({ ...origin, run_attempt: 2 }, "intent1", "dispatch_next", parameters);
-    expect(laterOrigin.id).not.toBe(request.id);
-    expect(laterOrigin.fingerprint).not.toBe(request.fingerprint);
-    expect(requestForIntent({ ...origin, run_id: "16" }, "intent1", "dispatch_next", parameters).id).not.toBe(request.id);
-    expect(requestForIntent(origin, "intent2", "dispatch_next", parameters).id).not.toBe(request.id);
-    expect(() => requestForIntent({ ...origin, authenticated: false }, "intent1", "dispatch_next", parameters)).toThrow();
-  });
-
-  it("uses the checked request constructor and detaches fingerprinted parameters", () => {
-    const parameters = { pool: "default", max_claims: 1, max_dispatches: 1, max_bytes: 1000 };
-    const request = requestForIntent(origin, "constructor", "dispatch_next", parameters);
-    expect(request.id).toBe(requestIdForIntent(origin, "constructor"));
-    parameters.max_claims = 2;
-    expect(request.parameters.max_claims).toBe(1);
-    expect(() => requestForIntent(origin, "constructor", "dispatch_next", {})).toThrow();
-  });
-
-  it("records staged mutations, deduplicates identical intents and rejects conflicting IDs", () => {
-    const file = filename();
-    const intent = { version: 3, intent_id: "i1", kind: "dispatch_next", parameters: { pool: "default", max_claims: 1, max_dispatches: 1 } };
-    stageIntent(file, intent);
-    stageIntent(file, intent);
-    expect(readStagedIntents(file)).toEqual([intent]);
-    expect(fs.statSync(file).mode & 0o777).toBe(0o644);
-    fs.appendFileSync(file, `${JSON.stringify({ ...intent, parameters: { ...intent.parameters, max_claims: 2 } })}\n`);
-    expect(() => readStagedIntents(file)).toThrow(/conflict/);
-  });
-
-  it("isolates malformed lines and disputed IDs while retaining independent valid siblings", () => {
-    const file = filename();
-    const first = { version: 3, intent_id: "first", kind: "dispatch_next", parameters: { pool: "default", max_claims: 1, max_dispatches: 1 } };
-    const disputed = { ...first, intent_id: "disputed" };
-    const second = { ...first, intent_id: "second" };
-    fs.writeFileSync(
-      file,
-      [
-        JSON.stringify(first),
-        "{not JSON",
-        JSON.stringify({ ...first, intent_id: "bad-scope", claim_handle: null }),
-        JSON.stringify(disputed),
-        JSON.stringify({ ...disputed, parameters: { ...disputed.parameters, max_claims: 2 } }),
-        JSON.stringify(second),
-        JSON.stringify(first),
-      ].join("\n")
-    );
-    const batch = readStagedIntentBatch(file);
-    expect(batch.intents).toEqual([first, second]);
-    expect(batch.errors.map(error => error.line)).toEqual([2, 3, 4, 5]);
-    expect(batch.errors.every(error => ["work_queue_intent_invalid", "work_queue_intent_conflict"].includes(error.reason))).toBe(true);
-    expect(() => readStagedIntents(file)).toThrow(/conflict/);
-  });
-
-  it("keeps byte, count and invalid UTF-8 failures transport-wide", () => {
-    const file = filename();
-    fs.writeFileSync(file, "{}\n".repeat(MAX_INTENTS + 1));
-    expect(() => readStagedIntentBatch(file)).toThrow(/limit/);
-    fs.writeFileSync(file, Buffer.alloc(MAX_INTENT_BYTES + 1, 0x20));
-    expect(() => readStagedIntentBatch(file)).toThrow(/limit/);
-    fs.writeFileSync(file, Buffer.from([0xff]));
-    expect(() => readStagedIntentBatch(file)).toThrow(/transport_invalid/);
-  });
-
-  it("rejects selectors, trace overrides, over-budget dispatch and unresolved profile authority", () => {
-    const args = { pool: "default", max_claims: 1, max_dispatches: 1 };
-    expect(normalizeDispatchParameters(args, policy, 1)).toEqual({ ...args, max_bytes: policy.limits.assignment_bytes });
-    for (const extra of [{ work_id: "preferred" }, { workflow: "preferred" }, { actor: origin }, { trace_id: "forged" }]) expect(() => normalizeDispatchParameters({ ...args, ...extra }, policy, 1)).toThrow();
-    expect(() => normalizeDispatchParameters(args, policy, 0)).toThrow(/budget/);
-  });
-
-  it("resolves stored Work metadata through installed policy without agent-controlled trust fields", () => {
-    const node = { graph_id: "g", node_key: "n", payload: { plan: "stored" } };
-    const normalized = normalizeSubmitParameters({ nodes: [node] }, policy, 100);
-    expect(normalized.nodes[0]).toMatchObject({ ...node, priority: 3, fairness_key: "", pool: "default", worker_profile: "default", batch_trust_domain: "default", enqueued: 100, depends_on: [] });
-    expect(() => normalizeSubmitParameters({ nodes: [{ ...node, batch_trust_domain: "forged" }] }, policy, 100)).toThrow();
-  });
-
-  it("reuses immutable enqueue time across native runs without accepting changed definitions", () => {
-    const fixture = queueFixture({ granted: false, count: 1 });
-    const stored = [...fixture.state.works.values()][0];
-    const node = { graph_id: stored.graph_id, node_key: stored.node_key, payload: stored.payload };
-    const parameters = normalizeSubmitParameters({ nodes: [node] }, fixture.policy, 2000, fixture.state);
-    expect(parameters.nodes[0].enqueued).toBe(stored.enqueued);
-    const actor = { ...fixture.dispatcher, run_id: "16" };
-    const request = newRequest("repeat-existing", "submit", actor, parameters);
-    expect(generateRequestOperations(fixture.state, request, actor, 2001, "repeat-commit").operations).toEqual([]);
-    const conflicting = normalizeSubmitParameters({ nodes: [{ ...node, payload: { plan: "changed immutable payload" } }] }, fixture.policy, 2000, fixture.state);
-    expect(() => generateRequestOperations(fixture.state, newRequest("conflict-existing", "submit", actor, conflicting), actor, 2001, "conflict-commit")).toThrow();
-    expect(stored.payload).toEqual(node.payload);
-    expect(stored.enqueued).toBe(1000);
-  });
-
-  it("defaults independent roots to canonical payload hashes while allowing explicit distinct nodes", () => {
-    const payload = { plan: "independent", effect_contract: { kind: "none" } };
-    const root = normalizeSubmitParameters({ nodes: [{ payload }] }, policy, 100).nodes[0];
-    expect(root).toMatchObject({ graph_id: digest(payload), node_key: "root", work_id: nodeId(digest(payload), "root"), enqueued: 100 });
-    const reordered = { effect_contract: { kind: "none" }, plan: "independent" };
-    expect(normalizeSubmitParameters({ nodes: [{ payload: reordered }] }, policy, 100).nodes[0]).toEqual(root);
-    const graph = normalizeSubmitParameters({ nodes: [{ graph_id: "explicit-graph", payload }] }, policy, 100).nodes[0];
-    expect(graph).toMatchObject({ graph_id: "explicit-graph", node_key: "root" });
-    const distinct = normalizeSubmitParameters({ nodes: [{ node_key: "second", payload }] }, policy, 100).nodes[0];
-    expect(distinct).toMatchObject({ graph_id: root.graph_id, node_key: "second" });
-    expect(distinct.work_id).not.toBe(root.work_id);
-    const fixture = queueFixture({ granted: false, count: 1 });
-    fixture.append("submit", { nodes: [root] }, fixture.dispatcher, "first-root");
-    const repeat = normalizeSubmitParameters({ nodes: [{ payload }] }, fixture.policy, 2000, fixture.state);
-    expect(repeat.nodes[0]).toEqual(root);
-    const actor = { ...fixture.dispatcher, run_id: "16" };
-    expect(generateRequestOperations(fixture.state, newRequest("second-run-root", "submit", actor, repeat), actor, 2001, "repeat-root").operations).toEqual([]);
-    expect(generateRequestOperations(fixture.state, newRequest("distinct-root", "submit", actor, { nodes: [distinct] }), actor, 2001, "distinct-root").operations).toEqual([distinct]);
-  });
-
-  it("does not silently default explicit empty, null or undefined graph/node identities", () => {
-    for (const field of ["graph_id", "node_key"]) {
-      for (const value of ["", null, undefined]) expect(() => normalizeSubmitParameters({ nodes: [{ payload: {}, [field]: value }] }, policy, 100)).toThrow();
-    }
+  it("requires RUNNER_TEMP", async () => {
+    await expect(intents.runCollectIntentsStep({ ...runtime(), env: {} })).rejects.toThrow("work_queue_collection_runner_temp_missing");
   });
 });

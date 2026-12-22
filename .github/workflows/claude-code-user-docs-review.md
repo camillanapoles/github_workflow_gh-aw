@@ -19,6 +19,8 @@ permissions:
   copilot-requests: write
 tracker-id: claude-code-user-docs-review
 model: router/economy
+model-routing:
+  adaptive: true
 engine:
   id: claude
   model-provider: github
@@ -46,6 +48,7 @@ tools:
     - "ls *"
     - "grep *"
     - "safeoutputs *"
+    - "safeoutputs create_discussion *"
 
 timeout-minutes: 30
 
@@ -59,7 +62,7 @@ imports:
   - shared/otlp.md
   - shared/graders.md
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: docs_reviewed
     question: Did the agent review the project documentation from the perspective of a Claude Code user?
@@ -143,11 +146,11 @@ Execute your review systematically and provide a comprehensive report that helps
 ## agent: `doc-reader`
 ---
 description: Extracts structured documentation facts, tool classifications, and auth setup details from six core docs
-model: small
+model: router/economy
 ---
-Read these files:
+Read only these six files once each with Read. No Bash, Grep, Glob, or other searches. Report unreadable/missing files in JSON; no retries or replacements.
 - README.md
-- docs/src/content/docs/setup/quick-start.md
+- docs/src/content/docs/setup/quick-start.mdx
 - docs/src/content/docs/introduction/how-they-work.mdx
 - docs/src/content/docs/introduction/architecture.mdx
 - docs/src/content/docs/reference/tools.md
@@ -173,19 +176,17 @@ Cap each list at 8 one-line items; use `file:line` references for documentation 
 ## agent: `engine-example-counter`
 ---
 description: Counts workflow examples by engine and lists representative files
-model: small
+model: router/economy
 ---
-Scan `.github/workflows/*.md` and count workflow engine declarations for:
+Count top-level `.github/workflows/*.md` engines for:
 - `claude`
 - `copilot`
 - `codex`
 - `custom`
 
-Count both supported YAML forms:
-- inline scalar: `engine: claude`
-- nested mapping: `engine:\n  id: claude`
+Count scalar `engine: claude` and nested `engine:\n  id: claude` forms.
 
-Use one `grep -nE '^[[:space:]]*(engine:[[:space:]]*([[:alnum:]_-]+)?|id:[[:space:]]*(claude|copilot|codex|custom))[[:space:]]*$' .github/workflows/*.md` call to locate declarations. Count only frontmatter `engine:` values and `id:` values nested under `engine:`, not unrelated `id:` fields.
+Run exactly one Grep call: pattern `^(---[[:space:]]*$|[[:space:]]*(engine:|id:[[:space:]]*(claude|copilot|codex|custom)))`, path `.github/workflows`, glob `.github/workflows/*.md`, output_mode `content`, `-n: true`, head_limit `0`. Count only engines and nested engine `id:` between each file's first two `---` lines; ignore unrelated IDs and body examples. No Bash, Read, Glob, docs searches, or fallbacks. Report failed/incomplete results in JSON; no retries or invented counts. Parity: declarations only.
 
 Return compact JSON with:
 - counts_by_engine

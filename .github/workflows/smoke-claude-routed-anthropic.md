@@ -41,10 +41,10 @@ safe-outputs:
     group: true
     close-older-issues: true
     close-older-key: "smoke-claude-routed-anthropic"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
 timeout-minutes: 10
 features:
-  gh-aw-detection: false
+  system-prompt: lazy
 sandbox:
   agent:
     id: awf
@@ -66,6 +66,7 @@ post-steps:
           mainEndpoint: "/v1/messages",
           routingMode: "economy",
           nativeProvider: "anthropic",
+          expectedSelectionSource: "router",
           expectRequestedEffortMatchesSelection: true,
           expectModelInventory: true,
           resolutionRoles: [],

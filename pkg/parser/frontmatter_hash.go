@@ -8,8 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
+
+	"github.com/goccy/go-yaml"
+	"github.com/goccy/go-yaml/ast"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/jsonutil"
@@ -168,7 +171,7 @@ func ComputeFrontmatterHashFromFileWithReader(filePath string, cache *ImportCach
 		return "", fmt.Errorf("could not read file %q; ensure the path exists and is readable, then retry: %w", filePath, err)
 	}
 
-	// Parse frontmatter once from content; treat inlined-imports as false if parsing fails
+	// Parse without resolving imports; imported aliases can make full YAML decoding fail.
 	var parsedFrontmatter map[string]any
 	if parsed, parseErr := ExtractFrontmatterFromContent(string(content)); parseErr == nil {
 		parsedFrontmatter = parsed.Frontmatter
@@ -191,9 +194,14 @@ func computeFrontmatterHashFromContent(content string, parsedFrontmatter map[str
 	// Get base directory for resolving imports
 	baseDir := filepath.Dir(filePath)
 
-	// Detect inlined-imports from the pre-parsed frontmatter map.
-	// If nil (parsing failed or not provided), inlined-imports is treated as false.
+	// On unresolved imported aliases, detect the literal flag without loading imports.
 	inlinedImports := parseBoolFromFrontmatter(parsedFrontmatter, "inlined-imports")
+	if parsedFrontmatter == nil {
+		inlinedImports, err = inlinedImportsFromUnresolvedFrontmatter(frontmatterText)
+		if err != nil {
+			return "", fmt.Errorf("could not determine inlined-imports in %q: %w", filePath, err)
+		}
+	}
 	frontmatterHashLog.Printf("Hash strategy: inlined_imports=%v, markdown_size=%d bytes", inlinedImports, len(markdown))
 
 	// When inlined-imports is enabled, the entire markdown body is compiled into the lock
@@ -210,6 +218,39 @@ func computeFrontmatterHashFromContent(content string, parsedFrontmatter map[str
 
 	// Compute hash using text-based approach with custom file reader
 	return computeFrontmatterHashTextBasedWithReader(frontmatterText, fullBody, baseDir, cache, relevantExpressions, fileReader)
+}
+
+func inlinedImportsFromUnresolvedFrontmatter(source string) (bool, error) {
+	root, err := constantFrontmatterNode(source)
+	if err != nil {
+		return false, err
+	}
+	node := constantField(root, "inlined-imports")
+	if node == nil && constantField(root, "<<") != nil {
+		return false, errors.New("inlined-imports may be inherited from a YAML merge; provide parsed frontmatter with its imports resolved")
+	}
+	for {
+		switch value := node.(type) {
+		case *ast.AnchorNode:
+			node = value.Value
+		case *ast.AliasNode:
+			return false, errors.New("inlined-imports is an unresolved alias; provide parsed frontmatter with its imports resolved")
+		case *ast.BoolNode:
+			return value.Value, nil
+		case *ast.TagNode:
+			if _, ok := value.Value.(*ast.AliasNode); ok {
+				return false, errors.New("inlined-imports is an unresolved alias; provide parsed frontmatter with its imports resolved")
+			}
+			var decoded any
+			if err := yaml.Unmarshal([]byte(value.String()), &decoded); err != nil {
+				return false, err
+			}
+			result, _ := decoded.(bool)
+			return result, nil
+		default:
+			return false, nil
+		}
+	}
 }
 
 // extractRelevantTemplateExpressions retains the cross-language hash contract's
@@ -234,7 +275,7 @@ func extractRelevantTemplateExpressions(markdown string) []string {
 	}
 
 	// Sort for deterministic output
-	sort.Strings(expressions)
+	slices.Sort(expressions)
 	frontmatterHashLog.Printf("Found %d relevant template expression(s) referencing env./vars.", len(expressions))
 	return expressions
 }
@@ -254,7 +295,7 @@ func extractAllTemplateExpressions(markdown string) []string {
 			}{}
 		}
 	}
-	sort.Strings(expressions)
+	slices.Sort(expressions)
 	return expressions
 }
 
@@ -282,7 +323,7 @@ func mergeSortedUniqueStrings(groups ...[]string) []string {
 			}{}
 		}
 	}
-	sort.Strings(merged)
+	slices.Sort(merged)
 	return merged
 }
 
@@ -444,11 +485,39 @@ func (s *importExtractionState) extractImportItem(trimmed string, lineIndent int
 	} else if after, ok := strings.CutPrefix(item, "path:"); ok {
 		item = strings.TrimSpace(after)
 	}
+	item = stripImportInlineComment(item)
 	item = strings.Trim(item, `"'`)
 	if item == "" {
 		return "", false
 	}
 	return item, true
+}
+
+// stripImportInlineComment scans a trimmed YAML scalar without changing its quoted content.
+// Keep in sync with stripImportInlineComment in frontmatter_hash_pure.cjs.
+func stripImportInlineComment(item string) string {
+	var quote byte
+	start := 0
+	if len(item) > 0 && (item[0] == '"' || item[0] == '\'') {
+		quote = item[0]
+		start = 1
+	}
+	for i := start; i < len(item); i++ {
+		ch := item[i]
+		if quote != 0 {
+			switch {
+			case quote == '"' && ch == '\\':
+				i++
+			case quote == '\'' && ch == '\'' && i+1 < len(item) && item[i+1] == '\'':
+				i++
+			case ch == quote:
+				quote = 0
+			}
+		} else if ch == '#' && (i == 0 || item[i-1] == ' ' || item[i-1] == '\t') {
+			return strings.TrimSpace(item[:i])
+		}
+	}
+	return item
 }
 
 func indentationOf(line string) int {
@@ -470,7 +539,7 @@ func processImportsTextBased(frontmatterText, baseDir, rootDir string, visited m
 	frontmatterHashLog.Printf("Processing %d import(s) text-based from baseDir=%s", len(imports), baseDir)
 
 	// Sort imports for deterministic processing
-	sort.Strings(imports)
+	slices.Sort(imports)
 
 	for _, importPath := range imports {
 		fullPath, err := resolveHashImportPath(importPath, baseDir, rootDir)
@@ -522,6 +591,9 @@ func processImportsTextBased(frontmatterText, baseDir, rootDir string, visited m
 
 func resolveHashImportPath(importPath, baseDir, rootDir string) (string, error) {
 	importPath, _ = splitPathAndSection(importPath)
+	if builtinPath, handled, err := resolveBuiltinConnectorAlias(importPath); handled {
+		return builtinPath, err
+	}
 	resolveBase := rootDir
 	if isFileRelativeImportPath(importPath) {
 		resolveBase = baseDir
@@ -541,7 +613,7 @@ func collectImportedBodies(frontmatterText, baseDir, rootDir string, visited map
 		return importedBodyTexts, nil
 	}
 
-	sort.Strings(imports)
+	slices.Sort(imports)
 
 	for _, importPath := range imports {
 		fullPath, err := resolveHashImportPath(importPath, baseDir, rootDir)
@@ -811,7 +883,7 @@ func ComputeBodyHashFromParsedContent(markdownBody, frontmatterText, baseDir str
 
 	if len(importedBodies) > 0 {
 		normalizedBodies := sliceutil.Map(importedBodies, normalizeFrontmatterText)
-		sort.Strings(normalizedBodies)
+		slices.Sort(normalizedBodies)
 		allParts = append(allParts, normalizedBodies...)
 	}
 
@@ -869,13 +941,13 @@ func computeFrontmatterHashTextBasedWithReader(frontmatterText, markdown, baseDi
 
 	// Add sorted imported files list
 	if len(importedFiles) > 0 {
-		sort.Strings(importedFiles)
+		slices.Sort(importedFiles)
 		canonical["imports"] = importedFiles
 	}
 
 	// Add sorted imported frontmatter texts (concatenated with delimiter)
 	if len(normalizedImportedTexts) > 0 {
-		sort.Strings(normalizedImportedTexts)
+		slices.Sort(normalizedImportedTexts)
 		canonical["imported-frontmatters"] = strings.Join(normalizedImportedTexts, "\n---\n")
 	}
 

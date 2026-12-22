@@ -9,24 +9,26 @@ import (
 	"strings"
 	"testing"
 
+	checkoutslice "github.com/github/gh-aw/pkg/workflow/feature/checkout"
+	"github.com/github/gh-aw/pkg/workflow/feature/evals"
 	"github.com/stretchr/testify/require"
 )
 
 func TestTrialGitCredentialCheckoutIdentity(t *testing.T) {
-	c := NewCompiler()
+	c := newJobBuilderCompiler()
 	c.trialMode = true
 	c.trialLogicalRepoSlug = "org/trial"
 	data := &WorkflowData{
 		WorkflowID: "identity",
-		Evals:      &EvalsConfig{Questions: []EvalDefinition{{ID: "ok", Question: "OK?"}}},
+		Evals:      evals.Config{Questions: []evals.Question{{ID: "ok", Question: "OK?"}}},
 	}
 	evalsJob, err := c.buildPushEvalsStateJob(data)
 	require.NoError(t, err)
 	require.NotNil(t, evalsJob)
 	for name, steps := range map[string][]string{
-		"repo memory": c.buildPushRepoMemorySetupAndCheckoutSteps(data, ""),
-		"evals":       evalsJob.Steps,
-		"experiments": c.buildPushExperimentsStateSteps(data),
+		"repo memory": c.prepareStateCheckout(data, pushRepoMemoryJobName).steps,
+		"evals":       evalsJob.stepFragments(),
+		"experiments": c.prepareStateCheckout(data, pushExperimentsStateJobName).steps,
 	} {
 		t.Run(name, func(t *testing.T) {
 			content := strings.Join(steps, "")
@@ -37,7 +39,7 @@ func TestTrialGitCredentialCheckoutIdentity(t *testing.T) {
 	require.Contains(t, strings.Join(c.generateGitConfigurationStepsForData(nil), ""),
 		`GH_AW_GIT_REPOSITORY: "org/trial"`)
 	t.Run("explicit current checkout of workflow repo in subdirectory", func(t *testing.T) {
-		data := &WorkflowData{CheckoutConfigs: []*CheckoutConfig{{Path: "current", Current: true}}}
+		data := &WorkflowData{Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{Path: "current", Current: true}}}}
 		content := strings.Join(c.generateGitConfigurationStepsForData(data), "")
 		require.Contains(t, content, `working-directory: "current"`)
 		require.Contains(t, content, "GH_AW_GIT_REPOSITORY: ${{ github.repository }}")
@@ -66,12 +68,12 @@ func TestEffectiveRootGitCredentialIdentity(t *testing.T) {
 			c.trialMode = tc.trial
 			c.trialLogicalRepoSlug = "org/trial"
 			data := &WorkflowData{
-				CheckoutConfigs: tc.configs,
-				SafeOutputs:     &SafeOutputsConfig{CreatePullRequests: &CreatePullRequestsConfig{}},
+				Checkout:    checkoutslice.Resolved{Entries: tc.configs},
+				SafeOutputs: &SafeOutputsConfig{CreatePullRequests: &CreatePullRequestsConfig{}},
 			}
 			for name, steps := range map[string][]string{
 				"agent":        c.generateGitConfigurationStepsForData(data),
-				"safe outputs": c.buildSharedPRCheckoutSteps(data),
+				"safe outputs": c.standaloneSteps().buildSharedPRCheckoutSteps(data),
 			} {
 				t.Run(name, func(t *testing.T) {
 					content := strings.Join(steps, "")
@@ -84,7 +86,7 @@ func TestEffectiveRootGitCredentialIdentity(t *testing.T) {
 				})
 			}
 			if !tc.trial {
-				require.Equal(t, tc.expected, NewCheckoutManager(tc.configs).effectiveRootCheckoutRepository())
+				require.Equal(t, tc.expected, checkoutslice.Merge(tc.configs).Workspace().RootRepository)
 			}
 		})
 	}
@@ -96,9 +98,12 @@ func TestCurrentWikiGitCredentialIdentity(t *testing.T) {
 			t.Run(repository+"/"+path, func(t *testing.T) {
 				configs := []*CheckoutConfig{{Repository: repository, Wiki: true, Path: path, Current: true}}
 				cm := NewCheckoutManager(configs)
-				expected := wikiRepository(repository)
+				expected := strings.TrimSuffix(repository, ".wiki") + ".wiki"
+				if repository == "" {
+					expected = "${{ github.repository }}.wiki"
+				}
 				require.Equal(t, expected, cm.GetCurrentRepository())
-				content := strings.Join(NewCompiler().generateGitConfigurationStepsForData(&WorkflowData{CheckoutConfigs: configs}), "")
+				content := strings.Join(NewCompiler().generateGitConfigurationStepsForData(&WorkflowData{Checkout: checkoutslice.Resolved{Entries: configs}}), "")
 				require.Contains(t, content, `GH_AW_GIT_REPOSITORY: "`+expected+`"`)
 				if path != "." {
 					require.Contains(t, content, `working-directory: "wiki"`)
@@ -112,16 +117,16 @@ func TestTrialWithoutLogicalRepositoryGitCredentialIdentity(t *testing.T) {
 	c := NewCompiler()
 	c.trialMode = true
 	data := &WorkflowData{
-		CheckoutConfigs: []*CheckoutConfig{{Wiki: true}},
-		SafeOutputs:     &SafeOutputsConfig{CreatePullRequests: &CreatePullRequestsConfig{}},
+		Checkout:    checkoutslice.Resolved{Entries: []*CheckoutConfig{{Wiki: true}}},
+		SafeOutputs: &SafeOutputsConfig{CreatePullRequests: &CreatePullRequestsConfig{}},
 	}
-	checkout := strings.Join(NewCheckoutManager(data.CheckoutConfigs).GenerateDefaultCheckoutStep(true, "", func(action string) string {
+	checkout := strings.Join(NewCheckoutManager(data.Checkout.Entries).GenerateDefaultCheckoutStep(true, "", func(action string) string {
 		return action
 	}), "")
 	require.NotContains(t, checkout, "repository:")
 	for name, steps := range map[string][]string{
 		"agent":        c.generateGitConfigurationStepsForData(data),
-		"safe outputs": c.buildSharedPRCheckoutSteps(data),
+		"safe outputs": c.standaloneSteps().buildSharedPRCheckoutSteps(data),
 	} {
 		t.Run(name, func(t *testing.T) {
 			content := strings.Join(steps, "")

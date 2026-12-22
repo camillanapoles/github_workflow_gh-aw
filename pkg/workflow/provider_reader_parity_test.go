@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -16,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/connectors"
+	"github.com/github/gh-aw/pkg/nodejs"
+	"github.com/github/gh-aw/pkg/nodejs/nodejstest"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/stretchr/testify/require"
 )
@@ -118,6 +119,10 @@ func readerParityArguments(op connectors.ReadTool, grants map[string][]string) m
 			args[name] = 3
 		case op.Resources[name] != "":
 			args[name] = grants[op.Resources[name]][0]
+		case name == "issue-id" && len(op.ResponseAnyInputs[name]) > 0:
+			args[name] = grants["issues"][0]
+		case name == "issue-id":
+			args[name] = "ENG-123"
 		}
 	}
 	return args
@@ -182,6 +187,11 @@ func readerParityFixture(op connectors.ReadTool, args map[string]any, grants map
 	for pointer, input := range op.ResponseInputs {
 		response = readerParityReplace(response, pointer, args[input])
 	}
+	for input, pointers := range op.ResponseAnyInputs {
+		for _, pointer := range pointers {
+			response = readerParityReplace(response, pointer, args[input])
+		}
+	}
 	for pointer, resource := range op.ResponseResources {
 		response = readerParityReplace(response, pointer, grants[resource][0])
 	}
@@ -196,6 +206,40 @@ func readerParityFixture(op connectors.ReadTool, args map[string]any, grants map
 			response = readerParityReplace(response, pointer, 1)
 		}
 	}
+	for _, pointer := range op.ResponseRequired {
+		if _, exists := op.ResponseInputs[pointer]; exists {
+			continue
+		}
+		if _, exists := op.ResponseResources[pointer]; exists {
+			continue
+		}
+		if _, exists := op.ResponseContains[pointer]; exists {
+			continue
+		}
+		if _, exists := op.ResponseChecks[pointer]; exists {
+			continue
+		}
+		if _, exists := op.ResponseLimits[pointer]; exists {
+			continue
+		}
+		var value any = "fixture"
+		switch op.ResponseTypes[pointer] {
+		case "boolean":
+			value = true
+		case "integer", "number":
+			value = 1
+		case "array":
+			value = []any{}
+		case "object":
+			value = map[string]any{}
+		}
+		response = readerParityReplace(response, pointer, value)
+	}
+	for input, pointers := range op.ResponseAnyInputs {
+		if len(pointers) > 0 {
+			response = readerParityReplace(response, pointers[0], args[input])
+		}
+	}
 	if op.Tool == "get-issue-remote-links" {
 		response = []any{map[string]any{
 			"id": 10000, "globalId": "system=https://tracker.example&id=1",
@@ -204,6 +248,9 @@ func readerParityFixture(op connectors.ReadTool, args map[string]any, grants map
 	}
 	if op.Tool == "lookup-account-id" {
 		response = []any{map[string]any{"accountId": "account-alice", "displayName": "Alice"}}
+	}
+	if op.Tool == "get-team-issue" {
+		response = readerParityReplace(response, "/data/issue/title", "Fixture issue")
 	}
 	return response
 }
@@ -283,6 +330,14 @@ func TestProviderReaderParityDeclarationsAndGoRuntime(t *testing.T) {
 					require.NoError(t, err)
 					require.NotEmpty(t, result.Data)
 					require.Equal(t, 1, calls, "a cursor never starts automatic pagination")
+					for _, pointers := range op.ResponseAnyInputs {
+						bad := readerParityFixture(op, args, grants)
+						for _, pointer := range pointers {
+							bad = readerParityReplace(bad, pointer, "different-request-identity")
+						}
+						_, _, err = executeReaderParity(t, plan, name, args, bad)
+						require.Error(t, err, "at least one returned identity must match")
+					}
 					for pointer, input := range op.ResponseInputs {
 						if strings.Contains(pointer, "/*/") {
 							mismatch := "different-returned-parent"
@@ -353,7 +408,7 @@ func TestProviderReaderParityDeclarationsAndGoRuntime(t *testing.T) {
 }
 
 func TestProviderReaderParityBundledNode(t *testing.T) {
-	node, err := exec.LookPath("node")
+	_, err := nodejs.Executable()
 	require.NoError(t, err)
 	runtime, err := filepath.Abs("../../actions/setup/js/connector_runtime.cjs")
 	require.NoError(t, err)
@@ -370,6 +425,13 @@ func TestProviderReaderParityBundledNode(t *testing.T) {
 				args := readerParityArguments(op, grants)
 				response := readerParityFixture(op, args, grants)
 				cases := []map[string]any{{"args": args, "response": response, "success": true, "calls": 1}}
+				for _, pointers := range op.ResponseAnyInputs {
+					mismatch := readerParityFixture(op, args, grants)
+					for _, pointer := range pointers {
+						mismatch = readerParityReplace(mismatch, pointer, "different-request-identity")
+					}
+					cases = append(cases, map[string]any{"args": args, "response": mismatch, "success": false, "calls": 1})
+				}
 				for pointer := range op.ResponseLimits {
 					empty := readerParityReplace(readerParityFixture(op, args, grants), pointer, []any{})
 					requiresMembership := false
@@ -402,31 +464,7 @@ func TestProviderReaderParityBundledNode(t *testing.T) {
 				cases = append(cases, map[string]any{"args": unknown, "response": response, "success": false, "calls": 0})
 				input, err := json.Marshal(map[string]any{"plan": encoded, "name": name, "cases": cases})
 				require.NoError(t, err)
-				command := exec.CommandContext(t.Context(), node, "-e", `
-const { executeConnector } = require(process.argv[1]);
-const input = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-const env = new Proxy({}, { get: () => "fixture-read-only" });
-(async () => {
-  for (const test of input.cases) {
-    let calls = 0, success = false;
-    try {
-      await executeConnector(input.plan, "mcp", input.name, test.args, {
-        allowedOrigins: ["https://api.linear.app", "https://approved.atlassian.net"], env,
-        fetchImpl: async (url, init) => {
-          calls++;
-          if (!["GET", "POST"].includes(init.method)) throw new Error("Unexpected mutation");
-          return new Response(JSON.stringify(test.response), { status: 200 });
-        }
-      });
-      success = true;
-    } catch (error) {
-      if (test.success) throw error;
-    }
-    if (success !== test.success || calls !== test.calls) throw new Error("Reader boundary case failed");
-  }
-  process.stdout.write("ok");
-})().catch(error => { process.stderr.write(error.message); process.exitCode = 1; });
-`, runtime)
+				command := nodejstest.Command(t, nodejstest.Fixture(t, "provider_reader_parity_provider_reader_parity_bundled_node.cjs"), runtime)
 				command.Stdin = strings.NewReader(string(input))
 				output, err := command.CombinedOutput()
 				require.NoError(t, err, "%s", output)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,7 +35,7 @@ func parseAzureDevOpsConsumer(t *testing.T, selection string) (*Compiler, *Workf
 	compiler := NewCompiler(WithNoEmit(true), WithSkipValidation(true))
 	compiler.gitRoot = root
 	installConnectorTestSources(t, root)
-	compiler.SetActionMode(ActionModeDev)
+	compiler.actionMode = ActionModeDev
 	compiler.version = "v0.0.0-1-g683ddf9617"
 	data, err := compiler.ParseWorkflowFile(path)
 	require.NoError(t, err)
@@ -57,9 +58,9 @@ func TestAzureDevOpsConnectorIndependentPhases(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			compiler, data, path := parseAzureDevOpsConsumer(t, test.selection)
 			if !test.read && !test.write {
-				assert.Empty(t, data.Connectors)
+				assert.Empty(t, data.Connectors.Resolved)
 			} else {
-				config := data.Connectors["azure-devops"]
+				config := data.Connectors.Resolved["azure-devops"]
 				require.NotNil(t, config)
 				assert.Equal(t, test.read, config.Agent != nil)
 				assert.Equal(t, test.write, config.SafeOutputs != nil)
@@ -136,7 +137,7 @@ func TestAzureDevOpsConnectorRejectsLegacyAndUnsupportedCapabilities(t *testing.
 		"ado-create-work-item", "ado-update-work-item", "ado-comment-on-work-item",
 		"ado-assign-work-item", "ado-link-work-items", "ado-upload-workitem-attachment",
 	} {
-		_, registered := safeOutputHandlersByKey[key]
+		registered := safeoutputs.IsHandlerKey(key)
 		assert.False(t, registered, "legacy provider output must not remain registered: %s", key)
 	}
 	catalog, err := WebhookCatalog()

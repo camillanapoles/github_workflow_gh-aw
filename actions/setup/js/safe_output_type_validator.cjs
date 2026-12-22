@@ -230,6 +230,7 @@ function validateIssueIntentLabels(value, lineNum, itemType, fieldName, options)
 
 /**
  * @typedef {Object} FieldValidation
+ * @property {boolean} [stringOrInteger] - Native planning status name or positive integer ID
  * @property {boolean} [required] - Whether the field is required
  * @property {boolean} [allowEmpty] - Whether a required string may be explicitly empty
  * @property {string} [type] - Expected type: 'string', 'number', 'boolean', 'array'
@@ -456,6 +457,11 @@ function validateIssueNumberOrTemporaryId(value, fieldName, lineNum) {
       error: `Line ${lineNum}: ${fieldName} must be a number or string`,
     };
   }
+  if (typeof value === "string") {
+    value = value.trim();
+    if (/^(["']).+\1$/.test(value)) value = value.slice(1, -1);
+    if (typeof value === "string") value = value.trim();
+  }
   // Check if it's a temporary ID. Both 'aw_abc1' and '#aw_abc1' are accepted;
   // isTemporaryId handles both forms, and normalizeTemporaryId strips '#' for map keys.
   if (isTemporaryId(value)) {
@@ -483,6 +489,14 @@ function validateIssueNumberOrTemporaryId(value, fieldName, lineNum) {
  * @returns {{isValid: boolean, normalizedValue?: any, error?: string}}
  */
 function validateField(value, fieldName, validation, itemType, lineNum, options) {
+  if (validation.stringOrInteger) {
+    if (value === undefined && !validation.required) return { isValid: true };
+    if ((typeof value === "string" && value.trim().length > 0) || (Number.isSafeInteger(value) && value > 0)) {
+      return { isValid: true, normalizedValue: typeof value === "string" ? value.trim() : value };
+    }
+    return { isValid: false, error: `Line ${lineNum}: ${itemType} '${fieldName}' must be a non-empty string or positive integer ID` };
+  }
+
   if (isBlankOptionalField(value, validation, false, fieldName)) {
     return { isValid: true };
   }
@@ -719,6 +733,10 @@ function validateField(value, fieldName, validation, itemType, lineNum, options)
     return { isValid: true, normalizedValue: value };
   }
 
+  if (validation.type === "object" && itemType === "create_issue_artifact" && fieldName === "artifact" && (value === null || typeof value !== "object" || Array.isArray(value))) {
+    return { isValid: false, error: `Line ${lineNum}: ${itemType} '${fieldName}' must be an object` };
+  }
+
   // No specific type validation, return as-is
   return { isValid: true, normalizedValue: value };
 }
@@ -807,6 +825,12 @@ function validateItem(item, itemType, lineNum, options) {
   // agent-controlled, so forwarding undeclared fields would let consumers act
   // on values that were never validated.
   const normalizedItem = { type: item.type };
+  if (itemType === "create_pull_request" && item.transport_artifact_id !== undefined) {
+    if (typeof item.transport_artifact_id !== "string" || !/^[a-f0-9]{32}$/.test(item.transport_artifact_id)) {
+      return { isValid: false, error: "Invalid transport artifact identifier" };
+    }
+    normalizedItem.transport_artifact_id = item.transport_artifact_id;
+  }
   if (item.output_id !== undefined) normalizedItem.output_id = item.output_id;
   const dependency = item["depends-on"] !== undefined ? item["depends-on"] : item.depends_on;
   if (dependency !== undefined) normalizedItem["depends-on"] = dependency;

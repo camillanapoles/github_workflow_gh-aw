@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,10 +16,28 @@ import (
 
 var includeLog = logger.New("parser:include_processor")
 
+type includeExtractionMode uint8
+
+const (
+	includeMarkdown includeExtractionMode = iota
+	includeToolsAndMCPServers
+	includeToolsOnly
+	includeMCPServersOnly
+)
+
 // processIncludesWithVisited processes import directives with cycle detection
 func processIncludesWithVisited(content, baseDir string, extractTools bool, visited map[string]struct {
 }, cache *ImportCache) (string, error) {
-	if fastResult, fastPath := fastPathForNoIncludes(content, extractTools); fastPath {
+	mode := includeMarkdown
+	if extractTools {
+		mode = includeToolsAndMCPServers
+	}
+	return processIncludesWithMode(content, baseDir, mode, visited, cache)
+}
+
+func processIncludesWithMode(content, baseDir string, mode includeExtractionMode, visited map[string]struct {
+}, cache *ImportCache) (string, error) {
+	if fastResult, fastPath := fastPathForNoIncludes(content, mode != includeMarkdown); fastPath {
 		return fastResult, nil
 	}
 
@@ -33,21 +50,21 @@ func processIncludesWithVisited(content, baseDir string, extractTools bool, visi
 		// Parse import directive
 		directive := ParseImportDirective(line)
 		if directive != nil {
-			includedContent, shouldSkip, err := processIncludeDirectiveWithVisited(directive, baseDir, extractTools, visited, cache)
+			includedContent, shouldSkip, err := processIncludeDirectiveWithMode(directive, baseDir, mode, visited, cache)
 			if err != nil {
 				return "", err
 			}
 			if shouldSkip {
 				continue
 			}
-			if extractTools {
+			if mode != includeMarkdown {
 				result.WriteString(includedContent + "\n")
 			} else {
 				result.WriteString(includedContent)
 			}
 		} else {
-			// Regular line, just pass through (unless extracting tools)
-			if !extractTools {
+			// Regular lines are only retained when processing Markdown content.
+			if mode == includeMarkdown {
 				result.WriteString(line + "\n")
 			}
 		}
@@ -57,6 +74,27 @@ func processIncludesWithVisited(content, baseDir string, extractTools bool, visi
 		return "", fmt.Errorf("scan imported Markdown: %w", err)
 	}
 	return result.String(), nil
+}
+
+func processIncludeDirectiveWithMode(
+	directive *ImportDirectiveMatch,
+	baseDir string,
+	mode includeExtractionMode,
+	visited map[string]struct{},
+	cache *ImportCache,
+) (string, bool, error) {
+	emitIncludeDirectiveDeprecationWarning(directive, cache)
+	resolution, shouldSkip, err := resolveDirectiveWithMode(directive, baseDir, mode, visited, cache)
+	if err != nil || shouldSkip {
+		return "", shouldSkip, err
+	}
+	includeLog.Printf("Processing include file: %s", resolution.fullPath)
+	visited[resolution.fullPath] = struct{}{}
+	includedContent, err := processIncludedFileWithMode(resolution.fullPath, resolution.sectionName, mode, visited, cache)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to process included file '%s': %w", resolution.fullPath, err)
+	}
+	return includedContent, false, nil
 }
 
 func fastPathForNoIncludes(content string, extractTools bool) (string, bool) {
@@ -81,30 +119,7 @@ type includeDirectiveResolution struct {
 	fullPath    string
 }
 
-func processIncludeDirectiveWithVisited(
-	directive *ImportDirectiveMatch,
-	baseDir string,
-	extractTools bool,
-	visited map[string]struct {
-	}, cache *ImportCache) (string, bool, error) {
-	emitIncludeDirectiveDeprecationWarning(directive)
-	resolution, shouldSkip, err := resolveDirectiveWithVisited(directive, baseDir, extractTools, visited, cache)
-	if err != nil || shouldSkip {
-		return "", shouldSkip, err
-	}
-
-	includeLog.Printf("Processing include file: %s", resolution.fullPath)
-	visited[resolution.fullPath] = struct {
-	}{}
-
-	includedContent, err := processIncludedFileWithVisited(resolution.fullPath, resolution.sectionName, extractTools, visited, cache)
-	if err != nil {
-		return "", false, fmt.Errorf("failed to process included file '%s': %w", resolution.fullPath, err)
-	}
-	return includedContent, false, nil
-}
-
-func emitIncludeDirectiveDeprecationWarning(directive *ImportDirectiveMatch) {
+func emitIncludeDirectiveDeprecationWarning(directive *ImportDirectiveMatch, cache *ImportCache) {
 	if !directive.IsLegacy {
 		return
 	}
@@ -124,24 +139,28 @@ func emitIncludeDirectiveDeprecationWarning(directive *ImportDirectiveMatch) {
 			optionalMarker,
 			directive.Path)
 	}
-	fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("Deprecated syntax: %q. %s",
+	cache.emitDiagnostic(console.FormatWarningMessage(fmt.Sprintf("Deprecated syntax: %q. %s",
 		directive.Original,
 		suggestion)))
 }
 
-func resolveDirectiveWithVisited(
+func resolveDirectiveWithMode(
 	directive *ImportDirectiveMatch,
 	baseDir string,
-	extractTools bool,
-	visited map[string]struct {
-	}, cache *ImportCache) (includeDirectiveResolution, bool, error) {
+	mode includeExtractionMode,
+	visited map[string]struct{},
+	cache *ImportCache,
+) (includeDirectiveResolution, bool, error) {
 	filePath, sectionName := splitPathAndSection(directive.Path)
 	fullPath, err := ResolveIncludePath(filePath, baseDir, cache)
 	if err != nil {
 		includeLog.Printf("Failed to resolve include path '%s': %v", filePath, err)
+		if cancelErr := cache.Context().Err(); cancelErr != nil {
+			return includeDirectiveResolution{}, false, cancelErr
+		}
 		if directive.IsOptional {
-			if !extractTools {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Optional include file not found: %s. You can create this file to configure the workflow.", filePath)))
+			if mode == includeMarkdown {
+				cache.emitDiagnostic(console.FormatInfoMessage(fmt.Sprintf("Optional include file not found: %s. You can create this file to configure the workflow.", filePath)))
 			}
 			return includeDirectiveResolution{}, true, nil
 		}
@@ -150,8 +169,8 @@ func resolveDirectiveWithVisited(
 
 	if setutil.Contains(visited, fullPath) {
 		includeLog.Printf("Skipping already included file: %s", fullPath)
-		if !extractTools {
-			fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Already included: %s, skipping", filePath)))
+		if mode == includeMarkdown {
+			cache.emitDiagnostic(console.FormatInfoMessage(fmt.Sprintf("Already included: %s, skipping", filePath)))
 		}
 		return includeDirectiveResolution{}, true, nil
 	}
@@ -168,6 +187,31 @@ func resolveDirectiveWithVisited(
 func processIncludedFileWithVisited(filePath, sectionName string, extractTools bool, visited map[string]struct {
 }, caches ...*ImportCache) (string, error) {
 	includeLog.Printf("Reading included file: %s (extractTools=%t, section=%s)", filePath, extractTools, sectionName)
+	mode := includeMarkdown
+	if extractTools {
+		mode = includeToolsAndMCPServers
+	}
+	return processIncludedFileWithModeAndCache(filePath, sectionName, mode, visited, includeImportCache(caches))
+}
+
+func processIncludedFileWithMode(
+	filePath,
+	sectionName string,
+	mode includeExtractionMode,
+	visited map[string]struct{},
+	cache *ImportCache,
+) (string, error) {
+	includeLog.Printf("Reading included file: %s (mode=%d, section=%s)", filePath, mode, sectionName)
+	return processIncludedFileWithModeAndCache(filePath, sectionName, mode, visited, cache)
+}
+
+func processIncludedFileWithModeAndCache(
+	filePath,
+	sectionName string,
+	mode includeExtractionMode,
+	visited map[string]struct{},
+	cache *ImportCache,
+) (string, error) {
 	content, err := readFileFunc(filePath)
 	if err != nil {
 		return "", fmt.Errorf("failed to read included file %s: %w", filePath, err)
@@ -175,28 +219,36 @@ func processIncludedFileWithVisited(filePath, sectionName string, extractTools b
 	includeLog.Printf("Read %d bytes from included file: %s", len(content), filePath)
 	content = []byte(RemoveConnectorDocumentation(string(content)))
 
-	result, validationErr, isWorkflowFile, isAgentFile, err := parseAndValidateIncludedFrontmatter(filePath, content)
+	result, validationErr, isWorkflowFile, isAgentFile, err := parseAndValidateIncludedFrontmatter(filePath, content, cache)
 	if err != nil {
 		return "", err
 	}
 
-	if extractTools {
+	switch mode {
+	case includeToolsAndMCPServers:
 		return extractToolsFromIncludedResult(result, validationErr, isWorkflowFile, isAgentFile)
+	case includeToolsOnly:
+		return extractToolsOnlyFromIncludedResult(result, validationErr, isWorkflowFile, isAgentFile)
+	case includeMCPServersOnly:
+		return extractMCPServersFromIncludedResult(result, validationErr, isWorkflowFile, isAgentFile)
 	}
 
 	// Extract markdown content
-	return extractIncludedMarkdownContent(filePath, sectionName, content, visited, extractTools, includeImportCache(caches))
+	return extractIncludedMarkdownContent(filePath, sectionName, content, visited, false, cache)
 }
 
-func parseAndValidateIncludedFrontmatter(filePath string, content []byte) (*FrontmatterResult, error, bool, bool, error) {
+func parseAndValidateIncludedFrontmatter(filePath string, content []byte, cache *ImportCache) (*FrontmatterResult, error, bool, bool, error) {
 	result, err := extractIncludedFrontmatter(filePath, content)
 	if err != nil {
 		return nil, nil, false, false, fmt.Errorf("failed to extract frontmatter from included file %s: %w", filePath, err)
 	}
+	if err := validateRemovedModelRoutingFields(result.Frontmatter); err != nil {
+		return nil, nil, false, false, fmt.Errorf("invalid frontmatter in included file %s: %w", filePath, err)
+	}
 
 	isWorkflowFile := isUnderWorkflowsDirectory(filePath)
 	isAgentFile := isCustomAgentFile(filePath)
-	validationErr := validateIncludedFrontmatterWithFallback(filePath, result.Frontmatter, isWorkflowFile, isAgentFile)
+	validationErr := validateIncludedFrontmatterWithFallback(filePath, result.Frontmatter, isWorkflowFile, isAgentFile, cache)
 	if validationErr != nil && isWorkflowFile {
 		includeLog.Printf("Validation failed for workflow file %s: %v", filePath, validationErr)
 		return nil, nil, false, false, fmt.Errorf("invalid frontmatter in included file %s: %w", filePath, validationErr)
@@ -212,7 +264,7 @@ func extractIncludedFrontmatter(filePath string, content []byte) (*FrontmatterRe
 	return ExtractFrontmatterFromContent(string(content))
 }
 
-func validateIncludedFrontmatterWithFallback(filePath string, frontmatter map[string]any, isWorkflowFile, isAgentFile bool) error {
+func validateIncludedFrontmatterWithFallback(filePath string, frontmatter map[string]any, isWorkflowFile, isAgentFile bool, cache *ImportCache) error {
 	if isAgentFile || strings.HasPrefix(filePath, BuiltinPathPrefix) {
 		return nil
 	}
@@ -222,17 +274,17 @@ func validateIncludedFrontmatterWithFallback(filePath string, frontmatter map[st
 	}
 
 	includeLog.Printf("Validation failed for non-workflow file %s, applying relaxed validation", filePath)
-	applyRelaxedIncludedFrontmatterValidation(filePath, frontmatter, isAgentFile)
+	applyRelaxedIncludedFrontmatterValidation(filePath, frontmatter, isAgentFile, cache)
 	return validationErr
 }
 
-func applyRelaxedIncludedFrontmatterValidation(filePath string, frontmatter map[string]any, isAgentFile bool) {
+func applyRelaxedIncludedFrontmatterValidation(filePath string, frontmatter map[string]any, isAgentFile bool, cache *ImportCache) {
 	if len(frontmatter) == 0 {
 		return
 	}
 	unexpectedFields := collectUnexpectedIncludedFrontmatterFields(frontmatter)
 	if len(unexpectedFields) > 0 {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage(
+		cache.emitDiagnostic(console.FormatWarningMessage(
 			fmt.Sprintf("Ignoring unexpected frontmatter fields in %s: %s",
 				filePath, strings.Join(unexpectedFields, ", "))))
 	}
@@ -240,7 +292,7 @@ func applyRelaxedIncludedFrontmatterValidation(filePath string, frontmatter map[
 	filteredFrontmatter := filterIncludedFrontmatterForRelaxedValidation(frontmatter, isAgentFile)
 	if len(filteredFrontmatter) > 0 {
 		if err := ValidateIncludedFileFrontmatterWithSchemaAndLocation(filteredFrontmatter, filePath); err != nil {
-			fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage(
+			cache.emitDiagnostic(console.FormatWarningMessage(
 				fmt.Sprintf("Invalid configuration in %s: %v", filePath, err)))
 		}
 	}
@@ -266,11 +318,13 @@ func collectUnexpectedIncludedFrontmatterFields(frontmatter map[string]any) []st
 		"mcp-scripts":     {},
 		"services":        {},
 		"runtimes":        {},
+		"runs-on":         {},
 		"permissions":     {},
 		"secret-masking":  {},
 		"inputs":          {},
 		"import-schema":   {},
 		"features":        {},
+		"constants":       {},
 	}
 	var unexpectedFields []string
 	for key := range frontmatter {
@@ -318,6 +372,40 @@ func extractToolsFromIncludedResult(result *FrontmatterResult, validationErr err
 		return strings.TrimSpace(string(toolsJSON)), nil
 	}
 	return "{}", nil
+}
+
+func extractToolsOnlyFromIncludedResult(result *FrontmatterResult, validationErr error, isWorkflowFile, isAgentFile bool) (string, error) {
+	if isAgentFile {
+		return "{}", nil
+	}
+	if validationErr == nil || isWorkflowFile {
+		return extractToolsOnlyFromFrontmatter(result.Frontmatter)
+	}
+	if tools, hasTools := result.Frontmatter["tools"]; hasTools {
+		toolsJSON, err := json.Marshal(tools)
+		if err != nil {
+			return "{}", nil
+		}
+		return strings.TrimSpace(string(toolsJSON)), nil
+	}
+	return "{}", nil
+}
+
+func extractMCPServersFromIncludedResult(result *FrontmatterResult, validationErr error, isWorkflowFile, isAgentFile bool) (string, error) {
+	if isAgentFile {
+		return "{}", nil
+	}
+	if validationErr != nil && !isWorkflowFile {
+		if servers, hasServers := result.Frontmatter["mcp-servers"]; hasServers {
+			serversJSON, err := json.Marshal(servers)
+			if err != nil {
+				return "{}", nil
+			}
+			return strings.TrimSpace(string(serversJSON)), nil
+		}
+		return "{}", nil
+	}
+	return extractMCPServersFromFrontmatter(result.Frontmatter)
 }
 
 func extractIncludedMarkdownContent(filePath, sectionName string, content []byte, visited map[string]struct {

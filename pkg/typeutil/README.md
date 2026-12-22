@@ -24,6 +24,8 @@ Choose the right category based on the source: use strict conversions for YAML c
 | `NormalizeInt64KMSuffix` | Normalize a positive integer string with optional `K`/`M` suffix to a canonical base-10 string |
 | `SafeUint64ToInt` | Overflow-safe conversion from `uint64` to `int` |
 | `SafeUintToInt` | Overflow-safe conversion from `uint` to `int` |
+| `ParseNonNegativeInt` | Strict parsing of a non-negative whole number to `int` with `(value, ok)` result |
+| `ParseFiniteFloat` | Strict parsing of a finite numeric value to `float64` with `(value, ok)` result |
 | `ConvertToInt` | Lenient conversion of mixed inputs to `int` |
 | `ConvertToFloat` | Lenient conversion of mixed inputs to `float64` |
 | `LookupMap` | Safe map extraction from `map[string]any` by key |
@@ -35,7 +37,7 @@ Choose the right category based on the source: use strict conversions for YAML c
 
 #### `ParseIntValue(value any) (int, bool)`
 
-Strictly parses numeric types (`int`, `int64`, `uint64`, `float64`) to `int`. Returns `(value, true)` on success and `(0, false)` for any unrecognized or non-numeric type.
+Strictly parses numeric types (`int`, `int64`, `uint64`, `float64`) to `int`. Returns `(value, true)` on success and `(0, false)` for unrecognized or non-numeric types, `uint64` values above the maximum `int`, and NaN or out-of-range floats. Valid fractional floats are truncated toward zero. `int64` values are converted directly to `int`.
 
 Use this when the caller **must distinguish** a missing or invalid value from a legitimate zero (e.g. YAML config field parsing where the YAML library has already produced a typed numeric value).
 

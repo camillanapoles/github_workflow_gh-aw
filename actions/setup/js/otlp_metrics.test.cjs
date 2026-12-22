@@ -246,11 +246,11 @@ describe("buildBuiltinRunMetrics", () => {
     expect(attributes.map(attribute => attribute.key)).not.toContain("vcs.ref.head.revision");
   });
 
-  it("adds the GenAI schema URL only in the opt-in mode", () => {
+  it("adds the GenAI schema URL unless the compatibility mode is selected", () => {
     const metric = metrics.buildOTLPMetric({ name: "test", value: 1 });
-    vi.stubEnv("OTEL_SEMCONV_STABILITY_OPT_IN", "");
+    vi.stubEnv("OTEL_SEMCONV_STABILITY_OPT_IN", "gen_ai_compat");
     expect(metrics.buildOTLPMetricsPayload({ serviceName: "gh-aw", metrics: [metric] }).resourceMetrics[0].scopeMetrics[0]).not.toHaveProperty("schemaUrl");
-    vi.stubEnv("OTEL_SEMCONV_STABILITY_OPT_IN", "gen_ai_v1");
+    vi.stubEnv("OTEL_SEMCONV_STABILITY_OPT_IN", "");
     expect(metrics.buildOTLPMetricsPayload({ serviceName: "gh-aw", metrics: [metric] }).resourceMetrics[0].scopeMetrics[0].schemaUrl).toBe("https://opentelemetry.io/schemas/1.45.0");
   });
 
@@ -299,6 +299,29 @@ describe("buildBuiltinRunMetrics", () => {
     expect(serialized).not.toContain(githubToken);
     expect(serialized).not.toContain(awsKey);
   });
+
+  it("redacts an entire configured secret when a built-in token matches its prefix", () => {
+    const secret = `sk-proj-${"a".repeat(64)}${"b".repeat(16)}`;
+    vi.stubEnv("OTEL_EXPORTER_OTLP_HEADERS", `X-Test=${secret}`);
+    const payload = metrics.buildOTLPMetricsPayload({
+      serviceName: "gh-aw",
+      metrics: [metrics.buildOTLPMetric({ name: "test", value: 1, description: `auth ${secret}` })],
+    });
+    const serialized = JSON.stringify(metrics.sanitizeOTLPMetricsPayload(payload));
+    expect(serialized).not.toContain(secret);
+    expect(serialized).not.toContain("b".repeat(16));
+  });
+
+  it("redacts Unicode-escaped header secrets from metric descriptions", () => {
+    const secret = "local-value-42";
+    vi.stubEnv("OTEL_EXPORTER_OTLP_HEADERS", `X-Test=${secret}`);
+    const payload = metrics.buildOTLPMetricsPayload({
+      serviceName: "gh-aw",
+      metrics: [metrics.buildOTLPMetric({ name: "test", value: 1, description: String.raw`{"label":"\u006cocal-value-42"}` })],
+    });
+
+    expect(JSON.stringify(metrics.sanitizeOTLPMetricsPayload(payload))).not.toContain(secret);
+  });
 });
 
 describe("OTLP metrics export", () => {
@@ -319,6 +342,88 @@ describe("OTLP metrics export", () => {
     expect(fetchMock.mock.calls[0][0]).toBe("https://collector.example/v1/metrics");
     expect(fetchMock.mock.calls[0][1].headers).toMatchObject({ "Content-Type": "application/json", "X-Trace-Endpoint": "metrics" });
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).resourceMetrics).toBeDefined();
+  });
+
+  it("uses per-endpoint metrics URLs while preserving the legacy multi-endpoint fan-out", async () => {
+    vi.stubEnv("GH_AW_OTEL_METRICS", "true");
+    vi.stubEnv(
+      "GH_AW_OTLP_ENDPOINTS",
+      JSON.stringify([
+        { url: "https://trace-a.example/v1/traces", metrics_url: "https://metrics-a.example/v1/metrics", headers: "Authorization=metrics-token" },
+        { url: "https://trace-b.example/v1/traces", headers: "Authorization=trace-token" },
+      ])
+    );
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, body: null, headers: new Headers() });
+    vi.stubGlobal("fetch", fetchMock);
+    mockOTLPMirror();
+    const payload = metrics.buildOTLPMetricsPayload({ serviceName: "gh-aw", metrics: [metrics.buildOTLPMetric({ name: "test", value: 1 })] });
+
+    await metrics.sendOTLPMetrics(payload);
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["https://metrics-a.example/v1/metrics", "https://trace-b.example/v1/metrics"]);
+    expect(fetchMock.mock.calls.map(([, options]) => options.headers.Authorization)).toEqual(["metrics-token", "trace-token"]);
+  });
+
+  it("uses exact explicit metrics URLs and separately normalized headers", async () => {
+    vi.stubEnv("GH_AW_OTEL_METRICS", "true");
+    vi.stubEnv(
+      "GH_AW_OTLP_ENDPOINTS",
+      JSON.stringify([
+        { url: "https://trace.sentry.io/v1/traces", metrics_url: "https://metrics.example/custom-metrics/?key=1", headers: "x-sentry-auth=Bearer%20token-a", metrics_headers: "Authorization=Bearer%20token-a" },
+        { url: "https://trace.example/v1/traces", metrics_url: "https://metrics.sentry.io/", headers: "Authorization=Bearer%20token-b", metrics_headers: "x-sentry-auth=Bearer%20token-b" },
+        { url: "https://trace.example", metrics_url: "https://example.ingest.monitor.azure.com/dcr/streams/Microsoft-OTLP-Traces/otlp", headers: "X-Tenant=azure" },
+        { url: "https://trace.example/v1/traces", headers: "Authorization=Bearer%20token-c" },
+      ])
+    );
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, body: null, headers: new Headers() });
+    vi.stubGlobal("fetch", fetchMock);
+    mockOTLPMirror();
+    const payload = metrics.buildOTLPMetricsPayload({ serviceName: "gh-aw", metrics: [metrics.buildOTLPMetric({ name: "test", value: 1 })] });
+
+    await metrics.sendOTLPMetrics(payload);
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "https://metrics.example/custom-metrics/?key=1",
+      "https://metrics.sentry.io/",
+      "https://example.ingest.monitor.azure.com/dcr/streams/Microsoft-OTLP-Traces/otlp",
+      "https://trace.example/v1/metrics",
+    ]);
+    expect(fetchMock.mock.calls.map(([, options]) => options.headers)).toEqual([
+      { "Content-Type": "application/json", Authorization: ["Bearer", "token-a"].join(" ") },
+      { "Content-Type": "application/json", "x-sentry-auth": ["Bearer", "token-b"].join(" ") },
+      { "Content-Type": "application/json", "X-Tenant": "azure" },
+      { "Content-Type": "application/json", Authorization: ["Bearer", "token-c"].join(" ") },
+    ]);
+    expect(fetchMock.mock.calls.map(([, options]) => options.redirect)).toEqual(["error", "error", "follow", "error"]);
+  });
+
+  it("does not export with empty metrics credentials", async () => {
+    vi.stubEnv("GH_AW_OTEL_METRICS", "true");
+    vi.stubEnv("GH_AW_OTLP_ENDPOINTS", JSON.stringify([{ url: "https://trace.example", headers: "Authorization=Bearer%20token", metrics_url: "https://metrics.example", metrics_headers: "Authorization=Bearer" }]));
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockOTLPMirror();
+    await metrics.sendOTLPMetrics(metrics.buildOTLPMetricsPayload({ serviceName: "gh-aw", metrics: [] }));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("uses explicit empty metrics headers without falling back to trace credentials", async () => {
+    vi.stubEnv("GH_AW_OTEL_METRICS", "true");
+    vi.stubEnv("GH_AW_OTLP_IF_MISSING", "error");
+    vi.stubEnv(
+      "GH_AW_OTLP_ENDPOINTS",
+      JSON.stringify([
+        { url: "https://trace.example", headers: "Authorization=trace", metrics_url: "https://metrics.example/custom", metrics_headers: "" },
+        { url: "https://legacy.example", headers: "Authorization=legacy", metrics_url: "https://metrics.example/legacy" },
+      ])
+    );
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, body: null, headers: new Headers() });
+    vi.stubGlobal("fetch", fetchMock);
+    mockOTLPMirror();
+    await metrics.sendOTLPMetrics(metrics.buildOTLPMetricsPayload({ serviceName: "gh-aw", metrics: [] }));
+
+    expect(fetchMock.mock.calls.map(([, options]) => options.headers)).toEqual([{ "Content-Type": "application/json" }, { "Content-Type": "application/json", Authorization: "legacy" }]);
   });
 
   it("exports protobuf when OTEL_EXPORTER_OTLP_PROTOCOL selects it, keeping the JSON mirror", async () => {
@@ -419,6 +524,20 @@ describe("OTLP metrics export", () => {
     await logMetric("my-tool.items_processed", 1, { type: "counter", unit: "{item}" });
     await metrics.flushCustomMetrics();
     expect(mirror.join("")).toContain('"my-tool.items_processed"');
+  });
+
+  it("rejects Unicode-escaped OTLP header secrets in custom metric descriptions", async () => {
+    vi.stubEnv("GH_AW_OTEL_METRICS", "true");
+    vi.stubEnv("OTEL_EXPORTER_OTLP_HEADERS", "X-Test=local-value-42");
+    const mirror = mockOTLPMirror();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const logMetric = require("./otlp.cjs").logMetric;
+
+    await logMetric("custom.items", 1, { description: String.raw`{"label":"\u006cocal-value-42"}` });
+    await metrics.flushCustomMetrics();
+
+    expect(mirror).toHaveLength(0);
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 
   it("records metric endpoint failures locally and exports the failure counter to healthy endpoints", async () => {

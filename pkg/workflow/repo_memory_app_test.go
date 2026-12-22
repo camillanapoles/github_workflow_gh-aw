@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/dailyaicredits"
+	featurememory "github.com/github/gh-aw/pkg/workflow/feature/memory"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -91,7 +93,7 @@ func TestRepoMemoryGitHubAppCompilation(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
 			c := NewCompiler(WithLint(true))
 			c.gitRoot = dir
-			c.SetReadOnly(true)
+			c.readOnly = true
 			require.NoError(t, c.CompileWorkflow(path))
 			content, err := os.ReadFile(filepath.Join(dir, "memory-app.lock.yml"))
 			require.NoError(t, err)
@@ -123,7 +125,7 @@ func TestRepoMemoryGitHubAppCompilation(t *testing.T) {
 				tokenID := "repo-memory-app-token-" + id
 				mint := byID[tokenID]
 				require.NotNil(t, mint)
-				assert.Equal(t, strings.Fields(getActionPin("actions/create-github-app-token"))[0], mint["uses"])
+				assert.Equal(t, strings.Fields(privateKeyAppTokenPin)[0], mint["uses"])
 				if tc.fallback || tc.name == "bounded expression" {
 					assert.Contains(t, mint["if"], "always() &&")
 				} else {
@@ -175,20 +177,20 @@ func TestRepoMemoryGitHubAppTargetValidation(t *testing.T) {
 	for _, target := range []string{"repository", "/repository", "owner/", "owner/repo/extra", "owner/repo name"} {
 		for _, field := range []string{"github-app", "github-app-read", "github-app-write"} {
 			t.Run(target+"/"+field, func(t *testing.T) {
-				_, err := parseRepoMemoryEntry(map[string]any{
+				_, err := testParseRepoMemoryEntry(map[string]any{
 					"target-repo": target,
 					field:         map[string]any{"client-id": "${{ vars.APP_ID }}", "private-key": "${{ secrets.APP_KEY }}"},
-				}, "test", "memory", false)
+				}, "test")
 				require.ErrorContains(t, err, "tools.repo-memory.target-repo must use owner/repo")
 			})
 		}
 	}
 	for _, target := range []string{"", "owner/repo", "${{ vars.MEMORY_REPO }}", "${{ github.repository }}"} {
 		t.Run(target, func(t *testing.T) {
-			_, err := parseRepoMemoryEntry(map[string]any{
+			_, err := testParseRepoMemoryEntry(map[string]any{
 				"target-repo": target,
 				"github-app":  map[string]any{"client-id": "${{ vars.APP_ID }}", "private-key": "${{ secrets.APP_KEY }}"},
-			}, "test", "memory", false)
+			}, "test")
 			require.NoError(t, err)
 		})
 	}
@@ -207,7 +209,7 @@ func TestRepoMemoryGitHubAppDailyLedger(t *testing.T) {
 			{name: "write fallback", separate: true, writeFallback: true},
 		} {
 			t.Run(target+"/"+tc.name, func(t *testing.T) {
-				memory := newDefaultRepoMemoryEntry("test", "memory")
+				memory := testDefaultRepoMemoryEntry("test")
 				memory.TargetRepo = target
 				memory.GitHubApp = &GitHubAppConfig{
 					AppID: "${{ vars.APP_ID }}", PrivateKey: "${{ secrets.APP_KEY }}", IgnoreIfMissing: tc.writeFallback,
@@ -222,14 +224,14 @@ func TestRepoMemoryGitHubAppDailyLedger(t *testing.T) {
 					}
 				}
 				data := &WorkflowData{
-					RepoMemoryConfig:   &RepoMemoryConfig{Memories: []RepoMemoryEntry{memory}},
-					MaxDailyAICBackend: maxDailyAICBackendRepoMemory,
+					DailyAICredits: dailyaicredits.Resolved{Backend: dailyaicredits.BackendRepoMemory},
+					Tools:          &ToolsConfig{Memory: featurememory.Config{Repo: &RepoMemoryConfig{Memories: []RepoMemoryEntry{memory}}}},
 				}
-				c := NewCompiler()
+				c := newJobBuilderCompiler()
 				activation := strings.Join(c.buildActivationDailyAICGuardrailStep(data), "")
 				job, err := c.buildPushRepoMemoryJob(data, false)
 				require.NoError(t, err)
-				push := strings.Join(job.Steps, "")
+				push := strings.Join(job.stepFragments(), "")
 				readID := repoMemoryAppTokenStepID(memory, PermissionRead)
 				writeID := repoMemoryAppTokenStepID(memory, PermissionWrite)
 				for _, steps := range []string{activation, push} {
@@ -250,7 +252,7 @@ func TestRepoMemoryGitHubAppDailyLedger(t *testing.T) {
 				if tc.writeFallback {
 					permission = "write"
 				}
-				assert.Contains(t, job.Permissions, "contents: "+permission)
+				assert.Contains(t, job.Permissions.RenderToYAML(), "contents: "+permission)
 				var parsed struct {
 					Steps []struct {
 						ID   string         `yaml:"id"`
@@ -291,13 +293,13 @@ func TestRepoMemoryGitHubAppParsing(t *testing.T) {
 	} {
 		for _, field := range []string{"github-app", "github-app-read", "github-app-write"} {
 			t.Run(tc.name+"/"+field, func(t *testing.T) {
-				entry, err := parseRepoMemoryEntry(map[string]any{field: tc.app}, "test", "memory", false)
+				entry, err := testParseRepoMemoryEntry(map[string]any{field: tc.app}, "test")
 				if tc.fail {
 					require.Error(t, err)
 					assert.Contains(t, err.Error(), "tools.repo-memory."+field)
 				} else {
 					require.NoError(t, err)
-					assert.True(t, entry.githubApp(PermissionRead) != nil || entry.githubApp(PermissionWrite) != nil)
+					assert.True(t, entry.GitHubAppForRead() != nil || entry.GitHubAppForWrite() != nil)
 				}
 			})
 		}
@@ -352,7 +354,7 @@ func TestRepoMemoryGitHubAppReadWriteCompilation(t *testing.T) {
 					require.NoError(t, os.WriteFile(path, []byte("---\n"+string(source)+"---\nMaintain memory.\n"), 0o600))
 					c := NewCompiler(WithLint(true))
 					c.gitRoot = dir
-					c.SetReadOnly(true)
+					c.readOnly = true
 					require.NoError(t, c.CompileWorkflow(path))
 					content, err := os.ReadFile(filepath.Join(dir, "memory-app.lock.yml"))
 					require.NoError(t, err)
@@ -443,11 +445,13 @@ func TestRepoMemoryGitHubAppReadWriteCompilation(t *testing.T) {
 func TestRepoMemoryGitHubAppClone(t *testing.T) {
 	for _, target := range []string{"", "other/private-memory"} {
 		t.Run(target, func(t *testing.T) {
-			memory := newDefaultRepoMemoryEntry("test", "memory")
+			memory := testDefaultRepoMemoryEntry("test")
 			memory.TargetRepo = target
 			memory.GitHubApp = &GitHubAppConfig{AppID: "${{ vars.APP_ID }}", PrivateKey: "${{ secrets.APP_KEY }}"}
 			var b strings.Builder
-			NewCompiler().generateRepoMemorySteps(&b, &WorkflowData{RepoMemoryConfig: &RepoMemoryConfig{Memories: []RepoMemoryEntry{memory}}}, "agent")
+			newJobBuilderCompiler().generateRepoMemorySteps(&b, &WorkflowData{
+				Tools: &ToolsConfig{Memory: featurememory.Config{Repo: &RepoMemoryConfig{Memories: []RepoMemoryEntry{memory}}}},
+			}, "agent")
 			if target == "" {
 				assert.NotContains(t, b.String(), "actions/create-github-app-token")
 				assert.Contains(t, b.String(), "GH_TOKEN: ${{ github.token }}")
@@ -463,26 +467,28 @@ func TestRepoMemoryGitHubAppClone(t *testing.T) {
 }
 
 func TestRepoMemoryGitHubAppOverridesAndFallback(t *testing.T) {
-	memory := newDefaultRepoMemoryEntry("test", "memory")
+	memory := testDefaultRepoMemoryEntry("test")
 	memory.TargetRepo = "target/memory"
 	memory.GitHubApp = &GitHubAppConfig{
 		AppID: "${{ vars.APP_ID }}", PrivateKey: "${{ secrets.APP_KEY }}",
 		Owner: "installation", Repositories: []string{"one", "two"}, IgnoreIfMissing: true,
 	}
-	c := NewCompiler()
+	c := newJobBuilderCompiler()
 	mint := strings.Join(c.buildRepoMemoryAppTokenMintStep(memory, PermissionWrite, pushRepoMemoryJobName), "")
 	assert.Contains(t, mint, "owner: installation")
 	assert.Contains(t, mint, "repositories: |-\n            one\n            two")
 	assert.Contains(t, mint, "if:")
 	assert.Contains(t, mint, "always() &&")
 	assert.Contains(t, repoMemoryAppToken(memory, PermissionWrite), "outputs.token || github.token")
-	job, err := c.buildPushRepoMemoryJob(&WorkflowData{RepoMemoryConfig: &RepoMemoryConfig{Memories: []RepoMemoryEntry{memory}}}, false)
+	job, err := c.buildPushRepoMemoryJob(&WorkflowData{
+		Tools: &ToolsConfig{Memory: featurememory.Config{Repo: &RepoMemoryConfig{Memories: []RepoMemoryEntry{memory}}}},
+	}, false)
 	require.NoError(t, err)
-	assert.Contains(t, job.Permissions, "contents: write")
+	assert.Contains(t, job.Permissions.RenderToYAML(), "contents: write")
 }
 
 func TestRepoMemoryGitHubAppExpressionTarget(t *testing.T) {
-	memory := newDefaultRepoMemoryEntry("test", "memory")
+	memory := testDefaultRepoMemoryEntry("test")
 	memory.TargetRepo = "${{ vars.MEMORY_REPO }}"
 	memory.GitHubApp = &GitHubAppConfig{AppID: "${{ vars.APP_ID }}", PrivateKey: "${{ secrets.APP_KEY }}"}
 	for _, level := range []PermissionLevel{PermissionRead, PermissionWrite} {
@@ -490,7 +496,7 @@ func TestRepoMemoryGitHubAppExpressionTarget(t *testing.T) {
 		if level == PermissionRead {
 			targetID = "repo-memory-app-read-target-default"
 		}
-		mint := strings.Join(NewCompiler().buildRepoMemoryAppTokenMintStep(memory, level, pushRepoMemoryJobName), "")
+		mint := strings.Join(newJobBuilderCompiler().buildRepoMemoryAppTokenMintStep(memory, level, pushRepoMemoryJobName), "")
 		assert.Contains(t, mint, "GH_AW_TARGET_REPOSITORY: ${{ vars.MEMORY_REPO }}")
 		assert.Contains(t, mint, "repositories: ${{ steps."+targetID+".outputs.repository }}")
 		assert.Contains(t, mint, "owner: ${{ steps."+targetID+".outputs.owner }}")
@@ -519,13 +525,13 @@ func TestRepoMemoryGitHubAppDynamicTargetAuthorization(t *testing.T) {
 		{name: "malformed", target: "other/memory/extra", owner: "other", repositories: []string{"memory"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			memory := newDefaultRepoMemoryEntry("test", "memory")
+			memory := testDefaultRepoMemoryEntry("test")
 			memory.TargetRepo = "${{ inputs.memory_repo }}"
 			memory.GitHubApp = &GitHubAppConfig{
 				AppID: "${{ vars.APP_ID }}", PrivateKey: "${{ secrets.APP_KEY }}", IgnoreIfMissing: true,
 				Owner: tc.owner, Repositories: tc.repositories,
 			}
-			mint := strings.Join(NewCompiler().buildRepoMemoryAppTokenMintStep(memory, PermissionWrite, pushRepoMemoryJobName), "")
+			mint := strings.Join(newJobBuilderCompiler().buildRepoMemoryAppTokenMintStep(memory, PermissionWrite, pushRepoMemoryJobName), "")
 			var parsed struct {
 				Steps []struct {
 					Run string            `yaml:"run"`
@@ -553,7 +559,7 @@ func TestRepoMemoryGitHubAppDynamicTargetAuthorization(t *testing.T) {
 			}
 			assert.Contains(t, parsed.Steps[1].If, "steps.repo-memory-app-target-default.outcome == 'success'")
 			assert.NotContains(t, mint, "repositories: |-")
-			push := NewCompiler().buildSinglePushRepoMemoryStep(&WorkflowData{}, memory, false, false)
+			push := newJobBuilderCompiler().buildSinglePushRepoMemoryStep(&WorkflowData{}, memory, false, false)
 			assert.Contains(t, push, "always() && steps.repo-memory-app-target-default.outcome == 'success'")
 			assert.Contains(t, push, "TARGET_REPO: ${{ steps.repo-memory-app-target-default.outputs.owner }}/${{ steps.repo-memory-app-target-default.outputs.repository }}")
 		})
@@ -570,7 +576,7 @@ func TestRepoMemoryGitHubAppDynamicAllowlistValidation(t *testing.T) {
 		app["client-id"] = "${{ vars.APP_ID }}"
 		app["private-key"] = "${{ secrets.APP_KEY }}"
 		for _, field := range []string{"github-app", "github-app-read", "github-app-write"} {
-			_, err := parseRepoMemoryEntry(map[string]any{"target-repo": "${{ inputs.memory_repo }}", field: app}, "test", "memory", false)
+			_, err := testParseRepoMemoryEntry(map[string]any{"target-repo": "${{ inputs.memory_repo }}", field: app}, "test")
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "expression target-repo authorization")
 		}
@@ -578,20 +584,20 @@ func TestRepoMemoryGitHubAppDynamicAllowlistValidation(t *testing.T) {
 }
 
 func TestRepoMemoryGitHubAppStepIDsDoNotCollide(t *testing.T) {
-	first := newDefaultRepoMemoryEntry("test", "memory")
+	first := testDefaultRepoMemoryEntry("test")
 	first.ID = "foo"
 	first.TargetRepo = "${{ vars.MEMORY_REPO }}"
 	first.GitHubApp = &GitHubAppConfig{AppID: "${{ vars.APP_ID }}", PrivateKey: "${{ secrets.APP_KEY }}"}
 	second := first
 	second.ID = "foo-target"
-	job, err := NewCompiler().buildPushRepoMemoryJob(&WorkflowData{
-		RepoMemoryConfig: &RepoMemoryConfig{Memories: []RepoMemoryEntry{first, second}},
+	job, err := newJobBuilderCompiler().buildPushRepoMemoryJob(&WorkflowData{
+		Tools: &ToolsConfig{Memory: featurememory.Config{Repo: &RepoMemoryConfig{Memories: []RepoMemoryEntry{first, second}}}},
 	}, false)
 	require.NoError(t, err)
 	var parsed struct {
 		Steps []struct{ ID string }
 	}
-	require.NoError(t, yaml.Unmarshal([]byte("steps:\n"+strings.Join(job.Steps, "")), &parsed))
+	require.NoError(t, yaml.Unmarshal([]byte("steps:\n"+strings.Join(job.stepFragments(), "")), &parsed))
 	require.NotEmpty(t, parsed.Steps)
 	seen := map[string]bool{}
 	for _, step := range parsed.Steps {

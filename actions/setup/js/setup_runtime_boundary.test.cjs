@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 
 const setupDirectory = resolve(import.meta.dirname, "..");
 const actionsDirectory = resolve(setupDirectory, "..");
-const existingGoFiles = new Set(["setup/session_parsers.go", "setup/session_parsers_test.go", "setup/sh/validate_multi_secret_test.go"]);
+const existingGoFiles = new Set(["setup/copilot_sdk_assets.go", "setup/session_parsers.go", "setup/session_parsers_test.go", "setup/sh/validate_multi_secret_test.go", "setup/typescript_lsp.go"]);
 const parserPackages = /^(?:yaml|js-yaml|work_queue_yaml)(?:[/.]|$)/;
 
 function normalizeSeparators(file) {
@@ -84,7 +84,15 @@ describe("Actions runtime metadata boundary", () => {
         expect(Object.keys(dependencies ?? {}).filter(name => parserPackages.test(name))).toEqual([]);
         expect(Object.values(dependencies ?? {}).filter(version => typeof version === "string" && /^npm:(?:yaml|js-yaml)(?:@|$)/.test(version))).toEqual([]);
       }
-      expect(Object.keys(manifest.packages ?? {}).filter(name => parserPackages.test(name.replace(/^(?:.*\/)?node_modules\//, "")))).toEqual([]);
+      const parserEntries = Object.keys(manifest.packages ?? {}).filter(name => parserPackages.test(name.replace(/^(?:.*\/)?node_modules\//, "")));
+      if (file === resolve(setupDirectory, "yaml-lsp/package-lock.json")) {
+        // Only the isolated, read-only language server may bring in its own YAML parser.
+        expect(parserEntries).toEqual(["node_modules/yaml"]);
+        expect(manifest.packages["node_modules/yaml-language-server"].dependencies.yaml).toBe(manifest.packages["node_modules/yaml"].version);
+        expect(manifest.packages[""].dependencies).toEqual({ "yaml-language-server": manifest.packages["node_modules/yaml-language-server"].version });
+      } else {
+        expect(parserEntries).toEqual([]);
+      }
     }
   });
 

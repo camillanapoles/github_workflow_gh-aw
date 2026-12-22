@@ -4,10 +4,13 @@ package workflow
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/modelpolicy"
 	"github.com/stretchr/testify/require"
 )
 
@@ -264,7 +267,7 @@ func TestCompileRouterOptOut(t *testing.T) {
 			requireNoDefaultRouting(t, old)
 			requireNoDefaultRouting(t, got)
 			require.Equal(t, old.awfConfigs(t), got.awfConfigs(t))
-			require.True(t, got.data.EngineConfig.ModelRoutingDisabled)
+			require.True(t, got.data.Engine.ModelRoutingDisabled)
 			require.Empty(t, got.data.Model)
 			// This is the generated runtime choice, both with and without overrides.
 			require.Contains(t, got.lock, "COPILOT_MODEL: ${{ vars.GH_AW_MODEL_AGENT_COPILOT || vars.GH_AW_DEFAULT_MODEL_COPILOT || 'auto' }}")
@@ -292,36 +295,130 @@ func TestCompileRouterOptOut(t *testing.T) {
 }
 
 func TestCompileLegacyRoutingMigrationWarnings(t *testing.T) {
-	for _, tc := range []struct{ goal, mode, want string }{
-		{"cost", "auto", "Use model: router for cost routing"},
-		{"cost", "robust", "Use model: router/robust for cost routing"},
-		{"cost-speed", "balanced", "no direct replacement"},
+	for _, tc := range []struct{ mode, want string }{
+		{"auto", "Use model: router for cost routing"},
+		{"robust", "Use model: router/robust for cost routing"},
 	} {
 		for _, shared := range []bool{false, true} {
-			base := routerValueBase
-			if tc.goal == "cost-speed" {
-				base += "sandbox:\n  agent:\n    version: v0.29.16\n"
-			}
-			setting := "engine:\n  id: copilot\n  model-routing:\n    goal: " + tc.goal + "\n    mode: " + tc.mode + "\n    allowed-models: [gpt-5.6-luna]\n"
-			files := map[string]string{"main.md": base + setting + "---\nReport.\n"}
+			setting := "engine:\n  id: copilot\n  model-routing:\n    goal: cost\n    mode: " + tc.mode + "\n    allowed-models: [gpt-5.6-luna]\n"
+			files := map[string]string{"main.md": routerValueBase + setting + "---\nReport.\n"}
 			if shared {
-				files = map[string]string{"main.md": base + "imports: [shared/route.md]\n---\nReport.\n", "shared/route.md": "---\n" + setting + "---\n"}
+				files = map[string]string{"main.md": routerValueBase + "imports: [shared/route.md]\n---\nReport.\n", "shared/route.md": "---\n" + setting + "---\n"}
 			}
 			got := compileDefaultRoutingFiles(t, files)
 			objective, candidates := routedObjective(t, got)
-			require.Equal(t, map[string]any{"goal": tc.goal, "mode": tc.mode}, objective)
+			require.Equal(t, map[string]any{"goal": "cost", "mode": tc.mode}, objective)
 			require.Equal(t, []any{"github-copilot/gpt-5.6-luna"}, candidates)
 			require.Equal(t, 1, strings.Count(got.stderr, "engine.model-routing is deprecated"))
 			require.Contains(t, got.stderr, tc.want)
-			if tc.goal == "cost-speed" {
-				require.Contains(t, got.stderr, "requires an AWF pin older than v0.29.17")
-			}
 			require.Contains(t, got.stderr, "top-level model-routing.allowed-models")
 			if shared {
 				require.Contains(t, got.stderr, "shared/route.md")
 			}
 		}
 	}
+}
+
+func TestCompileRejectsCostSpeedGoal(t *testing.T) {
+	const costSpeedEngine = "engine:\n  id: copilot\n  model-routing:\n    goal: cost-speed\n    mode: balanced\n    allowed-models: [gpt-5.6-luna]\n"
+	const costEngine = "engine:\n  id: copilot\n  model-routing:\n    goal: cost\n    mode: balanced\n    allowed-models: [gpt-6-sol]\n"
+	const oldPin = "sandbox:\n  agent:\n    version: v0.29.16\n"
+
+	for _, tc := range []struct {
+		name      string
+		mainPath  string
+		files     map[string]string
+		wantField string
+	}{
+		{
+			name:      "main workflow with default AWF",
+			mainPath:  ".github/workflows/main.md",
+			files:     map[string]string{".github/workflows/main.md": routerValueBase + costSpeedEngine + "---\nReport.\n"},
+			wantField: "engine.model-routing.goal",
+		},
+		{
+			name:      "main workflow with pre-v0.29.17 AWF pin",
+			mainPath:  ".github/workflows/main.md",
+			files:     map[string]string{".github/workflows/main.md": routerValueBase + oldPin + costSpeedEngine + "---\nReport.\n"},
+			wantField: "engine.model-routing.goal",
+		},
+		{
+			name:     "main workflow with engine.pi.model-routing",
+			mainPath: ".github/workflows/main.md",
+			files: map[string]string{
+				".github/workflows/main.md": routerValueBase + "engine:\n  pi:\n    model-routing:\n      goal: cost-speed\n      mode: balanced\n---\nReport.\n",
+			},
+			wantField: "engine.pi.model-routing.goal",
+		},
+		{
+			name:     "shared import under .github/workflows",
+			mainPath: ".github/workflows/main.md",
+			files: map[string]string{
+				".github/workflows/main.md":         routerValueBase + oldPin + "imports: [shared/route.md]\n---\nReport.\n",
+				".github/workflows/shared/route.md": "---\n" + costSpeedEngine + "---\n",
+			},
+			wantField: "engine.model-routing.goal",
+		},
+		{
+			name:     "shared import outside .github/workflows merged into goal cost workflow",
+			mainPath: "main.md",
+			files: map[string]string{
+				"main.md":         routerValueBase + oldPin + "imports: [shared/route.md]\n" + costEngine + "---\nReport.\n",
+				"shared/route.md": "---\n" + costSpeedEngine + "---\n",
+			},
+			wantField: "engine.model-routing.goal",
+		},
+		{
+			name:     "body include outside .github/workflows merged into goal cost workflow",
+			mainPath: "main.md",
+			files: map[string]string{
+				"main.md":         routerValueBase + oldPin + costEngine + "---\n@include shared/route.md\nReport.\n",
+				"shared/route.md": "---\n" + costSpeedEngine + "---\n",
+			},
+			wantField: "engine.model-routing.goal",
+		},
+		{
+			name:     "nested body include outside .github/workflows",
+			mainPath: "main.md",
+			files: map[string]string{
+				"main.md":                 routerValueBase + oldPin + costEngine + "---\n@include shared/outer.md\nReport.\n",
+				"shared/outer.md":         "Shared prompt.\n@include routing/route.md\n",
+				"shared/routing/route.md": "---\n" + costSpeedEngine + "---\n",
+			},
+			wantField: "engine.model-routing.goal",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, content := range tc.files {
+				full := filepath.Join(dir, name)
+				require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+				require.NoError(t, os.WriteFile(full, []byte(content), 0o600))
+			}
+			err := NewCompiler().CompileWorkflow(filepath.Join(dir, tc.mainPath))
+			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantField)
+			require.ErrorContains(t, err, "cost-speed model routing is no longer supported")
+			require.ErrorContains(t, err, "model: router")
+			require.ErrorContains(t, err, "top-level model-routing.allowed-models")
+			require.ErrorContains(t, err, "not an alias for cost")
+		})
+	}
+
+	t.Run("only config inspection rejects local cost-speed", func(t *testing.T) {
+		dir := t.TempDir()
+		source := routerValueBase + oldPin + costSpeedEngine + "---\nReport.\n"
+		path := filepath.Join(dir, "main.md")
+		c := NewCompiler()
+		id, err := c.ResolveEffectiveEngineID(source, path)
+		require.NoError(t, err)
+		require.Equal(t, "copilot", id)
+		_, err = c.ResolveEffectiveEngineConfig(source, path)
+		require.EqualError(t, err, validateModelRoutingGoal("cost-speed").Error())
+		require.ErrorContains(t, err, "engine.model-routing.goal")
+		require.ErrorContains(t, err, "cost-speed model routing is no longer supported")
+		require.ErrorContains(t, err, "not an alias for cost")
+	})
 }
 
 func TestCompileRouterOptOutImportPrecedence(t *testing.T) {
@@ -381,8 +478,14 @@ func TestCompileRouterModelValue_Rejected(t *testing.T) {
 			wantError: []string{"cannot be combined with engine.model-routing: false"}},
 		{name: "with engine.fallback-models", files: map[string]string{"main.md": routerValueBase + "model: router\nengine:\n  id: copilot\n  fallback-models: [gpt-5.6-luna]\n---\nReport.\n"},
 			wantError: []string{"cannot be combined with engine.fallback-models"}},
-		{name: "sub-agent", files: map[string]string{"main.md": routerValueBase + "engine: copilot\n---\n# Main\n\n## agent: `helper`\n---\nmodel: router/economy\n---\nWork.\n"},
-			wantError: []string{"only the main agent can be routed", `sub-agent "helper" model`}},
+		{name: "inline sub-agent with effort parameter", files: map[string]string{"main.md": routerValueBase + "engine: copilot\n---\n# Main\n\n## agent: `helper`\n---\nmodel: router/economy?effort=high\n---\nWork.\n"},
+			wantError: []string{"router values do not take parameters", `sub-agent "helper" model`}},
+		{name: "inline sub-agent with unknown router value", files: map[string]string{"main.md": routerValueBase + "engine: copilot\n---\n# Main\n\n## agent: `helper`\n---\nmodel: router/fast\n---\nWork.\n"},
+			wantError: []string{"unknown router value", `sub-agent "helper" model`}},
+		{name: "imported agent file router value", files: map[string]string{
+			"main.md":                    routerValueBase + "engine: copilot\nimports:\n  - .github/agents/external.md\n---\n# Main\n",
+			".github/agents/external.md": "---\nmodel: router/economy\n---\nWork.\n",
+		}, wantError: []string{"supported only on inline sub-agents", `sub-agent "external.md" model`}},
 		{name: "threat detection", files: map[string]string{"main.md": routerValueBase + "engine: copilot\nsafe-outputs:\n  create-issue:\n  threat-detection:\n    model: router/economy\n---\nReport.\n"},
 			wantError: []string{"only the main agent can be routed", "safe-outputs.threat-detection.model"}},
 		{name: "threat detection engine.model", files: map[string]string{"main.md": routerValueBase + "engine: copilot\nsafe-outputs:\n  create-issue:\n  threat-detection:\n    engine:\n      id: copilot\n      model: router\n---\nReport.\n"},
@@ -424,7 +527,9 @@ func TestValidateRouterModelValuePlacement_ReservedAliasNamespace(t *testing.T) 
 	for _, alias := range []string{"router/economy", "Router/Economy"} {
 		t.Run(alias, func(t *testing.T) {
 			err := validateRouterModelValuePlacement(&WorkflowData{
-				ModelMappings: map[string][]string{alias: {}},
+				ModelPolicy: modelpolicy.Resolved{
+					Aliases: map[string][]string{alias: {}},
+				},
 			})
 			require.ErrorContains(t, err, "router and the router/* namespace are reserved and cannot be defined as model aliases")
 		})

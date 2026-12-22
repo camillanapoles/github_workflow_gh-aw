@@ -8,18 +8,14 @@
 
 const fs = require("fs");
 const path = require("path");
+const { canonicalProviderName, normalizeReflectProviderName, reflectProviderAliases } = require("./provider_names.cjs");
 const { loadModelsJson } = require("./model_costs.cjs");
 
 /** Runner-written record of configured and resolved models, relative to /tmp/gh-aw. */
 const MODEL_RESOLUTION_RECORD_PATH = "agent/model-resolution.json";
-
-/** Provider prefixes accepted for each canonical model provider. */
-const MODEL_PROVIDER_PREFIXES = Object.freeze({
-  copilot: ["copilot", "github-copilot", "github"],
-  openai: ["openai", "codex"],
-  anthropic: ["anthropic"],
-  gemini: ["gemini", "google"],
-});
+const MODEL_RESOLUTION_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const MODEL_RESOLUTION_TIERS = new Set(["standard", "premium", "unclassified", "lightweight", "none"]);
+const MODEL_RESOLUTION_SOURCES = new Set(["tier_fallback", "router"]);
 
 /**
  * A known alias could not resolve because its catalog is unavailable or no
@@ -30,26 +26,30 @@ const MODEL_PROVIDER_PREFIXES = Object.freeze({
 class ModelAliasResolutionError extends Error {
   /**
    * @param {string} configuredModel
-   * @param {"catalog_unavailable" | "model_unavailable" | "unsupported_endpoint"} [reason]
-   * @param {{ provider?: string }} [options] The Copilot integration sentence appears only
+   * @param {"catalog_unavailable" | "model_unavailable" | "unsupported_endpoint" | "no_eligible_candidate"} [reason]
+   * @param {{ provider?: string, reflectData?: any, rejectedSelection?: boolean }} [options] The Copilot integration sentence appears only
    *   when the provider is Copilot or unknown.
    */
   constructor(configuredModel, reason = "catalog_unavailable", options = {}) {
-    const provider = canonicalModelProvider(options.provider || "");
+    const provider = canonicalProviderName(options.provider || "");
     const copilot = !provider || provider === "copilot";
     super(
-      reason === "unsupported_endpoint"
-        ? `The requested model cannot be used by this engine: '${configuredModel}' does not support the endpoint the engine calls in the workflow's live model catalog. Select a model offered to this workflow for that endpoint.`
-        : reason === "model_unavailable"
-          ? copilot
-            ? `The requested model is not supported: '${configuredModel}' is not available in the workflow's live model catalog. For Copilot, availability also depends on the agentic-workflows integration, not just organization policy. Select a model offered to this workflow; enabling a missing model for that integration requires Copilot API support.`
-            : `The requested model is not supported: '${configuredModel}' is not available in the workflow's live model catalog. Select a model offered to this workflow.`
-          : `model-catalog retrieval prevented alias resolution for '${configuredModel}'`
+      reason === "no_eligible_candidate"
+        ? `No eligible model is available for automatic selection ('${configuredModel || "auto"}') under the workflow's endpoint, reasoning-effort, and model policy constraints. Select an available compatible model, or adjust the workflow's reasoning-effort and model-policy constraints.`
+        : reason === "unsupported_endpoint"
+          ? `The requested model cannot be used by this engine: '${configuredModel}' does not support the endpoint the engine calls in the workflow's live model catalog. Select a model offered to this workflow for that endpoint.`
+          : reason === "model_unavailable"
+            ? copilot
+              ? `The requested model is not supported: '${configuredModel}' is not available in the workflow's live model catalog. For Copilot, availability also depends on the agentic-workflows integration, not just organization policy. Select a model offered to this workflow; enabling a missing model for that integration requires Copilot API support.`
+              : `The requested model is not supported: '${configuredModel}' is not available in the workflow's live model catalog. Select a model offered to this workflow.`
+            : `model-catalog retrieval prevented alias resolution for '${configuredModel}'`
     );
     this.name = "ModelAliasResolutionError";
     this.configuredModel = configuredModel;
     this.reason = reason;
     this.provider = provider || undefined;
+    this.reflectData = options.reflectData;
+    this.rejectedSelection = Boolean(options.rejectedSelection);
   }
 }
 
@@ -198,10 +198,8 @@ function buildCatalogFromReflect(reflectData) {
     if (!endpoint || endpoint.configured !== true || !Array.isArray(endpoint.models)) {
       continue;
     }
-    const providerRaw = String(endpoint.provider || "")
-      .trim()
-      .toLowerCase();
-    const provider = providerRaw === "github-copilot" ? "copilot" : providerRaw;
+    const reflected = normalizeReflectProviderName(endpoint.provider);
+    const canonical = canonicalProviderName(reflected);
     for (const model of endpoint.models) {
       const modelId = String(model || "").trim();
       if (!modelId) {
@@ -211,8 +209,13 @@ function buildCatalogFromReflect(reflectData) {
         catalog.add(modelId);
         continue;
       }
-      if (provider) {
-        catalog.add(`${provider}/${modelId}`);
+      // Emit canonical copilot/ for every GitHub Copilot spelling and keep the reflected
+      // provider spelling (except github-copilot) so existing unscoped aliases and SDK slots match.
+      if (canonical === "copilot") {
+        catalog.add(`copilot/${modelId}`);
+      }
+      if (reflected && reflected !== "github-copilot") {
+        catalog.add(`${reflected}/${modelId}`);
       }
       catalog.add(modelId);
     }
@@ -258,7 +261,7 @@ function resolveModelAlias(target, aliasMap, catalog, options = {}) {
   const logger = options.logger ?? (() => {});
   const wildcardCatalog = options.wildcardCatalog ?? catalog;
   const { base, params } = splitModelIdentifier(target);
-  if (!base) {
+  if (!base && !Object.prototype.hasOwnProperty.call(aliasMap, "")) {
     return null;
   }
 
@@ -278,6 +281,10 @@ function resolveModelAlias(target, aliasMap, catalog, options = {}) {
         return resolved;
       }
     }
+  }
+
+  if (!base) {
+    return null;
   }
 
   const exact = catalog.find(entry => {
@@ -303,6 +310,9 @@ function resolveModelAlias(target, aliasMap, catalog, options = {}) {
  */
 function resolveAliasEntry(entry, inheritedParams, aliasMap, catalog, visited, logger, wildcardCatalog = catalog) {
   const { base: eBase, params: eParams } = splitModelIdentifier(entry);
+  if (!eBase) {
+    return null;
+  }
   const mergedParams = mergeParams(inheritedParams, eParams);
   const suffix = marshalParams(mergedParams);
 
@@ -372,31 +382,10 @@ function hasIncompleteCandidateCatalog(aliasKey, aliasMap, reflectData) {
     }
     const slash = base.indexOf("/");
     if (slash === -1) return failedEndpoints.length > 0;
-    const provider = base.slice(0, slash).toLowerCase();
-    return failedEndpoints.some(endpoint => {
-      const endpointProvider = String(endpoint.provider || "")
-        .trim()
-        .toLowerCase();
-      return (endpointProvider === "github-copilot" ? "copilot" : endpointProvider) === provider;
-    });
+    const provider = canonicalProviderName(base.slice(0, slash));
+    return failedEndpoints.some(endpoint => canonicalProviderName(endpoint.provider) === provider);
   }
   return hasFailedCandidate(aliasKey);
-}
-
-/**
- * Canonical provider name used to scope alias lookups (copilot, openai, anthropic, gemini).
- * @param {string} provider
- * @returns {string}
- */
-function canonicalModelProvider(provider) {
-  const normalized = String(provider || "")
-    .trim()
-    .toLowerCase();
-  if (!normalized) return "";
-  for (const [canonical, prefixes] of Object.entries(MODEL_PROVIDER_PREFIXES)) {
-    if (prefixes.includes(normalized)) return canonical;
-  }
-  return normalized;
 }
 
 /**
@@ -407,13 +396,13 @@ function canonicalModelProvider(provider) {
  * @returns {string[]}
  */
 function buildProviderCatalog(options) {
-  const scope = canonicalModelProvider(options.provider);
+  const scope = canonicalProviderName(options.provider);
   let source = options.catalog;
   if (!Array.isArray(source)) {
     const endpoints = Array.isArray(options.reflectData?.endpoints) ? options.reflectData.endpoints : [];
-    source = buildCatalogFromReflect({ endpoints: endpoints.filter(endpoint => endpoint?.configured === true && canonicalModelProvider(endpoint.provider) === scope) });
+    source = buildCatalogFromReflect({ endpoints: endpoints.filter(endpoint => endpoint?.configured === true && canonicalProviderName(endpoint.provider) === scope) });
   }
-  const prefixes = (MODEL_PROVIDER_PREFIXES[scope] || [scope]).filter(prefix => prefix !== "github");
+  const prefixes = [...(reflectProviderAliases(scope) || (scope ? [scope] : []))];
   /** @type {Set<string>} */
   const catalog = new Set();
   for (const entry of source) {
@@ -422,7 +411,7 @@ function buildProviderCatalog(options) {
       .trim()
       .replace(/^models\//i, "");
     const slash = value.indexOf("/");
-    if (slash >= 0 && canonicalModelProvider(value.slice(0, slash)) !== scope) continue;
+    if (slash >= 0 && canonicalProviderName(value.slice(0, slash)) !== scope) continue;
     const modelId = slash >= 0 ? value.slice(slash + 1) : value;
     if (!modelId) continue;
     for (const prefix of prefixes) catalog.add(`${prefix}/${modelId}`);
@@ -472,9 +461,20 @@ function isExplicitModelId(modelId) {
  */
 
 /**
+ * Whether the alias map contains an authored default ("") alias with at least one non-empty entry.
+ * @param {Record<string, string[]>|null|undefined} aliasMap
+ * @returns {aliasMap is Record<string, string[]>}
+ */
+function hasAuthoredDefaultAlias(aliasMap) {
+  return Boolean(aliasMap && Object.prototype.hasOwnProperty.call(aliasMap, "") && Array.isArray(aliasMap[""]) && aliasMap[""].some(entry => Boolean(splitModelIdentifier(String(entry || "")).base)));
+}
+
+/**
  * Resolve a configured model with the rules shared by every engine:
  * - a gh-aw alias (built-in or workflow-defined), optionally behind a `provider/` prefix,
  *   resolves to the newest live match in the `/reflect` catalogue;
+ * - an empty configured model resolves through an authored `aliasMap[""]` default alias
+ *   when present;
  * - `*` alias entries skip models AWF marks as not automatically selectable
  *   (`filterAutomaticallySelectable`); exact alias entries such as `evals` do not;
  * - a provider prefix (or the engine's `provider`) limits the lookup to that provider;
@@ -514,10 +514,11 @@ function resolveConfiguredModel(options) {
   const slash = base.indexOf("/");
   const prefix = slash > 0 ? base.slice(0, slash) : "";
   const aliasKey = slash > 0 ? base.slice(slash + 1) : base;
-  const scope = canonicalModelProvider(prefix || options.provider || "");
+  const scope = canonicalProviderName(prefix || options.provider || "");
   /** @type {ConfiguredModelResolution} */
   const exact = { configuredModel, resolvedModel: configuredModel, modelId: slash > 0 ? configuredModel.slice(slash + 1) : configuredModel, provider: scope, alias: false, status: "exact" };
-  if (!configuredModel || !aliasMap || !Object.prototype.hasOwnProperty.call(aliasMap, aliasKey)) {
+  const isDefaultAlias = options.configuredModel === "" && hasAuthoredDefaultAlias(aliasMap);
+  if (!aliasMap || (!isDefaultAlias && (!configuredModel || !aliasKey || !Object.prototype.hasOwnProperty.call(aliasMap, aliasKey)))) {
     return exact;
   }
   if (options.preserveAuto && aliasKey.toLowerCase() === "auto") {
@@ -533,7 +534,7 @@ function resolveConfiguredModel(options) {
       const pattern = splitModelIdentifier(String(entry)).base;
       const slash = pattern.indexOf("/");
       if (slash < 0 || !pattern.includes("*")) return false;
-      if (scope && canonicalModelProvider(pattern.slice(0, slash)) !== scope) return false;
+      if (scope && canonicalProviderName(pattern.slice(0, slash)) !== scope) return false;
       return globMatch(pattern.slice(slash + 1), aliasKey);
     });
   if (options.noCatalog && (isExplicitModelId(aliasKey) || isNativeModelId)) {
@@ -553,7 +554,7 @@ function resolveConfiguredModel(options) {
     // real cause (catalog retrieval failure). Callers should retry/refresh the catalog
     // and, if it still cannot be built, stop before invoking the engine.
     logger(`${logPrefix}: catalog unavailable from awf-reflect for known alias '${configuredModel}'${scope ? ` (provider=${scope})` : ""}`);
-    throw new ModelAliasResolutionError(configuredModel, "catalog_unavailable", { provider: scope });
+    throw new ModelAliasResolutionError(configuredModel, "catalog_unavailable", { provider: scope, reflectData: options.reflectData });
   }
 
   const selectableReflectData = filterAutomaticallySelectable(options.reflectData);
@@ -573,16 +574,16 @@ function resolveConfiguredModel(options) {
   if (!resolved) {
     if (!scope && !Array.isArray(options.catalog) && hasIncompleteCandidateCatalog(aliasKey, aliasMap, options.reflectData)) {
       logger(`${logPrefix}: candidate provider catalog unavailable from awf-reflect for known alias '${configuredModel}'`);
-      throw new ModelAliasResolutionError(configuredModel, "catalog_unavailable", { provider: scope });
+      throw new ModelAliasResolutionError(configuredModel, "catalog_unavailable", { provider: scope, reflectData: options.reflectData });
     }
     logger(`${logPrefix}: known alias '${configuredModel}' did not resolve against catalog${scope ? ` (provider=${scope})` : ""}`);
-    throw new ModelAliasResolutionError(configuredModel, "model_unavailable", { provider: scope });
+    throw new ModelAliasResolutionError(configuredModel, "model_unavailable", { provider: scope, reflectData: options.reflectData });
   }
 
   const resolvedParts = splitModelIdentifier(resolved);
   const resolvedSlash = resolvedParts.base.indexOf("/");
   const modelId = (resolvedSlash >= 0 ? resolvedParts.base.slice(resolvedSlash + 1) : resolvedParts.base) + marshalParams(resolvedParts.params);
-  const resolvedProvider = resolvedSlash >= 0 ? canonicalModelProvider(resolvedParts.base.slice(0, resolvedSlash)) : scope;
+  const resolvedProvider = resolvedSlash >= 0 ? canonicalProviderName(resolvedParts.base.slice(0, resolvedSlash)) : scope;
   const resolvedModel = prefix ? `${prefix}/${modelId}` : scope ? modelId : resolved;
   return { configuredModel, resolvedModel, modelId, provider: resolvedProvider, alias: true, status: "resolved" };
 }
@@ -631,7 +632,8 @@ async function resolveConfiguredModelWithRefresh(options) {
       return { ...resolveConfiguredModel({ ...options, reflectData: refreshedReflectData, noCatalog: options.noCatalog && !refreshedReflectData }), reflectData: refreshedReflectData };
     } catch (retryErr) {
       if (!(retryErr instanceof ModelAliasResolutionError)) throw retryErr;
-      throw err.reason === "model_unavailable" ? err : retryErr;
+      const keepInitial = err.reason === "model_unavailable" && (retryErr.reason !== "model_unavailable" || (options.reflectData?.models_fetch_complete === true && refreshedReflectData?.models_fetch_complete !== true));
+      throw keepInitial ? err : retryErr;
     }
   }
 }
@@ -642,6 +644,43 @@ async function resolveConfiguredModelWithRefresh(options) {
  * workflow defines and imports no aliases.
  */
 const MODEL_ALIASES_ENV_VAR = "GH_AW_MODEL_ALIASES";
+
+/**
+ * Environment variable the compiler sets to "false" on engine steps when the workflow sets
+ * `engine.model-catalog: false`: configured models are passed to the engine verbatim,
+ * without alias resolution or a live model-catalogue lookup.
+ */
+const MODEL_CATALOG_ENV_VAR = "GH_AW_MODEL_CATALOG";
+
+/**
+ * Whether the workflow disabled live model-catalogue resolution (`engine.model-catalog: false`).
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {boolean}
+ */
+function isModelCatalogDisabled(env = process.env) {
+  return String(env[MODEL_CATALOG_ENV_VAR] || "").trim() === "false";
+}
+
+/**
+ * The workflow-defined alias (from `GH_AW_MODEL_ALIASES`) that the configured model names,
+ * or "" when it names none. Built-in aliases are not consulted.
+ * @param {string} configuredModel
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {string}
+ */
+function workflowAliasNamedBy(configuredModel, env) {
+  let aliases;
+  try {
+    aliases = JSON.parse(String(env[MODEL_ALIASES_ENV_VAR] || ""));
+  } catch {
+    return "";
+  }
+  if (!aliases || typeof aliases !== "object" || Array.isArray(aliases)) return "";
+  const { base } = splitModelIdentifier(configuredModel);
+  const slash = base.indexOf("/");
+  const aliasKey = slash > 0 ? base.slice(slash + 1) : base;
+  return aliasKey && Object.prototype.hasOwnProperty.call(aliases, aliasKey) ? aliasKey : "";
+}
 
 /** @type {Record<string, string[]>|null|undefined} */
 let builtinModelAliases;
@@ -708,8 +747,9 @@ function loadModelAliasMap(options = {}) {
 
 /**
  * Append (or replace, per engine and role) one entry in agent/model-resolution.json.
- * Best effort: recording never changes the run outcome.
- * @param {{ engine: string, role: string, configured_model: string, resolved_model: string|null, provider: string|null, status: "resolved"|"exact"|"failed", cause: "model_unavailable"|"catalog_unavailable"|"unsupported_endpoint"|null }} record
+ * Best effort: recording never changes the run outcome. Effort and tier from
+ * external selectors are validated against the session vocabulary before writing.
+ * @param {{ engine: string, role: string, configured_model: string, resolved_model: string|null, provider: string|null, status: "resolved"|"exact"|"failed", cause: "model_unavailable"|"catalog_unavailable"|"unsupported_endpoint"|"no_eligible_candidate"|null, effort?: string|null, tier?: string|null, selection_source?: "tier_fallback"|"router"|null }} record
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {boolean}
  */
@@ -726,6 +766,8 @@ function recordModelResolution(record, env = process.env) {
       records = [];
     }
     const bound = value => (typeof value === "string" ? value.slice(0, 200) : null);
+    const validOptionalEnum = (value, allowed) => (value === null ? null : typeof value === "string" && allowed.has(value) ? value : undefined);
+    /** @type {Record<string, any>} */
     const entry = {
       engine: bound(record.engine) || "unknown",
       role: bound(record.role) || "main",
@@ -735,6 +777,19 @@ function recordModelResolution(record, env = process.env) {
       status: record.status,
       cause: record.cause || null,
     };
+    const isFailed = record.status === "failed";
+    if (record.effort !== undefined) {
+      const effort = isFailed ? (record.effort === null ? null : undefined) : validOptionalEnum(record.effort, MODEL_RESOLUTION_EFFORTS);
+      if (effort !== undefined) entry.effort = effort;
+    }
+    if (record.tier !== undefined) {
+      const tier = isFailed ? (record.tier === null ? null : undefined) : validOptionalEnum(record.tier, MODEL_RESOLUTION_TIERS);
+      if (tier !== undefined) entry.tier = tier;
+    }
+    if (record.selection_source !== undefined) {
+      const selectionSource = validOptionalEnum(record.selection_source, MODEL_RESOLUTION_SOURCES);
+      if (selectionSource !== undefined) entry.selection_source = selectionSource;
+    }
     records = records.filter(existing => !(existing?.engine === entry.engine && existing?.role === entry.role));
     records.push(entry);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -757,12 +812,15 @@ function recordModelResolution(record, env = process.env) {
  * `noCatalog` defaults to true when AWF is disabled (`AWF_REFLECT_ENABLED` is not "1")
  * and neither `/reflect` data nor a catalogue is supplied.
  *
+ * When the workflow sets `engine.model-catalog: false` (`GH_AW_MODEL_CATALOG=false`), the
+ * configured model is used verbatim: no alias is resolved and no catalogue is required.
+ *
  * @param {Omit<Parameters<typeof resolveConfiguredModel>[0], "aliasMap"> & {
  *   aliasMap?: Record<string, string[]>|null,
  *   engine: string,
  *   role?: string,
  *   refetchReflectData?: () => Promise<any>,
- *   normalize?: (result: ConfiguredModelResolution) => string,
+ *   normalize?: (result: Awaited<ReturnType<typeof resolveConfiguredModelWithRefresh>>) => string,
  *   env?: NodeJS.ProcessEnv,
  *   record?: boolean,
  * }} options
@@ -773,7 +831,17 @@ async function resolveEngineModel(options) {
   const env = options.env || process.env;
   const role = options.role || "main";
   const configuredModel = String(options.configuredModel || "").trim();
-  const aliasMap = options.aliasMap !== undefined ? options.aliasMap : loadModelAliasMap({ reflectData: options.reflectData, env });
+  const catalogDisabled = isModelCatalogDisabled(env);
+  if (catalogDisabled) {
+    logger(`model resolution: engine=${options.engine} role=${role} engine.model-catalog is false; using '${configuredModel}' verbatim`);
+    const workflowAlias = workflowAliasNamedBy(configuredModel, env);
+    if (workflowAlias) {
+      logger(
+        `model resolution: warning: '${configuredModel}' names the workflow-defined alias '${workflowAlias}' from models:, but engine.model-catalog is false, so aliases are not resolved; it is passed to the engine as a literal model id (set the model to a concrete id instead)`
+      );
+    }
+  }
+  const aliasMap = catalogDisabled ? null : options.aliasMap !== undefined ? options.aliasMap : loadModelAliasMap({ reflectData: options.reflectData, env });
   // Without AWF no /reflect catalogue can exist; an explicit catalogue or /reflect data overrides.
   const noCatalog = options.noCatalog ?? (env.AWF_REFLECT_ENABLED !== "1" && !options.reflectData && !Array.isArray(options.catalog));
   const record = (/** @type {any} */ fields) => {
@@ -785,7 +853,7 @@ async function resolveEngineModel(options) {
   } catch (err) {
     if (err instanceof ModelAliasResolutionError) {
       logger(`model resolution: engine=${options.engine} role=${role} configured=${configuredModel} failed cause=${err.reason}: ${err.message}`);
-      record({ resolved_model: null, provider: err.provider || canonicalModelProvider(options.provider || "") || null, status: "failed", cause: err.reason });
+      record({ resolved_model: null, provider: err.provider || canonicalProviderName(options.provider || "") || null, status: "failed", cause: err.reason });
     }
     throw err;
   }
@@ -798,15 +866,17 @@ async function resolveEngineModel(options) {
 module.exports = {
   buildCatalogFromReflect,
   buildProviderCatalog,
-  canonicalModelProvider,
   filterAutomaticallySelectable,
   globMatch,
+  hasAuthoredDefaultAlias,
   isExplicitModelId,
   isLiveModelId,
   loadBuiltinModelAliases,
   loadModelAliasMap,
   mergeParams,
   MODEL_ALIASES_ENV_VAR,
+  MODEL_CATALOG_ENV_VAR,
+  isModelCatalogDisabled,
   MODEL_RESOLUTION_RECORD_PATH,
   ModelAliasResolutionError,
   normalizeForCopilotCLI,

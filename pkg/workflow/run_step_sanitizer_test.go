@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/secretmasking"
+	"github.com/github/gh-aw/pkg/workflow/shelltext"
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -560,7 +563,9 @@ func TestSanitizeRunStepExpressions_SanitizedRunHasNoInlineExpressions(t *testin
 			require.True(t, changed, "expected change for script containing expressions")
 			// Only check the non-heredoc portion; heredoc content is intentionally left.
 			sanitizedRun := result["run"].(string)
-			assert.NotContains(t, shellExpansionContent(sanitizedRun), "${{",
+			scan, proven := shelltext.WithoutQuotedHeredocs(sanitizedRun)
+			require.True(t, proven)
+			assert.NotContains(t, scan, "${{",
 				"non-heredoc portion of sanitized run field must not contain any ${{ }} markers")
 		})
 	}
@@ -777,8 +782,7 @@ func TestRunStepShellEvaluationCompilationBoundary(t *testing.T) {
 				source := "---\nengine: copilot\npermissions:\n  contents: read\nnetwork:\n  allowed: [defaults]\n" + authored + "---\nTest.\n"
 				path := filepath.Join(t.TempDir(), "test.md")
 				require.NoError(t, os.WriteFile(path, []byte(source), 0600))
-				compiler := NewCompiler()
-				compiler.SetSkipValidation(skipValidation)
+				compiler := NewFileCompiler(CompilerOptions{Validate: !(skipValidation)})
 				err := compiler.CompileWorkflow(path)
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "CTR-006")
@@ -796,13 +800,13 @@ func TestRunStepShellEvaluationImportedSteps(t *testing.T) {
 			step := map[string]any{"run": `bash -c "${{ vars.VALUE }}"`}
 			switch field {
 			case "custom":
-				data.CustomSteps = steps
+				data.Steps = testSteps(t, steps)
 			case "pre":
-				data.PreSteps = steps
+				data.PreSteps = testSteps(t, steps)
 			case "pre-agent":
-				data.PreAgentSteps = steps
+				data.PreAgentSteps = testSteps(t, steps)
 			case "post":
-				data.PostSteps = steps
+				data.PostSteps = testSteps(t, steps)
 			case "safe-outputs":
 				data.SafeOutputs = &SafeOutputsConfig{Steps: []any{step}}
 			case "detection":
@@ -810,9 +814,9 @@ func TestRunStepShellEvaluationImportedSteps(t *testing.T) {
 			case "detection-post":
 				data.SafeOutputs = &SafeOutputsConfig{ThreatDetection: &ThreatDetectionConfig{PostSteps: []any{step}}}
 			case "secret-masking":
-				data.SecretMasking = &SecretMaskingConfig{Steps: []map[string]any{step}}
+				data.SecretMasking = secretmasking.Config{Steps: []map[string]any{step}}
 			}
-			require.Error(t, validateAuthoredShellCodeEvaluation(data))
+			require.ErrorContains(t, validateAuthoredShellCodeEvaluation(data), "shell code evaluation")
 		})
 	}
 }
@@ -849,7 +853,25 @@ func TestSanitizeRunStepExpressionsAllowsDataAndScriptArguments(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Tests for sanitizeCustomStepsYAML
+// Keep the YAML corpus at the test boundary, including malformed fuzz inputs.
+func sanitizeCustomStepsYAML(input string) (string, []string, error) {
+	var doc struct {
+		Steps stepList `yaml:"steps"`
+	}
+	if err := yaml.Unmarshal([]byte(input), &doc); err != nil {
+		return input, nil, nil
+	}
+	steps, warnings := sanitizeCustomSteps(doc.Steps)
+	if len(warnings) == 0 {
+		return input, nil, nil
+	}
+	text, err := renderStepSection("steps", steps)
+	if err != nil {
+		return input, nil, err
+	}
+	return text, warnings, nil
+}
+
 // ---------------------------------------------------------------------------
 
 func TestSanitizeCustomStepsYAML(t *testing.T) {

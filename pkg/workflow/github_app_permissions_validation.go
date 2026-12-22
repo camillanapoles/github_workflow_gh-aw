@@ -3,12 +3,12 @@ package workflow
 import (
 	"errors"
 	"fmt"
-	"os"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 var githubAppPermissionsLog = logger.New("workflow:github_app_permissions_validation")
@@ -31,7 +31,7 @@ var githubAppPermissionsLog = logger.New("workflow:github_app_permissions_valida
 func validateGitHubAppOnlyPermissions(workflowData *WorkflowData, permissions *Permissions) error {
 	githubAppPermissionsLog.Print("Starting GitHub App-only permissions validation")
 
-	if workflowData.Permissions == "" {
+	if workflowData.Permissions == nil {
 		githubAppPermissionsLog.Print("No permissions defined, validation passed")
 		return nil
 	}
@@ -46,7 +46,7 @@ func validateGitHubAppOnlyPermissions(workflowData *WorkflowData, permissions *P
 	// "all: read" would cause Get() to return a value for every scope, incorrectly
 	// requiring a GitHub App even when no App-only scopes were explicitly declared.
 	var appOnlyScopes []PermissionScope
-	for _, scope := range GetAllGitHubAppOnlyScopes() {
+	for _, scope := range tokenperms.GitHubAppOnlyScopes() {
 		if _, exists := permissions.GetExplicit(scope); exists {
 			appOnlyScopes = append(appOnlyScopes, scope)
 		}
@@ -98,7 +98,7 @@ func formatWriteOnAppScopesError(scopes []PermissionScope) error {
 	for i, s := range scopes {
 		scopeStrs[i] = string(s)
 	}
-	sort.Strings(scopeStrs)
+	slices.Sort(scopeStrs)
 
 	var lines []string
 	lines = append(lines, "GitHub App permissions must be declared as \"read\" only.")
@@ -121,12 +121,12 @@ func formatWriteOnAppScopesError(scopes []PermissionScope) error {
 // semantics in this context — write operations must go through safe-outputs.
 // Any other unrecognised level is also rejected here.
 func validateGitHubMCPAppPermissionsNoWrite(workflowData *WorkflowData) error {
-	if workflowData.ParsedTools == nil ||
-		workflowData.ParsedTools.GitHub == nil ||
-		workflowData.ParsedTools.GitHub.GitHubApp == nil {
+	if workflowData.Tools == nil ||
+		workflowData.Tools.GitHub == nil ||
+		workflowData.Tools.GitHub.GitHubApp == nil {
 		return nil
 	}
-	app := workflowData.ParsedTools.GitHub.GitHubApp
+	app := workflowData.Tools.GitHub.GitHubApp
 	if len(app.Permissions) == 0 {
 		return nil
 	}
@@ -148,8 +148,8 @@ func validateGitHubMCPAppPermissionsNoWrite(workflowData *WorkflowData) error {
 	if len(invalidScopes) == 0 {
 		return nil
 	}
-	sort.Strings(invalidScopes)
-	sort.Strings(writeScopes)
+	slices.Sort(invalidScopes)
+	slices.Sort(writeScopes)
 
 	var lines []string
 	lines = append(lines, "Invalid permission levels in tools.github.github-app.permissions.")
@@ -191,7 +191,7 @@ func validateMentionGitHubAppPermissionsReadOnly(workflowData *WorkflowData) err
 	if len(invalidScopes) == 0 {
 		return nil
 	}
-	sort.Strings(invalidScopes)
+	slices.Sort(invalidScopes)
 	return NewValidationError(
 		"safe-outputs.mentions.github-app.permissions",
 		strings.Join(invalidScopes, ", "),
@@ -205,14 +205,14 @@ func validateMentionGitHubAppPermissionsReadOnly(workflowData *WorkflowData) err
 // The permissions field takes effect for tools.github.github-app and
 // safe-outputs.github-app, but is silently ignored for on.github-app
 // and the top-level github-app fallback.
-func warnGitHubAppPermissionsUnsupportedContexts(workflowData *WorkflowData) {
+func warnGitHubAppPermissionsUnsupportedContexts(sink diagnosticSink, workflowData *WorkflowData) {
 	type context struct {
 		label string
 		app   *GitHubAppConfig
 	}
 	unsupported := []context{
-		{"on.github-app", workflowData.ActivationGitHubApp},
-		{"github-app (top-level fallback)", workflowData.TopLevelGitHubApp},
+		{"on.github-app", workflowData.Triggers.ActivationCredentials.GitHubApp},
+		{"github-app (top-level fallback)", workflowData.GitHubApp},
 	}
 	for _, ctx := range unsupported {
 		if ctx.app != nil && len(ctx.app.Permissions) > 0 {
@@ -221,7 +221,7 @@ func warnGitHubAppPermissionsUnsupportedContexts(workflowData *WorkflowData) {
 					"Extra GitHub App permissions apply to tools.github.github-app and safe-outputs.github-app.",
 				ctx.label,
 			)
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(msg))
+			sink.emitDiagnostic(console.FormatWarningMessage(msg))
 		}
 	}
 }
@@ -231,9 +231,9 @@ func hasGitHubAppConfigured(workflowData *WorkflowData) bool {
 		return true
 	}
 	// Check tools.github.github-app
-	if workflowData.ParsedTools != nil &&
-		workflowData.ParsedTools.GitHub != nil &&
-		workflowData.ParsedTools.GitHub.GitHubApp != nil {
+	if workflowData.Tools != nil &&
+		workflowData.Tools.GitHub != nil &&
+		workflowData.Tools.GitHub.GitHubApp != nil {
 		githubAppPermissionsLog.Print("Found GitHub App in tools.github")
 		return true
 	}
@@ -245,7 +245,7 @@ func hasGitHubAppConfigured(workflowData *WorkflowData) bool {
 	}
 
 	// Check the activation job github-app
-	if workflowData.ActivationGitHubApp != nil {
+	if workflowData.Triggers.ActivationCredentials.GitHubApp != nil {
 		githubAppPermissionsLog.Print("Found GitHub App in activation config")
 		return true
 	}
@@ -261,7 +261,7 @@ func formatGitHubAppRequiredError(appOnlyScopes []PermissionScope) error {
 	for i, s := range appOnlyScopes {
 		scopeStrs[i] = string(s)
 	}
-	sort.Strings(scopeStrs)
+	slices.Sort(scopeStrs)
 
 	var lines []string
 	lines = append(lines, "GitHub App-only permissions require a GitHub App to be configured.")

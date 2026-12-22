@@ -4,8 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/github/gh-aw/pkg/workflow"
-	"gopkg.in/yaml.v3"
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func fixtureDocument(t *testing.T) document {
@@ -35,7 +36,7 @@ func TestCompilerDeclaredDetectionPolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := fixtureDocument(t)
 			if tc.mode != "" {
-				doc.Policy = &workflow.GHAWManifestDetectionPolicy{Mode: tc.mode}
+				doc.Policy = &lockmanifest.DetectionPolicy{Mode: tc.mode}
 			}
 			if tc.removeJob {
 				delete(doc.Jobs, "detection")
@@ -64,7 +65,7 @@ func TestConditionalDetectionPolicy(t *testing.T) {
 		"always() && (inputs.enable_detection || inputs.bypass)",
 	} {
 		doc := fixtureDocument(t)
-		doc.Policy = &workflow.GHAWManifestDetectionPolicy{Mode: "conditional", Condition: "${{ inputs.enable_detection }}"}
+		doc.Policy = &lockmanifest.DetectionPolicy{Mode: "conditional", Condition: "${{ inputs.enable_detection }}"}
 		detector := doc.Jobs["detection"]
 		detector.If = condition
 		doc.Jobs["detection"] = detector

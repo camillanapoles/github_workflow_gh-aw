@@ -13,12 +13,13 @@ import (
 )
 
 func TestSafeJobOutcomeOutputsPropagation(t *testing.T) {
-	c := NewCompiler()
+
+	c := newJobBuilderCompiler()
 	outputs := map[string]string{
 		"status": "${{ steps.publish.outputs.status }}",
 		"url":    "${{ steps.publish.outputs.url }}",
 	}
-	jobs := c.parseSafeJobsConfig(map[string]any{
+	jobs := parseSafeJobsConfig(map[string]any{
 		"publish-report": map[string]any{
 			"outputs": map[string]any{"url": outputs["url"], "status": outputs["status"]},
 			"steps":   []any{map[string]any{"id": "publish", "run": "echo published"}},
@@ -29,7 +30,7 @@ func TestSafeJobOutcomeOutputsPropagation(t *testing.T) {
 		"url":    fmt.Sprintf("%q", outputs["url"]),
 	}
 	require.Equal(t, renderedOutputs, jobs["publish-report"].Outputs)
-	names, err := c.buildSafeJobs(&WorkflowData{SafeOutputs: &SafeOutputsConfig{Jobs: jobs}}, false)
+	names, err := c.buildSafeJobs(c.outputInputs(c.markdownPath), &WorkflowData{SafeOutputs: &SafeOutputsConfig{Jobs: jobs}}, false)
 	require.NoError(t, err)
 	require.Equal(t, []string{"publish_report"}, names)
 	job, ok := c.jobManager.GetJob("publish_report")
@@ -63,10 +64,10 @@ func TestConclusionSafeJobOutcomeAllowlist(t *testing.T) {
 		{name: "work-queue-prepares-only", jobs: map[string]*SafeJobConfig{"publish": {}}, workQueue: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := NewCompiler()
+			c := newJobBuilderCompiler()
 			data := &WorkflowData{SafeOutputs: &SafeOutputsConfig{Jobs: tc.jobs}}
 			if tc.workQueue {
-				data.Tools = map[string]any{"work-queue": map[string]any{"worker": true}}
+				data.Tools = &ToolsConfig{WorkQueue: workQueueWorkerSlice()}
 			}
 
 			job, err := c.buildConclusionJob(data, "agent", []string{"safe_outputs", "unrelated"})
@@ -77,7 +78,7 @@ func TestConclusionSafeJobOutcomeAllowlist(t *testing.T) {
 					Env  map[string]string `yaml:"env"`
 				} `yaml:"steps"`
 			}
-			require.NoError(t, yaml.Unmarshal([]byte("steps:\n"+strings.Join(job.Steps, "")), &compiled))
+			require.NoError(t, yaml.Unmarshal([]byte("steps:\n"+strings.Join(job.stepFragments(), "")), &compiled))
 			var collectionEnv map[string]string
 			for _, step := range compiled.Steps {
 				if step.Name == "Generate usage activity summary and unified session" {
@@ -123,7 +124,7 @@ func TestConclusionSafeJobOutcomeAllowlist(t *testing.T) {
 }
 
 func TestConclusionSafeJobOutcomesPreserveAllJobResults(t *testing.T) {
-	c := NewCompiler()
+	c := newJobBuilderCompiler()
 	job, err := c.buildConclusionJob(&WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{Jobs: map[string]*SafeJobConfig{"publish-report": {
 			Outputs: map[string]string{"status": "${{ steps.publish.outputs.status }}", "url": "${{ steps.publish.outputs.url }}"},

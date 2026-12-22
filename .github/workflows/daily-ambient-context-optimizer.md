@@ -15,6 +15,8 @@ permissions:
 engine:
   id: copilot
   copilot-sdk: true
+model-routing:
+  adaptive: true
 tracker-id: daily-ambient-context-optimizer
 strict: true
 max-daily-ai-credits: 10000
@@ -34,7 +36,7 @@ safe-outputs:
   allowed-github-references: []
   create-issue:
     title-prefix: "[ambient-context] "
-    labels: [automation, report, workflow-optimization, analysis, cookie]
+    labels: [automation, report, workflow-optimization, analysis, scooby-snack, "backlog:reports"]
     close-older-issues: true
     expires: 7d
     max: 3
@@ -45,6 +47,8 @@ steps:
     with:
       python-version: "3.12"
   - name: Prepare analysis workspace
+    network:
+      allowed: []
     run: |
       mkdir -p /tmp/gh-aw/ambient-context
   - name: Exclude files from recently closed PRs
@@ -163,7 +167,7 @@ imports:
   - shared/otlp.md
   - shared/reporting.md
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: workflow_runs_sampled
     question: Did the agent sample recent agentic workflow runs and inspect their ambient context?

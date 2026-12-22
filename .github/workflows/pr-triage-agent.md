@@ -47,7 +47,7 @@ safe-outputs:
   create-issue:
     max: 1
     title-prefix: "[PR Triage Report] "
-    labels: [automation, pr-triage-report]
+    labels: [automation, pr-triage-report, "backlog:reports"]
     expires: 1d
     close-older-issues: true
   messages:
@@ -66,6 +66,8 @@ evals:
     question: Does the agent output confirm that category, risk, and action data were determined for each processed PR?
   - id: report-produced
     question: Does the agent output include a triage report summarizing the PRs processed?
+features:
+  system-prompt: lazy
 ---
 
 # PR Triage Agent

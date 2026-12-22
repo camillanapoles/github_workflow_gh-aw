@@ -6,7 +6,33 @@ description: Trigger patterns for GitHub Agentic Workflows — events, fuzzy sch
 
 Use the smallest trigger that matches the request.
 
+For native issue statuses, use `issues.types: [status_changed]` with optional
+`status-ids` and `status-categories`; see the
+[trigger reference](https://github.github.com/gh-aw/reference/triggers/#issue-triggers-issues).
+Match captured `github.event.status`, not names or the potentially newer
+`issue.status` snapshot. List explicit issue activity types: unrestricted
+`issues` also activates on automatic status changes. Deliveries may repeat or
+be stale; fetch current state before mutation and do not promise exactly-once
+activation. Preserve status ID/name/category and the captured/previous/current
+distinction in agent context. Use MCP issue reads and `status:` searches when
+available; `null` or absent status is not Backlog.
+Search results can omit status even when `status:` works; use `issue_read`
+for status details rather than reconstructing them from the query.
+
+For other triggers, select the matching row in the **Decision Matrix** below,
+then read the corresponding **Scenario Examples** and **Trigger Patterns**
+sections before authoring. Apply their event-specific permission, fork,
+filtering, and failure constraints. For commands, read the slash/label command
+sections before configuring activation. Use the
+[trigger reference](https://github.github.com/gh-aw/reference/triggers/) for
+declarative syntax; never invent trigger fields or infer write authority from
+activation. Validate and compile changed workflow sources before publishing.
+
+<!-- instruction-prefix-end -->
+
 ### Decision Matrix
+
+By default, `pull_request` triggers block all forks and only allow PRs from the same repository. Use the `forks:` field to explicitly allow forks:
 
 | User intent | Trigger | Typical read tools | Typical safe output |
 |---|---|---|---|
@@ -144,7 +170,9 @@ on:
   schedule: every 6 hours                # Every 6 hours, all days
 ```
 
-Day, week, and month intervals are also supported: `every 2 days`, `every 2w`, and `every 2mo`. Recompiling workflows that use these intervals changes their scattered cron once, including the weekday for `every 1w` and day of month for `every 1mo`; see the [schedule syntax reference](https://github.github.com/gh-aw/reference/schedule-syntax/) for migration details.
+Day, week, and month intervals are also supported: `every 2 days`, `every 2w`, and `every 2mo`.
+
+Weekday, time, and window forms: `weekly on monday`, `weekly on tuesday and wednesday`, `weekly on friday around 5pm`, `weekly on tuesday and wednesday morning`, `daily around 14:00` (±1 hour), and `daily between 9:00 and 17:00 on weekdays`. Windows: `morning` is 6am–noon, `early morning` 6am–9am, and `late morning` 9am–noon, each excluding its end time. Add a `utc+N` suffix for an explicit timezone, for example `weekly on monday around 08:00 utc+05:30`. See the [schedule syntax reference](https://github.github.com/gh-aw/reference/schedule-syntax/). Recompiling workflows that use these intervals changes their scattered cron once, including the weekday for `every 1w` and day of month for `every 1mo`; see the [schedule syntax reference](https://github.github.com/gh-aw/reference/schedule-syntax/) for migration details.
 
 The compiler converts fuzzy schedules to deterministic cron (e.g., `daily on weekdays` → `43 5 * * 1-5`), scatters execution to avoid load spikes, and adds `workflow_dispatch:` for manual runs.
 
@@ -162,7 +190,7 @@ on:
 
 #### Fork Security for Pull Requests
 
-By default, `pull_request` triggers **block all forks** and only allow PRs from the same repository. Use the `forks:` field to explicitly allow forks:
+Configure `forks:` to explicitly allow forks:
 
 ```yaml
 # Default: same-repo PRs only (forks blocked)

@@ -10,7 +10,56 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestFileTracker_RollbackDeletedUntrackedFile(t *testing.T) {
+	dir := t.TempDir()
+	chdirForTest(t, dir)
+	require.NoError(t, exec.Command("git", "init", "--quiet").Run())
+
+	path := filepath.Join(dir, "legacy.md")
+	require.NoError(t, os.WriteFile(path, []byte("legacy\n"), 0o644))
+	tracker := NewFileTracker()
+	tracker.TrackDeleted(path)
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, tracker.StageAllFiles(false))
+	require.NoError(t, tracker.RollbackModifiedFiles(false))
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "legacy\n", string(content))
+}
+
+func TestFileTracker_RootedRollbackDoesNotFollowReplacedParentSymlink(t *testing.T) {
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	outside := filepath.Join(parent, "outside")
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, "sub"), 0755))
+	require.NoError(t, os.Mkdir(outside, 0755))
+	require.NoError(t, exec.Command("git", "-C", repo, "init", "--quiet").Run())
+	path := filepath.Join(repo, "sub", "file.md")
+	require.NoError(t, os.WriteFile(path, []byte("original"), 0644))
+	outsideFile := filepath.Join(outside, "file.md")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("outside original"), 0644))
+
+	t.Chdir(repo)
+	root, err := os.OpenRoot(repo)
+	require.NoError(t, err)
+	tracker := NewFileTracker()
+	require.NoError(t, tracker.TrackModifiedAtRoot(path, root, filepath.Join("sub", "file.md")))
+	require.NoError(t, root.Close())
+	require.NoError(t, os.WriteFile(path, []byte("modified"), 0644))
+	require.NoError(t, os.RemoveAll(filepath.Join(repo, "sub")))
+	if err := os.Symlink(outside, filepath.Join(repo, "sub")); err != nil {
+		t.Skipf("symlink creation is unavailable: %v", err)
+	}
+
+	require.Error(t, tracker.RollbackModifiedFiles(false))
+	content, err := os.ReadFile(outsideFile)
+	require.NoError(t, err)
+	require.Equal(t, "outside original", string(content))
+}
 
 func TestFileTracker_CreationAndTracking(t *testing.T) {
 	// Create a temporary directory for testing

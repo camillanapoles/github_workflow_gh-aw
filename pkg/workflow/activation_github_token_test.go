@@ -8,73 +8,88 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/activationcredentials"
+	"github.com/github/gh-aw/pkg/workflow/feature/activationfeedback"
+	"github.com/github/gh-aw/pkg/workflow/feature/dailyaicredits"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // TestActivationGitHubToken tests that on.github-token is extracted and used in the activation job
 func TestActivationGitHubToken(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	t.Run("custom_token_used_in_reaction_step", func(t *testing.T) {
 		workflowData := &WorkflowData{
-			Name:                  "Test Workflow",
-			AIReaction:            "eyes",
-			ActivationGitHubToken: "${{ secrets.MY_GITHUB_TOKEN }}",
+			DisplayName: "Test Workflow",
+			Triggers: TriggerSummary{
+				ActivationFeedback:    activationfeedback.Config{Reaction: activationfeedback.ReactionConfig{Type: activationfeedback.ReactionEyes}},
+				ActivationCredentials: activationcredentials.Config{GitHubToken: "${{ secrets.MY_GITHUB_TOKEN }}"},
+			},
 		}
 
-		job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 		require.NoError(t, err, "buildActivationJob should succeed")
 		require.NotNil(t, job)
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 		assert.Contains(t, stepsStr, "github-token: ${{ secrets.MY_GITHUB_TOKEN }}", "Reaction step should use custom token")
 		assert.NotContains(t, stepsStr, "github-token: ${{ secrets.GITHUB_TOKEN }}", "Reaction step should not use default GITHUB_TOKEN")
 	})
 
 	t.Run("default_token_used_when_no_custom_token", func(t *testing.T) {
 		workflowData := &WorkflowData{
-			Name:       "Test Workflow",
-			AIReaction: "eyes",
+			DisplayName: "Test Workflow",
+			Triggers: TriggerSummary{
+				ActivationFeedback: activationfeedback.Config{Reaction: activationfeedback.ReactionConfig{Type: activationfeedback.ReactionEyes}},
+			},
 		}
 
-		job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 		require.NoError(t, err, "buildActivationJob should succeed")
 		require.NotNil(t, job)
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 		assert.Contains(t, stepsStr, "github-token: ${{ secrets.GITHUB_TOKEN }}", "Reaction step should use default GITHUB_TOKEN")
 	})
 
 	t.Run("custom_token_used_in_status_comment", func(t *testing.T) {
-		statusComment := true
 		workflowData := &WorkflowData{
-			Name:                  "Test Workflow",
-			StatusComment:         &statusComment,
-			ActivationGitHubToken: "${{ secrets.MY_GITHUB_TOKEN }}",
+			DisplayName: "Test Workflow",
+			Triggers: TriggerSummary{
+				ActivationCredentials: activationcredentials.Config{GitHubToken: "${{ secrets.MY_GITHUB_TOKEN }}"},
+				ActivationFeedback: activationfeedback.Config{
+					StatusComment: activationfeedback.StatusCommentConfig{Mode: activationfeedback.StatusCommentEnabled},
+				},
+			},
 		}
 
-		job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 		require.NoError(t, err, "buildActivationJob should succeed")
 		require.NotNil(t, job)
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 		assert.Contains(t, stepsStr, "github-token: ${{ secrets.MY_GITHUB_TOKEN }}", "Add-comment step should use custom token")
 	})
 
 	t.Run("no_github_token_in_status_comment_when_using_default", func(t *testing.T) {
-		statusComment := true
 		workflowData := &WorkflowData{
-			Name:          "Test Workflow",
-			StatusComment: &statusComment,
+			DisplayName: "Test Workflow",
+			Triggers: TriggerSummary{
+				ActivationFeedback: activationfeedback.Config{
+					StatusComment: activationfeedback.StatusCommentConfig{Mode: activationfeedback.StatusCommentEnabled},
+				},
+			},
 		}
 
-		job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 		require.NoError(t, err, "buildActivationJob should succeed")
 		require.NotNil(t, job)
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 		// When using default token, no explicit github-token should be added to the add-comment step
 		commentIdx := strings.Index(stepsStr, "id: add-comment")
 		require.Greater(t, commentIdx, -1, "add-comment step should exist")
@@ -90,23 +105,27 @@ func TestActivationGitHubToken(t *testing.T) {
 
 // TestActivationGitHubApp tests that on.github-app is extracted and used in the activation job
 func TestActivationGitHubApp(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	t.Run("app_token_minted_before_reaction", func(t *testing.T) {
 		workflowData := &WorkflowData{
-			Name:       "Test Workflow",
-			AIReaction: "eyes",
-			ActivationGitHubApp: &GitHubAppConfig{
-				AppID:      "${{ vars.APP_ID }}",
-				PrivateKey: "${{ secrets.APP_PRIVATE_KEY }}",
+			DisplayName: "Test Workflow",
+			Triggers: TriggerSummary{
+				ActivationFeedback: activationfeedback.Config{Reaction: activationfeedback.ReactionConfig{Type: activationfeedback.ReactionEyes}},
+				ActivationCredentials: activationcredentials.Config{
+					GitHubApp: &GitHubAppConfig{
+						AppID:      "${{ vars.APP_ID }}",
+						PrivateKey: "${{ secrets.APP_PRIVATE_KEY }}",
+					},
+				},
 			},
 		}
 
-		job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 		require.NoError(t, err, "buildActivationJob should succeed")
 		require.NotNil(t, job)
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 		// Token mint step should appear before the reaction step
 		mintIdx := strings.Index(stepsStr, "id: activation-app-token")
 		reactIdx := strings.Index(stepsStr, "id: react")
@@ -122,21 +141,26 @@ func TestActivationGitHubApp(t *testing.T) {
 	})
 
 	t.Run("app_token_minted_before_status_comment", func(t *testing.T) {
-		statusComment := true
 		workflowData := &WorkflowData{
-			Name:          "Test Workflow",
-			StatusComment: &statusComment,
-			ActivationGitHubApp: &GitHubAppConfig{
-				AppID:      "${{ vars.APP_ID }}",
-				PrivateKey: "${{ secrets.APP_PRIVATE_KEY }}",
+			DisplayName: "Test Workflow",
+			Triggers: TriggerSummary{
+				ActivationFeedback: activationfeedback.Config{
+					StatusComment: activationfeedback.StatusCommentConfig{Mode: activationfeedback.StatusCommentEnabled},
+				},
+				ActivationCredentials: activationcredentials.Config{
+					GitHubApp: &GitHubAppConfig{
+						AppID:      "${{ vars.APP_ID }}",
+						PrivateKey: "${{ secrets.APP_PRIVATE_KEY }}",
+					},
+				},
 			},
 		}
 
-		job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 		require.NoError(t, err, "buildActivationJob should succeed")
 		require.NotNil(t, job)
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 		// Token mint step should appear before the add-comment step
 		mintIdx := strings.Index(stepsStr, "id: activation-app-token")
 		commentIdx := strings.Index(stepsStr, "id: add-comment")
@@ -150,20 +174,24 @@ func TestActivationGitHubApp(t *testing.T) {
 
 	t.Run("repositories_wildcard_omits_repositories_input_in_activation_mint_step", func(t *testing.T) {
 		workflowData := &WorkflowData{
-			Name:       "Test Workflow",
-			AIReaction: "eyes",
-			ActivationGitHubApp: &GitHubAppConfig{
-				AppID:        "${{ vars.APP_ID }}",
-				PrivateKey:   "${{ secrets.APP_PRIVATE_KEY }}",
-				Repositories: []string{"*"},
+			DisplayName: "Test Workflow",
+			Triggers: TriggerSummary{
+				ActivationFeedback: activationfeedback.Config{Reaction: activationfeedback.ReactionConfig{Type: activationfeedback.ReactionEyes}},
+				ActivationCredentials: activationcredentials.Config{
+					GitHubApp: &GitHubAppConfig{
+						AppID:        "${{ vars.APP_ID }}",
+						PrivateKey:   "${{ secrets.APP_PRIVATE_KEY }}",
+						Repositories: []string{"*"},
+					},
+				},
 			},
 		}
 
-		job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 		require.NoError(t, err, "buildActivationJob should succeed")
 		require.NotNil(t, job)
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 		mintIdx := strings.Index(stepsStr, "id: activation-app-token")
 		require.Greater(t, mintIdx, -1, "Token mint step should be present")
 
@@ -177,23 +205,28 @@ func TestActivationGitHubApp(t *testing.T) {
 	})
 
 	t.Run("missing_key_ignore_adds_guard_and_fallback_token", func(t *testing.T) {
-		statusComment := true
 		workflowData := &WorkflowData{
-			Name:          "Test Workflow",
-			AIReaction:    "eyes",
-			StatusComment: &statusComment,
-			ActivationGitHubApp: &GitHubAppConfig{
-				AppID:           "${{ secrets.GH_AW_APP_ID }}",
-				PrivateKey:      "${{ secrets.GH_AW_APP_PRIVATE_KEY }}",
-				IgnoreIfMissing: true,
+			DisplayName: "Test Workflow",
+			Triggers: TriggerSummary{
+				ActivationFeedback: activationfeedback.Config{
+					Reaction:      activationfeedback.ReactionConfig{Type: activationfeedback.ReactionEyes},
+					StatusComment: activationfeedback.StatusCommentConfig{Mode: activationfeedback.StatusCommentEnabled},
+				},
+				ActivationCredentials: activationcredentials.Config{
+					GitHubApp: &GitHubAppConfig{
+						AppID:           "${{ secrets.GH_AW_APP_ID }}",
+						PrivateKey:      "${{ secrets.GH_AW_APP_PRIVATE_KEY }}",
+						IgnoreIfMissing: true,
+					},
+				},
 			},
 		}
 
-		job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 		require.NoError(t, err, "buildActivationJob should succeed")
 		require.NotNil(t, job)
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 		// Both credentials use secrets.* so ignore-if-missing should guard on
 		// step-local env aliases instead of secrets.* directly.
 		assert.NotContains(t, stepsStr, "if: ${{ secrets.")
@@ -204,22 +237,27 @@ func TestActivationGitHubApp(t *testing.T) {
 	})
 
 	t.Run("app_token_minted_once_for_both_reaction_and_comment", func(t *testing.T) {
-		statusComment := true
 		workflowData := &WorkflowData{
-			Name:          "Test Workflow",
-			AIReaction:    "eyes",
-			StatusComment: &statusComment,
-			ActivationGitHubApp: &GitHubAppConfig{
-				AppID:      "${{ vars.APP_ID }}",
-				PrivateKey: "${{ secrets.APP_PRIVATE_KEY }}",
+			DisplayName: "Test Workflow",
+			Triggers: TriggerSummary{
+				ActivationFeedback: activationfeedback.Config{
+					Reaction:      activationfeedback.ReactionConfig{Type: activationfeedback.ReactionEyes},
+					StatusComment: activationfeedback.StatusCommentConfig{Mode: activationfeedback.StatusCommentEnabled},
+				},
+				ActivationCredentials: activationcredentials.Config{
+					GitHubApp: &GitHubAppConfig{
+						AppID:      "${{ vars.APP_ID }}",
+						PrivateKey: "${{ secrets.APP_PRIVATE_KEY }}",
+					},
+				},
 			},
 		}
 
-		job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 		require.NoError(t, err, "buildActivationJob should succeed")
 		require.NotNil(t, job)
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 		// The token should be minted exactly once
 		mintCount := strings.Count(stepsStr, "id: activation-app-token")
 		assert.Equal(t, 1, mintCount, "Token mint step should appear exactly once")
@@ -231,23 +269,28 @@ func TestActivationGitHubApp(t *testing.T) {
 		assert.Equal(t, 4, strings.Count(stepsStr, "github-token: ${{ steps.activation-app-token.outputs.token }}"), "Reaction, comment, hash check, and daily guardrail steps should all use app token")
 	})
 	t.Run("app_token_minted_for_hash_check_even_without_reaction_or_comment", func(t *testing.T) {
-		// Regression test: when ActivationGitHubApp is set but no reaction/comment/label step
+		// Regression test: when ActivationCredentials.GitHubApp is set but no reaction/comment/label step
 		// is configured, the mint step must still be generated because the hash check step
 		// references ${{ steps.activation-app-token.outputs.token }}.
 		workflowData := &WorkflowData{
-			Name: "Test Workflow",
 			// No AIReaction, no StatusComment, no LabelCommand
-			ActivationGitHubApp: &GitHubAppConfig{
-				AppID:      "${{ vars.APP_ID }}",
-				PrivateKey: "${{ secrets.APP_PRIVATE_KEY }}",
+
+			DisplayName: "Test Workflow",
+			Triggers: TriggerSummary{
+				ActivationCredentials: activationcredentials.Config{
+					GitHubApp: &GitHubAppConfig{
+						AppID:      "${{ vars.APP_ID }}",
+						PrivateKey: "${{ secrets.APP_PRIVATE_KEY }}",
+					},
+				},
 			},
 		}
 
-		job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 		require.NoError(t, err, "buildActivationJob should succeed")
 		require.NotNil(t, job)
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 		// The token must be minted so the hash check step can reference it
 		mintCount := strings.Count(stepsStr, "id: activation-app-token")
 		assert.Equal(t, 1, mintCount, "Token mint step should appear exactly once even without reaction/comment")
@@ -262,8 +305,8 @@ func TestActivationGitHubApp(t *testing.T) {
 func TestActivationJobNeedsAppToken(t *testing.T) {
 	newCtx := func(app *GitHubAppConfig) *activationJobBuildContext {
 		return &activationJobBuildContext{data: &WorkflowData{
-			ActivationGitHubApp: app,
-			RawFrontmatter:      map[string]any{maxDailyAICreditsField: -1},
+			Triggers:       TriggerSummary{ActivationCredentials: activationcredentials.Config{GitHubApp: app}},
+			DailyAICredits: dailyaicredits.Resolved{Disabled: true},
 		}}
 	}
 	app := &GitHubAppConfig{AppID: "1", PrivateKey: "key"}
@@ -325,7 +368,7 @@ func TestActivationJobNeedsAppToken(t *testing.T) {
 			name: "daily guardrail triggers app token",
 			ctx:  newCtx(app),
 			config: func(ctx *activationJobBuildContext) {
-				ctx.data.RawFrontmatter = nil
+				ctx.data.DailyAICredits.Disabled = false
 			},
 			want: true,
 		},
@@ -350,8 +393,9 @@ func TestActivationGitHubTokenExtraction(t *testing.T) {
 			},
 		}
 
-		token := compiler.extractActivationGitHubToken(frontmatter)
-		assert.Equal(t, "${{ secrets.MY_TOKEN }}", token, "Should extract github-token from on section")
+		data := &WorkflowData{}
+		require.NoError(t, compiler.resolveActivationCredentials(frontmatter, data, nil))
+		assert.Equal(t, "${{ secrets.MY_TOKEN }}", data.Triggers.ActivationCredentials.GitHubToken, "Should extract github-token from on section")
 	})
 
 	t.Run("returns_empty_when_no_github_token", func(t *testing.T) {
@@ -361,8 +405,9 @@ func TestActivationGitHubTokenExtraction(t *testing.T) {
 			},
 		}
 
-		token := compiler.extractActivationGitHubToken(frontmatter)
-		assert.Empty(t, token, "Should return empty string when github-token not set")
+		data := &WorkflowData{}
+		require.NoError(t, compiler.resolveActivationCredentials(frontmatter, data, nil))
+		assert.Empty(t, data.Triggers.ActivationCredentials.GitHubToken, "Should return empty string when github-token not set")
 	})
 
 	t.Run("extracts_github_app_from_on_section", func(t *testing.T) {
@@ -376,7 +421,9 @@ func TestActivationGitHubTokenExtraction(t *testing.T) {
 			},
 		}
 
-		app := compiler.extractActivationGitHubApp(frontmatter)
+		data := &WorkflowData{}
+		require.NoError(t, compiler.resolveActivationCredentials(frontmatter, data, nil))
+		app := data.Triggers.ActivationCredentials.GitHubApp
 		require.NotNil(t, app, "Should extract github-app from on section")
 		assert.Equal(t, "${{ vars.APP_ID }}", app.AppID, "App ID should match")
 		assert.Equal(t, "${{ secrets.KEY }}", app.PrivateKey, "Private key should match")
@@ -389,8 +436,9 @@ func TestActivationGitHubTokenExtraction(t *testing.T) {
 			},
 		}
 
-		app := compiler.extractActivationGitHubApp(frontmatter)
-		assert.Nil(t, app, "Should return nil when github-app not set")
+		data := &WorkflowData{}
+		require.NoError(t, compiler.resolveActivationCredentials(frontmatter, data, nil))
+		assert.Nil(t, data.Triggers.ActivationCredentials.GitHubApp, "Should return nil when github-app not set")
 	})
 }
 
@@ -589,7 +637,7 @@ Do something useful.
 	assert.Contains(t, lockStr, "      - name: Check for OAuth tokens\n", "OAuth token check step should still be present")
 	assert.NotContains(t, lockStr, "secrets.COPILOT_GITHUB_TOKEN", "secrets.COPILOT_GITHUB_TOKEN should not appear anywhere in the lock file when copilot-requests: write is set")
 
-	manifest, err := ExtractGHAWManifestFromLockFile(lockStr)
+	manifest, err := lockmanifest.Extract(lockStr)
 	require.NoError(t, err)
 	require.NotNil(t, manifest)
 	assert.NotContains(t, manifest.Secrets, "COPILOT_GITHUB_TOKEN", "gh-aw-manifest secrets should not include COPILOT_GITHUB_TOKEN when copilot-requests: write is set")

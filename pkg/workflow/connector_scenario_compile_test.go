@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/goccy/go-yaml"
 	yamlparser "github.com/goccy/go-yaml/parser"
 	"github.com/stretchr/testify/require"
@@ -21,64 +22,105 @@ type connectorCompilerScenario struct {
 	readers  []string
 	secret   string
 	output   string
+	kind     connectorOutputKind
 }
 
+type connectorOutputKind string
+
+const (
+	connectorWriter  connectorOutputKind = "writer"
+	connectorHandoff connectorOutputKind = "handoff"
+	connectorNoop    connectorOutputKind = "noop"
+)
+
 var azureFoundryIQCompilerScenario = connectorCompilerScenario{
-	"azure-foundry-iq", []string{"knowledge-base__knowledge_base_retrieve"}, "FOUNDRY_IQ_SEARCH_ACCESS_TOKEN", "create-issue",
+	"azure-foundry-iq", []string{"knowledge-base__knowledge_base_retrieve"}, "FOUNDRY_IQ_SEARCH_ACCESS_TOKEN", "create-issue", connectorHandoff,
 }
 
 var connectorCompilerScenarios = []connectorCompilerScenario{
+	{"azure-ai-gateway", nil, "", "create-issue", connectorHandoff},
 	azureFoundryIQCompilerScenario,
-	{"azure-monitor", []string{"get_activity_count"}, "AZURE_MONITOR_READ_ACCESS_TOKEN", "create-issue"},
-	{"asana", []string{"get_task"}, "ASANA_READ_ACCESS_TOKEN", "asana-add-comment"},
-	{"linear", []string{"get-issue", "list-comments"}, "LINEAR_READ_API_KEY", "linear-add-comment"},
-	{"jira", []string{"personal__getJiraIssue"}, "JIRA_MCP_PERSONAL_BASIC_AUTH", "jira-add-comment"},
-	{"azure-devops", []string{"get_work_item_description"}, "AZURE_DEVOPS_READ_TOKEN", "azure-devops-comment-on-work-item"},
-	{"slack", []string{"read-thread"}, "SLACK_READ_TOKEN", "slack-reply-in-thread"},
-	{"teams", []string{"get-channel-message"}, "TEAMS_GRAPH_READ_ACCESS_TOKEN", "create-issue"},
-	{"confluence", []string{"get-page"}, "CONFLUENCE_READ_ACCESS_TOKEN", "create-issue"},
-	{"sentry", []string{"sentry__get_issue_details"}, "SENTRY_MCP_OAUTH_TOKEN", "create-issue"},
-	{"servicenow", []string{"get-incident"}, "SERVICENOW_READ_TOKEN", "servicenow-append-incident-work-note"},
-	{"gitlab", []string{"gitlab_get_merge_request"}, "GITLAB_READ_TOKEN", "gitlab-add-merge-request-note"},
-	{"pagerduty", []string{"pagerduty_get_incident"}, "PAGERDUTY_READ_AUTHORIZATION", "pagerduty-add-note"},
-	{"datadog", []string{"datadog_get_monitor"}, "DATADOG_MONITOR_READ_OAUTH_TOKEN", "create-issue"},
-	{"zendesk", []string{"get_ticket"}, "ZENDESK_READ_OAUTH_TOKEN", "create-issue"},
-	{"notion", []string{"get_page"}, "NOTION_READ_TOKEN", "notion-add-comment"},
-	{"azure-web-iq", []string{"search__news", "search__web"}, "AZURE_WEB_IQ_READ_ACCESS_TOKEN", "create-issue"},
+	{"azure-monitor", []string{"get_activity_count"}, "AZURE_MONITOR_READ_ACCESS_TOKEN", "create-issue", connectorHandoff},
+	{"cloudbrowser", []string{"get_browser_status"}, "CLOUDBROWSER_READ_TOKEN", "", connectorNoop},
+	{"asana", []string{"get_task"}, "ASANA_READ_ACCESS_TOKEN", "asana-add-comment", connectorWriter},
+	{"linear", []string{"get-issue", "list-comments"}, "LINEAR_READ_API_KEY", "linear-add-comment", connectorWriter},
+	{"jira", []string{"personal__getJiraIssue"}, "JIRA_MCP_PERSONAL_BASIC_AUTH", "jira-add-comment", connectorWriter},
+	{"azure-devops", []string{"get_work_item_description"}, "AZURE_DEVOPS_READ_TOKEN", "azure-devops-comment-on-work-item", connectorWriter},
+	{"slack", []string{"read-thread"}, "SLACK_READ_TOKEN", "slack-reply-in-thread", connectorWriter},
+	{"teams", []string{"get-channel-message"}, "TEAMS_GRAPH_READ_ACCESS_TOKEN", "create-issue", connectorHandoff},
+	{"confluence", []string{"get-page"}, "CONFLUENCE_READ_ACCESS_TOKEN", "create-issue", connectorHandoff},
+	{"sentry", []string{"sentry__get_issue_details"}, "SENTRY_MCP_OAUTH_TOKEN", "create-issue", connectorHandoff},
+	{"servicenow", []string{"get-incident"}, "SERVICENOW_READ_TOKEN", "servicenow-append-incident-work-note", connectorWriter},
+	{"salesforce", []string{"get_case"}, "SALESFORCE_READ_ACCESS_TOKEN", "salesforce-add-case-comment", connectorWriter},
+	{"splunk", []string{"platform__splunk_run_query"}, "SPLUNK_MCP_READ_TOKEN", "create-issue", connectorHandoff},
+	{"gitlab", []string{"gitlab_get_merge_request"}, "GITLAB_READ_TOKEN", "gitlab-add-merge-request-note", connectorWriter},
+	{"pagerduty", []string{"pagerduty_get_incident"}, "PAGERDUTY_READ_AUTHORIZATION", "pagerduty-add-note", connectorWriter},
+	{"datadog", []string{"datadog_get_monitor"}, "DATADOG_MONITOR_READ_OAUTH_TOKEN", "create-issue", connectorHandoff},
+	{"zendesk", []string{"get_ticket"}, "ZENDESK_READ_OAUTH_TOKEN", "create-issue", connectorHandoff},
+	{"notion", []string{"get_page"}, "NOTION_READ_TOKEN", "notion-add-comment", connectorWriter},
+	{"azure-web-iq", []string{"search__news", "search__web"}, "AZURE_WEB_IQ_READ_ACCESS_TOKEN", "create-issue", connectorHandoff},
+	{"azure-databricks", []string{"sql__execute_sql_read_only"}, "", "azure-databricks-run-job", connectorWriter},
+}
+
+func assertConnectorScenarioReaderSecrets(t *testing.T, scenario connectorCompilerScenario, secrets []string) {
+	t.Helper()
+	if scenario.secret != "" {
+		require.Equal(t, []string{scenario.secret}, secrets)
+		return
+	}
+	// Azure OIDC readers use one compiler-synthesized broker route, never a stored secret.
+	require.Len(t, secrets, 1)
+	require.True(t, strings.HasPrefix(secrets[0], "GH_AW_CONNECTOR_APP_"), secrets[0])
 }
 
 func assertConnectorScenarioAuthority(t *testing.T, data *WorkflowData, scenario connectorCompilerScenario) {
 	t.Helper()
-	require.Len(t, data.Connectors, 1)
-	connector := data.Connectors[scenario.provider]
+	require.Len(t, data.Connectors.Resolved, 1)
+	connector := data.Connectors.Resolved[scenario.provider]
 	require.NotNil(t, connector)
-	require.NotNil(t, connector.Agent)
-	require.Equal(t, scenario.readers, connector.Agent.ToolNames())
-	require.Equal(t, []string{scenario.secret}, connector.Agent.Secrets())
-	require.Empty(t, connector.Agent.SafeOutputNames())
+	if len(scenario.readers) == 0 {
+		require.NotNil(t, connector.Inference)
+		require.Nil(t, connector.Agent, "inference must not create an agent-callable tool plan")
+		require.Nil(t, connector.Plan)
+	} else {
+		require.NotNil(t, connector.Agent)
+		require.Equal(t, scenario.readers, connector.Agent.ToolNames())
+		assertConnectorScenarioReaderSecrets(t, scenario, connector.Agent.Secrets())
+		require.Empty(t, connector.Agent.SafeOutputNames())
+	}
 	require.Nil(t, connector.Context)
-	require.Empty(t, data.WebhookSubscriptions)
+	require.Empty(t, data.Connectors.WebhookSubscriptions)
 	require.NotNil(t, data.SafeOutputs)
-	require.True(t, templatableBoolIsTrue(data.SafeOutputs.Staged))
+	require.True(t, safeoutputs.TemplatableBoolIsTrue(data.SafeOutputs.Staged))
 	require.False(t, usesSafeOutputsArtifactStaging(data.SafeOutputs))
-	if scenario.output == "create-issue" {
+	switch scenario.kind {
+	case connectorNoop:
+		require.Nil(t, connector.SafeOutputs)
+		require.Empty(t, data.SafeOutputs.Scripts)
+		require.Nil(t, data.SafeOutputs.CreateIssues)
+		require.NotNil(t, data.SafeOutputs.NoOp)
+	case connectorHandoff:
 		require.Nil(t, connector.SafeOutputs, "handoff workflows select no provider writer")
 		require.Empty(t, data.SafeOutputs.Scripts)
 		require.NotNil(t, data.SafeOutputs.CreateIssues)
 		require.NotNil(t, data.SafeOutputs.CreateIssues.Max)
 		require.Equal(t, "1", *data.SafeOutputs.CreateIssues.Max)
-	} else {
+	case connectorWriter:
 		require.NotNil(t, connector.SafeOutputs)
 		require.Equal(t, []string{strings.TrimPrefix(scenario.output, scenario.provider+"-")}, connector.SafeOutputs.SafeOutputNames())
 		require.Len(t, data.SafeOutputs.Scripts, 1)
 		require.Nil(t, data.SafeOutputs.CreateIssues, "provider effects do not imply GitHub issue creation")
+	default:
+		t.Fatalf("unknown connector output kind %q", scenario.kind)
 	}
 }
 
 func assertConnectorScenarioEmission(t *testing.T, compiler *Compiler, data *WorkflowData, scenario connectorCompilerScenario, output string) {
 	t.Helper()
-	require.Contains(t, output, "${{ secrets."+scenario.secret+" }}", "staging must retain the selected reader credential")
-	if plan := data.Connectors[scenario.provider].SafeOutputs; plan != nil {
+	if scenario.secret != "" {
+		require.Contains(t, output, "${{ secrets."+scenario.secret+" }}", "staging must retain the selected reader credential")
+	}
+	if plan := data.Connectors.Resolved[scenario.provider].SafeOutputs; plan != nil {
 		for _, secret := range plan.Secrets() {
 			require.NotContains(t, output, "${{ secrets."+secret+" }}", "staging must omit provider writer delivery")
 		}
@@ -123,17 +165,23 @@ func TestConnectorScenarioImportDoesNotSelectCapabilities(t *testing.T) {
 				tools := consumer["tools"].(map[string]any)
 				delete(tools, scenario.provider)
 				delete(consumer, "safe-outputs")
+				if len(scenario.readers) == 0 {
+					delete(consumer["engine"].(map[string]any), "inference")
+				}
 			})
 			data, err := compiler.ParseWorkflowFile(path)
 			require.NoError(t, err)
-			require.Empty(t, data.Connectors)
-			require.Empty(t, data.WebhookSubscriptions)
+			require.Empty(t, data.Connectors.Resolved)
+			require.Empty(t, data.Connectors.WebhookSubscriptions)
 		})
 	}
 }
 
 func TestConnectorScenarioIndependentPhases(t *testing.T) {
 	for _, scenario := range connectorCompilerScenarios {
+		if len(scenario.readers) == 0 {
+			continue // Inference has its own engine-host boundary tests.
+		}
 		t.Run(scenario.provider, func(t *testing.T) {
 			for _, phase := range []string{"read-only", "effect-only"} {
 				t.Run(phase, func(t *testing.T) {
@@ -149,23 +197,28 @@ func TestConnectorScenarioIndependentPhases(t *testing.T) {
 					output, err := compiler.CompileToYAML(data, path)
 					require.NoError(t, err)
 					if phase == "read-only" {
-						connector := data.Connectors[scenario.provider]
+						connector := data.Connectors.Resolved[scenario.provider]
 						require.NotNil(t, connector)
 						require.NotNil(t, connector.Agent)
 						require.Equal(t, scenario.readers, connector.Agent.ToolNames())
-						require.Equal(t, []string{scenario.secret}, connector.Agent.Secrets())
+						assertConnectorScenarioReaderSecrets(t, scenario, connector.Agent.Secrets())
 						require.Nil(t, connector.SafeOutputs)
 						require.Nil(t, connector.Context)
 						return
 					}
 					require.NotContains(t, output, "${{ secrets."+scenario.secret+" }}")
-					if scenario.output == "create-issue" {
-						require.Empty(t, data.Connectors, "a GitHub handoff does not select provider capabilities")
+					if scenario.kind == connectorNoop {
+						require.Empty(t, data.Connectors.Resolved)
+						require.NotNil(t, data.SafeOutputs.NoOp)
+						return
+					}
+					if scenario.kind == connectorHandoff {
+						require.Empty(t, data.Connectors.Resolved, "a GitHub handoff does not select provider capabilities")
 						require.NotNil(t, data.SafeOutputs)
 						require.NotNil(t, data.SafeOutputs.CreateIssues)
 						return
 					}
-					connector := data.Connectors[scenario.provider]
+					connector := data.Connectors.Resolved[scenario.provider]
 					require.NotNil(t, connector)
 					require.Nil(t, connector.Agent)
 					require.Nil(t, connector.Context)
@@ -208,6 +261,9 @@ func TestConnectorScenarioNumericIDsRequireStrings(t *testing.T) {
 
 func TestConnectorScenarioRejectsInvalidConfiguration(t *testing.T) {
 	for _, scenario := range connectorCompilerScenarios {
+		if len(scenario.readers) == 0 {
+			continue // Inference arguments and model grants use a distinct selection.
+		}
 		t.Run(scenario.provider, func(t *testing.T) {
 			mutations := map[string]func(map[string]any, map[string]any){
 				"unknown-reader": func(consumer, _ map[string]any) {
@@ -301,8 +357,8 @@ func prepareConnectorScenario(t *testing.T, scenario connectorCompilerScenario, 
 	require.NoError(t, os.WriteFile(path, consumerBytes, 0600))
 	compiler := NewCompiler(WithVersion("v0.0.0"))
 	compiler.gitRoot = root
-	compiler.SetActionMode(ActionModeDev)
-	compiler.SetSkipValidation(false)
+	compiler.actionMode = ActionModeDev
+	compiler.skipValidation = false
 	return compiler, path
 }
 

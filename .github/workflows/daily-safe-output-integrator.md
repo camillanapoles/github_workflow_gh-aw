@@ -45,6 +45,10 @@ name: Daily Safe Output Integrator
 strict: true
 timeout-minutes: 20
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   bash:
   - "*"
   - find pkg/cli/workflows -name "test-*.md" -type f
@@ -53,12 +57,13 @@ tools:
   - grep -n "yaml:.*" pkg/workflow/compiler_types.go
   - cat pkg/workflow/compiler_types.go
   - cat pkg/workflow/compiler_safe_outputs_config_test.go
-  - cat pkg/workflow/replace_label.go
-  - cat pkg/workflow/safe_outputs_validation_config.go
-  - cat pkg/workflow/js/safe_outputs_tools.json
+  - cat pkg/workflow/safeoutputs/replace_label.go
+  - cat pkg/workflow/safeoutputs/validation.go
+  - cat actions/setup/js/safe_outputs_tools.json
   - cat pkg/parser/schemas/main_workflow_schema.json
   - sed -n
   - git status
+
   - git status:*
   - git diff:*
   - git diff --name-only
@@ -78,7 +83,7 @@ evals:
   - id: pr_created_or_noop
     question: Was a PR created with new test workflows and compilation tests for missing safe-output types, or was noop used when coverage was complete?
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}

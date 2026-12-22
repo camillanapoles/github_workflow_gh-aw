@@ -16,7 +16,7 @@ permissions:
 
 model: router/economy
 engine:
-  id: claude
+  id: pi
   model-provider: github
 strict: true
 
@@ -38,6 +38,7 @@ imports:
   - shared/copilot-pr-data-fetch.md
   - shared/python-nlp.md
 
+  - shared/reporting.md
   - shared/otlp.md
 cache:
   - key: prompt-clustering-cache-${{ github.run_id }}
@@ -47,6 +48,10 @@ cache:
       prompt-clustering-cache-
 
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   github:
     mode: local
   cache-memory: true
@@ -111,8 +116,7 @@ steps:
 
 timeout-minutes: 20
 features:
-  gh-aw-detection: true
-
+  system-prompt: eager # Pi lazy mode does not support the data collection and Python setup steps.
 ---
 
 # Copilot Agent Prompt Clustering Analysis

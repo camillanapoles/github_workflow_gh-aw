@@ -7,13 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
 )
 
 var updateValidationLog = logger.New("cli:update_validation")
@@ -91,7 +91,7 @@ func validateUpdateSHAEntriesWithResolvers(ctx context.Context, repoRoot string,
 		return fmt.Errorf("failed to read actions-lock.json metadata: %w", err)
 	}
 
-	cache := workflow.NewActionCache(repoRoot)
+	cache := actioncache.NewActionCache(repoRoot)
 	if err := cache.Load(); err != nil {
 		return fmt.Errorf("failed to load actions-lock.json: %w", err)
 	}
@@ -108,7 +108,7 @@ func validateUpdateSHAEntriesWithResolvers(ctx context.Context, repoRoot string,
 	for key := range cache.Entries {
 		entryKeys = append(entryKeys, key)
 	}
-	sort.Strings(entryKeys)
+	slices.Sort(entryKeys)
 	var jobs []func()
 	for _, key := range entryKeys {
 		entry := cache.Entries[key]
@@ -192,7 +192,7 @@ func validateUpdateSHAEntriesWithResolvers(ctx context.Context, repoRoot string,
 	for image := range cache.ContainerPins {
 		containerKeys = append(containerKeys, image)
 	}
-	sort.Strings(containerKeys)
+	slices.Sort(containerKeys)
 	for _, image := range containerKeys {
 		pin := cache.ContainerPins[image]
 		if pin.Image != image {

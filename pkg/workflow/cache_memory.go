@@ -3,35 +3,38 @@ package workflow
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/actionrefs"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 // generateCacheMemorySteps generates cache setup steps (directory creation, restore, and git init) for the cache-memory configuration.
 // Cache-memory provides a simple file share that LLMs can read/write freely.
 // Artifact upload is handled separately by generateCacheMemoryArtifactUpload after agent execution.
-func generateCacheMemorySteps(builder *strings.Builder, data *WorkflowData) {
-	if data.CacheMemoryConfig == nil || len(data.CacheMemoryConfig.Caches) == 0 {
+func (c *compilerInputs) generateCacheMemorySteps(builder *strings.Builder, data *WorkflowData) {
+	if data.EffectiveTools().Memory.Cache == nil || len(data.EffectiveTools().Memory.Cache.Caches) == 0 {
 		return
 	}
 
-	cacheLog.Printf("Generating cache-memory setup steps for %d caches", len(data.CacheMemoryConfig.Caches))
+	cacheLog.Printf("Generating cache-memory setup steps for %d caches", len(data.EffectiveTools().Memory.Cache.Caches))
 
 	builder.WriteString("      # Cache memory file share configuration from frontmatter processed below\n")
 
 	// Use backward-compatible paths only when there's a single cache with ID "default"
 	// This maintains compatibility with existing workflows
-	useBackwardCompatiblePaths := len(data.CacheMemoryConfig.Caches) == 1 && data.CacheMemoryConfig.Caches[0].ID == "default"
+	useBackwardCompatiblePaths := len(data.EffectiveTools().Memory.Cache.Caches) == 1 && data.EffectiveTools().Memory.Cache.Caches[0].ID == "default"
 
 	// Extract GitHub guard policy for integrity-aware cache key generation.
 	var githubConfig *GitHubToolConfig
-	if data.ParsedTools != nil {
-		githubConfig = data.ParsedTools.GitHub
+	if data.Tools != nil {
+		githubConfig = data.Tools.GitHub
 	}
 	integrityLevel := cacheIntegrityLevel(githubConfig)
-	for i, cache := range data.CacheMemoryConfig.Caches {
+	for i, cache := range data.EffectiveTools().Memory.Cache.Caches {
 		cacheDir := cacheMemoryDirFor(cache.ID)
 		restoreStepID := fmt.Sprintf("restore_cache_memory_%d", i)
 
@@ -66,7 +69,7 @@ func generateCacheMemorySteps(builder *strings.Builder, data *WorkflowData) {
 		// When threat detection is enabled, we only restore the cache and defer saving to a separate job after detection
 		// Use actions/cache for normal caches (which auto-saves via post-action)
 		threatDetectionEnabled := IsDetectionJobEnabled(data.SafeOutputs)
-		useRestoreOnly := data.DryRun || cache.RestoreOnly || threatDetectionEnabled
+		useRestoreOnly := cache.RestoreOnly || threatDetectionEnabled
 
 		actionName := "Restore cache-memory file share data"
 
@@ -80,9 +83,9 @@ func generateCacheMemorySteps(builder *strings.Builder, data *WorkflowData) {
 		// Use actions/cache/restore@v4 when restore-only or threat detection enabled
 		// Use actions/cache@v4 for normal caches
 		if useRestoreOnly {
-			fmt.Fprintf(builder, "        uses: %s\n", getActionPin("actions/cache/restore"))
+			fmt.Fprintf(builder, "        uses: %s\n", c.getActionPin("actions/cache/restore"))
 		} else {
-			fmt.Fprintf(builder, "        uses: %s\n", getActionPin("actions/cache"))
+			fmt.Fprintf(builder, "        uses: %s\n", c.getActionPin("actions/cache"))
 		}
 		builder.WriteString("        with:\n")
 		fmt.Fprintf(builder, "          key: %s\n", cacheKey)
@@ -133,18 +136,15 @@ func generateCacheMemoryGitSetupStep(builder *strings.Builder, cache CacheMemory
 // to the current integrity branch. These steps run after agent execution and before artifact
 // upload so that the saved tarball always includes up-to-date git history.
 func generateCacheMemoryGitCommitSteps(builder *strings.Builder, data *WorkflowData) {
-	if data.DryRun {
-		return
-	}
-	if data.CacheMemoryConfig == nil || len(data.CacheMemoryConfig.Caches) == 0 {
+	if data.EffectiveTools().Memory.Cache == nil || len(data.EffectiveTools().Memory.Cache.Caches) == 0 {
 		return
 	}
 
-	cacheLog.Printf("Generating cache-memory git commit steps for %d caches", len(data.CacheMemoryConfig.Caches))
+	cacheLog.Printf("Generating cache-memory git commit steps for %d caches", len(data.EffectiveTools().Memory.Cache.Caches))
 
-	useBackwardCompatiblePaths := len(data.CacheMemoryConfig.Caches) == 1 && data.CacheMemoryConfig.Caches[0].ID == "default"
+	useBackwardCompatiblePaths := len(data.EffectiveTools().Memory.Cache.Caches) == 1 && data.EffectiveTools().Memory.Cache.Caches[0].ID == "default"
 
-	for _, cache := range data.CacheMemoryConfig.Caches {
+	for _, cache := range data.EffectiveTools().Memory.Cache.Caches {
 		// Skip restore-only caches (nothing to commit)
 		if cache.RestoreOnly {
 			continue
@@ -157,8 +157,12 @@ func generateCacheMemoryGitCommitSteps(builder *strings.Builder, data *WorkflowD
 		} else {
 			fmt.Fprintf(builder, "      - name: Commit cache-memory changes (%s)\n", cache.ID)
 		}
-		// Run even when agent fails so that partial work is still recorded.
-		builder.WriteString("        if: always()\n")
+		// Record partial work after agent failure only if cache validation succeeded.
+		if cacheHasValidationStep(cache) {
+			builder.WriteString("        if: always() && steps." + cacheMemoryValidationStepID(cache.ID) + ".outcome == 'success'\n")
+		} else {
+			builder.WriteString("        if: always()\n")
+		}
 		builder.WriteString("        env:\n")
 		fmt.Fprintf(builder, "          GH_AW_CACHE_DIR: %s\n", cacheDir)
 		builder.WriteString("        run: bash \"${RUNNER_TEMP}/gh-aw/actions/commit_cache_memory_git.sh\"\n")
@@ -167,17 +171,21 @@ func generateCacheMemoryGitCommitSteps(builder *strings.Builder, data *WorkflowD
 
 // generateCacheMemoryValidation generates validation steps for cache-memory file types
 // This should be called after agent execution to validate files before upload/save
-func generateCacheMemoryValidation(builder *strings.Builder, data *WorkflowData) {
-	if data.CacheMemoryConfig == nil || len(data.CacheMemoryConfig.Caches) == 0 {
+func generateCacheMemoryValidation(builder *strings.Builder, data *WorkflowData, pins ...actionPinServices) {
+	if data.EffectiveTools().Memory.Cache == nil || len(data.EffectiveTools().Memory.Cache.Caches) == 0 {
 		return
 	}
+	var activePins actionPinServices
+	if len(pins) > 0 {
+		activePins = pins[0]
+	}
 
-	cacheLog.Printf("Generating cache-memory validation steps for %d caches", len(data.CacheMemoryConfig.Caches))
+	cacheLog.Printf("Generating cache-memory validation steps for %d caches", len(data.EffectiveTools().Memory.Cache.Caches))
 
 	// Use backward-compatible paths only when there's a single cache with ID "default"
-	useBackwardCompatiblePaths := len(data.CacheMemoryConfig.Caches) == 1 && data.CacheMemoryConfig.Caches[0].ID == "default"
+	useBackwardCompatiblePaths := len(data.EffectiveTools().Memory.Cache.Caches) == 1 && data.EffectiveTools().Memory.Cache.Caches[0].ID == "default"
 
-	for _, cache := range data.CacheMemoryConfig.Caches {
+	for _, cache := range data.EffectiveTools().Memory.Cache.Caches {
 		// Skip restore-only caches
 		if cache.RestoreOnly {
 			continue
@@ -203,7 +211,7 @@ func generateCacheMemoryValidation(builder *strings.Builder, data *WorkflowData)
 		fmt.Fprintf(builder, "      - name: %s\n", stepName)
 		fmt.Fprintf(builder, "        id: %s\n", cacheMemoryValidationStepID(cache.ID))
 		builder.WriteString("        if: always()\n")
-		fmt.Fprintf(builder, "        uses: %s\n", getCachedActionPin("actions/github-script", data))
+		fmt.Fprintf(builder, "        uses: %s\n", getCachedActionPinWithPins("actions/github-script", data, activePins))
 		builder.WriteString("        env:\n")
 		fmt.Fprintf(builder, "          MEMORY_DIR: %s\n", cacheDir)
 		fmt.Fprintf(builder, "          MEMORY_ID: %s\n", cache.ID)
@@ -222,7 +230,7 @@ func generateCacheMemoryValidation(builder *strings.Builder, data *WorkflowData)
 // This should be called after agent execution steps to ensure cache is uploaded after the agent has finished.
 // pinAction resolves the upload-artifact action reference; pass c.getActionPin from Compiler methods.
 func generateCacheMemoryArtifactUpload(builder *strings.Builder, data *WorkflowData, pinAction func(string) string) {
-	if data.CacheMemoryConfig == nil || len(data.CacheMemoryConfig.Caches) == 0 {
+	if data.EffectiveTools().Memory.Cache == nil || len(data.EffectiveTools().Memory.Cache.Caches) == 0 {
 		return
 	}
 
@@ -234,15 +242,15 @@ func generateCacheMemoryArtifactUpload(builder *strings.Builder, data *WorkflowD
 		return
 	}
 
-	cacheLog.Printf("Generating cache-memory artifact upload steps for %d caches", len(data.CacheMemoryConfig.Caches))
+	cacheLog.Printf("Generating cache-memory artifact upload steps for %d caches", len(data.EffectiveTools().Memory.Cache.Caches))
 
 	// Use backward-compatible paths only when there's a single cache with ID "default"
-	useBackwardCompatiblePaths := len(data.CacheMemoryConfig.Caches) == 1 && data.CacheMemoryConfig.Caches[0].ID == "default"
+	useBackwardCompatiblePaths := len(data.EffectiveTools().Memory.Cache.Caches) == 1 && data.EffectiveTools().Memory.Cache.Caches[0].ID == "default"
 
 	// In workflow_call context, apply the per-invocation prefix to avoid artifact name clashes.
 	prefix := artifactPrefixExprForDownstreamJob(data)
 
-	for _, cache := range data.CacheMemoryConfig.Caches {
+	for _, cache := range data.EffectiveTools().Memory.Cache.Caches {
 		// Skip restore-only caches
 		if cache.RestoreOnly {
 			continue
@@ -262,8 +270,9 @@ func generateCacheMemoryArtifactUpload(builder *strings.Builder, data *WorkflowD
 		builder.WriteString("        env:\n")
 		fmt.Fprintf(builder, "          GH_AW_CACHE_DIR: %s\n", cacheDir)
 		builder.WriteString("        run: bash \"${RUNNER_TEMP}/gh-aw/actions/check_cache_memory_git_integrity.sh\"\n")
-		recoveryStepID := "validate_recovery_cache_" + SanitizeWorkflowIDForCacheKey(cache.ID)
-		generateRecoveryEnvelopeValidationStep(builder, recoveryStepID, data, pinAction, cacheDir)
+		cacheID := SanitizeWorkflowIDForCacheKey(cache.ID)
+		recoveryStepID := "validate_recovery_cache_" + cacheID
+		generateRecoveryEnvelopeValidationStep(builder, recoveryStepID, "cache memory ("+cacheID+")", data, pinAction, cacheDir)
 
 		// Add upload-artifact step for each cache (runs always)
 		if useBackwardCompatiblePaths {
@@ -385,7 +394,7 @@ func buildCacheMemoryPromptSection(config *CacheMemoryConfig) *PromptSection {
 		for ext := range extensionSet {
 			extsUnion = append(extsUnion, ext)
 		}
-		sort.Strings(extsUnion)
+		slices.Sort(extsUnion)
 	}
 
 	var allowedExtsText string
@@ -418,8 +427,8 @@ func buildCacheMemoryPromptSection(config *CacheMemoryConfig) *PromptSection {
 
 // buildUpdateCacheMemoryJob builds a job that updates cache-memory after detection passes
 // This job downloads cache-memory artifacts and saves them to GitHub Actions cache
-func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetectionEnabled bool) (*Job, error) {
-	if data.CacheMemoryConfig == nil || len(data.CacheMemoryConfig.Caches) == 0 {
+func (c *compilation) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetectionEnabled bool) (*Job, error) {
+	if data.EffectiveTools().Memory.Cache == nil || len(data.EffectiveTools().Memory.Cache.Caches) == 0 {
 		return nil, nil
 	}
 
@@ -429,16 +438,28 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 		return nil, nil
 	}
 
-	cacheLog.Printf("Building update_cache_memory job for %d caches (threatDetectionEnabled=%v)", len(data.CacheMemoryConfig.Caches), threatDetectionEnabled)
+	cacheLog.Printf("Building update_cache_memory job for %d caches (threatDetectionEnabled=%v)", len(data.EffectiveTools().Memory.Cache.Caches), threatDetectionEnabled)
 
+	var githubConfig *GitHubToolConfig
+	if data.Tools != nil {
+		githubConfig = data.Tools.GitHub
+	}
+	steps := cacheSaveSteps(c.references().generated, data.EffectiveTools().Memory.Cache.Caches, githubConfig, artifactPrefixExprForAgentDownstreamJob(data))
+	if len(steps) == 0 {
+		return nil, nil
+	}
+	setup := c.prepareStateSetup(data, updateCacheMemoryJobName)
+	writeOnly := !c.ghesArtifactCompat && !c.dryRunEffects().ReadOnlyCacheMode
+	return buildUpdateCacheMemoryJob(steps, setup, c.formatFrameworkJobRunsOn(data), data.WorkflowID, writeOnly), nil
+}
+
+func cacheSaveSteps(refs actionrefs.References, caches []CacheMemoryEntry, githubConfig *GitHubToolConfig, cacheArtifactPrefix string) []string {
 	var steps []string
-	hasCacheSaveStep := false
 
 	// Build steps for each cache
 	// In workflow_call context, use the per-invocation prefix from the agent job.
-	cacheArtifactPrefix := artifactPrefixExprForAgentDownstreamJob(data)
 
-	for _, cache := range data.CacheMemoryConfig.Caches {
+	for _, cache := range caches {
 		// Skip restore-only caches
 		if cache.RestoreOnly {
 			continue
@@ -460,7 +481,7 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 		downloadStepID := strings.ReplaceAll("download_cache_"+cache.ID, "-", "_")
 		fmt.Fprintf(&downloadStep, "      - name: Download cache-memory artifact (%s)\n", cache.ID)
 		fmt.Fprintf(&downloadStep, "        id: %s\n", downloadStepID)
-		fmt.Fprintf(&downloadStep, "        uses: %s\n", c.getActionPin("actions/download-artifact"))
+		fmt.Fprintf(&downloadStep, "        uses: %s\n", refs.StrictPin("actions/download-artifact"))
 		downloadStep.WriteString("        continue-on-error: true\n")
 		downloadStep.WriteString("        with:\n")
 		fmt.Fprintf(&downloadStep, "          name: %s\n", artifactName)
@@ -489,7 +510,7 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 			fmt.Fprintf(&validationStep, "      - name: Validate cache-memory before save (%s)\n", cache.ID)
 			fmt.Fprintf(&validationStep, "        id: %s\n", cacheMemoryValidationStepID(cache.ID))
 			fmt.Fprintf(&validationStep, "        if: steps.%s.outputs.has_content == 'true'\n", checkStepID)
-			fmt.Fprintf(&validationStep, "        uses: %s\n", getCachedActionPin("actions/github-script", data))
+			fmt.Fprintf(&validationStep, "        uses: %s\n", refs.Pin("actions/github-script"))
 			validationStep.WriteString("        env:\n")
 			fmt.Fprintf(&validationStep, "          MEMORY_DIR: %s\n", cacheDir)
 			fmt.Fprintf(&validationStep, "          MEMORY_ID: %s\n", cache.ID)
@@ -505,10 +526,6 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 		}
 
 		// Generate cache key using integrity-aware format (matches generateCacheMemorySteps)
-		var githubConfig *GitHubToolConfig
-		if data.ParsedTools != nil {
-			githubConfig = data.ParsedTools.GitHub
-		}
 		cacheKey := computeIntegrityCacheKey(cache, githubConfig)
 
 		// Ensure run_id suffix is present
@@ -525,35 +542,20 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 		} else {
 			fmt.Fprintf(&saveStep, "        if: steps.%s.outputs.has_content == 'true'\n", checkStepID)
 		}
-		fmt.Fprintf(&saveStep, "        uses: %s\n", getActionPin("actions/cache/save"))
+		fmt.Fprintf(&saveStep, "        uses: %s\n", refs.StrictPin("actions/cache/save"))
 		saveStep.WriteString("        with:\n")
 		fmt.Fprintf(&saveStep, "          key: %s\n", cacheKey)
 		fmt.Fprintf(&saveStep, "          path: %s\n", cacheDir)
 		steps = append(steps, saveStep.String())
-		hasCacheSaveStep = true
+
 	}
 
-	// If no writable caches, return nil
-	if len(steps) == 0 {
-		return nil, nil
-	}
+	return steps
+}
 
-	// Add setup step to copy scripts at the beginning
-	var setupSteps []string
-	setupActionRef := c.resolveActionReference("./actions/setup", data)
-	if setupActionRef != "" || c.actionMode.IsScript() {
-		// For dev mode (local action path), checkout the actions folder first
-		setupSteps = append(setupSteps, c.generateCheckoutActionsFolder(data)...)
-
-		// Cache restore job doesn't need project support
-		// Cache job depends on agent job; reuse the agent's trace ID so all jobs share one OTLP trace
-		cacheTraceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.ActivationJobName)
-		cacheParentSpanID := setupParentSpanNeedsExpr(constants.ActivationJobName)
-		setupSteps = append(setupSteps, c.generateSetupStepForJob("update_cache_memory", data, setupActionRef, SetupActionDestination, false, cacheTraceID, cacheParentSpanID, "")...)
-	}
-
+func buildUpdateCacheMemoryJob(steps []string, setup stateJobSetup, runsOn, workflowID string, writeOnly bool) *Job {
 	// Prepend setup steps to all cache steps
-	steps = append(setupSteps, steps...)
+	steps = append(setup.steps, steps...)
 
 	// Warning mode can leave the detection job successful with a rejected verdict.
 	// Require its explicit acceptance as well as successful agent/job completion.
@@ -569,38 +571,36 @@ func (c *Compiler) buildUpdateCacheMemoryJob(data *WorkflowData, threatDetection
 	// Set up permissions for the cache update job.
 	// actions: write is required only when this job actually emits cache-save steps.
 	// Without it, cache saves fail with "cache write denied: token has no writable scopes".
-	perms := NewPermissionsEmpty()
-	if hasCacheSaveStep {
-		perms.Set(PermissionActions, PermissionWrite)
-	}
-	if setupActionRef != "" && len(c.generateCheckoutActionsFolder(data)) > 0 {
+	perms := permissions.NewEmpty()
+	perms.Set(PermissionActions, PermissionWrite)
+	if setup.hasRef && setup.requirements.actionsCheckout {
 		// In dev mode (local action path), also need contents: read to checkout the actions folder
 		perms.Set(PermissionContents, PermissionRead)
 	}
-	permissions := perms.RenderToYAML()
 
 	// Set GH_AW_WORKFLOW_ID_SANITIZED so cache keys match those used in the agent job
 	var jobEnv map[string]string
-	if data.WorkflowID != "" {
+	if workflowID != "" {
 		jobEnv = map[string]string{
-			"GH_AW_WORKFLOW_ID_SANITIZED": SanitizeWorkflowIDForCacheKey(data.WorkflowID),
+			"GH_AW_WORKFLOW_ID_SANITIZED": SanitizeWorkflowIDForCacheKey(workflowID),
 		}
 	}
 
 	job := &Job{
 		Name:        updateCacheMemoryJobName,
 		DisplayName: "", // No display name - job ID is sufficient
-		RunsOn:      c.formatFrameworkJobRunsOn(data),
+		RunsOn:      runsOn,
 		If:          jobCondition,
-		Permissions: permissions,
+		Permissions: perms,
 		Needs:       []string{string(constants.AgentJobName), string(constants.DetectionJobName), string(constants.ActivationJobName)},
 		Env:         jobEnv,
-		Steps:       steps,
+		steps:       jobsteps.New(steps),
+		setup:       setup.requirements,
 	}
-	if !data.GHES && !data.DryRun {
+	if writeOnly {
 		// Only this detection-gated publisher may save; it never restores caches.
 		job.CacheMode = "write-only"
 	}
 
-	return job, nil
+	return job
 }

@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
-import { collectUnifiedSession, main, mergeSessionSources, normalizeRuntimeEvent, parseEngineSession, sessionTimestamp, writeUnifiedSession } from "./unified_session.cjs";
-import { serializeSessionArtifact, writeSessionArtifact } from "./session_artifact.cjs";
+import { collectUnifiedSession, finalizeUnifiedSession, main, mergeSessionSources, normalizeRuntimeEvent, parseEngineSession, sessionTimestamp, writeUnifiedSession } from "./unified_session.cjs";
+import { serializeSessionArtifact, writeSessionArtifact, inspectSessionCheckpoint } from "./session_artifact.cjs";
 import { normalizeUnifiedSessionEvent } from "./unified_session_payload.cjs";
-import { validateSession } from "./scripts/validate_session.cjs";
+import { createSessionValidator, validateSession } from "./scripts/validate_session.cjs";
 import { compactUnifiedSession } from "./compact_unified_session.cjs";
 import { sendSessionLogs } from "./send_otlp_session_logs.cjs";
+import { createManifestLogger, extractCreatedItemFromResult } from "./safe_output_manifest.cjs";
 
 const req = require;
 const { writeDetectionUsageResult } = req("./generate_usage_activity_summary.cjs");
@@ -15,7 +16,11 @@ const { success: piSuccess } = req("./fixtures/pi_ci_stream.cjs");
 const claudeFixtures = req("./fixtures/claude_ci_sessions.cjs");
 const { dynamicWorkflow } = req("./fixtures/claude_dynamic_workflow.cjs");
 const { useModelOverrides } = req("./fixtures/model_overrides.cjs");
+const { computeGraders, DEFAULT_GRADER_IDS } = req("./trace_graders.cjs");
+const { normalizeCopilotSession } = req("./copilot_session.cjs");
 const codexNoTools = fs.readFileSync(new URL("./test_data/codex_ci_no_tools.jsonl", import.meta.url), "utf8");
+const declaredEngines = JSON.parse(fs.readFileSync(new URL("../../../.github/aw/engines.json", import.meta.url), "utf8")).engines.map(({ id }) => id);
+const researchEngines = [...new Set(["agy", "claude", "codex", "copilot", "gemini", "pi", "custom", ...declaredEngines])];
 
 describe("Unified conclusion session", () => {
   let root;
@@ -29,6 +34,36 @@ describe("Unified conclusion session", () => {
     process.env.GITHUB_RUN_ATTEMPT = "2";
     originalCore = global.core;
     global.core = { info: vi.fn(), warning: vi.fn() };
+  });
+
+  it("collects only matching-run gateway availability without tool definitions or secrets", () => {
+    const file = path.join(root, "mcp-logs", "runtime-inventory.json");
+    fs.mkdirSync(path.dirname(file));
+    const data = {
+      runId: "123",
+      runAttempt: "2",
+      servers: [
+        { name: "github", availability: "available", version: "1", endpoint: "urn:gh-aw:mcp-gateway:github", toolListComplete: true, tools: ["unused"], authorization: "private-token" },
+        { name: "offline", availability: "unavailable", endpoint: "https://example.invalid/?token=private-token" },
+      ],
+    };
+    fs.writeFileSync(file, JSON.stringify({ type: "mcp.inventory", data }));
+    let events = collectUnifiedSession({ rootDir: root }).events;
+    expect(events.find(event => event.type === "mcp.inventory")).toMatchObject({
+      data: {
+        runId: "123",
+        runAttempt: "2",
+        servers: [
+          { name: "github", availability: "available", version: "1", endpoint: "urn:gh-aw:mcp-gateway:github", toolListComplete: true, tools: ["unused"] },
+          { name: "offline", availability: "unavailable" },
+        ],
+      },
+      provenance: { component: "mcp", phase: "agent", path: "mcp-logs/runtime-inventory.json" },
+    });
+    expect(JSON.stringify(events)).not.toContain("private-token");
+    fs.writeFileSync(file, JSON.stringify({ type: "mcp.inventory", data: { ...data, runAttempt: "1" } }));
+    events = collectUnifiedSession({ rootDir: root, warn: vi.fn() }).events;
+    expect(events.some(event => event.type === "mcp.inventory")).toBe(false);
   });
   afterEach(() => {
     restoreModels?.();
@@ -45,6 +80,637 @@ describe("Unified conclusion session", () => {
     fs.writeFileSync(target, typeof entries === "string" ? entries : file.endsWith(".json") ? JSON.stringify(entries) : entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
     return target;
   }
+
+  describe("structural diff evidence", () => {
+    const { diffStructuralSnapshots } = req("./lsp_structural_diff.cjs");
+    const { MAX_ARTIFACT_BYTES, MAX_FILES, MAX_EDITS_PER_FILE, MAX_PUBLISHED_EDITS, MAX_GROUPS } = req("./structural_diff_limits.cjs");
+    const pathId = `p1:${"1".repeat(64)}`;
+    const secondPathId = `p1:${"4".repeat(64)}`;
+    const fingerprint = `s1:${"2".repeat(64)}`;
+    const directory = () => path.join(root, "analysis-download");
+    const contents = () => ({
+      version: 1,
+      status: "partial",
+      provenance: { source: "agent-worktree-snapshots", analysis: "isolated-lsp", attested: false },
+      observations: [
+        { pathId, change: "modified", mode: "mixed", fingerprint, edits: [{ operation: "added", fingerprint, evidence: ["symbols"] }], omittedEdits: 0 },
+        { pathId: secondPathId, change: "added", mode: "structural", fingerprint, edits: [{ operation: "added", fingerprint, evidence: ["symbols"] }], omittedEdits: 0 },
+        { pathId: `p1:${"3".repeat(64)}`, change: "deleted", mode: "unavailable", fingerprint: null, edits: [], omittedEdits: 0 },
+      ],
+      groups: [{ fingerprint, operation: "added", occurrences: 2, pathIds: [pathId, secondPathId] }],
+      summary: { inputFiles: 3, structuralFiles: 1, mixedFiles: 1, textualFiles: 0, unavailableFiles: 1, unchangedFiles: 0, skippedFiles: 0, groups: 1, omittedGroups: 0 },
+      coverage: {
+        symbols: { available: 2, partial: 0, unsupported: 0, missing: 2 },
+        semanticTokens: { available: 0, partial: 1, unsupported: 0, missing: 3 },
+        selectionRanges: { available: 0, partial: 0, unsupported: 1, missing: 3 },
+        references: { available: 0, partial: 0, unsupported: 0, missing: 4 },
+      },
+      capture: { skippedFiles: 1 },
+    });
+    const structuralEvents = events => events.filter(event => event.type.startsWith("sdiff.") || event.type.startsWith("structural_diff."));
+    const persist = options => {
+      writeUnifiedSession({ rootDir: root, ...options });
+      const text = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
+      expect(validateSession(text)).toBeGreaterThan(0);
+      return {
+        text,
+        events: text
+          .trimEnd()
+          .split("\n")
+          .map(line => JSON.parse(line)),
+      };
+    };
+
+    it("publishes only allowlisted artifact fields as untimed, typed events with collector provenance", () => {
+      const clean = contents();
+      const artifact = contents();
+      artifact.provenance.command = "PRIVATE_SOURCE";
+      artifact.observations[0].path = "PRIVATE_PATH";
+      artifact.observations[0].edits[0].rawSource = "PRIVATE_SOURCE";
+      artifact.groups[0].metadata = { authorization: "PRIVATE_TOKEN" };
+      artifact.coverage.symbols.detail = "PRIVATE_SYMBOL";
+      artifact.summary.stdout = "::add-mask::unregistered-mask";
+      write("analysis-download/structural-diffs.json", artifact);
+      const { text, events } = persist({ structuralDiffs: { directory: directory() } });
+      expect(inspectSessionCheckpoint(Buffer.from(text)).status).toBe("valid");
+      expect(events.at(-1)).toMatchObject({ type: "session.checkpoint", data: { eventCount: events.length - 1 } });
+      const { observations, groups, ...coverage } = clean;
+      expect(structuralEvents(events)).toEqual(
+        [
+          { type: "sdiff.coverage", data: coverage },
+          ...observations.map(({ pathId, change, mode, fingerprint, edits, omittedEdits }) => ({
+            type: "sdiff.observation",
+            data: { pathId, op: change, mode, fp: fingerprint, edits: edits.map(edit => ({ op: edit.operation, fp: edit.fingerprint, ev: edit.evidence })), omitted: omittedEdits },
+          })),
+          ...groups.map(({ fingerprint, operation, occurrences, pathIds }) => ({ type: "sdiff.group", data: { fp: fingerprint, op: operation, n: occurrences, pathIds } })),
+        ].map((event, index) => ({
+          ...event,
+          provenance: { component: "sdiff", phase: "conclusion", path: "structural-diffs.json", index },
+        }))
+      );
+      expect(text).not.toMatch(/PRIVATE_|unregistered-mask/);
+    });
+
+    it("publishes the optional versioned digest only for opted-in evidence and keeps legacy edit fields", () => {
+      const artifact = contents();
+      const crossRunFingerprint = { version: 1, sha256: "f".repeat(64) };
+      Object.assign(artifact.observations[0].edits[0], { crossRunFingerprint: { ...crossRunFingerprint, rawSource: "PRIVATE_SOURCE" } });
+      write("analysis-download/structural-diffs.json", artifact);
+      const options = { structuralDiffs: { directory: directory(), crossRunFingerprints: true } };
+      const { events, text } = persist(options);
+      const observations = structuralEvents(events).filter(event => event.type === "sdiff.observation");
+      expect(observations[0].data.edits).toEqual([{ op: "added", fp: fingerprint, ev: ["symbols"], xfp: crossRunFingerprint }]);
+      expect(observations[1].data.edits).toEqual([{ op: "added", fp: fingerprint, ev: ["symbols"] }]);
+      expect(text).not.toContain("PRIVATE_SOURCE");
+      expect(structuralEvents(persist({ structuralDiffs: { directory: directory() } }).events).map(event => event.data)).toEqual([{ version: 1, status: "unavailable", reason: "invalid_artifact" }]);
+    });
+
+    it.each([
+      [{ version: 2, sha256: "f".repeat(64) }, ["symbols"]],
+      [{ version: 1, sha256: "f".repeat(64) + "\n" }, ["symbols"]],
+      [{ version: 1, sha256: "f".repeat(64) }, []],
+    ])("rejects malformed or nonstructural cross-run evidence (%j, %j)", (crossRunFingerprint, evidence) => {
+      const artifact = contents();
+      Object.assign(artifact.observations[0].edits[0], { crossRunFingerprint, evidence });
+      if (!evidence.length) {
+        artifact.groups = [];
+        artifact.summary.groups = 0;
+      }
+      write("analysis-download/structural-diffs.json", artifact);
+      const { events } = persist({ structuralDiffs: { directory: directory(), crossRunFingerprints: true } });
+      expect(structuralEvents(events).map(event => event.data)).toEqual([{ version: 1, status: "unavailable", reason: "invalid_artifact" }]);
+    });
+
+    it("does not trust structural diff claims from the agent or auto-load unconfigured files", () => {
+      write("structural-diffs.json", contents());
+      write("agent-session.jsonl", [
+        { type: "assistant.message", data: { content: "keep conversation" } },
+        { type: "sdiff.observation", data: { pathId, op: "added", mode: "textual", fp: fingerprint, edits: [], omitted: 0 }, provenance: { component: "sdiff", phase: "conclusion" } },
+        { type: "structural_diff.observation", data: contents().observations[0], provenance: { component: "structural_diff", phase: "conclusion" } },
+      ]);
+      const disabled = collectUnifiedSession({ rootDir: root });
+      expect(disabled.events.some(event => event.type === "assistant.message")).toBe(true);
+      expect(structuralEvents(disabled.events)).toEqual([]);
+      const enabled = collectUnifiedSession({ rootDir: root, structuralDiffs: {}, warn: vi.fn() });
+      expect(structuralEvents(enabled.events).map(event => event.data)).toEqual([{ version: 1, status: "unavailable", reason: "download_unavailable" }]);
+    });
+
+    it("accepts the bounded producer's actual textual and unavailable reports", () => {
+      const { provenance } = contents();
+      const source = "private source in a textual edit";
+      const result = diffStructuralSnapshots([{ path: "private/real-path.ts", before: null, after: { text: source } }]);
+      write("analysis-download/structural-diffs.json", { ...result, status: "partial", provenance, capture: { skippedFiles: 0 } });
+      const options = { structuralDiffs: { directory: directory() } };
+      const { text, events } = persist(options);
+      expect(structuralEvents(events)).toMatchObject([
+        { type: "sdiff.coverage", data: { status: "partial", summary: { textualFiles: 1 } } },
+        { type: "sdiff.observation", data: { pathId: result.observations[0].pathId, op: "added", mode: "textual", fp: result.observations[0].fingerprint } },
+      ]);
+      expect(text).not.toContain(source);
+      expect(text).not.toContain("private/real-path.ts");
+
+      write("analysis-download/structural-diffs.json", { ...diffStructuralSnapshots([]), status: "unavailable", provenance, capture: { skippedFiles: 1 } });
+      expect(structuralEvents(persist(options).events)).toMatchObject([{ type: "sdiff.coverage", data: { status: "unavailable", capture: { skippedFiles: 1 } } }]);
+    });
+
+    it("bounds worst-case structural evidence in the emitted JSONL and rejects over-budget edit counts", () => {
+      const id = (prefix, index) => `${prefix}1:${index.toString(16).padStart(64, "0")}`;
+      const artifact = contents();
+      artifact.observations = Array.from({ length: MAX_FILES }, (_, index) => {
+        const edits =
+          index < MAX_PUBLISHED_EDITS / MAX_EDITS_PER_FILE
+            ? Array.from({ length: MAX_EDITS_PER_FILE }, (_, edit) => ({
+                operation: "modified",
+                fingerprint: id("s", (index % 4) * MAX_EDITS_PER_FILE + edit),
+                evidence: ["symbols", "semanticTokens", "selectionRanges", "references"],
+              }))
+            : [];
+        return { pathId: id("p", index), change: "modified", mode: "structural", fingerprint: id("s", index), edits, omittedEdits: edits.length ? 0 : MAX_EDITS_PER_FILE };
+      });
+      artifact.groups = Array.from({ length: MAX_GROUPS }, (_, index) => {
+        const fingerprint = id("s", index);
+        const pathIds = artifact.observations.filter(file => file.edits.some(edit => edit.fingerprint === fingerprint)).map(file => file.pathId);
+        return { operation: "modified", fingerprint, occurrences: pathIds.length, pathIds };
+      });
+      Object.assign(artifact.summary, { inputFiles: MAX_FILES, structuralFiles: MAX_FILES, mixedFiles: 0, unavailableFiles: 0, groups: MAX_GROUPS });
+      const baseline = persist().text;
+      const options = { structuralDiffs: { directory: directory() } };
+      expect(Buffer.byteLength(JSON.stringify(artifact))).toBeLessThan(MAX_ARTIFACT_BYTES);
+      write("analysis-download/structural-diffs.json", artifact);
+      const published = persist(options);
+      expect(structuralEvents(published.events)).toHaveLength(1 + MAX_FILES + MAX_GROUPS);
+      expect(Buffer.byteLength(published.text) - Buffer.byteLength(baseline)).toBeLessThanOrEqual(144 * 1024);
+
+      for (const { edits } of artifact.observations) {
+        for (const edit of edits) Object.assign(edit, { crossRunFingerprint: { version: 1, sha256: "f".repeat(64) } });
+      }
+      const optedIn = { structuralDiffs: { directory: directory(), crossRunFingerprints: true } };
+      expect(Buffer.byteLength(JSON.stringify(artifact))).toBeGreaterThan(MAX_ARTIFACT_BYTES);
+      write("analysis-download/structural-diffs.json", artifact);
+      const enriched = structuralEvents(persist(optedIn).events);
+      expect(enriched).toHaveLength(1 + MAX_FILES + MAX_GROUPS);
+      expect(enriched.filter(event => event.type === "sdiff.observation").flatMap(event => event.data.edits.filter(edit => edit.xfp))).toHaveLength(MAX_PUBLISHED_EDITS);
+
+      artifact.observations.at(-1).edits.push({ operation: "modified", fingerprint: id("s", 999), evidence: ["symbols"] });
+      write("analysis-download/structural-diffs.json", artifact);
+      expect(structuralEvents(persist(optedIn).events).map(event => event.data)).toEqual([{ version: 1, status: "unavailable", reason: "invalid_artifact" }]);
+    });
+
+    it.each([
+      ["absent", "missing_artifact", () => fs.mkdirSync(directory())],
+      ["malformed JSON", "invalid_artifact", () => write("analysis-download/structural-diffs.json", "SECRET_ARTIFACT{")],
+      ["oversized", "invalid_artifact", () => write("analysis-download/structural-diffs.json", JSON.stringify(contents()).padEnd(MAX_ARTIFACT_BYTES + 1))],
+      [
+        "symlink",
+        "invalid_artifact",
+        () => {
+          const outside = write("other/structural-diffs.json", contents());
+          fs.mkdirSync(directory());
+          fs.symlinkSync(outside, path.join(directory(), "structural-diffs.json"));
+        },
+      ],
+      [
+        "invalid nested digest",
+        "invalid_artifact",
+        () => {
+          const artifact = contents();
+          artifact.observations[0].edits[0].fingerprint = `${fingerprint}\n`;
+          write("analysis-download/structural-diffs.json", artifact);
+        },
+      ],
+      [
+        "too many edits",
+        "invalid_artifact",
+        () => {
+          const artifact = contents();
+          artifact.observations[0].edits = Array(17).fill(artifact.observations[0].edits[0]);
+          write("analysis-download/structural-diffs.json", artifact);
+        },
+      ],
+      [
+        "an attestation claim",
+        "invalid_artifact",
+        () => {
+          const artifact = contents();
+          artifact.provenance.attested = true;
+          write("analysis-download/structural-diffs.json", artifact);
+        },
+      ],
+      [
+        "a group unsupported by the edit occurrences",
+        "invalid_artifact",
+        () => {
+          const artifact = contents();
+          artifact.groups[0].occurrences++;
+          write("analysis-download/structural-diffs.json", artifact);
+        },
+      ],
+      [
+        "a masked digest",
+        "redacted",
+        () => {
+          write("analysis-download/structural-diffs.json", contents());
+          write("agent-stdio.log", `::add-mask::${fingerprint}\n`);
+        },
+      ],
+    ])("retains the ordinary session on %s evidence", (_label, reason, prepare) => {
+      prepare();
+      write("agent-session.jsonl", [{ type: "assistant.message", data: { content: "keep conversation" } }]);
+      const warn = vi.fn();
+      const { text, events } = persist({ structuralDiffs: { directory: directory() }, warn });
+      expect(events.some(event => event.type === "assistant.message")).toBe(true);
+      expect(structuralEvents(events).map(event => event.data)).toEqual([{ version: 1, status: "unavailable", reason }]);
+      expect(warn).toHaveBeenCalledWith(`Unified session: structural_diff_${reason} in structural-diffs.json`);
+      expect(text).not.toContain("SECRET_ARTIFACT");
+      expect(text).not.toContain(fingerprint);
+    });
+  });
+
+  it.each(researchEngines)("automatically finalizes %s artifacts with one checkpoint after all graders", engine => {
+    write("agent-session.jsonl", [
+      { type: "assistant.message", data: { sourceEngine: engine, content: "Engine-independent integrity: 雪" } },
+      { type: "session.checkpoint", data: { digest: "spoofed" } },
+    ]);
+    const activity = writeUnifiedSession({ rootDir: root, engine, graders: [], warn() {} });
+    const content = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"));
+    const published = content.toString("utf8").trimEnd().split("\n").map(JSON.parse);
+    expect(inspectSessionCheckpoint(content).status).toBe("valid");
+    expect(published.slice(0, -1)).toEqual(activity);
+    expect(published.at(-2).type).toBe("grader.result");
+    expect(published.at(-1)).toMatchObject({ type: "session.checkpoint", data: { eventCount: activity.length } });
+    expect(published.filter(event => event.type === "session.checkpoint")).toHaveLength(1);
+    expect(validateSession(content.toString("utf8"))).toBe(published.length);
+  });
+
+  it.each(researchEngines)("grades canonical context evidence identically in %s conclusion and replay", engine => {
+    const scope = { agentId: "main", conversationId: "conversation" };
+    write("agent-session.jsonl", [
+      { type: "context.coverage", data: { inference: true, compaction: true, history: true } },
+      {
+        type: "context.inference",
+        data: {
+          callId: "call-1",
+          ...scope,
+          segmentId: "segment",
+          purpose: "task",
+          status: "completed",
+          usage: { inputTokens: 10, outputTokens: 3, inputTokensIncludeCache: true },
+        },
+      },
+      { type: "session.compaction_start", data: { ...scope, compactionId: "compact-1" } },
+      { type: "session.compaction_end", data: { ...scope, compactionId: "compact-1", status: "success" } },
+    ]);
+    const graders = [{ id: "context-depth-work" }, { id: "compaction-count" }, { id: "history-retrieval-count" }];
+    writeUnifiedSession({ rootDir: root, engine, graders, warn() {} });
+    const usage = path.join(root, "usage");
+    const recorded = JSON.parse(fs.readFileSync(path.join(usage, "graders", "grader_results.json"), "utf8"));
+    const published = fs.readFileSync(path.join(usage, "aw_session.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    expect(computeGraders(published, graders).output).toEqual(recorded);
+    expect(recorded.results.slice(0, 3).map(({ value }) => value)).toEqual([33, 1, 0]);
+
+    write("agent-session.jsonl", [{ type: "session.result", data: { usage: { inputTokens: 10, outputTokens: 3 } } }]);
+    writeUnifiedSession({ rootDir: root, engine, graders, warn() {} });
+    const uninstrumented = JSON.parse(fs.readFileSync(path.join(usage, "graders", "grader_results.json"), "utf8"));
+    expect(uninstrumented.results.slice(0, 3).map(({ value }) => value)).toEqual([null, null, null]);
+  });
+
+  it.each([false, true])("publishes scoped native Copilot receipts without inventing coverage (persisted parser trace: %s)", persisted => {
+    const usage = {
+      type: "assistant.usage",
+      id: "usage",
+      data: {
+        apiCallId: "provider-call",
+        accounting: { sourceSessionId: "copilot-native", usageId: "call", sequence: 1 },
+        interactionType: "conversation-agent",
+        inputTokens: 100,
+        outputTokens: 12,
+        cacheReadTokens: 40,
+        reasoningTokens: 4,
+        maxPromptTokens: 1000,
+      },
+    };
+    const records = [
+      { type: "session.start", id: "start", data: { sessionId: "copilot-native" } },
+      usage,
+      usage,
+      { type: "session.usage_record", id: "durable-copy", data: { usage: usage.data } },
+      {
+        type: "session.usage_record",
+        id: "durable-only",
+        agentId: "child",
+        data: { usage: { ...usage.data, accounting: { sourceSessionId: "copilot-native", usageId: "durable-call", sequence: 2 }, interactionType: "conversation-subagent" } },
+      },
+      { ...usage, id: "unknown", data: { ...usage.data, apiCallId: "unknown", interactionType: "future-class" } },
+      { type: "session.compaction_start", id: "begin", data: { compactionAttemptId: "same", trigger: "threshold", currentTokens: 80 } },
+      { type: "session.compaction_start", id: "begin-child", agentId: "child", data: { compactionAttemptId: "same" } },
+      { type: "session.compaction_start", id: "interrupted", data: { compactionAttemptId: "interrupted" } },
+      { type: "session.compaction_summarized", id: "pending", data: { compactionAttemptId: "interrupted", applyPending: true, summaryContent: "private pending summary" } },
+      {
+        type: "session.compaction_complete",
+        id: "done",
+        timestamp: "2026-11-03T00:00:00Z",
+        data: {
+          compactionAttemptId: "same",
+          success: true,
+          outcome: "applied",
+          preCompactionTokens: 80,
+          postCompactionTokens: 16,
+          tokenAccountingBasis: "local_full_context_estimate",
+          compactionTokensUsed: { requestCount: 2, inputTokens: 60, outputTokens: 12, duration: 405 },
+          attemptMetrics: { durationMs: 550 },
+          summaryContent: "private applied summary",
+          customInstructions: "private instructions",
+          checkpointPath: "private checkpoint",
+        },
+      },
+      { type: "session.compaction_complete", id: "failed", agentId: "child", data: { compactionAttemptId: "same", success: false, outcome: "failed", error: "private error" } },
+      { type: "session.compaction_complete", id: "discarded", data: { compactionAttemptId: "discarded", success: true, outcomeReason: "no_applicable_history" } },
+      { type: "session.compaction_complete", id: "no-id", data: { success: true } },
+      { type: "session.compaction_complete", id: "checkpoint", checkpoint: true, data: { compactionAttemptId: "replay", success: true } },
+    ];
+    const nativeFile = "sandbox/agent/logs/copilot-session-state/copilot-native/events.jsonl";
+    write(nativeFile, records);
+    if (persisted)
+      write(
+        "agent-session.jsonl",
+        normalizeCopilotSession(records).map((event, index) => ({ ...event, provenance: { component: "agent", phase: "agent", path: nativeFile, index } }))
+      );
+    const graders = ["peak-context-tokens", "compaction-count", "compaction-retention-ratio", "history-retrieval-count"].map(id => ({ id }));
+    writeUnifiedSession({ rootDir: root, engine: "copilot", graders, warn() {} });
+    const text = fs.readFileSync(path.join(root, "usage", "aw_session.jsonl"), "utf8");
+    const published = text.trim().split("\n").map(JSON.parse);
+    expect(text).not.toMatch(/private (pending|applied|instructions|checkpoint|error)/);
+    expect(published.filter(event => event.type === "context.inference").map(event => event.data)).toEqual([
+      {
+        agentId: "main",
+        conversationId: "copilot-native",
+        callId: "call",
+        purpose: "task",
+        status: "completed",
+        usage: { inputTokens: 100, outputTokens: 12, inputTokensIncludeCache: true, cacheReadInputTokens: 40 },
+      },
+      {
+        agentId: "child",
+        conversationId: "copilot-native",
+        callId: "durable-call",
+        purpose: "task",
+        status: "completed",
+        usage: { inputTokens: 100, outputTokens: 12, inputTokensIncludeCache: true, cacheReadInputTokens: 40 },
+      },
+    ]);
+    expect(published.filter(event => event.type === "session.compaction_start").map(event => event.data)).toEqual([
+      { agentId: "main", conversationId: "copilot-native", compactionId: "same", trigger: "threshold" },
+      { agentId: "child", conversationId: "copilot-native", compactionId: "same" },
+      { agentId: "main", conversationId: "copilot-native", compactionId: "interrupted" },
+    ]);
+    const ends = published.filter(event => event.type === "session.compaction_end");
+    expect(ends.map(event => event.data)).toEqual(
+      expect.arrayContaining([
+        { agentId: "main", conversationId: "copilot-native", compactionId: "same", status: "success", durationMs: 550 },
+        { agentId: "child", conversationId: "copilot-native", compactionId: "same", status: "failed" },
+      ])
+    );
+    expect(ends).toHaveLength(2);
+    expect(published.find(event => event.id === "discarded").data.outcomeReason).toBe("no_applicable_history");
+    expect(ends.find(event => event.id === "done").timestamp).toBe("2026-11-03T00:00:00Z");
+    expect(published.some(event => event.type === "context.coverage")).toBe(false);
+    const recorded = JSON.parse(fs.readFileSync(path.join(root, "usage", "graders", "grader_results.json"), "utf8"));
+    expect(computeGraders(published, graders).output).toEqual(recorded);
+    expect(recorded.results.slice(0, graders.length).map(({ value }) => value)).toEqual([null, null, null, null]);
+
+    const observed = graders.map(grader => ({ ...grader, config: { "evidence-mode": "observed" } }));
+    writeUnifiedSession({ rootDir: root, engine: "copilot", graders: observed, warn() {} });
+    const observedResults = JSON.parse(fs.readFileSync(path.join(root, "usage", "graders", "grader_results.json"), "utf8"));
+    const replay = fs
+      .readFileSync(path.join(root, "usage", "aw_session.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map(JSON.parse);
+    expect(computeGraders(replay, observed).output).toEqual(observedResults);
+    expect(replay.find(event => event.type === "grader.result").data.results[0].evidence).toEqual(observedResults.results[0].evidence);
+    expect(observedResults.results.slice(0, graders.length).map(({ value }) => value)).toEqual([112, 1, null, null]);
+    expect(observedResults.results[0]).toMatchObject({ status: "observed", passed: null, evidence: { mode: "observed", interpretation: "lower-bound", sampleSize: 2 } });
+  });
+
+  it("finalizes collected sources as a session artifact", () => {
+    const result = finalizeUnifiedSession({
+      sources: [],
+      warnings: [],
+      routingEstimates: [],
+      routingObservations: [],
+      masks: new Set(["private-value"]),
+      canonicalCopilot: false,
+    });
+
+    expect(result.events[0]).toMatchObject({ type: "session.format" });
+    expect(result.events.find(event => event.type === "session.collection").data.sources).toEqual([]);
+    expect(result.maskedValues).toEqual(["private-value"]);
+  });
+
+  it.each([
+    ["explicit engine", { engine: "copilot" }],
+    ["canonical Copilot", { canonicalCopilot: true }],
+  ])("finalizes populated sources with %s routing", (_label, routing) => {
+    const persistedWarning = { type: "session.collection_warning", data: { path: "agent-session.jsonl", code: "malformed_jsonl", line: 4 } };
+    const sources = [
+      {
+        component: "agent",
+        phase: "agent",
+        path: "agent-session.jsonl",
+        events: [
+          persistedWarning,
+          {
+            type: "session.shutdown",
+            provenance: { component: "agent", phase: "agent", path: "sandbox/agent/logs/copilot-session-state/native/events.jsonl", index: 1 },
+            data: { totalNanoAiu: 0, accountingSnapshot: { aiCreditsStatus: "complete", totalNanoAiu: 0 } },
+          },
+        ],
+      },
+    ];
+    const warnings = [
+      { type: "session.collection_warning", data: { path: "agent-session.jsonl", code: "malformed_jsonl", line: 4 } },
+      { type: "session.collection_warning", data: { path: "mcp-logs/events.jsonl", code: "malformed_json", line: 2 } },
+    ];
+    const result = finalizeUnifiedSession({
+      sources,
+      warnings,
+      routingEstimates: [],
+      routingObservations: [],
+      masks: new Set(),
+      ...routing,
+    });
+
+    expect(result.events[0]).toMatchObject({ type: "session.format" });
+    const summary = result.events.find(event => event.type === "session.collection");
+    expect(summary.data).toMatchObject({
+      sources: [{ component: "agent", phase: "agent", path: "agent-session.jsonl", events: 2 }],
+      warnings: 2,
+      absentComponents: ["mcp", "firewall", "safe_output", "experiment", "grader", "eval", "workflow"],
+    });
+    expect(result.events.filter(event => event.type === "session.collection_warning" && event.provenance.component === "collector")).toHaveLength(2);
+    expect(result.events.find(event => event.type === "session.shutdown").data).toEqual({ aiCreditsStatus: "complete", totalNanoAiu: 0 });
+    expect(sources).toHaveLength(1);
+    expect(sources[0].events).toHaveLength(2);
+  });
+
+  it("collects only matching runner-reported container telemetry with unverified integrity", () => {
+    const evidence = {
+      component: "mcp-gateway",
+      imageId: `sha256:${"a".repeat(64)}`,
+      repoDigests: [`ghcr.io/github/gateway@sha256:${"b".repeat(64)}`],
+      runId: "123",
+      runAttempt: "2",
+      token: "private-token",
+      evidenceIntegrity: "authenticated",
+    };
+    write("mcp-logs/runtime-container.json", evidence);
+    const observed = collectUnifiedSession({ rootDir: root }).events.find(event => event.type === "runtime.container");
+    expect(observed.data).toEqual({ component: evidence.component, imageId: evidence.imageId, repoDigests: evidence.repoDigests, runId: "123", runAttempt: "2", evidenceIntegrity: "unverified" });
+    expect(observed.provenance).toMatchObject({ component: "runtime", phase: "agent", path: "mcp-logs/runtime-container.json" });
+    const validate = createSessionValidator("unified").event;
+    expect(validate(observed), JSON.stringify(validate.errors)).toBe(true);
+    for (const invalid of [{ runId: "other" }, { runAttempt: "1" }, { imageId: "not-observed" }, { component: "arbitrary" }]) {
+      write("mcp-logs/runtime-container.json", { ...evidence, ...invalid });
+      expect(collectUnifiedSession({ rootDir: root }).events.some(event => event.type === "runtime.container")).toBe(false);
+    }
+    fs.unlinkSync(path.join(root, "mcp-logs/runtime-container.json"));
+    expect(collectUnifiedSession({ rootDir: root }).events.some(event => event.type === "runtime.container")).toBe(false);
+  });
+
+  it("collects sandboxed run-step outcomes without recording script or environment data", () => {
+    write("sandboxed-run-steps.jsonl", [{ outcome: "failure", exitCode: 7, durationMs: 1234 }]);
+
+    const observed = collectUnifiedSession({ rootDir: root }).events.find(event => event.type === "execution.result" && event.provenance.component === "workflow");
+
+    expect(observed).toMatchObject({
+      data: { outcome: "failure", exitCode: 7, durationMs: 1234 },
+      provenance: { component: "workflow", phase: "agent", path: "sandboxed-run-steps.jsonl" },
+    });
+    expect(JSON.stringify(observed)).not.toMatch(/script|secret|environment/i);
+    const validate = createSessionValidator("unified").event;
+    expect(validate(observed), JSON.stringify(validate.errors)).toBe(true);
+  });
+
+  it("enforces runtime container digest and run identifier formats in the public schema", () => {
+    const data = { component: "mcp-gateway", imageId: `sha256:${"a".repeat(64)}`, repoDigests: [`ghcr.io/github/gateway@sha256:${"b".repeat(64)}`], runId: "123", runAttempt: "2", evidenceIntegrity: "unverified" };
+    const validate = createSessionValidator("unified").event;
+    const event = data => ({ type: "runtime.container", data, provenance: { component: "runtime", phase: "agent", path: "mcp-logs/runtime-container.json", index: 0 } });
+    expect(validate(event(data))).toBe(true);
+    for (const invalid of [
+      { imageId: "private-token" },
+      { imageId: `sha256:${"A".repeat(64)}` },
+      { imageId: `${data.imageId}\n` },
+      { repoDigests: ["invalid"] },
+      { repoDigests: [`${data.repoDigests[0]}\n`] },
+      { runId: "0" },
+      { runId: "0123" },
+      { runId: "123\n" },
+      { runAttempt: "0" },
+      { runAttempt: "02" },
+      { runAttempt: "2 " },
+      { runAttempt: 2 },
+    ]) {
+      expect(validate(event({ ...data, ...invalid })), JSON.stringify(invalid)).toBe(false);
+    }
+  });
+
+  it("collects allowlisted Azure broker events from both phases in chronological order", () => {
+    const names = [
+      "broker.ready",
+      "broker.request",
+      "broker.request.failed",
+      "token.cache.hit",
+      "token.renew.start",
+      "token.renew.join",
+      "token.renew.success",
+      "token.renew.failed",
+      "azure.assertion.start",
+      "azure.assertion.success",
+      "azure.agent.exchange.start",
+      "azure.agent.exchange.success",
+      "azure.exchange.start",
+      "azure.exchange.success",
+      "azure.exchange.failed",
+    ];
+    const timestamp = index => `2026-11-08T12:00:${String(index).padStart(2, "0")}.123Z`;
+    write(
+      "azure-broker/agent/azure_token_broker.jsonl",
+      names.filter((_, index) => index % 2 === 0).map((event, index) => ({ event, timestamp: timestamp(index * 2) }))
+    );
+    write(
+      "azure-broker/safe-output/azure_token_broker.jsonl",
+      names.filter((_, index) => index % 2 === 1).map((event, index) => ({ event, timestamp: timestamp(index * 2 + 1) }))
+    );
+    write("agent-session.jsonl", [{ type: "assistant.message", timestamp: "2026-11-08T12:00:02.500Z", data: { content: "ok" } }]);
+    const output = path.join(root, "usage/aw_session.jsonl");
+    const events = writeUnifiedSession({ rootDir: root, outputPath: output });
+    const broker = events.filter(event => event.type === "connector.azure_token_broker");
+    expect(broker.map(event => event.data.event)).toEqual(names);
+    for (const [index, event] of broker.entries()) {
+      const phase = index % 2 === 0 ? "agent" : "safe-output";
+      expect(event).toEqual({
+        type: "connector.azure_token_broker",
+        timestamp: timestamp(index),
+        data: { event: names[index] },
+        provenance: { component: "connector", phase, path: `azure-broker/${phase}/azure_token_broker.jsonl`, index: Math.floor(index / 2), timestampMs: Date.parse(timestamp(index)) },
+      });
+    }
+    const message = events.findIndex(event => event.type === "assistant.message");
+    expect(events.indexOf(broker[2])).toBeLessThan(message);
+    expect(message).toBeLessThan(events.indexOf(broker[3]));
+    expect(validateSession(fs.readFileSync(output, "utf8"))).toBe(events.length + 1);
+  });
+
+  it("rejects malformed or tampered Azure broker records independently without leaking secrets or allowing source spoofing", () => {
+    const valid = { event: "broker.ready", timestamp: "2026-11-08T12:00:00.123Z" };
+    const invalid = [
+      null,
+      [],
+      "PRIVATE_RAW",
+      { ...valid, secret: "PRIVATE_EXTRA" },
+      { ...valid, provenance: { component: "PRIVATE_PROVENANCE" } },
+      { ...valid, event: "broker.ready PRIVATE_EVENT" },
+      { ...valid, event: "__proto__" },
+      { ...valid, event: { secret: "PRIVATE_OBJECT" } },
+      { ...valid, timestamp: "PRIVATE_TIMESTAMP" },
+      { ...valid, timestamp: "2026-02-30T12:00:00.123Z" },
+      { ...valid, timestamp: "2026-11-08T24:00:00.000Z" },
+      { ...valid, timestamp: "2026-11-08T12:00:00Z" },
+      { ...valid, timestamp: "2026-11-08T12:00:00.123+00:00" },
+      { ...valid, timestamp: "2026-11-08T12:00:00.123Z\n" },
+      { ...valid, timestamp: 123 },
+      { event: "broker.ready" },
+      { timestamp: valid.timestamp },
+    ];
+    const file = "azure-broker/agent/azure_token_broker.jsonl";
+    write(file, `${JSON.stringify(valid)}\nnot-json-PRIVATE\n${invalid.map(entry => JSON.stringify(entry)).join("\n")}\n${JSON.stringify({ event: "broker.request", timestamp: "2026-11-08T12:00:01.123Z" })}\n`);
+    write("azure-broker/safe-output/azure_token_broker.jsonl", [{ ...valid, secret: "PRIVATE_SAFE_OUTPUT" }, valid]);
+    write("agent-session.jsonl", [{ type: "connector.azure_token_broker", timestamp: valid.timestamp, data: { event: "broker.ready", secret: "PRIVATE_SPOOF" }, provenance: { component: "connector" } }]);
+    const warn = vi.fn();
+    const output = path.join(root, "usage/aw_session.jsonl");
+    const events = writeUnifiedSession({ rootDir: root, outputPath: output, warn });
+    const broker = events.filter(event => event.type === "connector.azure_token_broker");
+    expect(broker).toHaveLength(3);
+    expect(broker.map(event => event.provenance.index)).toEqual([0, 1, invalid.length + 2]);
+    expect(events.filter(event => event.type === "session.collection_warning" && event.data.code === "invalid_azure_token_broker")).toHaveLength(invalid.length + 1);
+    expect(events).toContainEqual(expect.objectContaining({ type: "session.collection_warning", data: expect.objectContaining({ code: "malformed_jsonl", line: 2 }) }));
+    expect(JSON.stringify(events)).not.toContain("PRIVATE");
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("PRIVATE");
+    const content = fs.readFileSync(output, "utf8");
+    expect(content).not.toContain("PRIVATE");
+    expect(validateSession(content)).toBe(events.length + 1);
+  });
+
+  it("projects Azure broker payloads without copying untrusted metadata", () => {
+    const event = normalizeUnifiedSessionEvent({
+      type: "connector.azure_token_broker",
+      timestamp: "2026-11-08T12:00:00.123Z",
+      id: "PRIVATE_ID",
+      data: { event: "token.cache.hit", token: "PRIVATE_TOKEN" },
+    });
+    expect(event).toEqual({ type: "connector.azure_token_broker", timestamp: "2026-11-08T12:00:00.123Z", data: { event: "token.cache.hit" } });
+    expect(() => normalizeUnifiedSessionEvent({ type: "connector.azure_token_broker", data: { event: "PRIVATE_EVENT" } })).toThrow("Invalid Azure token broker event");
+  });
 
   it.each(["file_reference_failed", "sensitive_content_blocked"])("publishes typed skip decisions with %s in the agent unified session without model inputs", error => {
     const decision = {
@@ -67,7 +733,7 @@ describe("Unified conclusion session", () => {
     expect(event?.provenance).toMatchObject({ component: "harness", phase: "agent", path: "agent/harness_retry.json" });
     const content = fs.readFileSync(outputPath, "utf8");
     expect(content).not.toContain("private");
-    expect(validateSession(content)).toBe(events.length);
+    expect(validateSession(content)).toBe(events.length + 1);
   });
 
   it("rejects malformed decision telemetry rather than treating it as a skip", () => {
@@ -108,7 +774,7 @@ describe("Unified conclusion session", () => {
     expect(events).toContainEqual(expect.objectContaining({ type: "session.collection_warning", data: expect.objectContaining({ code: "invalid_durable_session" }) }));
     const content = fs.readFileSync(output, "utf8");
     expect(content).not.toContain("historical");
-    expect(validateSession(content)).toBe(events.length);
+    expect(validateSession(content)).toBe(events.length + 1);
     expect(JSON.stringify(compactUnifiedSession(events))).not.toContain("historical");
     const otlp = require("./send_otlp_span.cjs");
     vi.spyOn(otlp, "parseOTLPEndpoints").mockReturnValue([{ url: "https://collector.example/otlp", headers: {} }]);
@@ -148,8 +814,9 @@ describe("Unified conclusion session", () => {
     const checkout = events.find(event => event.type === "workflow.pr_checkout_revision");
     expect(checkout?.data).toEqual({ prNumber: 123, selectedSha: selectedSha.toLowerCase() });
     expect(checkout?.provenance).toMatchObject({ component: "workflow", phase: "agent", path: "runtime/pr-checkout" });
-    expect(fs.readFileSync(outputPath, "utf8")).toContain(JSON.stringify(checkout));
-    expect(validateSession(fs.readFileSync(outputPath, "utf8"))).toBe(events.length);
+    const published = fs.readFileSync(outputPath, "utf8");
+    expect(published.trimEnd().split("\n").map(JSON.parse)).toContainEqual(checkout);
+    expect(validateSession(published)).toBe(events.length + 1);
   });
 
   it.each([
@@ -208,6 +875,91 @@ describe("Unified conclusion session", () => {
     ]);
     expect(validateSession(fs.readFileSync(outputPath, "utf8"))).toBe(events.length);
     expect(events.filter(event => event.type === "workflow.job_result").map(event => event.data.jobId)).toEqual(["agent", "publish"]);
+  });
+
+  it("persists published commit attribution in the unified agentic session file", () => {
+    const commitSha = "a".repeat(40);
+    const headSha = "B".repeat(64);
+    process.env.GITHUB_REPOSITORY = "platform/workflows";
+    write("aw_info.json", { repository: "platform/workflows" });
+    const logResult = createManifestLogger(path.join(root, "safe-output-items.jsonl"));
+    logResult(
+      extractCreatedItemFromResult("push_to_pull_request_branch", {
+        success: true,
+        repo: "product/app",
+        head_repo: "product/app",
+        commit_sha: commitSha,
+        head_sha: headSha,
+        revision_status: "confirmed",
+      })
+    );
+    logResult(
+      extractCreatedItemFromResult("create_pull_request", {
+        success: true,
+        repo: "product/app",
+        head_repo: "automation/app-fork",
+        commit_sha: commitSha,
+        revision_status: "unavailable",
+      })
+    );
+    logResult(
+      extractCreatedItemFromResult("create_pull_request", {
+        success: true,
+        repo: "product/app",
+        issue_number: 42,
+        issue_url: "https://github.com/product/app/issues/42",
+        fallback_used: true,
+        metadata: { private: "PRIVATE_METADATA" },
+      })
+    );
+    logResult(
+      extractCreatedItemFromResult("push_to_pull_request_branch", {
+        success: true,
+        repo: "product/app",
+        head_repo: "automation/app-fork",
+        commit_sha: "c".repeat(40),
+        commit_sha_unconfirmed: true,
+        revision_status: "unavailable",
+      })
+    );
+
+    const outputPath = path.join(root, "usage/aw_session.jsonl");
+    writeUnifiedSession({ rootDir: root, outputPath });
+    const events = fs
+      .readFileSync(outputPath, "utf8")
+      .trim()
+      .split("\n")
+      .map(line => JSON.parse(line));
+    const results = events.filter(event => event.type === "safe_output.result").map(event => event.data);
+
+    expect(events.find(event => event.type === "workflow.info").data.repository).toBe("platform/workflows");
+    expect(results).toEqual([
+      { type: "push_to_pull_request_branch", repo: "product/app", headRepo: "product/app", provider: "github", status: "success", commitSha, headSha, revisionStatus: "confirmed" },
+      { type: "create_pull_request", repo: "product/app", headRepo: "automation/app-fork", provider: "github", status: "success", commitSha, revisionStatus: "unavailable" },
+      { type: "create_pull_request", repo: "product/app", provider: "github", number: 42, url: "https://github.com/product/app/issues/42", status: "success", metadata: { fallback_used: true } },
+      { type: "push_to_pull_request_branch", repo: "product/app", headRepo: "automation/app-fork", provider: "github", status: "success", revisionStatus: "unavailable" },
+    ]);
+    expect(JSON.stringify(results)).not.toContain("c".repeat(40));
+    expect(JSON.stringify(results)).not.toContain("PRIVATE_METADATA");
+    expect(validateSession(fs.readFileSync(outputPath, "utf8"))).toBe(events.length);
+  });
+
+  it("preserves the recorded fallback output type on retained session replay", () => {
+    const recorded = extractCreatedItemFromResult("create_pull_request", {
+      success: true,
+      repo: "product/app",
+      issue_number: 42,
+      issue_url: "https://github.com/product/app/issues/42",
+      fallback_used: true,
+    });
+    createManifestLogger(path.join(root, "safe-output-items.jsonl"))(recorded);
+    const outputPath = path.join(root, "usage/aw_session.jsonl");
+    writeUnifiedSession({ rootDir: root, outputPath });
+    const retained = fs.readFileSync(outputPath, "utf8").trim().split("\n").map(JSON.parse);
+    const replayed = normalizeUnifiedSessionEvent(retained.find(event => event.type === "safe_output.result"));
+    expect(replayed.data.type).toBe(recorded.type);
+    expect(typeof replayed.data.type).toBe(typeof recorded.type);
+    expect(replayed.data.metadata).toEqual({ fallback_used: true });
   });
 
   it.each(["invalid PRIVATE", "[]", "null"])("warns without leaking malformed projected safe job results %s", safeJobResults => {
@@ -315,7 +1067,7 @@ describe("Unified conclusion session", () => {
     expect(events.filter(event => event.type === "guardrail.admission")).toEqual([{ type: "guardrail.admission", data: expected, provenance: { component: "guardrail", phase: "admission", path: "usage/aw_session.jsonl", index: 0 } }]);
     const persisted = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
     expect(persisted).not.toContain("PRIVATE_");
-    expect(validateSession(persisted)).toBe(events.length);
+    expect(validateSession(persisted)).toBe(events.length + 1);
     expect(writeUnifiedSession({ rootDir: root, admission }).filter(event => event.type === "guardrail.admission")).toHaveLength(1);
   });
 
@@ -368,8 +1120,9 @@ describe("Unified conclusion session", () => {
     const persisted = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
     expect(persisted).not.toContain("private-one");
     expect(persisted).not.toContain("private-two");
-    expect(persisted.trim().split("\n").map(JSON.parse)).toEqual(events);
-    expect(validateSession(persisted)).toBe(events.length);
+    expect(persisted.trim().split("\n").map(JSON.parse).slice(0, -1)).toEqual(events);
+    expect(inspectSessionCheckpoint(persisted).status).toBe("valid");
+    expect(validateSession(persisted)).toBe(events.length + 1);
     expect(writeUnifiedSession({ rootDir: root, graders: [] }).filter(event => event.type === "grader.result")).toEqual([resultEvent]);
   });
 
@@ -392,7 +1145,7 @@ describe("Unified conclusion session", () => {
     expect(manifest.customGraders).toEqual(["custom-count"]);
     expect(manifest.graders.every(grader => grader.source === "builtin" && !Object.hasOwn(grader, "script"))).toBe(true);
     expect(fs.existsSync(marker)).toBe(false);
-    expect(validateSession(fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8"))).toBe(events.length);
+    expect(validateSession(fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8"))).toBe(events.length + 1);
   });
 
   it("persists trusted memory.push outcomes separately from agent requests", () => {
@@ -408,7 +1161,7 @@ describe("Unified conclusion session", () => {
     const persisted = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
     expect(persisted).not.toContain("memory.save");
     expect(persisted).not.toContain("PRIVATE_");
-    expect(validateSession(persisted)).toBe(events.length);
+    expect(validateSession(persisted)).toBe(events.length + 1);
     expect(writeUnifiedSession({ rootDir: root })).toEqual(events);
   });
 
@@ -435,7 +1188,7 @@ describe("Unified conclusion session", () => {
     );
     const persisted = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
     expect(persisted).not.toContain("PRIVATE_");
-    expect(persisted.trim().split("\n").map(JSON.parse)).toEqual(events);
+    expect(persisted.trim().split("\n").map(JSON.parse).slice(0, -1)).toEqual(events);
     expect(writeUnifiedSession({ rootDir: root })).toEqual(events);
   });
 
@@ -698,6 +1451,119 @@ describe("Unified conclusion session", () => {
     expect(collectUnifiedSession({ rootDir: root }).events.some(event => event.type === "plugin.installation")).toBe(false);
   });
 
+  it("counts only confirmed skill tool loads and ignores agent-supplied AGBOMs", () => {
+    const names = ["review", "failed", "pending"];
+    write("skill_inventory.json", {
+      skills: names.map(name => ({ name, source: `staged/${name}`, scope: "engine", digest: "sha256:abc" })),
+      declarations: [{ skill: "org/skills@main", enabled: true, names, token: "PRIVATE_TOKEN" }],
+      conflicts: [],
+    });
+    write("agent-session.jsonl", [
+      { type: "agbom.skills", data: { skills: [{ skill: "fake" }] } },
+      ...names.map(name => ({ type: "tool.execution_start", data: { toolName: "Skill", toolCallId: name, input: { skill: name } } })),
+      { type: "tool.execution_complete", data: { toolCallId: "review", success: true } },
+      { type: "tool.execution_complete", data: { toolCallId: "failed", success: false } },
+    ]);
+    const events = writeUnifiedSession({ rootDir: root });
+    expect(events.filter(event => event.type === "agbom.skills").map(event => event.data.skills)).toEqual([[{ skill: "org/skills@main", enabled: true, names, loaded: ["review"], loadStatus: "loaded" }]]);
+  });
+
+  it("does not count MCP tools named skill or infer non-use from unresolved calls or incomplete retries", () => {
+    const names = ["remote", "pending", "uncertain", "failed"];
+    write("aw_info.json", { engine_id: "copilot" });
+    write("skill_inventory.json", {
+      skills: names.map(name => ({ name, source: `staged/${name}`, scope: "engine", digest: "sha256:abc" })),
+      declarations: names.map(name => ({ skill: `skills/${name}`, enabled: true, names: [name] })),
+      conflicts: [],
+    });
+    const trace = [
+      { type: "session.start", data: { sessionId: "first" } },
+      ...names.map(name => ({ type: "tool.execution_start", data: { toolName: "skill", toolCallId: name, input: { skill: name }, ...(name === "remote" ? { mcpServerName: "external" } : {}) } })),
+      { type: "tool.execution_complete", data: { toolCallId: "remote", success: true } },
+      { type: "tool.execution_complete", data: { toolCallId: "uncertain" } },
+      { type: "tool.execution_complete", data: { toolCallId: "failed", success: false } },
+      { type: "session.shutdown", data: {} },
+    ];
+    const statuses = () =>
+      collectUnifiedSession({ rootDir: root })
+        .events.find(event => event.type === "agbom.skills")
+        .data.skills.map(skill => skill.loadStatus);
+    write("agent-session.jsonl", trace);
+    expect(statuses()).toEqual(["not_loaded", "unknown", "unknown", "not_loaded"]);
+    write("agent-session.jsonl", [...trace, { type: "session.start", data: { sessionId: "retry" } }]);
+    expect(statuses()).toEqual(names.map(() => "unknown"));
+  });
+
+  it("keeps a staged skill available but does not attribute a name-only invocation across conflicting copies", () => {
+    write("skill_inventory.json", {
+      skills: [
+        { name: "review", scope: "engine", source: "staged/review", digest: "sha256:abc" },
+        { name: "review", scope: "repository", source: "skills/review", digest: "sha256:def" },
+      ],
+      declarations: [{ skill: "org/skills@main", enabled: true, names: ["review"] }],
+      conflicts: [{ name: "review", kind: "scope_collision", sources: ["staged/review", "skills/review"] }],
+    });
+    write("agent-session.jsonl", [{ type: "skill.invoked", data: { name: "review" } }]);
+    const evidence = collectUnifiedSession({ rootDir: root }).events.find(event => event.type === "agbom.skills");
+    expect(evidence.data.skills[0]).toMatchObject({ names: ["review"], loaded: [], loadStatus: "unknown" });
+  });
+
+  it("treats unidentified successful or unresolved skill calls as uncertainty", () => {
+    write("aw_info.json", { engine_id: "copilot" });
+    write("skill_inventory.json", {
+      skills: [{ name: "review", scope: "engine", source: "staged/review", digest: "sha256:abc" }],
+      declarations: [{ skill: "skills/review", enabled: true, names: ["review"] }],
+      conflicts: [],
+    });
+    const status = (input, success) => {
+      const call = { type: "tool.execution_start", data: { toolName: "skill", toolCallId: "call", ...(input === undefined ? {} : { input }) } };
+      const completion = success === undefined ? [] : [{ type: "tool.execution_complete", data: { toolCallId: "call", success } }];
+      write("agent-session.jsonl", [{ type: "session.start", data: { sessionId: "test" } }, call, ...completion, { type: "session.shutdown", data: {} }]);
+      return collectUnifiedSession({ rootDir: root }).events.find(event => event.type === "agbom.skills").data.skills[0].loadStatus;
+    };
+    expect(status(undefined, true)).toBe("unknown");
+    expect(status("invalid", undefined)).toBe("unknown");
+    expect(status({}, false)).toBe("not_loaded");
+  });
+
+  it("uses current skill copies rather than historical conflict observations for ambiguity", () => {
+    write("skill_inventory.json", {
+      skills: [{ name: "review", scope: "engine", source: "staged/review", digest: "sha256:abc" }],
+      declarations: [{ skill: "skills/review", enabled: true, names: ["review"] }],
+      conflicts: [{ name: "review", kind: "name_collision", sources: ["frontmatter-1", "frontmatter-2"] }],
+    });
+    write("agent-session.jsonl", [{ type: "skill.invoked", data: { name: "review" } }]);
+    const status = () => collectUnifiedSession({ rootDir: root }).events.find(event => event.type === "agbom.skills").data.skills[0].loadStatus;
+    expect(status()).toBe("loaded");
+    write("skill_inventory.json", {
+      skills: [
+        { name: "review", scope: "engine", source: "staged/review", digest: "sha256:abc" },
+        { name: "review", scope: "repository", source: "skills/review", digest: "sha256:abc" },
+      ],
+      declarations: [{ skill: "skills/review", enabled: true, names: ["review"] }],
+      conflicts: [],
+    });
+    expect(status()).toBe("unknown");
+  });
+
+  it("does not infer non-use from damaged canonical traces regrouped by native path", () => {
+    write("aw_info.json", { engine_id: "copilot" });
+    write("skill_inventory.json", {
+      skills: [{ name: "review", scope: "engine", source: "staged/review", digest: "sha256:abc" }],
+      declarations: [{ skill: "skills/review", enabled: true, names: ["review"] }],
+      conflicts: [],
+    });
+    const nativePath = "sandbox/agent/logs/copilot-session-state/test/events.jsonl";
+    const events = [
+      { type: "session.start", data: { sessionId: "test" }, provenance: { path: nativePath } },
+      { type: "session.shutdown", data: {}, provenance: { path: nativePath } },
+    ];
+    const status = () => collectUnifiedSession({ rootDir: root }).events.find(event => event.type === "agbom.skills").data.skills[0].loadStatus;
+    write("agent-session.jsonl", [...events, { type: "session.collection_warning", data: { path: "agent-session.jsonl", code: "malformed_jsonl" } }]);
+    expect(status()).toBe("unknown");
+    fs.writeFileSync(path.join(root, "agent-session.jsonl"), events.map(event => JSON.stringify(event)).join("\n") + "\n{bad\n");
+    expect(status()).toBe("unknown");
+  });
   it("projects installed skill inventory, conflicts, and observed skill selection without instructions", () => {
     write("skill_inventory.json", {
       skills: [{ name: "review", source: "staged/.claude/skills/review", scope: "engine", digest: "sha256:abc", purpose: "Review", content: "PRIVATE_SKILL" }],
@@ -799,6 +1665,44 @@ describe("Unified conclusion session", () => {
     expect(buildGraderOutput([], createSessionLookups(events)).context.evals).toMatchObject({ total: 2, yes: 0, no: 1, unknown: 1 });
   });
 
+  it("publishes only the matching routing verdict's bounded observations without adding grades", () => {
+    const observations = { access: "YES", prereq: "NO", policy: "UNKNOWN", delivery: "UNAVAILABLE", recovered: "NO", gap: "YES", progress: "YES", limit: "NO", noop: "NO" };
+    const row = { id: "routing_quality", runid: "123", run_attempt: "2", answer: "NO", observations: { ...observations, details: "PRIVATE TRACE" } };
+    write("evals/evals.jsonl", [{ ...row, runid: "122" }, { ...row, run_attempt: "1", answer: "YES" }, { ...row, id: "progress", answer: "YES" }, row]);
+    const events = writeUnifiedSession({ rootDir: root });
+    const content = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
+    expect(validateSession(content)).toBe(events.length + 1);
+    expect(content).not.toContain("PRIVATE TRACE");
+    const results = content
+      .trim()
+      .split("\n")
+      .map(JSON.parse)
+      .filter(event => event.type === "eval.result");
+    expect(results.map(event => event.data)).toEqual([
+      { id: "progress", runId: "123", answer: "YES" },
+      { id: "routing_quality", runId: "123", answer: "NO", observations },
+    ]);
+    expect(results[1].provenance).toMatchObject({ component: "eval", phase: "evals", index: 3 });
+    expect(computeGraders(events).output.context.evals).toEqual({ total: 2, yes: 1, no: 1, unknown: 0, byQuestion: { progress: "YES", routing_quality: "NO" } });
+    const raw = { ...results[1], data: { ...results[1].data, observations: row.observations } };
+    expect(JSON.parse(serializeSessionArtifact([raw]))).toEqual(results[1]);
+    expect(JSON.parse(serializeSessionArtifact([{ ...raw, provenance: { component: "agent", phase: "agent" } }])).data).not.toHaveProperty("observations");
+    const masked = serializeSessionArtifact(events, ["UNAVAILABLE"]);
+    expect(validateSession(masked)).toBe(events.length);
+    expect(masked).not.toContain('"observations"');
+    expect(() => validateSession(serializeSessionArtifact(events).replace('"delivery":"UNAVAILABLE"', '"delivery":"PRIVATE"'))).toThrow();
+
+    write("evals/evals.jsonl", [
+      { ...row, run_attempt: undefined },
+      { ...row, observations: { ...observations, gap: "PRIVATE" } },
+      { ...row, observations: { gap: "YES" } },
+    ]);
+    const legacy = collectUnifiedSession({ rootDir: root }).events.filter(event => event.type === "eval.result");
+    expect(legacy.map(event => event.data)).toEqual(Array(3).fill({ id: "routing_quality", runId: "123", answer: "NO" }));
+    const [untrusted] = mergeSessionSources([{ component: "agent", phase: "agent", path: "agent-session.jsonl", events: [results[1]] }]);
+    expect(untrusted.data).not.toHaveProperty("observations");
+  });
+
   it.each(["evals/evals.jsonl", "evals.jsonl", "usage/evals.jsonl"])("imports only current-run evals from mixed history in %s", evalsPath => {
     const history = [
       { id: "previous", runid: "122", answer: "YES" },
@@ -868,6 +1772,35 @@ describe("Unified conclusion session", () => {
     expect(events.filter(event => event.type === "grader.result")).toHaveLength(1);
   });
 
+  it.each([undefined, "", "eager", "lazy"])("publishes only the trusted activation mode (%j) in live conclusion", async mode => {
+    if (mode === undefined) delete process.env.GH_AW_RESOLVED_SYSTEM_PROMPT_MODE;
+    else process.env.GH_AW_RESOLVED_SYSTEM_PROMPT_MODE = mode;
+    const recordedMode = mode === "lazy" ? "eager" : "lazy";
+    write("runtime/aw_info.json", { run_id: 123, systemPromptMode: recordedMode, system_prompt_mode: recordedMode });
+
+    const offline = collectUnifiedSession({ rootDir: root }).events;
+    expect(offline.find(event => event.type === "workflow.info").data.systemPromptMode).toBe(recordedMode);
+
+    global.core.summary = { addHeading: vi.fn(), addTable: vi.fn(), addRaw: vi.fn(), write: vi.fn().mockResolvedValue(undefined) };
+    process.env.GITHUB_STEP_SUMMARY = path.join(root, "step-summary.md");
+    await main({ rootDir: root, jobDurations: {}, graders: [] });
+    const published = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    const info = published.find(event => event.type === "workflow.info").data;
+    if (mode) expect(info.systemPromptMode).toBe(mode);
+    else expect(info).not.toHaveProperty("systemPromptMode");
+  });
+
+  it("ignores an agent-claimed mode when the live activation has no mode", async () => {
+    delete process.env.GH_AW_RESOLVED_SYSTEM_PROMPT_MODE;
+    write("runtime/aw_info.json", { run_id: 123, systemPromptMode: "lazy", system_prompt_mode: "lazy" });
+    global.core.summary = { addHeading: vi.fn(), addTable: vi.fn(), addRaw: vi.fn(), write: vi.fn().mockResolvedValue(undefined) };
+    process.env.GITHUB_STEP_SUMMARY = path.join(root, "step-summary.md");
+    await main({ rootDir: root, jobDurations: {} });
+    const events = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    expect(events.find(event => event.type === "workflow.info").data.systemPromptMode).toBeUndefined();
+    expect(collectUnifiedSession({ rootDir: root }).events.find(event => event.type === "workflow.info").data.systemPromptMode).toBe("lazy");
+  });
+
   it.each(["aw_info.json", "activation/aw_info.json", "runtime/aw_info.json"])("reconciles reused successful activation from %s at the live conclusion boundary, not offline replay", async metadataPath => {
     const workflowId = "org/repo/.github/workflows/worker.lock.yml@refs/heads/main";
     const callerWorkflowRef = "org/parent/.github/workflows/caller.yml@refs/heads/main";
@@ -914,7 +1847,7 @@ describe("Unified conclusion session", () => {
     expect(recordedInfo).toMatchObject({ runId: "123", runAttempt: 1, workflowId, workflowCallId: `123-1:${workflowId}` });
     expect(recorded.find(event => event.type === "grader.result").data.run).toMatchObject({ id: "123", attempt: 1 });
 
-    global.core.summary = { addDetails: vi.fn(), write: vi.fn().mockResolvedValue(undefined) };
+    global.core.summary = { addHeading: vi.fn(), addTable: vi.fn(), addRaw: vi.fn(), write: vi.fn().mockResolvedValue(undefined) };
     process.env.GITHUB_STEP_SUMMARY = path.join(root, "step-summary.md");
     await main({ rootDir: root, jobDurations: {} });
 
@@ -941,7 +1874,7 @@ describe("Unified conclusion session", () => {
     ]);
     expect(events.filter(event => event.type.startsWith("durable."))).toHaveLength(2);
     expect(events.filter(event => event.type === "eval.result").map(event => event.data.id)).toEqual(["attempt-2"]);
-    expect(events.find(event => event.type === "grader.result").data.run).toMatchObject({ id: "123", attempt: 2, graderCount: 10 });
+    expect(events.find(event => event.type === "grader.result").data.run).toMatchObject({ id: "123", attempt: 2, graderCount: DEFAULT_GRADER_IDS.length });
     const graderOutput = JSON.parse(fs.readFileSync(path.join(root, "usage/graders/grader_results.json"), "utf8"));
     expect(graderOutput.run).toMatchObject({ id: "123", attempt: 2 });
     expect(fs.readFileSync(metadataFile, "utf8")).toBe(JSON.stringify(snapshot));
@@ -1076,6 +2009,40 @@ describe("Unified conclusion session", () => {
       { engine: "pi", role: "main", configured_model: "copilot/opus", resolved_model: "claude-opus-5.5", provider: "copilot", status: "resolved", cause: null },
       { engine: "pi", role: "reader", configured_model: "copilot/claude-opus-5", resolved_model: null, provider: "copilot", status: "failed", cause: "model_unavailable" },
       { engine: "pi", role: "writer", configured_model: "claude-sonnet-5.5", resolved_model: null, provider: "copilot", status: "failed", cause: "unsupported_endpoint" },
+      {
+        engine: "copilot",
+        role: "main",
+        configured_model: "",
+        resolved_model: "gpt-5.3-codex",
+        provider: "copilot",
+        status: "resolved",
+        cause: null,
+        effort: "medium",
+        tier: "standard",
+        selection_source: "tier_fallback",
+      },
+      {
+        engine: "copilot",
+        role: "helper",
+        configured_model: "",
+        resolved_model: "claude-haiku-4.5",
+        provider: "copilot",
+        status: "resolved",
+        cause: null,
+        effort: null,
+        tier: "lightweight",
+        selection_source: "tier_fallback",
+      },
+      {
+        engine: "codex",
+        role: "main",
+        configured_model: "",
+        resolved_model: null,
+        provider: "openai",
+        status: "failed",
+        cause: "no_eligible_candidate",
+        selection_source: "tier_fallback",
+      },
     ];
     write(
       "agent/model-resolution.json",
@@ -1086,7 +2053,100 @@ describe("Unified conclusion session", () => {
       records.map((data, index) => ({ type: "model.resolution", data, provenance: { component: "model_resolution", phase: "agent", path: "agent/model-resolution.json", index } }))
     );
     expect(writeUnifiedSession({ rootDir: root })).toEqual(events);
-    expect(events.at(-1).data.sources).toContainEqual({ component: "model_resolution", phase: "agent", path: "agent/model-resolution.json", events: 3 });
+    expect(events.at(-1).data.sources).toContainEqual({ component: "model_resolution", phase: "agent", path: "agent/model-resolution.json", events: 6 });
+  });
+
+  it("round-trips recordModelResolution optional tier-fallback fields into unified session events", () => {
+    const { recordModelResolution } = require("./resolve_model_alias.cjs");
+    const env = { GH_AW_TMP_DIR: root };
+    expect(
+      recordModelResolution(
+        {
+          engine: "copilot",
+          role: "main",
+          configured_model: "",
+          resolved_model: "gpt-5.3-codex",
+          provider: "copilot",
+          status: "resolved",
+          cause: null,
+          effort: "medium",
+          tier: "standard",
+          selection_source: "tier_fallback",
+        },
+        env
+      )
+    ).toBe(true);
+    expect(
+      recordModelResolution(
+        {
+          engine: "copilot",
+          role: "helper",
+          configured_model: "",
+          resolved_model: "claude-haiku-4.5",
+          provider: "copilot",
+          status: "resolved",
+          cause: null,
+          effort: null,
+          tier: "lightweight",
+          selection_source: "tier_fallback",
+        },
+        env
+      )
+    ).toBe(true);
+    // Malformed optional provenance values (and non-null effort/tier on failure) are omitted by the writer so the whole array is not rejected by the collector.
+    expect(
+      recordModelResolution(
+        /** @type {any} */ {
+          engine: "copilot",
+          role: "sanitized-failure",
+          configured_model: "",
+          resolved_model: null,
+          provider: "copilot",
+          status: "failed",
+          cause: "no_eligible_candidate",
+          effort: "medium",
+          tier: "standard",
+          selection_source: "bogus",
+        },
+        env
+      )
+    ).toBe(true);
+    const events = writeUnifiedSession({ rootDir: root }).filter(event => event.type === "model.resolution");
+    expect(events.map(event => event.data)).toEqual([
+      {
+        engine: "copilot",
+        role: "main",
+        configured_model: "",
+        resolved_model: "gpt-5.3-codex",
+        provider: "copilot",
+        status: "resolved",
+        cause: null,
+        effort: "medium",
+        tier: "standard",
+        selection_source: "tier_fallback",
+      },
+      {
+        engine: "copilot",
+        role: "helper",
+        configured_model: "",
+        resolved_model: "claude-haiku-4.5",
+        provider: "copilot",
+        status: "resolved",
+        cause: null,
+        effort: null,
+        tier: "lightweight",
+        selection_source: "tier_fallback",
+      },
+      {
+        engine: "copilot",
+        role: "sanitized-failure",
+        configured_model: "",
+        resolved_model: null,
+        provider: "copilot",
+        status: "failed",
+        cause: "no_eligible_candidate",
+      },
+    ]);
   });
 
   it.each([
@@ -1094,7 +2154,13 @@ describe("Unified conclusion session", () => {
     "[]",
     "{}",
     JSON.stringify([{ engine: "pi", role: "main", configured_model: "opus", resolved_model: null, provider: null, status: "resolved", cause: null }]),
+    JSON.stringify([{ engine: "pi", role: "main", configured_model: "opus", resolved_model: "", provider: null, status: "resolved", cause: null }]),
     JSON.stringify([{ engine: "pi", role: "main", configured_model: "opus", resolved_model: null, provider: null, status: "failed", cause: "other" }]),
+    JSON.stringify([{ engine: "copilot", role: "main", configured_model: "", resolved_model: "gpt-5.3-codex", provider: "copilot", status: "resolved", cause: null, effort: "bogus" }]),
+    JSON.stringify([{ engine: "copilot", role: "main", configured_model: "", resolved_model: "gpt-5.3-codex", provider: "copilot", status: "resolved", cause: null, tier: "bogus" }]),
+    JSON.stringify([{ engine: "copilot", role: "main", configured_model: "", resolved_model: "gpt-5.3-codex", provider: "copilot", status: "resolved", cause: null, selection_source: "bogus" }]),
+    JSON.stringify([{ engine: "copilot", role: "main", configured_model: "", resolved_model: null, provider: "copilot", status: "failed", cause: "no_eligible_candidate", tier: "standard" }]),
+    JSON.stringify([{ engine: "copilot", role: "main", configured_model: "", resolved_model: null, provider: "copilot", status: "failed", cause: "no_eligible_candidate", effort: "medium" }]),
   ])("warns rather than collecting an invalid model resolution record: %s", record => {
     write("agent/model-resolution.json", record);
     const warn = vi.fn();
@@ -1190,13 +2256,11 @@ describe("Unified conclusion session", () => {
     write("aw-prompts/system.txt", system);
     write("aw-prompts/user.txt", user);
     const events = writeUnifiedSession({ rootDir: root });
-    expect(events.filter(event => event.provenance.component === "prompt")).toEqual([
+    const published = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8").trimEnd().split("\n").map(JSON.parse);
+    expect(published.filter(event => event.provenance.component === "prompt")).toEqual([
       { type: "prompt.system", data: { content: system }, provenance: { component: "prompt", phase: "activation", path: "aw-prompts/system.txt", index: 0 } },
       { type: "prompt.user", data: { content: user }, provenance: { component: "prompt", phase: "activation", path: "aw-prompts/user.txt", index: 0 } },
     ]);
-    expect(fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8")).toContain(
-      JSON.stringify({ type: "prompt.user", data: { content: user }, provenance: { component: "prompt", phase: "activation", path: "aw-prompts/user.txt", index: 0 } })
-    );
     expect(events.at(-1).data.absentComponents).toContain("agent");
   });
 
@@ -1337,6 +2401,34 @@ describe("Unified conclusion session", () => {
     expect(events.filter(event => event.type === "mcp.rpc.request")).toHaveLength(1);
   });
 
+  it("serializes only structured incoming gateway integrity denials without their error content", () => {
+    const denial = { direction: "IN", server_id: "github", payload: { error: { code: -32006, message: "private-error HTTP 429 try again in 7357s", data: "private-content" } } };
+    write("mcp-logs/rpc-messages.jsonl", [
+      { ...denial, type: "RESPONSE" },
+      { ...denial, event: "rpc_response" },
+      { ...denial, type: "RESPONSE", event: "unknown", message: "private-message" },
+      { ...denial, type: "REQUEST", event: "rpc_response", integrityBelowMinimum: true },
+      { ...denial, type: "RESPONSE", direction: "OUT", integrityBelowMinimum: true },
+      { ...denial, type: "RESPONSE", server_id: "", integrityBelowMinimum: true },
+      { ...denial, type: "RESPONSE", payload: { error: { code: "-32006" } }, integrityBelowMinimum: true },
+    ]);
+    writeUnifiedSession({ rootDir: root });
+    const persisted = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
+    const events = persisted.trim().split("\n").map(JSON.parse);
+    const denials = events.filter(event => event.data?.integrityBelowMinimum === true);
+    expect(denials).toHaveLength(3);
+    for (const event of denials) {
+      expect(event).toMatchObject({ type: "mcp.rpc.response", data: { error: { code: -32006 } }, provenance: { component: "mcp", phase: "agent", path: "mcp-logs/rpc-messages.jsonl" } });
+      expect(JSON.stringify(event)).not.toContain("private-error");
+      expect(JSON.stringify(event)).not.toContain("private-content");
+      expect(JSON.stringify(event)).not.toContain("private-message");
+      expect(event.data).not.toHaveProperty("httpStatus");
+      expect(event.data).not.toHaveProperty("retryHint");
+      expect(normalizeUnifiedSessionEvent(event).data).toEqual(event.data);
+    }
+    expect(validateSession(persisted)).toBeGreaterThan(0);
+  });
+
   it("rejects malformed recorded exit codes and does not follow an exit-code symlink", () => {
     write("agent_execution_exit_code.txt", "1 trailing");
     expect(() => collectUnifiedSession({ rootDir: root })).toThrow("Invalid agent execution exit code");
@@ -1395,7 +2487,7 @@ describe("Unified conclusion session", () => {
     write("usage/detection/detection_result.json", { conclusion: "failure", secret_leak: false });
     const events = writeUnifiedSession({ rootDir: root });
     const persisted = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8").trimEnd().split("\n").map(JSON.parse);
-    expect(persisted).toEqual(events);
+    expect(persisted.slice(0, -1)).toEqual(events);
     expect(persisted[0]).toEqual({
       type: "session.format",
       data: { version: 1 },
@@ -1439,8 +2531,8 @@ describe("Unified conclusion session", () => {
     ]);
     expect(events.filter(event => event.type === "experiment.state").map(event => event.data)).toEqual(history.map(({ run_id, assignments }) => ({ runId: run_id, assignments })));
     const persisted = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
-    expect(persisted.trim().split("\n").map(JSON.parse)).toEqual(events);
-    expect(validateSession(persisted)).toBe(events.length);
+    expect(persisted.trim().split("\n").map(JSON.parse).slice(0, -1)).toEqual(events);
+    expect(validateSession(persisted)).toBe(events.length + 1);
     expect(events.at(-1).data.warnings).toBe(0);
     expect(writeUnifiedSession({ rootDir: root })).toEqual(events);
     expect(fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8")).toBe(persisted);
@@ -1506,8 +2598,8 @@ describe("Unified conclusion session", () => {
     });
     expect(events.find(event => event.type === "session.init").data).toEqual({ sourceEngine: "kiro", agentVersion: "2.31.1" });
     const persisted = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
-    expect(persisted.trim().split("\n").map(JSON.parse)).toEqual(events);
-    expect(validateSession(persisted)).toBe(events.length);
+    expect(persisted.trim().split("\n").map(JSON.parse).slice(0, -1)).toEqual(events);
+    expect(validateSession(persisted)).toBe(events.length + 1);
   });
 
   it("prefers runner routing metadata over agent metadata and preserves the harness outcome", () => {
@@ -1638,7 +2730,7 @@ describe("Unified conclusion session", () => {
       },
       provenance: { component: "workflow", path: metadataPath },
     });
-    expect(persisted).toEqual(serializeSessionArtifact(events, ["PRIVATE_CONTEXT"]).trimEnd().split("\n").map(JSON.parse));
+    expect(persisted.slice(0, -1)).toEqual(serializeSessionArtifact(events, ["PRIVATE_CONTEXT"]).trimEnd().split("\n").map(JSON.parse));
     expect(JSON.stringify(workflow)).not.toContain("PRIVATE_CONTEXT");
     expect(JSON.stringify(workflow)).not.toContain("forged");
     const original = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
@@ -1775,8 +2867,8 @@ describe("Unified conclusion session", () => {
       { usage: { provider: "openai", model: "gpt-4o-mini", ai_credits: 0, input_tokens: 100 } },
     ]);
     write("evals/evals_token_usage.jsonl", [
-      { provider: "openai", model: "gpt-4o-mini", ai_credits_this_response: 0.25, input_tokens: 100 },
-      { provider: "openai", model: "gpt-4o-mini", input_tokens: 100, output_tokens: 0 },
+      { provider: "openai", model: "gpt-4o-mini", purpose: "evals", ai_credits_this_response: 0.25, input_tokens: 100 },
+      { provider: "openai", model: "gpt-4o-mini", purpose: "routing_judge", input_tokens: 100, output_tokens: 0 },
     ]);
     const { events } = collectUnifiedSession({ rootDir: root });
     const detection = events.filter(event => event.type === "usage.report" && event.provenance.phase === "detection");
@@ -1788,9 +2880,14 @@ describe("Unified conclusion session", () => {
     expect(detection[2].data).not.toHaveProperty("aic");
     expect(detection[3].data).toMatchObject({ provider: "openai", model: "gpt-4o-mini", totalAic: 0, usage: { inputTokens: 100 } });
     expect(detection[3].data).not.toHaveProperty("aic");
-    expect(evals[0].data).toMatchObject({ aic: 0.25 });
+    expect(evals[0].data).toMatchObject({ purpose: "evals", aic: 0.25 });
+    expect(evals[1].data).toMatchObject({ purpose: "routing_judge", usage: { outputTokens: 0 } });
     expect(evals[1].data.aic).toBeGreaterThan(0);
-    expect(evals[1].data.usage.outputTokens).toBe(0);
+    const compacted = compactUnifiedSession(events)
+      .session.trim()
+      .split("\n")
+      .map(line => JSON.parse(line));
+    expect(compacted.filter(event => event.type === "usage.report" && ["evals", "routing_judge"].includes(event.data.purpose)).map(event => event.data.purpose)).toEqual(["evals", "routing_judge"]);
     for (const event of [...detection, ...evals]) {
       expect(Object.keys(event.data).every(key => !key.includes("_"))).toBe(true);
       expect(Object.keys(event.data.usage ?? {}).every(key => !key.includes("_"))).toBe(true);
@@ -1856,7 +2953,7 @@ describe("Unified conclusion session", () => {
   it("normalizes native Copilot sessions before projecting unified payloads", () => {
     const nativePath = "sandbox/agent/logs/copilot-session-state/uuid/events.jsonl";
     write(nativePath, [
-      { type: "session.start", timestamp: "2026-10-02T00:00:00Z", data: { sessionId: "native", selectedModel: "fixture-model" } },
+      { type: "session.start", timestamp: "2026-10-02T00:00:00Z", data: { sessionId: "native", selectedModel: "fixture-model", copilotVersion: "1.0.98" } },
       { type: "assistant.message_delta", data: { messageId: "message", deltaContent: "Recovered response." } },
       { type: "tool.execution_start", data: { toolCallId: "call", toolName: "bash", arguments: { command: "pwd" } } },
       { type: "tool.execution_complete", data: { toolCallId: "call", success: true, shellExecution: { exitCode: 0 } } },
@@ -1868,7 +2965,8 @@ describe("Unified conclusion session", () => {
       },
     ]);
     const { events } = collectUnifiedSession({ rootDir: root });
-    expect(events.find(event => event.type === "session.init").data).toMatchObject({ sourceEngine: "copilot", model: "fixture-model" });
+    expect(events.find(event => event.type === "session.init").data).toMatchObject({ sourceEngine: "copilot", model: "fixture-model", agentVersion: "1.0.98" });
+    expect(events.find(event => event.type === "session.start").data.agentVersion).toBe("1.0.98");
     expect(events.find(event => event.type === "assistant.message").data.content).toBe("Recovered response.");
     expect(events.find(event => event.type === "tool.execution_complete").data).toMatchObject({ toolName: "bash", success: true, exitCode: 0 });
     expect(events.filter(event => event.type === "session.result").map(event => event.data)).toEqual([
@@ -2021,6 +3119,91 @@ describe("Unified conclusion session", () => {
     expect(events.at(-1).data.sources).toContainEqual(expect.objectContaining({ path: "sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl", events: 0 }));
   });
 
+  it("keeps dedicated firewall logs authoritative over proxy-events.jsonl per phase and preserves unique proxy events", () => {
+    const proxyEvents = [
+      { timestamp: "2026-12-01T00:00:01.000Z", level: "info", event: "request_start", request_id: "req-1", provider: "copilot", model: "gpt-5.6-luna" },
+      { timestamp: "2026-12-01T00:00:02.000Z", level: "info", event: "token_usage", request_id: "req-1", provider: "copilot", model: "gpt-5.6-luna", status: 200 },
+      { timestamp: "2026-12-01T00:00:02.001Z", level: "info", event: "model_routing", request_id: "req-1", provider: "copilot" },
+      { timestamp: "2026-12-01T00:00:03.000Z", level: "info", event: "ai_credit_steering", request_id: "req-1", provider: "copilot", threshold: 80, trigger: "threshold", conversation: "0123456789ab" },
+      { timestamp: "2026-12-01T00:00:04.000Z", level: "warn", event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-err", provider: "copilot", model: "gpt-5.6-luna", status: 503, error_code: "server_error" },
+    ];
+    // Agent phase: proxy-events.jsonl in logs layout, upstream-errors.jsonl in audit layout (cross-layout same phase).
+    write("sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl", [
+      { timestamp: "2026-12-01T00:00:02.000Z", event: "token_usage", request_id: "req-1", purpose: "agent", provider: "copilot", model: "gpt-5.6-luna", input_tokens: 100, output_tokens: 20 },
+    ]);
+    write("sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl", [
+      { timestamp: "2026-12-01T00:00:02.001Z", event: "model_routing", stage: "request", request_id: "req-1", routed: "as_selected", requested_model: "gpt-5.6-luna", provider: "copilot" },
+    ]);
+    write("sandbox/firewall/logs/api-proxy-logs/proxy-events.jsonl", proxyEvents);
+    write("sandbox/firewall/audit/api-proxy-logs/upstream-errors.jsonl", [
+      { timestamp: "2026-12-01T00:00:04.000Z", event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-err", provider: "copilot", model: "gpt-5.6-luna", status: 503, error_code: "server_error" },
+    ]);
+    // Detection phase: proxy-events.jsonl without any dedicated logs still drops stripped token_usage/model_routing
+    // while keeping its own phase's upstream_error (unaffected by agent-phase upstream-errors.jsonl).
+    write("threat-detection/sandbox/firewall/logs/api-proxy-logs/proxy-events.jsonl", proxyEvents);
+
+    const { events } = collectUnifiedSession({ rootDir: root });
+    const ofPhase = (phase, type) => events.filter(event => event.provenance.phase === phase && event.type === type);
+
+    expect(ofPhase("agent", "firewall.token_usage")).toHaveLength(1);
+    expect(ofPhase("agent", "firewall.token_usage")[0].provenance.path).toBe("sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl");
+    expect(ofPhase("agent", "firewall.model_routing")).toHaveLength(1);
+    expect(ofPhase("agent", "firewall.model_routing")[0].provenance.path).toBe("sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl");
+    expect(ofPhase("agent", "firewall.upstream_error")).toHaveLength(1);
+    expect(ofPhase("agent", "firewall.upstream_error")[0].provenance.path).toBe("sandbox/firewall/audit/api-proxy-logs/upstream-errors.jsonl");
+    expect(ofPhase("agent", "firewall.steering").map(event => event.data)).toEqual([{ event: "ai_credit_steering", level: "info", requestId: "req-1", threshold: 80, trigger: "threshold", conversation: "0123456789ab" }]);
+    expect(ofPhase("agent", "firewall.event").map(event => event.data)).toEqual([{ event: "request_start", level: "info", requestId: "req-1" }]);
+
+    expect(ofPhase("detection", "firewall.token_usage")).toEqual([]);
+    expect(ofPhase("detection", "firewall.model_routing")).toEqual([]);
+    expect(ofPhase("detection", "firewall.upstream_error")).toHaveLength(1);
+    expect(ofPhase("detection", "firewall.upstream_error")[0].provenance.path).toBe("threat-detection/sandbox/firewall/logs/api-proxy-logs/proxy-events.jsonl");
+    expect(ofPhase("detection", "firewall.steering")).toHaveLength(1);
+    expect(ofPhase("detection", "firewall.event")).toHaveLength(1);
+
+    // An existing empty upstream-errors.jsonl in detection suppresses detection proxy-events upstream errors too.
+    write("threat-detection/sandbox/firewall/logs/api-proxy-logs/upstream-errors.jsonl", "");
+    const withEmptyDetectionErrors = collectUnifiedSession({ rootDir: root }).events;
+    expect(withEmptyDetectionErrors.filter(event => event.provenance.phase === "detection" && event.type === "firewall.upstream_error")).toEqual([]);
+  });
+
+  it("deduplicates overlapping agent upstream errors across proxy-events.jsonl and fallback while keeping protected mode strict", () => {
+    write("agent-session.jsonl", [{ type: "assistant.message", data: { content: "done" } }]);
+    write("sandbox/firewall/logs/api-proxy-logs/proxy-events.jsonl", [
+      { timestamp: "2026-12-01T00:00:01.000Z", level: "warn", event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-overlap", provider: "copilot", model: "gpt-5.6-luna", status: 503, error_code: "server_error" },
+      { timestamp: "2026-12-01T00:00:02.000Z", level: "warn", event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-proxy-only", provider: "copilot", status: 502 },
+    ]);
+    write("agent/upstream-errors-fallback.jsonl", [
+      { event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-overlap", status: 503 },
+      { event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-overlap", status: 503 },
+      { event: "UPSTREAM_ERROR_RESPONSE", request_id: "req-fallback-only", status: 429 },
+    ]);
+
+    const { events } = collectUnifiedSession({ rootDir: root });
+    const errors = events.filter(event => event.type === "firewall.upstream_error");
+    expect(errors.map(event => ({ path: event.provenance.path, data: event.data }))).toEqual([
+      {
+        path: "sandbox/firewall/logs/api-proxy-logs/proxy-events.jsonl",
+        data: { requestId: "req-overlap", provider: "copilot", model: "gpt-5.6-luna", httpStatus: 503, errorCode: "server_error" },
+      },
+      {
+        path: "sandbox/firewall/logs/api-proxy-logs/proxy-events.jsonl",
+        data: { requestId: "req-proxy-only", provider: "copilot", httpStatus: 502 },
+      },
+      {
+        path: "agent/upstream-errors-fallback.jsonl",
+        data: { requestId: "req-fallback-only", httpStatus: 429 },
+      },
+    ]);
+
+    // Protected session capture keeps proxy-events.jsonl upstream errors without reading the fallback file.
+    const protectedErrors = collectUnifiedSession({ rootDir: root, protectedSessionCapture: true }).events.filter(event => event.type === "firewall.upstream_error");
+    expect(protectedErrors.map(event => ({ path: event.provenance.path, requestId: event.data.requestId, httpStatus: event.data.httpStatus }))).toEqual([
+      { path: "sandbox/firewall/logs/api-proxy-logs/proxy-events.jsonl", requestId: "req-overlap", httpStatus: 503 },
+      { path: "sandbox/firewall/logs/api-proxy-logs/proxy-events.jsonl", requestId: "req-proxy-only", httpStatus: 502 },
+    ]);
+  });
+
   it.each([false, true])("deduplicates identified stdio snapshots against retained initialization-only native evidence (answer: %s)", hasAnswer => {
     const nativePath = "sandbox/agent/logs/copilot-session-state/partial/events.jsonl";
     const start = { type: "session.start", id: "same-start", data: { sessionId: "partial" } };
@@ -2074,8 +3257,8 @@ describe("Unified conclusion session", () => {
     ]);
     const persisted = fs.readFileSync(path.join(root, "usage/aw_session.jsonl"), "utf8");
     expect(persisted).not.toContain("PRIVATE_RETRY_OUTPUT");
-    expect(persisted.trim().split("\n").map(JSON.parse)).toEqual(events);
-    expect(validateSession(persisted)).toBe(events.length);
+    expect(persisted.trim().split("\n").map(JSON.parse).slice(0, -1)).toEqual(events);
+    expect(validateSession(persisted)).toBe(events.length + 1);
   });
 
   it.each([

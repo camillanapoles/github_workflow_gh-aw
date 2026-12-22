@@ -39,7 +39,7 @@ safe-outputs:
     group: true
     close-older-issues: true
     close-older-key: "smoke-copilot-routed"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
   threat-detection:
     model: claude-haiku-5.5
     post-steps:
@@ -77,10 +77,13 @@ post-steps:
           engine: "copilot",
           executionOutcome: process.env.SMOKE_EXECUTION,
           allowedModels: ["gpt-5.6-luna", "claude-haiku-4.5"],
+          expectedSelectionSource: "router",
           expectModelInventory: true,
           copilotInventory: true,
           resolutionRoles: [],
         });
+features:
+  system-prompt: lazy
 ---
 
 # Smoke Test: Copilot CLI Model Routing
