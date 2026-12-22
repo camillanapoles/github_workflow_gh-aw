@@ -89,9 +89,8 @@ func TestTemplateInjectionNativeParserFailClosed(t *testing.T) {
 			assert.Equal(t, test.unsafe, validateRunScriptTemplateInjection(workflow, true) != nil)
 			assert.Equal(t, test.disallowed, validateRunScriptExpressions(workflow, true) != nil)
 
-			compiler := NewCompiler(WithNoEmit(true))
 			for _, parsed := range []map[string]any{workflow, nil} {
-				err := compiler.validateTemplateInjection(string(content), "test.lock.yml", "test.md", parsed)
+				err := validateTemplateInjection(string(content), "test.md", parsed)
 				if test.unsafe || test.disallowed {
 					require.Error(t, err)
 				} else {
@@ -743,47 +742,6 @@ func TestTemplateInjectionEdgeCases(t *testing.T) {
 			} else {
 				assert.NoError(t, err, tt.description)
 			}
-		})
-	}
-}
-
-func TestStripShellLineComments(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name: "full line comment stripped",
-			input: strings.Join([]string{
-				`# docs: ${{ secrets.* }}`,
-				`echo "ok"`,
-			}, "\n"),
-			expected: strings.Join([]string{
-				``,
-				`echo "ok"`,
-			}, "\n"),
-		},
-		{
-			name:     "trailing comment stripped",
-			input:    `echo "ok" # docs: ${{ github.token }}`,
-			expected: `echo "ok" `,
-		},
-		{
-			name:     "hash in double quotes is preserved",
-			input:    `echo "# docs: ${{ github.token }}"`,
-			expected: `echo "# docs: ${{ github.token }}"`,
-		},
-		{
-			name:     "escaped hash is preserved",
-			input:    `echo \# ${{ github.token }}`,
-			expected: `echo \# ${{ github.token }}`,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, stripShellLineComments(tt.input))
 		})
 	}
 }

@@ -44,16 +44,7 @@ const mockGithub = {
   },
 };
 
-const queueAssignment = {
-  version: 3,
-  dispatch_id: "d1",
-  request_id: "request1",
-  commit_id: "commit1",
-  policy_epoch: "e1",
-  pool: "default",
-  worker_profile: "worker",
-  claims: [{ handle: "h1", claim_id: "c1", work_id: "w1", work: { task: "test", inputs: { labels: ["bug"] } }, result_refs: [] }],
-};
+const queueAssignment = { version: 6, dispatch_id: "d1" };
 
 describe("generate_aw_info.cjs", () => {
   let main;
@@ -160,6 +151,24 @@ describe("generate_aw_info.cjs", () => {
     global.github = originalGithub;
   });
 
+  it("records the BYOK GenAI provider only when configured", async () => {
+    const endpoint = new URL("https://gw.azure-api.net:8443/v1?key=private#fragment");
+    endpoint.username = "user";
+    endpoint.password = "placeholder";
+    process.env.GH_AW_INFO_GENAI_ENDPOINT = endpoint.href;
+    await main(mockCore, mockContext);
+    expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8"))).not.toHaveProperty("genai_provider");
+    expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8"))).not.toHaveProperty("genai_server_address");
+
+    process.env.GH_AW_INFO_GENAI_PROVIDER = "azure.ai.openai";
+    await main(mockCore, mockContext);
+    const contents = fs.readFileSync(awInfoPath, "utf8");
+    expect(JSON.parse(contents).genai_provider).toBe("azure.ai.openai");
+    expect(JSON.parse(contents).genai_server_address).toBe("gw.azure-api.net");
+    expect(contents).not.toContain("placeholder");
+    expect(contents).not.toContain("key=private");
+  });
+
   it("should write aw_info.json with values from env vars and context", async () => {
     vi.stubEnv("GITHUB_RUN_ATTEMPT", "1");
     await main(mockCore, mockContext);
@@ -228,17 +237,70 @@ describe("generate_aw_info.cjs", () => {
     expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8")).agent_metadata).toEqual({});
   });
 
+  it("records the direct workflow identity supplied by the GHES compiler", async () => {
+    const workflowRef = "github/my-repo/.github/workflows/caller.lock.yml@refs/heads/main";
+    const workflowSha = "c".repeat(40);
+    vi.stubEnv("GITHUB_WORKFLOW_REF", workflowRef);
+    vi.stubEnv("GITHUB_WORKFLOW_SHA", workflowSha);
+    vi.stubEnv("GH_AW_INFO_WORKFLOW_ID", workflowRef);
+    vi.stubEnv("GH_AW_INFO_WORKFLOW_SHA", workflowSha);
+
+    await main(mockCore, { ...mockContext, eventName: "push" }, mockGithub);
+
+    expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8"))).toMatchObject({
+      workflow_id: workflowRef,
+      workflow_ref: workflowRef,
+      workflow_sha: workflowSha,
+    });
+  });
+
+  it("records the split callee's contract and compiler version alongside its immutable identity", async () => {
+    const signature = `sha256:${"c".repeat(64)}`;
+    vi.stubEnv("GH_AW_SPLIT_SIGNATURE", signature);
+    vi.stubEnv("GH_AW_SPLIT_FORMAT_VERSION", "1");
+    vi.stubEnv("GH_AW_SPLIT_CALLEE_VERSION", "v1.9.9");
+    vi.stubEnv("GH_AW_INFO_CLI_VERSION", "v2.0.0");
+    vi.stubEnv("GITHUB_WORKFLOW_SHA", "b".repeat(40));
+    await main(mockCore, mockContext);
+    expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8"))).toMatchObject({
+      split_signature: signature,
+      split_format_version: 1,
+      split_callee_version: "v2.0.0",
+      workflow_sha: "a".repeat(40),
+    });
+  });
+
+  it("ignores the legacy split callee version when the CLI version is absent", async () => {
+    const signature = `sha256:${"c".repeat(64)}`;
+    vi.stubEnv("GH_AW_SPLIT_SIGNATURE", signature);
+    vi.stubEnv("GH_AW_SPLIT_FORMAT_VERSION", "1");
+    vi.stubEnv("GH_AW_SPLIT_CALLEE_VERSION", "v1.9.9");
+    delete process.env.GH_AW_INFO_CLI_VERSION;
+
+    await main(mockCore, mockContext);
+
+    const info = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(info).toMatchObject({
+      split_signature: signature,
+      split_format_version: 1,
+    });
+    expect(info).not.toHaveProperty("split_callee_version");
+  });
+
   it("records the executing reusable workflow separately from its caller in the same run", async () => {
     const callerRef = "github/my-repo/.github/workflows/caller.yml@refs/heads/main";
     const executingRef = "org/platform/.github/workflows/worker.lock.yml@refs/tags/v1";
     process.env.GH_AW_INFO_WORKFLOW_ID = executingRef;
     vi.stubEnv("GITHUB_WORKFLOW_REF", callerRef);
+    vi.stubEnv("GITHUB_WORKFLOW_SHA", "b".repeat(40));
     vi.stubEnv("GITHUB_RUN_ATTEMPT", "2");
     const caller = { repo: "github/my-repo", run_id: "12345", run_attempt: "2", workflow_id: callerRef, workflow_call_id: `12345-2:${callerRef}` };
     await main(mockCore, { ...mockContext, payload: { inputs: { aw_context: JSON.stringify(caller) } } }, mockGithub);
     const info = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
     expect(info).toMatchObject({
       workflow_id: executingRef,
+      workflow_ref: executingRef,
+      workflow_sha: "a".repeat(40),
       workflow_call_id: `12345-2:${executingRef}`,
       caller_workflow_ref: callerRef,
       run_id: 12345,
@@ -249,6 +311,86 @@ describe("generate_aw_info.cjs", () => {
     expect(String(info.run_id)).toBe(info.context.run_id);
     expect(info.workflow_id).not.toBe(info.context.workflow_id);
     expect(info.workflow_call_id).not.toBe(info.context.workflow_call_id);
+    expect(info).not.toHaveProperty("split_signature");
+  });
+
+  it("uses reusable workflow inputs for caller metadata while retaining trigger identifiers", async () => {
+    const caller = { event_type: "workflow_dispatch", repo: "caller/repo", run_id: "777", workflow_id: "caller.yml", actor: "caller-actor" };
+    process.env.GH_AW_INFO_WORKFLOW_INPUTS = JSON.stringify({
+      aw_context: JSON.stringify(caller),
+      z: "last",
+      a: "first",
+    });
+    const payload = {
+      action: "opened",
+      issue: { number: 88, html_url: "https://github.com/caller/repo/issues/88" },
+      inputs: { aw_context: JSON.stringify({ event_type: "old-dispatch", repo: "wrong/repo", run_id: "1", workflow_id: "old.yml" }), stale: "value" },
+    };
+
+    await main(mockCore, { ...mockContext, eventName: "workflow_call", payload }, mockGithub);
+
+    const event = JSON.parse(fs.readFileSync(awInfoPath, "utf8")).github_event;
+    expect(event.issue).toEqual({ number: 88, url: "https://github.com/caller/repo/issues/88" });
+    expect(event.dispatch).toEqual({ inputs: ["a", "z"], awContext: true });
+    expect(event.callerMetadata).toEqual({
+      eventType: "workflow_dispatch",
+      repo: "caller/repo",
+      runId: "777",
+      workflowId: "caller.yml",
+      actor: "caller-actor",
+    });
+  });
+
+  it("does not fall back to caller payload aw_context when reusable inputs are invalid", async () => {
+    process.env.GH_AW_INFO_WORKFLOW_INPUTS = JSON.stringify({ aw_context: "not-json" });
+    const payload = {
+      inputs: { aw_context: JSON.stringify({ event_type: "old", repo: "wrong/repo", run_id: "1", workflow_id: "old.yml" }) },
+    };
+
+    await main(mockCore, { ...mockContext, eventName: "workflow_call", payload }, mockGithub);
+
+    expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8")).github_event).not.toHaveProperty("callerMetadata");
+  });
+
+  it.each(["a".repeat(40), "b".repeat(64)])("records the executing workflow SHA %s", async workflowSha => {
+    process.env.GH_AW_INFO_WORKFLOW_SHA = workflowSha;
+    await main(mockCore, mockContext);
+    expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8")).workflow_sha).toBe(workflowSha);
+  });
+
+  it.each([undefined, "", "a".repeat(39), "a".repeat(41), "a".repeat(63), "A".repeat(40), "a".repeat(40) + "\n", "${{ job.workflow_sha }}", "not-a-sha"])(
+    "omits unavailable or invalid executing SHA %s without using the caller",
+    async workflowSha => {
+      vi.stubEnv("GH_AW_INFO_WORKFLOW_SHA", workflowSha);
+      vi.stubEnv("GITHUB_WORKFLOW_SHA", "b".repeat(40));
+      await main(mockCore, mockContext);
+      expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8"))).not.toHaveProperty("workflow_sha");
+    }
+  );
+
+  it("records only allowlisted available runner environment, not declared or secret values", async () => {
+    vi.stubEnv("RUNNER_OS", "Linux");
+    vi.stubEnv("RUNNER_ARCH", "ARM64");
+    vi.stubEnv("ImageOS", "ubuntu24");
+    vi.stubEnv("ImageVersion", "20261201.1");
+    vi.stubEnv("RUNNER_NAME", "private-runner-name");
+    vi.stubEnv("OBOM_TEST_SECRET", "private-environment-token");
+    await main(mockCore, mockContext);
+    const info = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(info.execution_environment).toEqual({ os: "Linux", architecture: "ARM64", imageOS: "ubuntu24", imageVersion: "20261201.1" });
+    expect(JSON.stringify(info)).not.toContain("private-runner-name");
+    expect(JSON.stringify(info)).not.toContain("private-environment-token");
+    expect(info.agent_version).toBe("0.0.419");
+    expect(info).not.toHaveProperty("observed_agent_version");
+  });
+
+  it("leaves absent environment unknown without inferring the local host", async () => {
+    for (const variable of ["RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion"]) vi.stubEnv(variable, undefined);
+    await main(mockCore, mockContext);
+    expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8"))).not.toHaveProperty("execution_environment");
+    vi.stubEnv("RUNNER_OS", "Linux");
+    await main(mockCore, mockContext);
+    expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8")).execution_environment).toEqual({ os: "Linux" });
   });
 
   it.each(["environment", "file"])("generates run info for a private reusable workflow using embedded compiler metadata via %s", async transport => {
@@ -287,9 +429,11 @@ describe("generate_aw_info.cjs", () => {
   });
 
   it("does not misidentify the caller as the executing workflow when its reference is unavailable", async () => {
-    delete process.env.GH_AW_INFO_WORKFLOW_ID;
+    vi.stubEnv("GH_AW_INFO_WORKFLOW_ID", "");
+    vi.stubEnv("GH_AW_INFO_WORKFLOW_SHA", "");
     vi.stubEnv("GITHUB_RUN_ATTEMPT", "2");
-    vi.stubEnv("GITHUB_WORKFLOW_REF", "github/my-repo/.github/workflows/caller.yml@refs/heads/main");
+    vi.stubEnv("GITHUB_WORKFLOW_REF", "github/my-repo/.github/workflows/caller.lock.yml@refs/heads/main");
+    vi.stubEnv("GITHUB_WORKFLOW_SHA", "b".repeat(40));
     await expect(main(mockCore, mockContext)).rejects.toThrow("executing workflow identity");
     expect(fs.existsSync(awInfoPath)).toBe(false);
   });
@@ -487,6 +631,16 @@ describe("generate_aw_info.cjs", () => {
 
     await expect(main(mockCore, mockContext)).rejects.toThrow("ERR_CONFIG");
     expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("ERR_CONFIG"));
+  });
+
+  it("preserves authored-model provenance in run info", async () => {
+    process.env.GH_AW_INFO_MODEL_AUTHORED = "true";
+    try {
+      await main(mockCore, mockContext);
+      expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8")).model_authored).toBe(true);
+    } finally {
+      delete process.env.GH_AW_INFO_MODEL_AUTHORED;
+    }
   });
 
   it.each(["router", "router/economy", "router/balanced", "router/robust", "router/fast", "Router/Economy", "router/economy?effort=high"])(
@@ -688,6 +842,82 @@ describe("generate_aw_info.cjs", () => {
     }
   });
 
+  it("records allowlisted triggering event identifiers without bodies or raw aw_context", async () => {
+    const payload = {
+      action: "created",
+      sender: { login: "octocat" },
+      issue: { number: 7, html_url: "https://github.com/org/repo/issues/7", title: "PRIVATE-TITLE", body: "PRIVATE-BODY", pull_request: {} },
+      comment: { id: 99, html_url: "https://github.com/org/repo/issues/7#issuecomment-99", body: "PRIVATE-COMMENT" },
+    };
+    await main(mockCore, { ...mockContext, eventName: "issue_comment", payload });
+    const info = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(info.github_event).toEqual({
+      name: "issue_comment",
+      action: "created",
+      sender: "octocat",
+      issue: { number: 7, url: "https://github.com/org/repo/issues/7" },
+      comment: { id: 99, url: "https://github.com/org/repo/issues/7#issuecomment-99" },
+    });
+    expect(JSON.stringify(info.github_event)).not.toContain("PRIVATE");
+  });
+
+  it("records dispatch shape and untrusted caller-supplied metadata from aw_context", async () => {
+    const caller = {
+      repo: "org/parent",
+      run_id: "123",
+      workflow_id: "org/parent/.github/workflows/p.lock.yml@refs/heads/main",
+      event_type: "issues",
+      origin_event: "issues",
+      item_type: "issue",
+      item_number: "5",
+      comment_id: "",
+      actor: "forged-actor",
+      secret_note: "PRIVATE",
+    };
+    await main(mockCore, { ...mockContext, eventName: "workflow_dispatch", payload: { sender: { login: "octocat" }, inputs: { aw_context: JSON.stringify(caller), mode: "PRIVATE-VALUE" } } });
+    let info = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(info.github_event).toEqual({
+      name: "workflow_dispatch",
+      sender: "octocat",
+      dispatch: { inputs: ["mode"], awContext: true },
+      callerMetadata: { eventType: "issues", originEvent: "issues", repo: "org/parent", runId: "123", workflowId: caller.workflow_id, itemType: "issue", itemNumber: "5", actor: "forged-actor" },
+    });
+    const { normalizeUnifiedSessionEvent } = await import("./unified_session_payload.cjs");
+    const uasEvent = normalizeUnifiedSessionEvent({ type: "workflow.info", data: info });
+    expect(uasEvent.data.githubEvent.callerMetadata).toEqual(info.github_event.callerMetadata);
+    expect(uasEvent.data.githubEvent.callerMetadata.actor).not.toBe(uasEvent.data.githubEvent.sender);
+    expect(uasEvent.data.githubEvent.callerMetadata.repo).not.toBe(info.repository);
+    expect(uasEvent.data.githubEvent.callerMetadata.runId).not.toBe(String(info.run_id));
+    expect(uasEvent.data.episode.parentRunId).toBe("123");
+    expect(JSON.stringify(info.github_event)).not.toContain("PRIVATE");
+
+    vi.clearAllMocks();
+    await main(mockCore, { ...mockContext, eventName: "workflow_dispatch", payload: { inputs: { aw_context: JSON.stringify({ ...caller, nested: { bad: true } }) } } });
+    info = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(info.github_event).toEqual({ name: "workflow_dispatch", dispatch: { awContext: true } });
+  });
+
+  it("records webhook gateway repository_dispatch deliveries and resolved items without payloads", async () => {
+    const deliveries = [
+      { delivery_id: "first", payload: { url: "https://api.github.com/orgs/org/projectsV2/1/items/1", type: ["edited"] } },
+      { delivery_id: "second", payload: { url: "https://api.github.com/orgs/org/projectsV2/1/items/2", type: ["created"] } },
+    ];
+    const clientPayload = { schema_version: 2, aw_context: { webhook: { event: "projects_v2_item", deliveries } } };
+    await main(mockCore, { ...mockContext, eventName: "repository_dispatch", payload: { action: "gh-aw-webhook", client_payload: clientPayload } });
+    const info = JSON.parse(fs.readFileSync(awInfoPath, "utf8"));
+    expect(info.github_event).toEqual({
+      name: "repository_dispatch",
+      action: "gh-aw-webhook",
+      dispatch: { eventType: "gh-aw-webhook", inputs: ["schema_version"], awContext: true },
+      webhook: {
+        event: "projects_v2_item",
+        deliveryIds: ["first", "second"],
+        items: [1, 2].map(number => ({ itemType: "projects_v2_item", itemNumber: String(number), source: "https://api.github.com/orgs/org/projectsV2/1", url: `https://api.github.com/orgs/org/projectsV2/1/items/${number}` })),
+      },
+    });
+    expect(JSON.stringify(info.github_event)).not.toContain('"type"');
+  });
+
   it("fails malformed webhook arrays instead of returning an empty context", async () => {
     const payload = { client_payload: { aw_context: { webhook: { event: "projects_v2_item", deliveries: [] } } } };
     await expect(main(mockCore, { ...mockContext, payload })).rejects.toThrow(/non-empty array/);
@@ -759,7 +989,7 @@ describe("generate_aw_info.cjs", () => {
     }
   });
 
-  it.each([null, [], "claim", { work_id: "", claim_id: "c", work: {} }, { ...queueAssignment, claims: [] }, { ...queueAssignment, claims: [{ ...queueAssignment.claims[0], work: [] }] }, { ...queueAssignment, unexpected: true }])(
+  it.each([null, [], "claim", { work_id: "", claim_id: "c", work: {} }, { ...queueAssignment, claims: [] }, { ...queueAssignment, version: 3 }, { ...queueAssignment, dispatch_id: "" }, { ...queueAssignment, unexpected: true }])(
     "rejects a malformed current assignment without publishing context",
     async work_queue_assignment => {
       vi.stubEnv("GH_AW_WORK_QUEUE_ENABLED", "true");
@@ -825,9 +1055,9 @@ describe("generate_aw_info.cjs", () => {
     }
   });
 
-  it("preserves a declared worker's original multi-Claim assignment without injecting authority fields", async () => {
+  it("preserves a declared worker's dispatch reference without injecting authority fields", async () => {
     const previousRole = process.env.GH_AW_WORK_QUEUE_ROLE;
-    const assignment = { ...queueAssignment, claims: [...queueAssignment.claims, { handle: "h2", claim_id: "claim2", work_id: "work2", work: {}, result_refs: [] }] };
+    const assignment = queueAssignment;
     const caller = { repo: "org/repo", run_id: "123", workflow_id: "caller" };
     try {
       vi.stubEnv("GH_AW_WORK_QUEUE_ENABLED", "true");
@@ -875,11 +1105,10 @@ describe("generate_aw_info.cjs", () => {
     expect(mockCore.warning).toHaveBeenCalledWith("aw_context contains nested objects for keys: work_queue_assignment. Ignoring aw_context.");
   });
 
-  it.each([1, 2])("validates a standalone %i-Claim activation without fabricating caller provenance", async count => {
+  it("validates a standalone worker activation without fabricating caller provenance", async () => {
     vi.stubEnv("GH_AW_WORK_QUEUE_ENABLED", "true");
     vi.stubEnv("GH_AW_WORK_QUEUE_ROLE", "worker");
-    const assignment = { ...queueAssignment, claims: Array.from({ length: count }, (_, i) => ({ ...queueAssignment.claims[0], handle: `h${i + 1}`, claim_id: `c${i + 1}`, work_id: `w${i + 1}` })) };
-    await main(mockCore, { ...mockContext, payload: { inputs: { work_queue_assignment: JSON.stringify(assignment) } } });
+    await main(mockCore, { ...mockContext, payload: { inputs: { work_queue_assignment: JSON.stringify(queueAssignment) } } });
     expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8"))).not.toHaveProperty("context");
     expect(mockCore.setOutput).toHaveBeenCalledWith("aw_context", "{}");
     expect(mockCore.warning).not.toHaveBeenCalled();
@@ -933,6 +1162,37 @@ describe("generate_aw_info.cjs", () => {
     expect(awInfo.context).toEqual(validContext);
     expect(mockCore.setOutput).toHaveBeenCalledWith("aw_context", JSON.stringify(validContext));
     expect(mockCore.warning).not.toHaveBeenCalledWith(expect.stringContaining("aw_context"));
+  });
+
+  it("accepts and preserves validated inherited issue_status context", async () => {
+    const validContext = {
+      repo: "org/repo",
+      run_id: "12345",
+      workflow_id: "org/repo/.github/workflows/dispatcher.yml@refs/heads/main",
+      item_type: "issue",
+      item_number: "42",
+      issue_status: {
+        snapshot: { id: 2, name: "Todo", category: "planned" },
+        event: { id: 2, name: "Todo", category: "planned" },
+        previous: { id: 1, name: "Backlog", category: "backlog" },
+      },
+    };
+    await main(mockCore, { ...mockContext, payload: { inputs: { aw_context: JSON.stringify(validContext) } } });
+    expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8")).context).toEqual(validContext);
+    expect(mockCore.setOutput).toHaveBeenCalledWith("aw_context", JSON.stringify(validContext));
+    expect(mockCore.warning).not.toHaveBeenCalledWith(expect.stringContaining("aw_context"));
+  });
+
+  it("rejects malformed inherited issue_status without accepting arbitrary nested data", async () => {
+    const contextWithInvalidStatus = {
+      repo: "org/repo",
+      run_id: "12345",
+      workflow_id: "org/repo/.github/workflows/dispatcher.yml@refs/heads/main",
+      issue_status: { snapshot: { id: 2, name: "Todo", category: "planned", injected: "untrusted" } },
+    };
+    await main(mockCore, { ...mockContext, payload: { inputs: { aw_context: JSON.stringify(contextWithInvalidStatus) } } });
+    expect(JSON.parse(fs.readFileSync(awInfoPath, "utf8")).context).toBeUndefined();
+    expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("invalid issue_status"));
   });
 
   it("should accept aw_context object from repository_dispatch client_payload", async () => {

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestApplyPullRequestStackFilter_DefaultMaxStack(t *testing.T) {
@@ -43,9 +44,10 @@ func TestApplyPullRequestStackFilter_ConfiguredMaxStack(t *testing.T) {
 
 	// For max-stack: N > 1, the arithmetic check must be in a PreStep, not in job-level if:
 	assert.Empty(t, workflowData.If, "job-level if should not contain arithmetic for max-stack > 1")
-	assert.Contains(t, workflowData.GeneratedPreSteps, "Stack position gate (max-stack: 3)")
-	assert.Contains(t, workflowData.GeneratedPreSteps, "max_stack=3")
-	assert.Contains(t, workflowData.GeneratedPreSteps, "STACK_POSITION + max_stack <= STACK_SIZE")
+	preSteps := generatedPreSteps(workflowData)
+	assert.Contains(t, preSteps, "Stack position gate (max-stack: 3)")
+	assert.Contains(t, preSteps, "max_stack=3")
+	assert.Contains(t, preSteps, "STACK_POSITION + max_stack <= STACK_SIZE")
 	assert.NotContains(t, workflowData.If, "+", "job-level if must not contain arithmetic operators")
 }
 
@@ -66,7 +68,7 @@ func TestApplyPullRequestStackFilter_ConfiguredMaxStackInArrayTriggerForm(t *tes
 	compiler.applyPullRequestStackFilter(workflowData, frontmatter)
 
 	assert.Empty(t, workflowData.If, "job-level if should not contain arithmetic for max-stack > 1")
-	assert.Contains(t, workflowData.GeneratedPreSteps, "Stack position gate (max-stack: 2)")
+	assert.Contains(t, generatedPreSteps(workflowData), "Stack position gate (max-stack: 2)")
 }
 
 func TestApplyPullRequestStackFilter_Disabled(t *testing.T) {
@@ -130,11 +132,12 @@ func TestApplyPullRequestStackFilter_PullRequestReviewConfiguredMaxStack(t *test
 	compiler.applyPullRequestStackFilter(workflowData, frontmatter)
 
 	assert.Empty(t, workflowData.If, "job-level if should not contain arithmetic for max-stack > 1")
-	assert.Contains(t, workflowData.GeneratedPreSteps, "Stack position gate (max-stack: 2)")
-	assert.Contains(t, workflowData.GeneratedPreSteps, "max_stack=2")
+	preSteps := generatedPreSteps(workflowData)
+	assert.Contains(t, preSteps, "Stack position gate (max-stack: 2)")
+	assert.Contains(t, preSteps, "max_stack=2")
 	// Intermediate positions are gated via inequality: skip when position + N <= size
-	assert.Contains(t, workflowData.GeneratedPreSteps, "STACK_POSITION + max_stack <= STACK_SIZE")
-	assert.Contains(t, workflowData.GeneratedPreSteps, "github.event_name == 'pull_request_review'")
+	assert.Contains(t, preSteps, "STACK_POSITION + max_stack <= STACK_SIZE")
+	assert.Contains(t, preSteps, "github.event_name == 'pull_request_review'")
 	assert.NotContains(t, workflowData.If, "+", "job-level if must not contain arithmetic operators")
 }
 
@@ -158,7 +161,7 @@ func TestApplyPullRequestStackFilter_NoPullRequestTrigger(t *testing.T) {
 func TestApplyPullRequestStackFilter_ExistingPreStepsAppended(t *testing.T) {
 	compiler := NewCompiler()
 	workflowData := &WorkflowData{
-		PreSteps: "pre-steps:\n- name: existing-step\n  run: |\n    echo hello\n",
+		PreSteps: testSteps(t, "pre-steps:\n- name: existing-step\n  run: |\n    echo hello\n"),
 	}
 	frontmatter := map[string]any{
 		"on": map[string]any{
@@ -171,11 +174,11 @@ func TestApplyPullRequestStackFilter_ExistingPreStepsAppended(t *testing.T) {
 
 	compiler.applyPullRequestStackFilter(workflowData, frontmatter)
 
-	assert.Contains(t, workflowData.PreSteps, "existing-step")
-	assert.NotContains(t, workflowData.PreSteps, "Stack position gate")
-	assert.Contains(t, workflowData.GeneratedPreSteps, "Stack position gate (max-stack: 2)")
+	assert.Contains(t, testSection(t, "steps", workflowData.PreSteps), "existing-step")
+	assert.NotContains(t, testSection(t, "steps", workflowData.PreSteps), "Stack position gate")
+	assert.Contains(t, generatedPreSteps(workflowData), "Stack position gate (max-stack: 2)")
 	var generated strings.Builder
-	compiler.generatePreSteps(&generated, workflowData)
+	require.NoError(t, writeAgentSection(&generated, workflowData, "pre-steps", workflowData.PreSteps))
 	// Both steps should be present
 	idx1 := strings.Index(generated.String(), "existing-step")
 	idx2 := strings.Index(generated.String(), "Stack position gate")

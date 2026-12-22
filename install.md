@@ -10,27 +10,12 @@ Configure this repository to use agentic workflows by:
 2. Running the initialization command
 3. Committing and pushing the changes
 
-## Step 1: Install gh-aw CLI Extension
+## Step 1: Install the gh-aw CLI Extension with Bash
 
-Run the installation script from the main branch of the gh-aw repository:
-
-```bash
-curl -sL https://raw.githubusercontent.com/github/gh-aw/main/install-gh-aw.sh | bash
-```
-
-**What this does**: Downloads and installs the gh-aw binary to `~/.local/share/gh/extensions/gh-aw/`
-
-**Verify installation**:
-
-```bash
-gh aw version
-```
-
-You should see version information displayed. If you encounter an error, check that:
-
-- GitHub CLI (`gh`) is installed and authenticated
-- The installation script completed without errors
-- `~/.local/share/gh/extensions` is in your PATH
+Follow the [Bash installation steps](.github/aw/install.md).
+In Codespaces, this installs the public release without sending the SAML-scoped
+token or changing `gh` authentication.
+Continue to Step 2 only after `gh aw version` reports a version.
 
 ## Step 2: Initialize Repository for Agentic Workflows
 
@@ -44,26 +29,24 @@ gh aw init
 
 - Configures `.gitattributes` to mark `.lock.yml` files as generated
 - Creates `.github/skills/agentic-workflows/SKILL.md` as the dispatcher skill for AI workflows
+- Removes the legacy `.github/agents/agentic-workflows.md` and `.github/agents/agentic-workflows.agent.md` files if no workflows reference them
 - Configures VSCode settings in `.vscode/settings.json`
-- Creates GH-AW MCP server configuration in `.github/mcp.json`
-- Creates `.github/workflows/copilot-setup-steps.yml` with setup instructions
 
-**Note**: The command may prompt for additional configuration or secrets. If secrets are needed, `gh aw init` will provide instructions for setting them up. You don't need to configure secrets as part of this initial setup.
+If the user also wants GitHub Copilot MCP integration, run `gh aw init --engine copilot` instead. This also creates `.github/mcp.json` and `.github/workflows/copilot-setup-steps.yml`. You don't need to configure secrets as part of initial setup.
 
 ## Step 3: Review Changes
 
-Check what files were created:
+Review the added, updated, and removed files:
 
 ```bash
 git status
 ```
 
-You should see new/modified files including:
+Check for these setup files:
 
 - `.gitattributes`
 - `.github/skills/agentic-workflows/SKILL.md`
 - `.vscode/settings.json`
-- `.github/mcp.json`
 
 Commit the initialization changes:
 
@@ -79,8 +62,9 @@ If there is branch protection on the default branch, create a pull request inste
 
 ### Installation fails
 
-- **Issue**: `gh aw version` shows "unknown command"
-- **Solution**: Verify GitHub CLI is installed with `gh --version`, then re-run the installation script
+If `gh aw version` reports an unknown command, check `gh --version` and
+`gh extension list`. If the installer failed, use its error to diagnose the
+failure before retrying. Do not bypass checksum verification.
 
 ### Missing authentication
 
@@ -89,8 +73,9 @@ If there is branch protection on the default branch, create a pull request inste
 
 ### Permission errors
 
-- **Issue**: Cannot write to installation directory
-- **Solution**: Check that `~/.local/share/gh/extensions` is writable or run with appropriate permissions
+The installer needs write access to `~/.local/share/gh/extensions/gh-aw/`.
+If the sandbox denies access, stop and report the blocked path. Do not retry
+with elevated privileges.
 
 ## What's Next?
 

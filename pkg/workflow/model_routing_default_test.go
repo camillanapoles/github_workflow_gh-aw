@@ -1,6 +1,8 @@
 package workflow
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,8 +18,8 @@ func TestCompileDefaultModelRouting_CloudHypervisor(t *testing.T) {
 		require.Zero(t, compiled.warnings, "the implicit default must not add warnings")
 		require.Equal(t, 1, strings.Count(compiled.stderr, defaultRoutingNoticeMarker), "one informational notice per workflow")
 		require.True(t, isModelRoutingImplicit(compiled.data))
-		require.Equal(t, "cost", compiled.data.EngineConfig.ModelRouting.Goal)
-		require.Equal(t, "auto", compiled.data.EngineConfig.ModelRouting.Mode)
+		require.Equal(t, "cost", compiled.data.Engine.ModelRouting.Goal)
+		require.Equal(t, "auto", compiled.data.Engine.ModelRouting.Mode)
 
 		configs := compiled.awfConfigs(t)
 		require.Len(t, configs, 2, "runtime-guarded routing writes a routed and a non-routed AWF config")
@@ -35,10 +37,17 @@ func TestCompileDefaultModelRouting_CloudHypervisor(t *testing.T) {
 		require.Contains(t, compiled.lock, "Prepare model-routing conversation")
 	})
 
-	t.Run("v0.29.12 boundary routes", func(t *testing.T) {
-		compiled := compileDefaultRoutingSource(t, routingRuntimeFixture("none", "sandbox:\n  agent:\n    runtime: cloud-hypervisor\n    version: v0.29.12\n"))
+	t.Run("v0.29.21 boundary routes", func(t *testing.T) {
+		compiled := compileDefaultRoutingSource(t, routingRuntimeFixture("none", "sandbox:\n  agent:\n    runtime: cloud-hypervisor\n    version: v0.29.21\n"))
 		require.NoError(t, compiled.err)
 		require.True(t, isModelRoutingImplicit(compiled.data))
+	})
+
+	t.Run("v0.29.20 stays non-routed without fallback support", func(t *testing.T) {
+		compiled := compileDefaultRoutingSource(t, routingRuntimeFixture("none", "sandbox:\n  agent:\n    runtime: cloud-hypervisor\n    version: v0.29.20\n"))
+		requireNoDefaultRouting(t, compiled)
+		require.Zero(t, compiled.warnings)
+		require.Contains(t, compiled.lock, "--container-runtime cloud-hypervisor")
 	})
 
 	t.Run("A2 v0.29.11 stays non-routed", func(t *testing.T) {
@@ -85,9 +94,9 @@ func TestCompileDefaultModelRouting_RuntimeIncompatibleUnchanged(t *testing.T) {
 
 	t.Run("legacy-security runtime stays excluded", func(t *testing.T) {
 		data := &WorkflowData{
-			EngineConfig:       &EngineConfig{ID: "copilot"},
-			NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
-			SandboxConfig:      &SandboxConfig{Agent: &AgentSandboxConfig{Runtime: AgentRuntimeDockerSudoIptables}},
+			Engine:  &EngineConfig{ID: "copilot"},
+			Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+			Sandbox: SandboxConfig{Agent: &AgentSandboxConfig{Runtime: AgentRuntimeDockerSudoIptables}},
 		}
 		require.Nil(t, modelRoutingRuntimeCompatibility(data), "AWF routes the runc legacy-security runtime explicitly")
 		require.NotEmpty(t, defaultModelRoutingIneligibility(data))
@@ -116,8 +125,8 @@ func TestModelRoutingDockerSocketExposingMount(t *testing.T) {
 	} {
 		t.Run(mount, func(t *testing.T) {
 			agent := &AgentSandboxConfig{Mounts: []string{mount}}
-			data := &WorkflowData{SandboxConfig: &SandboxConfig{Agent: agent}}
-			got := modelRoutingDockerSocketExposingMount(data, agent)
+			data := &WorkflowData{Sandbox: SandboxConfig{Agent: agent}}
+			got := modelRoutingDockerSocketExposingMount(NewMainEngineRun(data), agent)
 			if exposed {
 				require.Equal(t, mount, got)
 			} else {
@@ -128,8 +137,8 @@ func TestModelRoutingDockerSocketExposingMount(t *testing.T) {
 
 	t.Run("mounts are not emitted for cloud-hypervisor", func(t *testing.T) {
 		agent := &AgentSandboxConfig{Runtime: AgentRuntimeCloudHypervisor, Mounts: []string{"/var/run:/docker-run:ro"}}
-		data := &WorkflowData{SandboxConfig: &SandboxConfig{Agent: agent}}
-		require.Empty(t, modelRoutingDockerSocketExposingMount(data, agent))
+		data := &WorkflowData{Sandbox: SandboxConfig{Agent: agent}}
+		require.Empty(t, modelRoutingDockerSocketExposingMount(NewMainEngineRun(data), agent))
 	})
 }
 
@@ -160,4 +169,58 @@ func TestNativeNonLinuxRunsOnLabels(t *testing.T) {
 			require.Equal(t, native, got)
 		})
 	}
+}
+
+func TestDefaultModelAliasSuppressesImplicitRouting(t *testing.T) {
+	t.Run("main workflow models empty-key default alias", func(t *testing.T) {
+		dir := t.TempDir()
+		mainPath := filepath.Join(dir, "main.md")
+		require.NoError(t, os.WriteFile(mainPath, []byte(`---
+on: workflow_dispatch
+permissions:
+  contents: read
+  copilot-requests: write
+strict: false
+engine: copilot
+models:
+  "":
+    - copilot/claude-sonnet-4.6
+---
+Say hello.
+`), 0o600))
+
+		compiler := NewCompiler()
+		data, err := compiler.ParseWorkflowFile(mainPath)
+		require.NoError(t, err)
+		require.Nil(t, data.Engine.ModelRouting, "authored models[\"\"] must suppress implicit default routing")
+	})
+
+	t.Run("imported models empty-key default alias", func(t *testing.T) {
+		dir := t.TempDir()
+		sharedPath := filepath.Join(dir, "shared-default.md")
+		require.NoError(t, os.WriteFile(sharedPath, []byte(`---
+models:
+  "":
+    - copilot/claude-sonnet-4.6
+---
+`), 0o600))
+		mainPath := filepath.Join(dir, "main.md")
+		require.NoError(t, os.WriteFile(mainPath, []byte(`---
+on: workflow_dispatch
+permissions:
+  contents: read
+  copilot-requests: write
+strict: false
+engine: copilot
+imports:
+  - shared-default.md
+---
+Say hello.
+`), 0o600))
+
+		compiler := NewCompiler()
+		data, err := compiler.ParseWorkflowFile(mainPath)
+		require.NoError(t, err)
+		require.Nil(t, data.Engine.ModelRouting, "imported models[\"\"] must suppress implicit default routing")
+	})
 }

@@ -17,6 +17,8 @@ env:
   TARGET_REPOSITORY: ${{ vars.TARGET_REPOSITORY || github.repository }}
 
 model: router/economy
+model-routing:
+  adaptive: true
 engine:
   id: copilot
   # GPT delegates need Responses while the auto-selected Claude main uses Chat Completions.
@@ -36,10 +38,13 @@ tools:
     allowed-repos: all
     min-integrity: none
 safe-outputs:
+  request-continuation:
+    max: 1
   create-issue:
     title-prefix: "[Contribution Check Report]"
     labels:
       - contribution-report
+      - "backlog:reports"
     close-older-issues: true
     group-by-day: true
     expires: 1d
@@ -151,8 +156,6 @@ steps:
           echo "::warning::PR $PR_NUMBER file evidence unavailable; record triage:error."
         fi
       done <<< "$PR_NUMBERS"
-features:
-  gh-aw-detection: true
 evals:
   - id: prs-evaluated
     question: Did the agent dispatch PRs to the contribution-checker subagent and produce evaluation results for each PR?
@@ -161,6 +164,8 @@ evals:
 ---
 
 ## Target Repository
+
+If useful evaluation work remains when the run budget is nearly exhausted, call `request_continuation` once with a message identifying the remaining PRs and target repository. This records a follow-up request only; it does not restart the workflow or confirm evaluation completion. Use `noop` only when no further action is needed, and `report_incomplete` for blocking failures.
 
 The target repository is `${{ env.TARGET_REPOSITORY }}`. All PR fetching and subagent dispatch use this value.
 
@@ -196,8 +201,6 @@ Read the contents of `contributing-guidelines-truncated.md` from the workspace r
 The pre-agent step also collected `pr-evidence/<number>-metadata.json` and `pr-evidence/<number>-files.json` for every selected PR, sequentially using REST JSON endpoints. File evidence includes all pages, file paths, additions/deletions, and available `patch` fields. If `pr-evidence/<number>-error.txt` exists, record that PR as `❓` / `triage:error` with the error in the report and an empty `comment`; do not dispatch or retry that PR.
 
 Call the contribution-checker subagent for each PR with this prompt:
-
-Use `model: claude-haiku-4.5` for every contribution-checker subagent call.
 
 ```
 The CONTRIBUTING.md content for this repository is attached below (already truncated to 2000 chars by the pre-agent step).

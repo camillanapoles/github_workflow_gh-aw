@@ -93,7 +93,7 @@ func compiledPiArgs(t *testing.T, lock string) string {
 	return match[1]
 }
 
-// assertPromptContract checks that the runtime-imported source keeps the skill-use hint after
+// assertPromptContract checks that the selected prompt source keeps the skill-use hint after
 // inline-skill extraction and materializes exactly the reporting skill.
 func assertPromptContract(t *testing.T, lock, runtimeImportPath, sourcePath string, authorSource bool) {
 	t.Helper()
@@ -121,6 +121,7 @@ func TestCompileBarePiInlineSkillsExplicitlyLoaded(t *testing.T) {
 		workflow          string
 		runtimeImportPath string
 		sourceFile        string
+		authorSource      bool
 	}{
 		{
 			name: "imported",
@@ -174,6 +175,7 @@ description: Report formatting guidelines for gh-aw workflows
 `,
 			runtimeImportPath: ".github/workflows/bare-pi-skill.md",
 			sourceFile:        "bare-pi-skill.md",
+			authorSource:      true,
 		},
 		{
 			name: "body-level runtime import",
@@ -195,8 +197,9 @@ tools:
 
 Say hello.
 `,
-			runtimeImportPath: ".github/workflows/shared/reporting.md",
+			runtimeImportPath: ".github/workflows/bare-pi-skill.md",
 			sourceFile:        "shared/reporting.md",
+			authorSource:      true,
 		},
 		{
 			name: "runtime import nested in frontmatter import",
@@ -228,7 +231,7 @@ Say hello.
 			workflowPath := setupBareInlineSkillRepo(t, "bare-pi-skill", tt.workflow)
 			lock, _ := compileBareInlineSkillWorkflow(t, workflowPath)
 			assertBareRuntimeSkillLoading(t, lock)
-			assertPromptContract(t, lock, tt.runtimeImportPath, filepath.Join(filepath.Dir(workflowPath), tt.sourceFile), tt.name == "directly declared")
+			assertPromptContract(t, lock, tt.runtimeImportPath, filepath.Join(filepath.Dir(workflowPath), tt.sourceFile), tt.authorSource)
 		})
 	}
 }
@@ -347,8 +350,8 @@ Say hello.
 			lock, _ := compileBareInlineSkillWorkflow(t, workflowPath)
 
 			args := compiledPiArgs(t, lock)
-			assert.Equal(t, `--print --mode json --no-session --no-approve --exclude-tools bash --model "aw-gateway/${GH_AW_PI_MODEL#*/}"`, args,
-				"non-bare pi arguments should pass the model through the environment")
+			assert.Equal(t, `--print --mode json --no-session --no-approve --exclude-tools bash --model "aw-gateway/$(cat /tmp/gh-aw/pi-model)"`, args,
+				"non-bare pi arguments should pass the resolved model file")
 			assert.NotContains(t, lock, "--skill", "non-bare pi should rely on normal discovery")
 			assert.NotContains(t, lock, "workflow-skill-args", "non-bare pi should not load the runtime skill list")
 			for _, flag := range bareInlineSkillPiFlags {
@@ -381,10 +384,11 @@ Say hello.
 	lock, _ := compileBareInlineSkillWorkflow(t, workflowPath)
 
 	args := compiledPiArgs(t, lock)
-	assert.Equal(t, "--print --mode json --no-session --no-approve --exclude-tools bash "+strings.Join(bareInlineSkillPiFlags, " ")+" "+bareInlineSkillArgsFragment+` --model "aw-gateway/${GH_AW_PI_MODEL#*/}"`, args,
-		"bare pi arguments should pass the runtime skill list and model through their respective runtime mechanisms")
+	assert.Equal(t, "--print --mode json --no-session --no-approve --exclude-tools bash "+strings.Join(bareInlineSkillPiFlags, " ")+" "+bareInlineSkillArgsFragment+` --model "aw-gateway/$(cat /tmp/gh-aw/pi-model)"`, args,
+		"bare pi arguments should pass the runtime skill list and resolved model file through their respective runtime mechanisms")
 	assert.NotContains(t, lock, "--skill")
-	assert.NotContains(t, lock, "reporting")
+	assert.NotContains(t, lock, ".github/workflows/shared/reporting.md")
+	assert.NotContains(t, lock, bareInlineSkillReportingHint)
 	assert.NotContains(t, lock, bareInlineSkillAmbientName, "ambient repository skills must not be loaded")
 
 	raw, err := os.ReadFile(workflowPath)

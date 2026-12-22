@@ -20,18 +20,25 @@ func TestRuleRegistrationAndSelection(t *testing.T) {
 		ruleIDs = append(ruleIDs, rule.ID)
 	}
 	assert.ElementsMatch(t, []string{
-		"secret-leak", "otlp-secret-leak", "action-pin", "job-timeout", "needs-consistency", "step-reference", "template-injection", "workflow-run-scope",
+		"secret-leak", "otlp-secret-leak", "overprovisioned-secrets", "action-pin", "job-timeout", "needs-consistency", "step-reference", "template-injection", "workflow-run-scope",
 		"permission-scope", "version-check", "conditional-import", "private-to-public",
 		"install-scripts", "allowed-labels", "network-scope", "push-target",
 		"tool-scope", "sandbox-config", "image-argument", "checkout-mode", "fork-association",
 		"pull-request-target-roles", "untrusted-roles-detection", "safe-output-shell-expansion", "safe-output-credentials", "firewall-ssl-bump",
 		"custom-job-detection",
 		"grader-file-io",
-		"pull-request-target-checkout", "prompt-expression",
+		"pull-request-target-checkout", "prompt-expression", "prompt-condition-syntax", "file-access",
 		"gateway-dispatch-literals",
 		"artipacked", "cache-poisoning", "excessive-permissions", "obfuscation",
-		"bash-case-pattern",
-		"privileged-checkout", "artifact-execution", "unpinned-images", "environment-file-injection",
+		"bash-case-pattern", "unquoted-command-assignment", "unsound-contains",
+		"privileged-checkout", "artifact-execution", "unpinned-images", "hardcoded-container-credentials", "environment-file-injection",
+		"bot-conditions",
+		"insecure-commands",
+		"dangerous-triggers",
+		"remote-script-execution",
+		"known-vulnerable-actions",
+		"impostor-commit",
+		"unpinned-package-exec",
 	}, ruleIDs)
 	selected, err := runner.Select("secret-leak", "secret-leak")
 	require.NoError(t, err)

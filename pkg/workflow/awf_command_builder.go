@@ -5,9 +5,8 @@ package workflow
 import (
 	"errors"
 	"fmt"
-	"os"
+	"path"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -20,8 +19,34 @@ const copilotAWFSessionStateDir = constants.TmpGhAwDir + "/sandbox/agent/session
 var otlpSandboxExcludedEnvVarNames = []string{
 	"OTEL_EXPORTER_OTLP_ENDPOINT",
 	"OTEL_EXPORTER_OTLP_HEADERS",
+	"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+	"OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+	"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+	"OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+	"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+	"OTEL_EXPORTER_OTLP_LOGS_HEADERS",
 	"GH_AW_OTLP_ENDPOINTS",
 	"GH_AW_OTLP_ALL_HEADERS",
+}
+
+// sandboxedRunStepHostPolicyEnvVarNames contains ambient variables that AWF
+// uses to add API endpoints to its network allowlist. Sandboxed run steps must
+// not inherit these host policy overrides.
+var sandboxedRunStepHostPolicyEnvVarNames = []string{
+	"GITHUB_SERVER_URL",
+	"GITHUB_API_URL",
+	"ENGINE_API_TARGET",
+	"COPILOT_API_TARGET",
+	"COPILOT_PROVIDER_BASE_URL",
+	"OPENAI_API_TARGET",
+	"OPENAI_ENDPOINT_OVERRIDE",
+	"OPENAI_BASE_URL",
+	"OPENAI_BASE_URL_ENV",
+	"ANTHROPIC_API_TARGET",
+	"ANTHROPIC_BASE_URL",
+	"GEMINI_API_TARGET",
+	"VERTEX_API_TARGET",
+	"FOUNDRY_API_TARGET",
 }
 
 // awfHostRuntimeTmpEnvVarNames are host-only temp-dir variables exported by
@@ -44,37 +69,46 @@ var awfHostRuntimeTmpEnvVarNames = []string{
 // Returns:
 //   - string: Complete AWF command with arguments and wrapped engine command
 func BuildAWFCommand(config AWFCommandConfig) string {
+	if config.Run != nil && workflowRunPhase(config.Run) == runPhaseDetection {
+		// Apply the detector policy after engine-specific domain assembly so
+		// custom targets and tool defaults cannot expand the emitted allow-list.
+		config.AllowedDomains = threatDetectionAllowedDomains(config.EngineName)
+	}
 	awfHelpersLog.Printf("Building AWF command for engine: %s", config.EngineName)
 	if err := validateAWFCommandConfig(config); err != nil {
 		return "echo " + shellEscapeArg(err.Error()) + " >&2; exit 1"
 	}
-	isArcDind := isArcDindTopology(config.WorkflowData)
-	awfCommand := GetAWFCommandPrefix(config.WorkflowData)
+	isArcDind := isArcDindTopology(config.Run)
+	awfCommand := GetAWFCommandPrefix(config.Run)
 	awfArgs := BuildAWFArgs(config)
-	firewallConfig := getFirewallConfig(config.WorkflowData)
-	isCloudHypervisor := isCloudHypervisorRuntime(config.WorkflowData)
+	firewallConfig := getFirewallConfig(config.Run)
+	isCloudHypervisor := isCloudHypervisorRuntime(config.Run)
 	arcDindPrefixProbe, arcDindDockerHostProbe, arcDindDockerHostRef := buildArcDindDockerHostSettings(config, firewallConfig)
-	toolCacheMountProbe, toolCacheMountRef := buildToolCacheMountSettings(isCloudHypervisor || isNVXRuntime(config.WorkflowData))
+	toolCacheMountProbe, toolCacheMountRef := buildToolCacheMountSettings(isCloudHypervisor || isNVXRuntime(config.Run))
 	var expandableArgs string
 	expandableArgs, arcDindDockerHostProbe = buildExpandableAWFArgs(config, isCloudHypervisor, isArcDind, arcDindDockerHostProbe)
-	var configFileSetup string
-	awfConfigJSON, err := BuildAWFConfigJSON(config)
+	configFileSetup, err := buildAWFCommandConfigSetup(config)
 	if err != nil {
-		if enclavesEnabled(config.WorkflowData) {
-			return "echo " + shellEscapeArg(err.Error()) + " >&2; exit 1"
-		}
-		awfHelpersLog.Printf("Warning: failed to build AWF config JSON: %v", err)
-	} else {
-		configFileSetup = buildAWFConfigFileSetup(config, awfConfigJSON)
-		if isModelRoutingRuntimeGuarded(config.WorkflowData) {
-			configFileSetup = buildGuardedAWFConfigFileSetup(config, awfConfigJSON)
-		}
+		return "echo " + shellEscapeArg(err.Error()) + " >&2; exit 1"
+	}
+	if configFileSetup != "" {
 		expandableArgs = fmt.Sprintf("--config %q ", awfConfigRuntimePathExpr) + expandableArgs
-		awfHelpersLog.Print("Using AWF config file (--config flag)")
 	}
 	modelsJSONPathExport := buildModelsJSONPathExportScript(isArcDind)
+	if canAttemptSelfHostedEnclaves(config.Run) {
+		// Enforce the profile even on AWF releases that skip auto-detection for enclaves.
+		modelsJSONPathExport += `
+awf_runner_args=()
+if [[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
+  awf_runner_args+=(--cloud-hypervisor-self-hosted)
+fi`
+		expandableArgs += ` "${awf_runner_args[@]}"`
+	}
 	engineCommand := rewriteEngineCommandForRuntime(config.EngineCommand, isArcDind)
-	if isNVXRuntime(config.WorkflowData) {
+	if systemPromptMode(config.Run) != "" && config.Run.PromptIsolation() == "awf-docker-files" {
+		engineCommand = nodeRuntimeResolutionCommand + ` "${RUNNER_TEMP}/gh-aw/actions/system_prompt_skills.cjs" verify-execution || exit $?; ` + engineCommand
+	}
+	if isNVXRuntime(config.Run) {
 		engineCommand = rewriteNVXEngineCommand(engineCommand)
 		modelsJSONPathExport += "\n" + buildNVXAssetSetup()
 	}
@@ -106,19 +140,49 @@ func BuildAWFCommand(config AWFCommandConfig) string {
 		logFile:                config.LogFile,
 		protectLogCapture:      config.ProtectLogCapture,
 		engineName:             config.EngineName,
+		streamOutput:           config.StreamOutput,
 		retryStartupFailures:   config.RetryStartupFailures || usesBuiltInEngineHarness(config.EngineName, config.EngineCommand),
 	})
 
 	awfHelpersLog.Print("Successfully built AWF command")
-	return prependHostGitHubTokenCheck(command, config.WorkflowData)
+	if config.Run != nil {
+		if server := config.Run.Enclaves().Server(); server != nil && server.Runtime == "docker" && !isArcDindTopology(config.Run) {
+			command = `if [ ! -x /usr/bin/busybox ] || ! /usr/bin/busybox true || ! command -v readelf >/dev/null 2>&1 || ! readelf -l /usr/bin/busybox >/dev/null 2>&1 || readelf -l /usr/bin/busybox | grep -q INTERP; then
+  echo "Docker server enclaves require executable static /usr/bin/busybox and readelf on the runner; install busybox-static and binutils, and verify BusyBox on the Docker daemon host" >&2
+  exit 1
+fi
+` + command
+		}
+	}
+	return prependHostGitHubTokenCheck(command, config.Run)
+}
+
+func buildAWFCommandConfigSetup(config AWFCommandConfig) (string, error) {
+	config.actionPins.inlineRouting = config.routingDecision()
+	awfConfigJSON, err := BuildAWFConfigJSON(config)
+	if err != nil {
+		if config.Run != nil && config.Run.ModelPolicy().AdaptiveSetting.Enabled {
+			return "", fmt.Errorf("adaptive routing requires an AWF config: %w", err)
+		}
+		if enclavesEnabled(config.Run) || len(connectorAzureReaderSecrets(config.Run)) > 0 {
+			return "", err
+		}
+		awfHelpersLog.Printf("Warning: failed to build AWF config JSON: %v", err)
+		return "", nil
+	}
+	awfHelpersLog.Print("Using AWF config file (--config flag)")
+	if isModelRoutingRuntimeGuarded(config.Run) {
+		return buildGuardedAWFConfigFileSetup(config, awfConfigJSON), nil
+	}
+	return buildAWFConfigFileSetup(config, awfConfigJSON), nil
 }
 
 func validateAWFCommandConfig(config AWFCommandConfig) error {
-	if err := validateHostGitHubTokenConfig(config.WorkflowData); err != nil {
+	if err := validateHostGitHubTokenConfig(config.Run); err != nil {
 		return err
 	}
-	if isNVXRuntime(config.WorkflowData) {
-		if err := validateNVXRuntimeConfig(config.WorkflowData, getAgentConfig(config.WorkflowData)); err != nil {
+	if isNVXRuntime(config.Run) {
+		if err := validateNVXRuntimeConfig(config.Run, getAgentConfig(config.Run)); err != nil {
 			return fmt.Errorf("NVX configuration is invalid: %w", err)
 		}
 	}
@@ -128,29 +192,19 @@ func validateAWFCommandConfig(config AWFCommandConfig) error {
 	if config.UsesTTY {
 		return errors.New("protected-session-capture does not support TTY mode")
 	}
-	return validateNativeSessionCapture(config.WorkflowData)
+	return validateNativeSessionCapture(config.Run)
 }
 
 func usesBuiltInEngineHarness(engineName, engineCommand string) bool {
-	switch engineName {
-	case "claude":
-		return strings.Contains(engineCommand, "claude_harness.cjs")
-	case "codex":
-		return strings.Contains(engineCommand, "codex_harness.cjs")
-	case "copilot":
-		return strings.Contains(engineCommand, "copilot_harness.cjs")
-	case "gemini", "pi":
-		return strings.Contains(engineCommand, "shell_harness.cjs")
-	default:
-		return false
-	}
+	harness := builtinEnginePolicies[engineName].harness
+	return harness != "" && strings.Contains(engineCommand, harness)
 }
 
 func buildExpandableAWFArgs(config AWFCommandConfig, isCloudHypervisor, isArcDind bool, arcDindDockerHostProbe string) (string, string) {
 	ghAwDir := constants.GhAwRootDirShell
 	expandableArgs := `--container-workdir "${GITHUB_WORKSPACE}"`
-	if isNVXRuntime(config.WorkflowData) {
-		agentConfig := getAgentConfig(config.WorkflowData)
+	if isNVXRuntime(config.Run) {
+		agentConfig := getAgentConfig(config.Run)
 		if agentConfig != nil {
 			nvx := effectiveNVXConfig(agentConfig.NVX)
 			expandableArgs = "--container-workdir " + shellEscapeArg(nvx.ContainerWorkDir)
@@ -158,12 +212,37 @@ func buildExpandableAWFArgs(config AWFCommandConfig, isCloudHypervisor, isArcDin
 	} else if !isCloudHypervisor {
 		expandableArgs += fmt.Sprintf(` --mount "%s:%s:ro" --mount "%s:/host%s:ro"`, ghAwDir, ghAwDir, ghAwDir, ghAwDir)
 	}
+	if systemPromptMode(config.Run) != "" {
+		if isolation := config.Run.PromptIsolation(); isolation == "awf-docker-files" || isolation == piLazyNativeSkillsIsolation {
+			// A stable read-only alias keeps activation routes valid across runner paths.
+			expandableArgs += fmt.Sprintf(` --mount "%s:/gh-aw-runtime:ro"`, ghAwDir)
+		}
+	}
 	expandableArgs, arcDindDockerHostProbe = appendArcDindMountSettings(expandableArgs, arcDindDockerHostProbe, isArcDind)
-	if usesArcDindDetectionMount(config.WorkflowData) {
+	if config.Run != nil && config.Run.HostPublishesDetectorCandidate() {
+		expandableArgs += ` --mount "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}:ro"`
+	} else if isArcDind {
+		expandableArgs += ` --mount "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}:rw"`
+	}
+	if isArcDind && config.Run != nil && config.Run.EngineConfig() != nil && config.Run.EngineConfig().CopilotSDK {
+		var probe, mounts strings.Builder
+		probe.WriteString(arcDindDockerHostProbe)
+		mounts.WriteString(expandableArgs)
+		for _, dir := range []string{"base/copilot-agents", activationSymlinkAgentDir, activationSymlinkSkillDir} {
+			source := path.Join(awfArcDindRootPathExpr, dir)
+			fmt.Fprintf(&probe, "\nrm -rf \"%s\" && mkdir -p \"%s\" || exit 1\nif [ -d \"/tmp/gh-aw/%s\" ]; then cp -a \"/tmp/gh-aw/%s/.\" \"%s/\" || exit 1; fi", source, source, dir, dir, source) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
+			fmt.Fprintf(&mounts, ` --mount "%s:/tmp/gh-aw/%s:ro"`, source, dir)                                                                                                                      //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
+		}
+		arcDindDockerHostProbe, expandableArgs = probe.String(), mounts.String()
+	}
+	if usesArcDindDetectionMount(config.Run) {
 		detectionDir := rewriteArcDindPath(constants.ThreatDetectionDir)
 		expandableArgs += fmt.Sprintf(` --mount "%s:%s:rw"`, detectionDir, detectionDir)
 	}
-	if !isCloudHypervisor && !isNVXRuntime(config.WorkflowData) && config.WorkflowData != nil && usesSafeOutputsArtifactStaging(config.WorkflowData.SafeOutputs) {
+	if config.Run != nil && config.Run.HostPublishesDetectorCandidate() {
+		expandableArgs += ` --mount "` + detectorCandidateDir + `:` + detectorCandidateDir + `:rw"`
+	}
+	if !isCloudHypervisor && !isNVXRuntime(config.Run) && config.Run != nil && config.Run.StageSafeOutputArtifacts() {
 		stagingDir := SafeOutputsUploadArtifactsDir
 		expandableArgs += fmt.Sprintf(` --mount "%s:%s:rw"`, stagingDir, stagingDir)
 		awfHelpersLog.Print("Added read-write mount for upload_artifact staging directory")
@@ -172,13 +251,13 @@ func buildExpandableAWFArgs(config AWFCommandConfig, isCloudHypervisor, isArcDin
 }
 
 func appendExpandableServiceAndHypervisorArgs(config AWFCommandConfig, isCloudHypervisor bool, expandableArgs string) string {
-	if config.WorkflowData != nil && config.WorkflowData.ServicePortExpressions != "" && isLegacySecurityRuntime(config.WorkflowData) {
-		expandableArgs += fmt.Sprintf(` --allow-host-service-ports "%s"`, config.WorkflowData.ServicePortExpressions)
-		awfHelpersLog.Printf("Added --allow-host-service-ports with %s", config.WorkflowData.ServicePortExpressions)
-	} else if config.WorkflowData != nil && config.WorkflowData.ServicePortExpressions != "" {
+	if config.Run != nil && config.Run.ServicePortExpressions() != "" && isLegacySecurityRuntime(config.Run) {
+		expandableArgs += fmt.Sprintf(` --allow-host-service-ports "%s"`, config.Run.ServicePortExpressions())
+		awfHelpersLog.Printf("Added --allow-host-service-ports with %s", config.Run.ServicePortExpressions())
+	} else if config.Run != nil && config.Run.ServicePortExpressions() != "" {
 		awfHelpersLog.Printf("Skipping --allow-host-service-ports: requires sandbox.agent.runtime: %s", AgentRuntimeDockerSudoIptables)
 	}
-	if awfRuntimeAgentTimeoutExpression(config.WorkflowData) != "" {
+	if awfRuntimeAgentTimeoutExpression(config.Run) != "" {
 		expandableArgs += fmt.Sprintf(` ${%s:+--agent-timeout "$%s"}`, awfRuntimeAgentTimeoutVarName, awfRuntimeAgentTimeoutVarName)
 		awfHelpersLog.Printf("Added --agent-timeout from %s for an expression step timeout", awfRuntimeAgentTimeoutVarName)
 	}
@@ -191,7 +270,7 @@ func appendExpandableServiceAndHypervisorArgs(config AWFCommandConfig, isCloudHy
 			` --cloud-hypervisor-artifact-manifest-bundle "${GH_AW_CLOUD_HYPERVISOR_ARTIFACT_MANIFEST_BUNDLE}"` +
 			` --cloud-hypervisor-artifact-release-tag "${GH_AW_CLOUD_HYPERVISOR_ARTIFACT_RELEASE_TAG}"`
 	}
-	if isNVXRuntime(config.WorkflowData) {
+	if isNVXRuntime(config.Run) {
 		expandableArgs += ` --nvx-layer "${GH_AW_NVX_LAYER}"` +
 			` --nvx-openvmm "${GH_AW_NVX_OPENVMM}"` +
 			` --nvx-kernel "${GH_AW_NVX_KERNEL}"` +
@@ -220,20 +299,18 @@ fi`,
 		awfDockerHostVarName,
 	)
 	arcDindDockerHostRef := fmt.Sprintf("${%s:+--docker-host \"$%s\"}", awfDockerHostVarName, awfDockerHostVarName)
-	if awfSupportsDockerHostPathPrefix(firewallConfig) {
-		chrootPatchBody := ""
-		if awfSupportsChrootConfig(firewallConfig) {
-			if config.WorkflowData != nil && config.WorkflowData.IsDetectionRun {
-				chrootPatchBody = "\n" + buildArcDindChrootConfigPatchBodyBash()
-			} else {
-				chrootPatchBody = "\n" + buildArcDindChrootConfigPatchBody()
-			}
+	if awfSupportsDockerHostPathPrefix(firewallConfig) && awfSupportsChrootConfig(firewallConfig) {
+		if config.Run != nil && workflowRunPhase(config.Run) == runPhaseDetection {
+			arcDindPrefixProbe = buildArcDindChrootConfigPatchBodyBash()
+		} else {
+			arcDindPrefixProbe = buildArcDindChrootConfigPatchBody()
 		}
-		if chrootPatchBody != "" {
-			arcDindPrefixProbe = fmt.Sprintf(`if [[ "${DOCKER_HOST:-}" =~ %s ]]; then%s
+		if !isArcDindTopology(config.Run) {
+			arcDindPrefixProbe = fmt.Sprintf(`if [[ "${DOCKER_HOST:-}" =~ %s ]]; then
+%s
 fi`,
 				awfArcDindDockerHostRegex,
-				chrootPatchBody)
+				arcDindPrefixProbe)
 		}
 	}
 	return arcDindPrefixProbe, arcDindDockerHostProbe, arcDindDockerHostRef
@@ -266,9 +343,12 @@ func appendArcDindMountSettings(expandableArgs, arcDindDockerHostProbe string, i
 		awfArcDindHomePathExpr, awfArcDindHomePathExpr,
 		awfArcDindRootPathExpr+"/sandbox/agent", awfArcDindRootPathExpr+"/sandbox/agent",
 	)
-	expandableArgs += ` --mount "${GITHUB_WORKSPACE}:${GITHUB_WORKSPACE}:rw"`
-	arcDindDockerHostProbe += fmt.Sprintf("\nmkdir -p \"%s\" \"%s\"",
-		awfArcDindHomePathExpr,
+	// AWF v0.29.30 protects executable roots under .docker and .local; missing children
+	// make the entire HOME bind read-only. Other environment-dependent roots may also apply.
+	// https://github.com/github/gh-aw-firewall/blob/v0.29.30/src/services/agent-volumes/host-executables.ts
+	arcDindDockerHostProbe += fmt.Sprintf("\nmkdir -p \"%s\" \"%s\" \"%s\" || exit 1",
+		awfArcDindHomePathExpr+"/.docker",
+		awfArcDindHomePathExpr+"/.local",
 		awfArcDindRootPathExpr+"/sandbox/agent",
 	)
 	arcDindDockerHostProbe += fmt.Sprintf("\nif [ -d /tmp/gh-aw/aw-prompts ]; then cp -a /tmp/gh-aw/aw-prompts \"%s/aw-prompts\"; fi",
@@ -288,7 +368,8 @@ func buildAWFConfigFileSetup(config AWFCommandConfig, awfConfigJSON string) stri
 // non-routed config, so AWF never starts the router for a bypassed run.
 func buildGuardedAWFConfigFileSetup(config AWFCommandConfig, routedJSON string) string {
 	plainConfig := config
-	plainConfig.WorkflowData = withoutModelRouting(config.WorkflowData)
+	plainConfig.Run = config.Run.WithoutRouting()
+	plainConfig.actionPins.inlineRouting = nil
 	plainJSON, err := BuildAWFConfigJSON(plainConfig)
 	if err != nil {
 		awfHelpersLog.Printf("Warning: failed to build non-routed AWF config JSON: %v", err)
@@ -298,7 +379,7 @@ func buildGuardedAWFConfigFileSetup(config AWFCommandConfig, routedJSON string) 
 	_, updatedPlainJSON := buildMaxAICreditsExport(plainConfig, plainJSON)
 	hasExport := maxAICreditsExportLine != ""
 	routedLines := []string{`if [ "${GH_AW_MODEL_ROUTING:-}" = "1" ]; then`}
-	if isModelRoutingDynamic(config.WorkflowData) {
+	if isModelRoutingDynamic(config.Run) {
 		updatedRoutedJSON = injectDynamicModelRoutingMode(updatedRoutedJSON)
 		routedLines = append(routedLines, dynamicModelRoutingModeCheck())
 	}
@@ -315,7 +396,12 @@ func finishAWFConfigFileSetup(config AWFCommandConfig, maxAICreditsExportLine, c
 	if maxAICreditsExportLine != "" {
 		configFileSetup = maxAICreditsExportLine + "\n" + configFileSetup
 	}
-	if shouldUseWorkflowCallNetworkAllowedInput(config.WorkflowData) {
+	if routing := config.routingDecision(); !routing.Explicit && routing.Staged() {
+		configFileSetup += "\n" + fmt.Sprintf(`if [ ! -f "%s" ]; then
+  ( %s "${RUNNER_TEMP}/gh-aw/actions/stage_routing_subagents.cjs" --drop-unstaged-auto "%s" ) || exit $?
+fi`, awfRoutingSubagentsRuntimePathExpr, nodeRuntimeResolutionCommand, awfConfigRuntimePathExpr)
+	}
+	if shouldUseWorkflowCallNetworkAllowedInput(config.Run) {
 		updateScript, updateErr := buildWorkflowCallNetworkAllowedUpdateScript()
 		if updateErr != nil {
 			awfHelpersLog.Printf("Warning: failed to build workflow_call network_allowed updater: %v", updateErr)
@@ -323,8 +409,24 @@ func finishAWFConfigFileSetup(config AWFCommandConfig, maxAICreditsExportLine, c
 			configFileSetup += "\n" + updateScript
 		}
 	}
-	if mkdirScript := buildCloudHypervisorFilesystemMkdirScript(config.WorkflowData); mkdirScript != "" {
+	if mkdirScript := buildCloudHypervisorFilesystemMkdirScript(config.Run); mkdirScript != "" {
 		configFileSetup = mkdirScript + "\n" + configFileSetup
+	}
+	if config.Run != nil && config.Run.ModelPolicy().AdaptiveSetting.Enabled {
+		// Patch adaptiveSummaryFile from the prepare step's verified safe path, or strip it
+		// when no safe summary was written so AWF's stageRoutingConversation never fails.
+		// Use a checked-in helper rather than inline `node -e` code that rewrites the config file:
+		// runner-guard reported RGS-018 on every agent step that carried the inline snippet.
+		// Unset GH_AW_ROUTING_SUMMARY_FILE immediately afterward so --env-all never forwards
+		// this host-only path into the sandboxed agent guest.
+		configFileSetup += "\n" + `node "${RUNNER_TEMP}/gh-aw/actions/patch_awf_routing_summary.cjs" "${RUNNER_TEMP}/gh-aw/awf-config.json"` + "\nunset GH_AW_ROUTING_SUMMARY_FILE"
+	}
+	if secrets := connectorAzureReaderSecrets(config.Run); len(secrets) > 0 {
+		var names []string
+		for i := range secrets {
+			names = append(names, shellEscapeArg(connectorAzurePrivateDirEnv(i)))
+		}
+		configFileSetup += "\nnode -e " + shellEscapeArg(`const fs = require("node:fs"); const path = require("node:path"); const file = process.argv[1]; const dirs = process.argv.slice(2).map(name => process.env[name]); if (process.platform !== "linux" || dirs.some(dir => !dir || !path.isAbsolute(dir) || !fs.lstatSync(dir).isDirectory() || !fs.lstatSync(path.join(dir, "token.sock")).isSocket()) || new Set(dirs).size !== dirs.length) throw new Error("Invalid private connector socket directory"); const config = JSON.parse(fs.readFileSync(file, "utf8")); config.filesystem ??= {}; config.filesystem.privateHostSocketDirs = dirs; fs.writeFileSync(file, JSON.stringify(config));`) + fmt.Sprintf(" %q ", awfConfigRuntimePathExpr) + strings.Join(names, " ") + " || exit 1"
 	}
 	return configFileSetup + fmt.Sprintf("\ncp %q %s", awfConfigRuntimePathExpr, constants.AWFConfigFilePath)
 }
@@ -337,7 +439,7 @@ func finishAWFConfigFileSetup(config AWFCommandConfig, maxAICreditsExportLine, c
 // When creating HOME, it also installs a checkout-local Git exclusion for tool state.
 // Returns an empty string when the Cloud Hypervisor filesystem.allowWrite section is not being
 // emitted, or when there is nothing to create.
-func buildCloudHypervisorFilesystemMkdirScript(workflowData *WorkflowData) string {
+func buildCloudHypervisorFilesystemMkdirScript(workflowData *EngineRun) string {
 	if !awfEmitsFilesystemAllowWrite(workflowData, getFirewallConfig(workflowData)) {
 		return ""
 	}
@@ -362,7 +464,7 @@ func buildCloudHypervisorFilesystemMkdirScript(workflowData *WorkflowData) strin
 	if len(targets) == 0 {
 		return ""
 	}
-	sort.Strings(targets)
+	slices.Sort(targets)
 	quoted := make([]string, 0, len(targets))
 	for _, target := range targets {
 		quoted = append(quoted, shellEscapeArgWithVarsPreserved(target, "GITHUB_WORKSPACE"))
@@ -399,25 +501,27 @@ func cloudHypervisorAllowWriteHostMkdirTarget(guestPath string) (hostPath string
 
 func buildMaxAICreditsExport(config AWFCommandConfig, awfConfigJSON string) (string, string) {
 	defaultMaxAICredits := strconv.FormatInt(constants.DefaultMaxAICredits, 10)
-	if config.WorkflowData != nil {
+	hasNumericBudget := false
+	if config.Run != nil {
 		switch {
-		case config.WorkflowData.IsEvalsRun:
+		case workflowRunPhase(config.Run) == runPhaseEvals:
 			defaultMaxAICredits = strconv.FormatInt(constants.DefaultDetectionMaxAICredits, 10)
-		case config.WorkflowData.IsDetectionRun:
+		case workflowRunPhase(config.Run) == runPhaseDetection:
 			defaultMaxAICredits = strconv.FormatInt(constants.DefaultDetectionMaxAICredits, 10)
 		}
-		if config.WorkflowData.EngineConfig != nil && config.WorkflowData.EngineConfig.MaxAICredits != 0 {
-			defaultMaxAICredits = strconv.FormatInt(config.WorkflowData.EngineConfig.MaxAICredits, 10)
+		if numeric := config.Run.Budgets().MaxAICredits.Numeric; numeric != 0 {
+			defaultMaxAICredits = strconv.FormatInt(numeric, 10)
+			hasNumericBudget = true
 		}
 	}
 	awfConfigJSON = injectMaxAICreditsExpression(awfConfigJSON, fmt.Sprintf("${%s}", awfMaxAICreditsVarName))
 	awfHelpersLog.Printf("Injected maxAiCredits local var reference into AWF config JSON")
 	assignment := fmt.Sprintf(`%s="${%s:-%s}"`, awfMaxAICreditsVarName, awfMaxAICreditsVarName, defaultMaxAICredits)
-	if config.WorkflowData != nil && config.WorkflowData.EngineConfig != nil && config.WorkflowData.EngineConfig.MaxAICredits != 0 {
+	if hasNumericBudget {
 		assignment = fmt.Sprintf(`%s="%s"`, awfMaxAICreditsVarName, defaultMaxAICredits)
 	}
 	requirePrimary := ""
-	if config.WorkflowData != nil && !config.WorkflowData.IsDetectionRun && !config.WorkflowData.IsEvalsRun {
+	if config.Run != nil && workflowRunPhase(config.Run) != runPhaseDetection && workflowRunPhase(config.Run) != runPhaseEvals {
 		requirePrimary = `if [[ "${GH_AW_ADMISSION_RESULT:-}" == "admitted" && -z "${GH_AW_ADMISSION_MAX_AI_CREDITS:-}" ]]; then
   echo "ERR_ADMISSION: Missing required runtime admission allowance." >&2
   exit 1
@@ -447,7 +551,7 @@ func buildAWFConfigPrintfArg(awfConfigJSON string, hasMaxAICreditsExport bool) s
 	if hasMaxAICreditsExport {
 		preservedVars = append(preservedVars, awfMaxAICreditsVarName)
 	}
-	if strings.Contains(awfConfigJSON, awfArcDindRootPathExpr) {
+	if strings.Contains(awfConfigJSON, "${RUNNER_TEMP}") {
 		preservedVars = append(preservedVars, "RUNNER_TEMP")
 	}
 	for _, name := range []string{
@@ -503,6 +607,7 @@ type buildAWFCommandScriptInput struct {
 	protectLogCapture      bool
 	engineName             string
 	retryStartupFailures   bool
+	streamOutput           bool
 }
 
 func buildAWFCommandScript(input buildAWFCommandScriptInput) string {
@@ -553,6 +658,10 @@ func buildAWFInvocationCommand(input buildAWFCommandScriptInput) string {
 	if input.protectLogCapture {
 		// AWF owns directory isolation, bounded capture and its internal attempts.
 		return command
+	}
+	if input.streamOutput {
+		return fmt.Sprintf(`bash "${RUNNER_TEMP}/gh-aw/actions/run_awf_with_startup_retries.sh" --stream-only %s %s \
+  %s`, shellEscapeArg(engineName), shellEscapeArg(input.logFile), command)
 	}
 	if !input.retryStartupFailures {
 		return fmt.Sprintf("%s 2>&1 | tee -a %s", command, shellEscapeArg(input.logFile))
@@ -607,8 +716,8 @@ func safeAWFTempFileNamePart(value string) string {
 //     --container-workdir and --mount are handled by BuildAWFCommand)
 func BuildAWFArgs(config AWFCommandConfig) []string {
 	awfHelpersLog.Printf("Building AWF args for engine: %s", config.EngineName)
-	firewallConfig := getFirewallConfig(config.WorkflowData)
-	agentConfig := getAgentConfig(config.WorkflowData)
+	firewallConfig := getFirewallConfig(config.Run)
+	agentConfig := getAgentConfig(config.Run)
 	awfArgs := appendTTYAndContainerRuntimeArgs(config, firewallConfig)
 	awfArgs = appendEnvAndMountArgs(config, firewallConfig, agentConfig, awfArgs)
 	awfArgs = appendLogAndLegacySecurityArgs(config, firewallConfig, agentConfig, awfArgs)
@@ -640,16 +749,16 @@ func appendCopilotSessionStateArgs(config AWFCommandConfig, firewallConfig *Fire
 
 func appendTTYAndContainerRuntimeArgs(config AWFCommandConfig, firewallConfig *FirewallConfig) []string {
 	var awfArgs []string
-	if config.UsesTTY && !isCloudHypervisorRuntime(config.WorkflowData) && !isNVXRuntime(config.WorkflowData) {
+	if config.UsesTTY && !isCloudHypervisorRuntime(config.Run) && !isNVXRuntime(config.Run) {
 		awfArgs = append(awfArgs, "--tty")
 	}
-	if isCloudHypervisorRuntime(config.WorkflowData) && awfSupportsCloudHypervisor(firewallConfig) {
+	if isCloudHypervisorRuntime(config.Run) && awfSupportsCloudHypervisor(firewallConfig) {
 		awfArgs = append(awfArgs, "--container-runtime", "cloud-hypervisor", "--cloud-hypervisor-preview", "--cloud-hypervisor-vcpus", strconv.Itoa(constants.DefaultCloudHypervisorVCPUs), "--cloud-hypervisor-memory-mib", strconv.Itoa(constants.DefaultCloudHypervisorMemoryMiB))
 		awfHelpersLog.Print("Added cloud-hypervisor runtime arguments")
-	} else if isCloudHypervisorRuntime(config.WorkflowData) {
+	} else if isCloudHypervisorRuntime(config.Run) {
 		awfHelpersLog.Printf("Skipping cloud-hypervisor runtime flags: AWF version %q is older than required minimum %s", getAWFImageTag(firewallConfig), constants.AWFCloudHypervisorMinVersion)
 	}
-	if isNVXRuntime(config.WorkflowData) {
+	if isNVXRuntime(config.Run) {
 		awfArgs = append(awfArgs,
 			"--container-runtime", string(AgentRuntimeNVX),
 			"--nvx-preview",
@@ -664,11 +773,11 @@ func appendEnvAndMountArgs(config AWFCommandConfig, firewallConfig *FirewallConf
 	awfArgs = append(awfArgs, "--env-all")
 	if awfSupportsExcludeEnv(firewallConfig) {
 		sortedExclude := append([]string(nil), config.ExcludeEnvVarNames...)
-		if (enclavesEnabled(config.WorkflowData) || (agentConfig != nil && agentConfig.HostGitHubToken != "")) &&
+		if (enclavesEnabled(config.Run) || (agentConfig != nil && agentConfig.HostGitHubToken != "")) &&
 			!slices.Contains(sortedExclude, "GH_TOKEN") {
 			sortedExclude = append(sortedExclude, "GH_TOKEN")
 		}
-		if isOTLPEnabled(config.WorkflowData) {
+		if config.Run != nil && config.Run.OTLPEnabled() {
 			for _, name := range otlpSandboxExcludedEnvVarNames {
 				if !slices.Contains(sortedExclude, name) {
 					sortedExclude = append(sortedExclude, name)
@@ -687,19 +796,23 @@ func appendEnvAndMountArgs(config AWFCommandConfig, firewallConfig *FirewallConf
 	} else {
 		awfHelpersLog.Printf("Skipping --exclude-env: AWF version %q is older than minimum %s", getAWFImageTag(firewallConfig), constants.AWFExcludeEnvMinVersion)
 	}
-	if !isCloudHypervisorRuntime(config.WorkflowData) && !isNVXRuntime(config.WorkflowData) {
-		awfArgs = append(awfArgs, "--mount", constants.DefaultTmpGhAwMount)
+	if !isCloudHypervisorRuntime(config.Run) && !isNVXRuntime(config.Run) {
+		mount := constants.DefaultTmpGhAwMount
+		if config.Run != nil && config.Run.HostPublishesDetectorCandidate() {
+			mount = constants.TmpGhAwDir + ":" + constants.TmpGhAwDir + ":ro"
+		}
+		awfArgs = append(awfArgs, "--mount", mount)
 	}
-	return appendCustomMountArgs(config.WorkflowData, agentConfig, awfArgs)
+	return appendCustomMountArgs(config.Run, agentConfig, awfArgs)
 }
 
-func appendCustomMountArgs(workflowData *WorkflowData, agentConfig *AgentSandboxConfig, awfArgs []string) []string {
+func appendCustomMountArgs(workflowData *EngineRun, agentConfig *AgentSandboxConfig, awfArgs []string) []string {
 	if isCloudHypervisorRuntime(workflowData) || isNVXRuntime(workflowData) || agentConfig == nil || len(agentConfig.Mounts) == 0 {
 		return awfArgs
 	}
 	sortedMounts := make([]string, len(agentConfig.Mounts))
 	copy(sortedMounts, agentConfig.Mounts)
-	sort.Strings(sortedMounts)
+	slices.Sort(sortedMounts)
 	for _, mount := range sortedMounts {
 		if usesArcDindDetectionMount(workflowData) && mount == threatDetectionRWMount {
 			continue // Emitted with shell expansion by buildExpandableAWFArgs.
@@ -716,14 +829,14 @@ func appendLogAndLegacySecurityArgs(config AWFCommandConfig, firewallConfig *Fir
 		awfLogLevel = firewallConfig.LogLevel
 	}
 	awfArgs = append(awfArgs, "--log-level", awfLogLevel)
-	if isFeatureEnabled(constants.AwfDiagnosticLogsFeatureFlag, config.WorkflowData) {
+	if isFeatureEnabled(constants.AwfDiagnosticLogsFeatureFlag, config.Run) {
 		awfArgs = append(awfArgs, "--diagnostic-logs")
 		awfHelpersLog.Print("Added --diagnostic-logs because awf-diagnostic-logs feature flag is enabled")
 	}
-	return appendLegacySecurityArgs(config.WorkflowData, firewallConfig, agentConfig, awfArgs)
+	return appendLegacySecurityArgs(config.Run, firewallConfig, agentConfig, awfArgs)
 }
 
-func appendLegacySecurityArgs(workflowData *WorkflowData, firewallConfig *FirewallConfig, agentConfig *AgentSandboxConfig, awfArgs []string) []string {
+func appendLegacySecurityArgs(workflowData *EngineRun, firewallConfig *FirewallConfig, agentConfig *AgentSandboxConfig, awfArgs []string) []string {
 	if !isLegacySecurityRuntime(workflowData) {
 		awfHelpersLog.Print("Strict security: skipping host-access flag (default)")
 		return awfArgs
@@ -739,7 +852,7 @@ func appendLegacySecurityArgs(workflowData *WorkflowData, firewallConfig *Firewa
 	return appendLegacyHostPortsArgs(workflowData, firewallConfig, agentConfig, awfArgs)
 }
 
-func appendLegacyHostPortsArgs(workflowData *WorkflowData, firewallConfig *FirewallConfig, agentConfig *AgentSandboxConfig, awfArgs []string) []string {
+func appendLegacyHostPortsArgs(workflowData *EngineRun, firewallConfig *FirewallConfig, agentConfig *AgentSandboxConfig, awfArgs []string) []string {
 	hostPorts := collectAllowedHostPorts(workflowData, agentConfig)
 	if len(hostPorts) == 0 {
 		return awfArgs
@@ -751,13 +864,13 @@ func appendLegacyHostPortsArgs(workflowData *WorkflowData, firewallConfig *Firew
 		return awfArgs
 	}
 	warning := fmt.Sprintf("sandbox host ports require AWF %s or newer; skipping --allow-host-ports for AWF version %q", constants.AWFAllowHostPortsMinVersion, getAWFImageTag(firewallConfig))
-	fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warning))
+	workflowData.EmitDiagnostic(console.FormatWarningMessage(warning))
 	awfHelpersLog.Printf("Warning: %s", warning)
 	return awfArgs
 }
 
 func appendCliProxyArgs(config AWFCommandConfig, firewallConfig *FirewallConfig, awfArgs []string) []string {
-	if !isGitHubCLIModeEnabled(config.WorkflowData) {
+	if !isGitHubCLIModeEnabled(config.Run) {
 		return awfArgs
 	}
 	if !awfSupportsCliProxy(firewallConfig) {
@@ -765,7 +878,7 @@ func appendCliProxyArgs(config AWFCommandConfig, firewallConfig *FirewallConfig,
 		return awfArgs
 	}
 	difcProxyHost := "host.docker.internal:18443"
-	if isAWFNetworkIsolationEnabled(config.WorkflowData) {
+	if isAWFNetworkIsolationEnabled(config.Run) {
 		difcProxyHost = "awmg-cli-proxy:18443"
 	}
 	awfArgs = append(awfArgs, "--difc-proxy-host", difcProxyHost, "--difc-proxy-ca-cert", constants.TmpDIFCProxyTLSCACert)
@@ -774,17 +887,17 @@ func appendCliProxyArgs(config AWFCommandConfig, firewallConfig *FirewallConfig,
 }
 
 func appendAPIBasePathArgs(config AWFCommandConfig, awfArgs []string) []string {
-	openaiBasePath := extractAPIBasePath(config.WorkflowData, "OPENAI_BASE_URL")
+	openaiBasePath := extractAPIBasePath(config.Run, "OPENAI_BASE_URL")
 	if openaiBasePath != "" {
 		awfArgs = append(awfArgs, "--openai-api-base-path", openaiBasePath)
 		awfHelpersLog.Printf("Added --openai-api-base-path=%s", openaiBasePath)
 	}
-	anthropicBasePath := extractAPIBasePath(config.WorkflowData, "ANTHROPIC_BASE_URL")
+	anthropicBasePath := extractAPIBasePath(config.Run, "ANTHROPIC_BASE_URL")
 	if anthropicBasePath != "" {
 		awfArgs = append(awfArgs, "--anthropic-api-base-path", anthropicBasePath)
 		awfHelpersLog.Printf("Added --anthropic-api-base-path=%s", anthropicBasePath)
 	}
-	geminiBasePath := extractAPIBasePath(config.WorkflowData, "GEMINI_API_BASE_URL")
+	geminiBasePath := extractAPIBasePath(config.Run, "GEMINI_API_BASE_URL")
 	if geminiBasePath != "" {
 		awfArgs = append(awfArgs, "--gemini-api-base-path", geminiBasePath)
 		awfHelpersLog.Printf("Added --gemini-api-base-path=%s", geminiBasePath)
@@ -818,7 +931,7 @@ func appendCustomAWFArgs(firewallConfig *FirewallConfig, agentConfig *AgentSandb
 // services, since it resolves the actual (possibly dynamically assigned) host
 // port at runtime via ${{ job.services['<id>'].ports['<port>'] }} expressions
 // rather than relying on a static port number.
-func collectAllowedHostPorts(workflowData *WorkflowData, agentConfig *AgentSandboxConfig) []int {
+func collectAllowedHostPorts(workflowData *EngineRun, agentConfig *AgentSandboxConfig) []int {
 	ports := map[int]struct{}{
 		80:  {},
 		443: {},
@@ -841,14 +954,13 @@ func collectAllowedHostPorts(workflowData *WorkflowData, agentConfig *AgentSandb
 	for port := range ports {
 		result = append(result, port)
 	}
-	sort.Ints(result)
+	slices.Sort(result)
 	return result
 }
 
-func getMCPGatewayPort(workflowData *WorkflowData) int {
-	if workflowData != nil && workflowData.SandboxConfig != nil &&
-		workflowData.SandboxConfig.MCP != nil && workflowData.SandboxConfig.MCP.Port > 0 {
-		return workflowData.SandboxConfig.MCP.Port
+func getMCPGatewayPort(workflowData *EngineRun) int {
+	if workflowData != nil && workflowData.Sandbox().MCP != nil && workflowData.Sandbox().MCP.Port > 0 {
+		return workflowData.Sandbox().MCP.Port
 	}
 	return int(DefaultMCPGatewayPort)
 }
@@ -870,11 +982,14 @@ func joinPorts(ports []int) string {
 // Returns:
 //   - string: The AWF command to use (privileged system AWF, rootless "awf",
 //     or a custom command)
-func GetAWFCommandPrefix(workflowData *WorkflowData) string {
+func GetAWFCommandPrefix(workflowData *EngineRun) string {
 	agentConfig := getAgentConfig(workflowData)
 	if agentConfig != nil && agentConfig.Command != "" {
 		awfHelpersLog.Printf("Using custom AWF command: %s", agentConfig.Command)
 		return agentConfig.Command
+	}
+	if len(connectorAzureReaderSecrets(workflowData)) > 0 {
+		return constants.AWFPrivilegedCommand
 	}
 	if hasCloudHypervisorEnclaves(workflowData) {
 		return constants.AWFCloudHypervisorCommand

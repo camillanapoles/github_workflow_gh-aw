@@ -3,9 +3,26 @@
 package constants
 
 import (
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestDocumentedDefaultPins(t *testing.T) {
+	t.Parallel()
+
+	path := "../../docs/src/content/docs/reference/enterprise-configuration.md"
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("This revision defaults to AWF `%s` and MCP gateway `%s`.", DefaultFirewallVersion, DefaultMCPGatewayVersion)
+	if !strings.Contains(string(content), want) {
+		t.Errorf("%s must state the compiler defaults: %s", path, want)
+	}
+}
 
 func TestDefaultCLIMCPVersions(t *testing.T) {
 	t.Parallel()
@@ -15,21 +32,23 @@ func TestDefaultCLIMCPVersions(t *testing.T) {
 		got  Version
 		want Version
 	}{
-		{"Claude Code", DefaultClaudeCodeVersion, "2.1.325"},
-		{"Copilot CLI", DefaultCopilotVersion, "1.0.103"},
+		{"Claude Code", DefaultClaudeCodeVersion, "2.1.346"},
+		{"Copilot CLI", DefaultCopilotVersion, "1.0.115"},
 		{"Copilot SDK", DefaultCopilotSDKVersion, "1.0.16"},
-		{"Codex", DefaultCodexVersion, "0.169.0"},
+		{"Codex", DefaultCodexVersion, "0.177.4"},
 		{"Gemini CLI", DefaultGeminiVersion, "0.64.0"},
 		{"Agy CLI", DefaultAgyVersion, "1.3.6"},
-		{"Pi CLI", DefaultPiVersion, "1.5.2"},
-		{"GitHub MCP Server", DefaultGitHubMCPServerVersion, "v2.1.0"},
-		{"Firewall", DefaultFirewallVersion, "v0.29.17"},
-		{"Cost-only model routing", AWFCostOnlyModelRoutingMinVersion, "v0.29.17"},
-		{"OpenAI WIF", AWFOpenAIWIFMinVersion, "v0.29.11"},
+		{"Pi CLI", DefaultPiVersion, "1.10.0"},
+		{"GitHub MCP Server", DefaultGitHubMCPServerVersion, "v2.4.1"},
+		{"Firewall", DefaultFirewallVersion, "v0.30.0"},
+		{"Model routing fallback and endpoints", AWFModelRoutingFallbackMinVersion, "v0.29.21"},
+		{"Model routing supported efforts", AWFRoutingSupportedEffortsMinVersion, "v0.29.22"},
+		{"Adaptive routing", AWFAdaptiveRoutingMinVersion, "v0.29.24"},
+		{"Sub-agent model routing", AWFSubagentModelRoutingMinVersion, "v0.29.25"},
+		{"OpenAI WIF", AWFOpenAIWIFMinVersion, "v0.29.21"},
 		{"Router", DefaultRouterVersion, "0.1.3"},
 		{"Router image release", AWFRouterReleaseImageMinVersion, "v0.28.62"},
-		{"MCP Gateway", DefaultMCPGatewayVersion, "v0.5.11"},
-		{"Threat Detect", DefaultThreatDetectVersion, "v0.5.3"},
+		{"MCP Gateway", DefaultMCPGatewayVersion, "v0.6.0"},
 	}
 
 	for _, tt := range tests {
@@ -46,45 +65,17 @@ func TestDefaultCLIMCPVersions(t *testing.T) {
 func TestDefaultCopilotChecksumsSHA256(t *testing.T) {
 	t.Parallel()
 
-	const expected = "26cd3e4b32cde498e4961fb4d48e7b85d7859fc69af1a645a19201fdd577bdb2"
+	const expected = "ed34c70ab8194027aae48a728f80952fc10889bf4d81f21313b359acc8a8d034"
 	if DefaultCopilotChecksumsSHA256 != expected {
-		t.Fatalf("DefaultCopilotChecksumsSHA256 = %q, want the reviewed v1.0.103 manifest digest %q", DefaultCopilotChecksumsSHA256, expected)
-	}
-}
-
-func TestDefaultThreatDetectReleasePins(t *testing.T) {
-	t.Parallel()
-
-	if DefaultThreatDetectVersion != "v0.5.3" {
-		t.Fatalf("DefaultThreatDetectVersion = %q, want v0.5.3; update the version and reviewed digest table together", DefaultThreatDetectVersion)
-	}
-
-	expectedDigests := map[string]string{
-		"threat-detect-linux-amd64":  "7cfab3bd02717968a0584ddd3790cff22550059e36d6f656c4f35e9d27851009",
-		"threat-detect-linux-arm64":  "6f355949af98e7b5527a958ac11431bd7867db45c0191b94c3a205c662181cc6",
-		"threat-detect-darwin-x64":   "e0b606fb321a8b3d67f57c4bca7aac7e02976c0cf30c675032a7599b7225ff93",
-		"threat-detect-darwin-arm64": "2600ba84538d50e91926268b2b7c59ae9443e1ae6f709673cacb05e167ddb0e9",
-	}
-	if len(DefaultThreatDetectSHA256) != len(expectedDigests) {
-		t.Fatalf("DefaultThreatDetectSHA256 has %d entries, want the complete %d-asset release matrix", len(DefaultThreatDetectSHA256), len(expectedDigests))
-	}
-	for asset, want := range expectedDigests {
-		got, ok := DefaultThreatDetectSHA256[asset]
-		if !ok {
-			t.Errorf("DefaultThreatDetectSHA256 is missing %q", asset)
-			continue
-		}
-		if got != want {
-			t.Errorf("DefaultThreatDetectSHA256[%q] = %q, want the reviewed v0.5.3 digest %q; update the version and reviewed digest table together", asset, got, want)
-		}
+		t.Fatalf("DefaultCopilotChecksumsSHA256 = %q, want the reviewed v1.0.115 manifest digest %q", DefaultCopilotChecksumsSHA256, expected)
 	}
 }
 
 func TestDefaultPlaywrightCLIVersionOutsideCooldownWindow(t *testing.T) {
 	t.Parallel()
 	const (
-		expectedVersion    Version = "0.1.24"
-		publishedAtRFC3339         = "2026-11-10T01:16:05Z"
+		expectedVersion    Version = "0.1.26"
+		publishedAtRFC3339         = "2026-12-10T22:32:31Z"
 		minReleaseAge              = 72 * time.Hour
 	)
 

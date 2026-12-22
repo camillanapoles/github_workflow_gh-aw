@@ -1,10 +1,13 @@
 // @ts-check
 /// <reference types="@actions/github-script" />
+require("./shim.cjs");
 
 const { iterateJsonl, iterateLines, readJsonlFile } = require("./jsonl_helpers.cjs");
 const childProcess = require("child_process");
 const { randomBytes } = require("crypto");
 const fs = require("fs");
+const { isIP } = require("net");
+const os = require("os");
 const { buildWorkflowCallId, resolveParentHopId } = require("./aw_context.cjs");
 const path = require("path");
 const { nowMs } = require("./performance_now.cjs");
@@ -15,12 +18,13 @@ const { resolveAICreditsFailureState } = require("./ai_credits_context.cjs");
 const { collectCodexMixedRecords } = require("./parse_codex_log.cjs");
 const { normalizeCodexSession } = require("./codex_session.cjs");
 const { projectSessionResult, observedSessionModel } = require("./agent_session.cjs");
-const { resolveEffectiveModel, resolveModelRoutingSummary } = require("./model_attribution.cjs");
+const { resolveEffectiveModel, resolveModelRoutingSummary, resolveAdaptiveRoutingTelemetry, resolveRoutingObservation, resolveRoutingSelectionProvenance } = require("./model_attribution.cjs");
 const { normalizeHarnessRetryRecord } = require("./harness_retry_record.cjs");
 const { isDurableSessionRecord } = require("./durable_session_record.cjs");
 const { readEvalsNotEvaluatedStatus } = require("./evals_status.cjs");
 const { MAX_OTLP_RESPONSE_BYTES, readOTLPResponse, inspectOTLPResponse, unavailableOTLPResponse } = require("./otlp_response.cjs");
 const { buildTraceparent, buildServiceRequestHeaders, isValidTraceId, isValidSpanId } = require("./service_correlation.cjs");
+const { genAiServerAddress } = require("./genai_endpoint.cjs");
 const {
   OTEL_ATTR_CICD_PIPELINE_NAME,
   OTEL_ATTR_CICD_PIPELINE_RUN_ID,
@@ -30,6 +34,10 @@ const {
   OTEL_ATTR_DEPLOYMENT_ENVIRONMENT_NAME,
   OTEL_ATTR_ENGINE_ID,
   OTEL_ATTR_ERROR_TYPE,
+  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_EXPLORE_REASON,
+  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_REASON,
+  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_ROLE,
+  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_SELECTION_DIFFERS,
   OTEL_ATTR_GITHUB_RUN_ID,
   OTEL_ATTR_GEN_AI_AGENT_NAME,
   OTEL_ATTR_GEN_AI_PROVIDER_NAME,
@@ -96,12 +104,45 @@ function resolveGenAiProvider(engineId) {
   return ENGINE_TO_PROVIDER_MAP[engineId] || engineId;
 }
 
-/** True when OTEL_SEMCONV_STABILITY_OPT_IN contains gen_ai_v1 (spec §6.7). */
+/** Legacy gen_ai.system values for BYOK gen_ai.provider.name values. */
+const BYOK_PROVIDER_TO_SYSTEM_MAP = Object.assign(Object.create(null), {
+  "azure.ai.openai": "az.ai.openai",
+  "gcp.gen_ai": "google_vertex_ai",
+});
+
+/**
+ * Resolve gen_ai.provider.name and gen_ai.system for a run. The compiler-resolved
+ * BYOK provider (aw_info.genai_provider or GH_AW_INFO_GENAI_PROVIDER) overrides the
+ * engine mapping so BYOK traffic is not reported as GitHub-hosted inference.
+ * @param {any} awInfo
+ * @param {string} engineId
+ * @returns {{ provider: string, system: string }}
+ */
+function resolveRunGenAiProvider(awInfo, engineId) {
+  const byok = readContextString(awInfo?.genai_provider) || (process.env.GH_AW_INFO_GENAI_PROVIDER || "").trim();
+  if (byok) {
+    return { provider: byok, system: BYOK_PROVIDER_TO_SYSTEM_MAP[byok] || byok };
+  }
+  return { provider: resolveGenAiProvider(engineId), system: ENGINE_TO_SYSTEM_MAP[engineId] || engineId };
+}
+
+/** @param {any} awInfo */
+function resolveRunGenAiServerAddress(awInfo) {
+  const byokProvider = readContextString(awInfo?.genai_provider) || (process.env.GH_AW_INFO_GENAI_PROVIDER || "").trim();
+  if (!byokProvider) return "";
+  return genAiServerAddress(awInfo?.genai_server_address) || genAiServerAddress(process.env.GH_AW_INFO_GENAI_ENDPOINT);
+}
+
+/**
+ * True unless OTEL_SEMCONV_STABILITY_OPT_IN contains gen_ai_compat (spec §6.7).
+ * gen_ai_v1 and gen_ai_latest_experimental are accepted but no longer required;
+ * gen_ai_compat takes precedence when both are listed.
+ */
 function isGenAiV1() {
-  return (process.env.OTEL_SEMCONV_STABILITY_OPT_IN || "")
+  return !(process.env.OTEL_SEMCONV_STABILITY_OPT_IN || "")
     .split(",")
     .map(s => s.trim())
-    .includes("gen_ai_v1");
+    .includes("gen_ai_compat");
 }
 
 const GEN_AI_SCHEMA_URL = "https://opentelemetry.io/schemas/1.45.0";
@@ -901,6 +942,13 @@ function buildEvalTelemetry(evalResults, eventTimeMs, notEvaluated = null) {
 // Custom OTLP attributes (GH_AW_OTLP_ATTRIBUTES)
 // ---------------------------------------------------------------------------
 
+const ADAPTIVE_ROUTING_SPAN_ATTRIBUTES = new Set([
+  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_EXPLORE_REASON,
+  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_REASON,
+  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_ROLE,
+  OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_SELECTION_DIFFERS,
+]);
+
 /**
  * Parse the GH_AW_OTLP_ATTRIBUTES environment variable into a plain object.
  * The variable is a JSON-encoded `Record<string, string>` injected by the
@@ -938,10 +986,12 @@ function buildCustomOTLPAttributes() {
 
   const result = [];
   for (const [key, value] of Object.entries(customDefs)) {
-    if (typeof key !== "string" || !key || typeof value !== "string") continue;
-    if (value !== "") {
-      result.push(buildAttr(key, value));
+    if (!key || typeof value !== "string" || !value) continue;
+    if (ADAPTIVE_ROUTING_SPAN_ATTRIBUTES.has(key)) {
+      core.warning(`[otlp] Ignoring custom span attribute "${key}": reserved for adaptive routing telemetry`);
+      continue;
     }
+    result.push(buildAttr(key, value));
   }
   return result;
 }
@@ -963,6 +1013,7 @@ function buildCustomOTLPAttributes() {
  * @returns {Record<string, string>} Parsed headers object
  */
 const { parseOTLPHeaders } = require("./otlp_header_helpers.cjs");
+const { resolveOTLPAuthorizationHeaders } = require("./otlp_azure_token_refresh.cjs");
 
 const EMPTY_OTLP_AUTHORIZATION_SCHEMES = new Set([
   "api-key",
@@ -1018,20 +1069,24 @@ function hasProxyConfigured(endpoint) {
  * @param {string} url
  * @param {Record<string, string>} headers
  * @param {string | Buffer} body
- * @returns {{ ok: boolean, status: number, statusText: string, responseBody: Buffer, contentType: string, diagnosticsUnavailable: boolean }}
+ * @param {boolean} allowRedirects
+ * @param {number} timeoutMs
+ * @returns {{ ok: boolean, status: number, statusText: string, responseBody: Buffer, contentType: string, diagnosticsUnavailable: boolean, hasLocation: boolean }}
  */
-function sendOTLPViaCurl(url, headers, body) {
+function sendOTLPViaCurl(url, headers, body, allowRedirects = true, timeoutMs = 15000) {
   /** @type {string[]} */
   const args = [
+    // Must be first when redirects are blocked: ignore curlrc settings that could re-enable them.
+    ...(!allowRedirects ? ["--disable"] : []),
     "--silent",
     "--show-error",
-    "--location",
+    ...(allowRedirects ? ["--location"] : []),
     "--suppress-connect-headers",
     "--dump-header",
     "-",
     // Let curl finish and emit its status before the subprocess deadline.
     "--max-time",
-    "10",
+    String(Math.min(10, timeoutMs / 1000)),
     "--max-filesize",
     String(MAX_OTLP_RESPONSE_BYTES),
     "--write-out",
@@ -1042,17 +1097,54 @@ function sendOTLPViaCurl(url, headers, body) {
     "@-",
   ];
 
+  // Headers may carry credentials, so pass them through a private file rather
+  // than argv, which other processes can read. stdin already carries the body.
+  const headerLines = [];
   for (const [key, value] of Object.entries(headers)) {
-    args.push("--header", `${key}: ${value}`);
+    if (/[\r\n]/.test(key) || /[\r\n]/.test(String(value))) {
+      throw new Error("OTLP header contains a line break");
+    }
+    headerLines.push(`${key}: ${value}\n`);
   }
-  args.push(url);
-
-  const result = childProcess.spawnSync("curl", args, {
-    input: body,
-    stdio: ["pipe", "pipe", "pipe"],
-    maxBuffer: MAX_OTLP_RESPONSE_BYTES + 4096,
-    timeout: 15_000,
-  });
+  let headerDir = "";
+  if (headerLines.length > 0) {
+    const prefix = path.join(os.tmpdir(), "gh-aw-otlp-");
+    try {
+      headerDir = fs.mkdtempSync(prefix);
+    } catch (error) {
+      throw new Error(`Failed to create OTLP header directory with prefix ${prefix}`, { cause: error });
+    }
+  }
+  /** @type {ReturnType<typeof childProcess.spawnSync>} */
+  let result;
+  try {
+    if (headerDir) {
+      const headerFile = path.join(headerDir, "headers");
+      const fd = fs.openSync(headerFile, "wx", 0o600);
+      try {
+        fs.writeSync(fd, headerLines.join(""));
+      } finally {
+        fs.closeSync(fd);
+      }
+      args.push("--header", `@${headerFile}`);
+    }
+    args.push(url);
+    result = childProcess.spawnSync("curl", args, {
+      input: body,
+      stdio: ["pipe", "pipe", "pipe"],
+      maxBuffer: MAX_OTLP_RESPONSE_BYTES + 4096,
+      timeout: timeoutMs,
+    });
+  } finally {
+    if (headerDir) {
+      try {
+        fs.rmSync(headerDir, { recursive: true, force: true });
+      } catch (error) {
+        // The directory is private to this user; cleanup failure must not drop the export result.
+        core.warning(`[otlp] failed to remove OTLP header directory: ${getErrorMessage(error)}`);
+      }
+    }
+  }
 
   const interrupted = result.error && "code" in result.error && (result.error.code === "ENOBUFS" || result.error.code === "ETIMEDOUT");
   if (result.error && !interrupted) {
@@ -1062,9 +1154,11 @@ function sendOTLPViaCurl(url, headers, body) {
   const output = Buffer.from(result.stdout || "");
   // curl writes headers to stdout before each body. Unlike /dev/fd paths, "-"
   // works with Node's socket-backed stdio on Linux as well as macOS.
-  // Stop at the final response's body: body bytes must never supply a status.
+  // Followed redirects produce multiple headers; in protected mode, the first
+  // redirect response is final. Body bytes must never supply a status.
   let bodyOffset = 0;
   let headerStatus = 0;
+  let hasLocation = false;
   while (output.subarray(bodyOffset, bodyOffset + 5).toString() === "HTTP/") {
     const remaining = output.subarray(bodyOffset).toString("latin1");
     const header = /^HTTP\/(?:1\.[01]|2|3) ([1-5]\d{2})(?:[ \t][^\r\n]*)?\r?\n(?:[^\r\n]+\r?\n)*\r?\n/.exec(remaining);
@@ -1072,10 +1166,9 @@ function sendOTLPViaCurl(url, headers, body) {
     if (!header) break;
     bodyOffset += header[0].length;
     headerStatus = Number(header[1]);
-    if (headerStatus >= 200 && (headerStatus < 300 || headerStatus >= 400)) break;
-    if (headerStatus >= 300 && !/\r?\nlocation:/i.test(header[0])) break;
-    // Informational responses require a final response. curl suppresses
-    // redirect bodies when following Location, leaving the next header here.
+    hasLocation = /\r?\nlocation:\s*\S/i.test(header[0]);
+    if (headerStatus >= 200 && !(allowRedirects && headerStatus >= 300 && headerStatus < 400 && hasLocation)) break;
+    // Informational responses require a final response.
     if (headerStatus < 200) headerStatus = 0;
   }
   const responseOutput = output.subarray(bodyOffset);
@@ -1087,6 +1180,7 @@ function sendOTLPViaCurl(url, headers, body) {
     responseBody: statusIndex < 0 ? Buffer.alloc(0) : responseOutput.subarray(0, statusIndex),
     contentType: typeIndex < 0 ? "" : responseOutput.subarray(typeIndex + 1).toString(),
     diagnosticsUnavailable: Boolean(interrupted) || result.status !== 0,
+    hasLocation,
   };
   if (status > 0) {
     return {
@@ -1249,6 +1343,8 @@ function formatOTLPExportFailureMessage(response, reason) {
  * @typedef {Object} OTLPEndpointEntry
  * @property {string} url      - OTLP base URL (e.g. https://traces.example.com:4317)
  * @property {string} [headers] - Per-endpoint headers in "key=value,key=value" format
+ * @property {string} [metricsUrl] - Optional per-endpoint metrics URL
+ * @property {string} [metricsHeaders] - Headers normalized for the metrics destination
  */
 
 /**
@@ -1319,6 +1415,12 @@ function parseOTLPEndpoints() {
         .map(e => ({
           url: e.url,
           ...(typeof e.headers === "string" && e.headers ? { headers: e.headers } : {}),
+          ...(typeof e.metrics_headers === "string" ? { metricsHeaders: e.metrics_headers } : {}),
+          ...(Object.prototype.hasOwnProperty.call(e, "metrics_url")
+            ? {
+                metricsUrl: typeof e.metrics_url === "string" ? e.metrics_url.trim() : "",
+              }
+            : {}),
         }));
       return valid;
     }
@@ -1326,6 +1428,28 @@ function parseOTLPEndpoints() {
     // Invalid JSON — ignored, no endpoints available.
   }
   return [];
+}
+
+/**
+ * Allow HTTPS metrics collectors and HTTP only for literal loopback destinations.
+ * @param {string} value
+ * @returns {boolean}
+ */
+function isSafeOTLPMetricsURL(value) {
+  if (typeof value !== "string" || value.trim() === "") return false;
+  try {
+    const url = new URL(value.trim());
+    if (url.username || url.password) return false;
+    if (url.protocol === "https:") return Boolean(url.hostname);
+    if (url.protocol !== "http:") return false;
+    const hostname = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (hostname === "localhost") return true;
+    const ipVersion = isIP(hostname);
+    if (ipVersion === 4) return Number(hostname.split(".")[0]) === 127;
+    return ipVersion === 6 && hostname === "::1";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1337,28 +1461,43 @@ function parseOTLPEndpoints() {
  *
  * @param {OTLPEndpointEntry[]} endpoints  - Resolved endpoint list from {@link parseOTLPEndpoints}
  * @param {any} payload                 - Serialisable OTLP JSON object
- * @param {{ maxRetries?: number, baseDelayMs?: number, skipJSONL?: boolean, signal?: "traces" | "logs" | "metrics", sanitize?: (payload: any) => any }} [opts]
+ * @param {{ maxRetries?: number, baseDelayMs?: number, timeoutMs?: number, onError?: () => void, skipJSONL?: boolean, signal?: "traces" | "logs" | "metrics", sanitize?: (payload: any) => any }} [opts]
  * @returns {Promise<boolean[]>} Per-endpoint export success, in `endpoints` order.
  */
 async function sendOTLPToAllEndpoints(endpoints, payload, opts = {}) {
   const results = await Promise.allSettled(
-    endpoints.map(ep =>
-      sendOTLPSpan(ep.url, payload, {
+    endpoints.map(ep => {
+      const hasMetricsURL = typeof ep.metricsUrl === "string";
+      if (opts.signal === "metrics" && hasMetricsURL && !isSafeOTLPMetricsURL(ep.metricsUrl || "")) {
+        core.warning("OTLP metrics export skipped: metrics_url must use HTTPS or HTTP loopback");
+        return Promise.resolve(false);
+      }
+      const headers = opts.signal === "metrics" && hasMetricsURL && ep.metricsHeaders !== undefined ? ep.metricsHeaders : ep.headers;
+      if (opts.signal === "metrics" && headers !== undefined && hasEmptyOTLPAuthorizationHeader(headers)) {
+        core.warning("OTLP metrics export skipped: authorization header has no credentials");
+        return Promise.resolve(false);
+      }
+      if (opts.signal === "metrics" && getOTLPIfMissingMode(process.env.GH_AW_OTLP_IF_MISSING) === "ignore" && !headers) {
+        return Promise.resolve(false);
+      }
+      return sendOTLPSpan(opts.signal === "metrics" && hasMetricsURL ? ep.metricsUrl || "" : ep.url, payload, {
         ...opts,
+        exactEndpoint: opts.signal === "metrics" && hasMetricsURL,
         // Pass per-endpoint headers so each collector receives only its own
         // credentials (not the merged set from a different endpoint).
-        headersOverride: ep.headers !== undefined ? ep.headers : "",
-      })
-    )
+        headersOverride: headers !== undefined ? headers : "",
+      });
+    })
   );
   return results.map(result => result.status === "fulfilled" && result.value === true);
 }
 
 /**
  * POST an OTLP payload with automatic retries. Base endpoints gain the signal path;
- * Azure Monitor logs use their own stream, not the traces stream.
+ * Azure Monitor endpoints are rewritten to the matching signal stream. Redirects
+ * are rejected for bearer-authenticated exports to protect credentials.
  *
- * Failures are surfaced as `console.warn` messages and never thrown; OTLP
+ * Failures are surfaced as `core.warning` messages and never thrown; OTLP
  * export failures must not break the workflow.  Uses exponential back-off
  * between attempts (100 ms, 200 ms) so the three total attempts finish in
  * well under a second in the typical success case.
@@ -1372,10 +1511,14 @@ async function sendOTLPToAllEndpoints(endpoints, payload, opts = {}) {
  *
  * @param {string} endpoint  - OTLP base URL (e.g. https://traces.example.com:4317)
  * @param {any} payload   - Serialisable OTLP JSON object
- * @param {{ maxRetries?: number, baseDelayMs?: number, skipJSONL?: boolean, headersOverride?: string, signal?: "traces" | "logs" | "metrics", sanitize?: (payload: any) => any }} [opts]
+ * @param {{ maxRetries?: number, baseDelayMs?: number, timeoutMs?: number, onError?: () => void, skipJSONL?: boolean, headersOverride?: string, exactEndpoint?: boolean, signal?: "traces" | "logs" | "metrics", sanitize?: (payload: any) => any }} [opts]
  * @returns {Promise<boolean>}
  */
-async function sendOTLPSpan(endpoint, payload, { maxRetries = 2, baseDelayMs = 100, skipJSONL = false, headersOverride = undefined, signal = "traces", sanitize = sanitizeOTLPPayload } = {}) {
+async function sendOTLPSpan(
+  endpoint,
+  payload,
+  { maxRetries = 2, baseDelayMs = 100, timeoutMs = FETCH_TIMEOUT_MS, onError, skipJSONL = false, headersOverride = undefined, exactEndpoint = false, signal = "traces", sanitize = sanitizeOTLPPayload } = {}
+) {
   if (signal === "metrics" && process.env.GH_AW_OTEL_METRICS !== "true") {
     return false;
   }
@@ -1392,14 +1535,20 @@ async function sendOTLPSpan(endpoint, payload, { maxRetries = 2, baseDelayMs = 1
   const suffix = suffixIndex < 0 ? "" : endpoint.slice(suffixIndex);
   const signalBase = base.replace(/\/v1\/(?:traces|logs|metrics)$/, "");
   const azureSignal = signal === "metrics" ? "Metrics" : signal === "logs" ? "Logs" : "Traces";
-  const signalBaseForExport = signalBase.replace(/\/streams\/Microsoft-OTLP-(?:Traces|Logs|Metrics)\/otlp$/, () => `/streams/Microsoft-OTLP-${azureSignal}/otlp`);
-  const url = (signal === "traces" ? base + (base.endsWith("/v1/traces") ? "" : "/v1/traces") : signalBaseForExport + `/v1/${signal}`) + suffix;
+  const isAzureStreamEndpoint = /\/streams\/Microsoft-OTLP-(?:Traces|Logs|Metrics)\/otlp$/.test(signalBase);
+  const azureStreamEndpoint = signalBase.replace(/\/streams\/Microsoft-OTLP-(?:Traces|Logs|Metrics)\/otlp$/, () => `/streams/Microsoft-OTLP-${azureSignal}/otlp`);
+  const url = exactEndpoint ? endpoint : isAzureStreamEndpoint ? azureStreamEndpoint + `/v1/${signal}` + suffix : (signal === "traces" ? base + (base.endsWith("/v1/traces") ? "" : "/v1/traces") : signalBase + `/v1/${signal}`) + suffix;
   // Use headersOverride when explicitly provided (including empty string, which means
   // "this endpoint has no configured headers" in the multi-endpoint fan-out path).
   // Fall back to OTEL_EXPORTER_OTLP_HEADERS only when headersOverride is absent
   // (undefined), which is the legacy single-endpoint case.
-  const rawHeaders = headersOverride !== undefined ? headersOverride : process.env.OTEL_EXPORTER_OTLP_HEADERS || "";
-  const extraHeaders = parseOTLPHeaders(rawHeaders);
+  const configuredHeaders = headersOverride !== undefined ? headersOverride : process.env.OTEL_EXPORTER_OTLP_HEADERS || "";
+  // Swap in a fresh gh-aw-minted Azure Monitor token when the current one is near expiry.
+  let auth = await resolveOTLPAuthorizationHeaders(configuredHeaders);
+  let refreshedAfterUnauthorized = false;
+  const extraHeaders = parseOTLPHeaders(auth.headers);
+  // Only bearer-authenticated exports reject redirects; uncredentialed exports keep legacy behavior.
+  const rejectRedirects = Object.entries(extraHeaders).some(([key, value]) => ["authorization", "x-sentry-auth"].includes(key.toLowerCase()) && /^\s*bearer\s+\S/i.test(value));
   const signalProtocol = process.env[`OTEL_EXPORTER_OTLP_${signal.toUpperCase()}_PROTOCOL`];
   const protocol = signalProtocol || process.env.OTEL_EXPORTER_OTLP_PROTOCOL || "http/json";
   /** @type {string | Buffer} */
@@ -1415,28 +1564,36 @@ async function sendOTLPSpan(endpoint, payload, { maxRetries = 2, baseDelayMs = 1
       throw new Error(`Unsupported OTLP ${signal} protocol; use http/json or http/protobuf`);
     }
   } catch (err) {
-    const reason = getErrorMessage(err);
-    console.warn(`OTLP export encoding failed: ${reason}`);
+    const reason = onError ? "encoding failed" : getErrorMessage(err);
+    core.warning(`OTLP export encoding failed: ${reason}`);
     recordOTLPExportError({ endpoint, reason });
     return false;
   }
   // The content type must describe the encoded body, not a caller header.
-  for (const key of Object.keys(extraHeaders)) {
-    if (key.toLowerCase() === "content-type") delete extraHeaders[key];
-  }
-  const headers = { "Content-Type": protocol === "http/protobuf" ? "application/x-protobuf" : "application/json", ...extraHeaders };
+  const contentType = protocol === "http/protobuf" ? "application/x-protobuf" : "application/json";
+  /** @param {Record<string, string>} parsed */
+  const buildHeaders = parsed => {
+    for (const key of Object.keys(parsed)) {
+      if (key.toLowerCase() === "content-type") delete parsed[key];
+    }
+    return { "Content-Type": contentType, ...parsed };
+  };
+  let headers = buildHeaders(extraHeaders);
+  let retryWithRefreshedToken = false;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    if (attempt > 0) {
+    if (attempt > 0 && !retryWithRefreshedToken) {
       await new Promise(resolve => setTimeout(resolve, baseDelayMs * 2 ** (attempt - 1)));
     }
+    retryWithRefreshedToken = false;
     try {
       const response = hasProxyConfigured(endpoint)
-        ? sendOTLPViaCurl(url, headers, sanitizedBody)
+        ? sendOTLPViaCurl(url, headers, sanitizedBody, !rejectRedirects, Math.min(timeoutMs, 15000))
         : await fetch(url, {
             method: "POST",
             headers,
             body: sanitizedBody,
-            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+            redirect: rejectRedirects ? "error" : "follow",
+            signal: AbortSignal.timeout(timeoutMs),
           });
       if (response.ok) {
         let diagnostic;
@@ -1449,22 +1606,41 @@ async function sendOTLPSpan(endpoint, payload, { maxRetries = 2, baseDelayMs = 1
           diagnostic = unavailableOTLPResponse(signal);
         }
         if (diagnostic.reason) {
-          console.warn(diagnostic.reason);
-          if (diagnostic.error) recordOTLPExportError({ endpoint, status: response.status, reason: diagnostic.reason });
+          const reason = onError ? "collector response reported an export issue" : diagnostic.reason;
+          core.warning(reason);
+          if (diagnostic.error) recordOTLPExportError({ endpoint, status: response.status, reason });
         }
         return diagnostic.error !== true;
       }
-      const reason = getOTLPExportFailureReason(response);
+      const reason = onError ? `HTTP ${response.status}` : getOTLPExportFailureReason(response);
       const msg = formatOTLPExportFailureMessage(response, reason);
+      if (response.status === 401 && auth.managed && !refreshedAfterUnauthorized) {
+        refreshedAfterUnauthorized = true;
+        const refreshed = await resolveOTLPAuthorizationHeaders(auth.headers, { forceRefresh: true });
+        if (refreshed.headers !== auth.headers) {
+          auth = refreshed;
+          headers = buildHeaders(parseOTLPHeaders(auth.headers));
+          // Retry immediately with the new token: no backoff and no retry attempt consumed.
+          retryWithRefreshedToken = true;
+          attempt--;
+          continue;
+        }
+      }
       if (response.status === 401 || response.status === 403) {
-        console.warn(`OTLP export authorization failed: ${msg}. Check this collector's configured authorization header and write permissions; unchanged credentials will not be retried.`);
+        core.warning(`OTLP export authorization failed: ${msg}. Check this collector's configured authorization header and write permissions; unchanged credentials will not be retried.`);
         recordOTLPExportError({ endpoint, status: response.status, reason });
         return false;
       }
+      const hasLocation = "hasLocation" in response ? response.hasLocation : Boolean(response.headers?.get("location"));
+      if (rejectRedirects && [301, 302, 303, 307, 308].includes(response.status) && hasLocation) {
+        core.warning("OTLP export redirect rejected; configure the collector URL directly");
+        recordOTLPExportError({ endpoint, status: response.status, reason: "redirect rejected" });
+        return false;
+      }
       if (attempt < maxRetries) {
-        console.warn(`OTLP export attempt ${attempt + 1}/${maxRetries + 1} failed: ${msg}, retrying…`);
+        core.warning(`OTLP export attempt ${attempt + 1}/${maxRetries + 1} failed: ${msg}, retrying…`);
       } else {
-        console.warn(`OTLP export failed after ${maxRetries + 1} attempts: ${msg}`);
+        core.warning(`OTLP export failed after ${maxRetries + 1} attempts: ${msg}`);
         recordOTLPExportError({
           endpoint,
           ...(Number.isInteger(response.status) && response.status > 0 ? { status: response.status } : {}),
@@ -1472,11 +1648,18 @@ async function sendOTLPSpan(endpoint, payload, { maxRetries = 2, baseDelayMs = 1
         });
       }
     } catch (err) {
-      const msg = getErrorMessage(err);
+      const msg = onError ? "export failed" : sanitizeOTLPExportErrorReason(getErrorMessage(err));
+      const cause = err && typeof err === "object" ? err.cause : undefined;
+      const redirectError = cause && typeof cause === "object" && (cause.code === "ERR_INVALID_REDIRECT" || /^(?:unexpected redirect|redirect mode is error)$/i.test(cause.message || ""));
+      if (rejectRedirects && redirectError) {
+        core.warning("OTLP export redirect rejected; configure the collector URL directly");
+        recordOTLPExportError({ endpoint, reason: "redirect rejected" });
+        return false;
+      }
       if (attempt < maxRetries) {
-        console.warn(`OTLP export attempt ${attempt + 1}/${maxRetries + 1} error: ${msg}, retrying…`);
+        core.warning(`OTLP export attempt ${attempt + 1}/${maxRetries + 1} error: ${msg}, retrying…`);
       } else {
-        console.warn(`OTLP export error after ${maxRetries + 1} attempts: ${msg}`);
+        core.warning(`OTLP export error after ${maxRetries + 1} attempts: ${msg}`);
         recordOTLPExportError({ endpoint, reason: msg });
       }
     }
@@ -1638,10 +1821,13 @@ async function sendJobSetupSpan(options = {}) {
   }
 
   if (engineId) {
+    const genAi = resolveRunGenAiProvider(awInfo, engineId);
     if (!isGenAiV1()) {
-      attributes.push(buildAttr("gen_ai.system", ENGINE_TO_SYSTEM_MAP[engineId] || engineId));
+      attributes.push(buildAttr("gen_ai.system", genAi.system));
     }
-    attributes.push(buildAttr(OTEL_ATTR_GEN_AI_PROVIDER_NAME, resolveGenAiProvider(engineId)));
+    attributes.push(buildAttr(OTEL_ATTR_GEN_AI_PROVIDER_NAME, genAi.provider));
+    const serverAddress = resolveRunGenAiServerAddress(awInfo);
+    if (serverAddress) attributes.push(buildAttr("server.address", serverAddress));
     attributes.push(buildAttr(OTEL_ATTR_ENGINE_ID, engineId));
   }
   if (eventName) {
@@ -1772,7 +1958,7 @@ function readDurableParentRunId(runId, runAttempt) {
     return parentRunId;
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
-    if (code !== "ENOENT") console.warn("[otlp] Durable session parent unavailable: invalid or unreadable metadata");
+    if (code !== "ENOENT") core.warning("[otlp] Durable session parent unavailable: invalid or unreadable metadata");
     return undefined;
   }
 }
@@ -2295,7 +2481,7 @@ function readAgentRuntimeMetrics(engineId = "") {
  * that it can be inspected via GitHub Actions artifacts without needing a live
  * collector.  The HTTP export to the OTLP endpoint is skipped when
  * `OTEL_EXPORTER_OTLP_ENDPOINT` is not set.  All errors are surfaced as
- * `console.warn` messages and never re-thrown.
+ * `core.warning` messages and never re-thrown.
  *
  * Environment variables consumed:
  * - `OTEL_EXPORTER_OTLP_ENDPOINT`  – collector endpoint
@@ -2417,7 +2603,10 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   // needs.detection.outputs.* in downstream jobs (conclusion, safe_outputs, etc.).
   const detectionConclusion = process.env.GH_AW_DETECTION_CONCLUSION || "";
   const detectionReason = process.env.GH_AW_DETECTION_REASON || "";
-  const jobResult = options.jobResult || (jobName === "detection" ? detectionConclusion : "");
+  const ALLOWED_JOB_RESULTS = new Set(["success", "failure", "timed_out", "cancelled", "skipped"]);
+  const rawJobResultCandidate = (typeof options.jobResult === "string" ? options.jobResult : process.env.GH_AW_JOB_RESULT || "").trim().toLowerCase();
+  const rawJobResult = ALLOWED_JOB_RESULTS.has(rawJobResultCandidate) ? rawJobResultCandidate : "";
+  const jobResult = rawJobResult || (jobName === "detection" ? detectionConclusion : "");
   const runtimeMetrics = readAgentRuntimeMetrics(engineId);
   // Read once and reuse for both gh-aw.aic and gen_ai.usage.* attributes.
   const agentUsageFilePath = jobName === "detection" ? "/tmp/gh-aw/threat-detection/detection_usage.json" : "/tmp/gh-aw/agent_usage.json";
@@ -2483,8 +2672,20 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   if (isAgentFailure && errorMessages.length > 0) {
     statusMessage = `agent ${agentConclusion}: ${errorMessages[0]}`.slice(0, 256);
   }
+  const isNonAgentJobNonOK = jobName !== "agent" && ["failure", "timed_out", "cancelled"].includes(jobResult);
+  let jobErrorType = "";
+  if (isNonAgentJobNonOK) {
+    statusCode = 2;
+    jobErrorType = jobResult === "timed_out" ? "job_timed_out" : jobResult === "cancelled" ? "job_cancelled" : "job_failed";
+    if (!statusMessage) {
+      statusMessage = `${jobName || "job"} ${jobResult}`;
+    }
+  }
 
   const attributes = [buildAttr(OTEL_ATTR_WORKFLOW_NAME, workflowName), buildAttr(OTEL_ATTR_RUN_ID, runId), buildAttr("gh-aw.run.attempt", runAttempt), buildAttr("gh-aw.run.actor", actor), buildAttr(OTEL_ATTR_REPOSITORY, repository)];
+  if (jobErrorType) {
+    attributes.push(buildAttr(OTEL_ATTR_ERROR_TYPE, jobErrorType));
+  }
   if (jobName === "agent") {
     const durableParentRunId = readDurableParentRunId(runId, runAttempt);
     if (durableParentRunId) attributes.push(buildAttr("gh-aw.durable.parent_run_id", durableParentRunId));
@@ -2553,12 +2754,22 @@ async function sendJobConclusionSpan(spanName, options = {}) {
         }
       }
     }
+    const routingObservation = resolveRoutingObservation(getGhAwPath("usage/aw_session.jsonl"));
+    if (routingObservation) {
+      attributes.push(buildAttr("gh-aw.model_routing.observation.outcome", routingObservation.outcome));
+      if (routingObservation.outcome === "skip") {
+        attributes.push(buildAttr("gh-aw.model_routing.observation.skip_reason", routingObservation.skip_reason));
+      }
+    }
   }
 
   if (jobName) attributes.push(buildAttr("gh-aw.job.name", jobName));
   if (engineId) {
-    if (!optIn) attributes.push(buildAttr("gen_ai.system", ENGINE_TO_SYSTEM_MAP[engineId] || engineId));
-    attributes.push(buildAttr(OTEL_ATTR_GEN_AI_PROVIDER_NAME, resolveGenAiProvider(engineId)));
+    const genAi = resolveRunGenAiProvider(awInfo, engineId);
+    if (!optIn) attributes.push(buildAttr("gen_ai.system", genAi.system));
+    attributes.push(buildAttr(OTEL_ATTR_GEN_AI_PROVIDER_NAME, genAi.provider));
+    const serverAddress = resolveRunGenAiServerAddress(awInfo);
+    if (serverAddress) attributes.push(buildAttr("server.address", serverAddress));
     attributes.push(buildAttr(OTEL_ATTR_ENGINE_ID, engineId));
   }
   if (model) attributes.push(buildAttr("gen_ai.request.model", model));
@@ -2881,6 +3092,23 @@ async function sendJobConclusionSpan(spanName, options = {}) {
   // which may have downloaded the agent artifact.
   attributes.push(...graderTelemetry.attributes);
   attributes.push(...evalTelemetry.attributes);
+  // Emit selection provenance and adaptive routing telemetry exclusively on the agent job's
+  // conclusion span so neither duplicates onto the dedicated agent span and provenance still
+  // lands when optional runner routing status is absent.
+  const selectionProvenance = jobName === "agent" ? resolveRoutingSelectionProvenance({ ghAwDir: getGhAwPath("") }) : null;
+  if (selectionProvenance) {
+    attributes.push(buildAttr("gh-aw.model_routing.selection_source", selectionProvenance.selection_source));
+    if (selectionProvenance.selection_source === "fallback" && selectionProvenance.fallback_reason) {
+      attributes.push(buildAttr("gh-aw.model_routing.fallback_reason", selectionProvenance.fallback_reason));
+    }
+  }
+  const adaptiveRoutingTelemetry = jobName === "agent" ? resolveAdaptiveRoutingTelemetry({ ghAwDir: getGhAwPath("") }) : null;
+  if (adaptiveRoutingTelemetry) {
+    attributes.push(buildAttr(OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_EXPLORE_REASON, adaptiveRoutingTelemetry.explore_reason));
+    if (adaptiveRoutingTelemetry.role) attributes.push(buildAttr(OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_ROLE, adaptiveRoutingTelemetry.role));
+    if (adaptiveRoutingTelemetry.reason) attributes.push(buildAttr(OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_REASON, adaptiveRoutingTelemetry.reason));
+    if (typeof adaptiveRoutingTelemetry.selection_differs === "boolean") attributes.push(buildAttr(OTEL_ATTR_GH_AW_MODEL_ROUTING_ADAPTIVE_SELECTION_DIFFERS, adaptiveRoutingTelemetry.selection_differs));
+  }
 
   // Only attach token-usage attributes to jobs that actually executed model usage.
   // Most downstream jobs (conclusion, safe_outputs) may have agent_usage.json on
@@ -2958,7 +3186,7 @@ async function sendJobConclusionSpan(spanName, options = {}) {
         outputTokens: agentUsage.output_tokens,
         cacheReadTokens: agentUsage.cache_read_tokens,
         cacheWriteTokens: agentUsage.cache_write_tokens,
-        provider: engineId ? resolveGenAiProvider(engineId) : "",
+        provider: engineId ? resolveRunGenAiProvider(awInfo, engineId).provider : "",
         inclusiveInputTokens,
         agentName: jobName === "agent" ? workflowName : "",
         agentDurationSeconds: hasDedicatedAgentSpan ? (agentEndMs - agentStartMs) / 1000 : undefined,
@@ -2984,7 +3212,7 @@ async function sendJobConclusionSpan(spanName, options = {}) {
         { traceId, spanId: conclusionSpanId }
       );
     } catch {
-      console.warn("[otlp] failed to emit built-in metrics");
+      core.warning("[otlp] failed to emit built-in metrics");
     }
   }
 }
@@ -3038,6 +3266,7 @@ module.exports = {
   parseOTLPCustomAttributes,
   buildCustomOTLPAttributes,
   resolveGenAiProvider,
+  resolveRunGenAiProvider,
   isGenAiV1,
   GEN_AI_SCHEMA_URL,
   resolveInclusiveInputTokens,

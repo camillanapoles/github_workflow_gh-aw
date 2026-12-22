@@ -7,11 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestInitRepository(t *testing.T) {
@@ -177,6 +180,7 @@ func TestEnsureMaintenanceWorkflow(t *testing.T) {
 		name                    string
 		setupWorkflows          bool
 		workflowsWithExpires    bool
+		invalidQueueSettings    bool
 		expectMaintenanceFile   bool
 		expectMaintenanceDelete bool
 	}{
@@ -184,6 +188,19 @@ func TestEnsureMaintenanceWorkflow(t *testing.T) {
 			name:                  "generates maintenance workflow when expires field present",
 			setupWorkflows:        true,
 			workflowsWithExpires:  true,
+			expectMaintenanceFile: true,
+		},
+		{
+			name:                  "retains expiry settings when queue policy is invalid",
+			setupWorkflows:        true,
+			workflowsWithExpires:  true,
+			invalidQueueSettings:  true,
+			expectMaintenanceFile: true,
+		},
+		{
+			name:                  "keeps queue maintenance without expiry when queue policy is invalid",
+			setupWorkflows:        true,
+			invalidQueueSettings:  true,
 			expectMaintenanceFile: true,
 		},
 		{
@@ -252,6 +269,9 @@ on:
     expires: 168
 `
 				}
+				if tt.invalidQueueSettings {
+					workflowContent += "tools:\n  work-queue:\n    issues:\n      label: " + strings.Repeat("\u00e9", 17) + "\n"
+				}
 				workflowContent += `---
 
 # Test Workflow
@@ -276,6 +296,11 @@ This is a test workflow.
 			if tt.expectMaintenanceFile {
 				if os.IsNotExist(statErr) {
 					t.Errorf("Expected maintenance workflow file to be created at %s", maintenanceFile)
+				}
+				if tt.invalidQueueSettings && !tt.workflowsWithExpires {
+					content, err := os.ReadFile(maintenanceFile)
+					require.NoError(t, err)
+					require.Contains(t, string(content), `await main("maintain", { projectIssues: true });`)
 				}
 			}
 
@@ -531,4 +556,69 @@ func clearCIEnvironment(t *testing.T) {
 	for _, envVar := range []string{"CI", "CONTINUOUS_INTEGRATION", "GITHUB_ACTIONS", "COPILOT_AGENT_SESSION_ID"} {
 		t.Setenv(envVar, "")
 	}
+}
+
+func TestEnsureMaintenanceWorkflowReconcilesWorkQueueDispatchers(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	if err := exec.Command("git", "init").Run(); err != nil {
+		t.Fatalf("Failed to init git repo: %v", err)
+	}
+	workflowsDir := filepath.Join(root, ".github", "workflows")
+	if err := os.MkdirAll(workflowsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(workflowsDir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("aw.json", `{"work_queue":{"pools":{"reports":{"frequency":"daily"}}}}`)
+	// A fuzzy schedule needs the workflow identifier; shared components and Markdown without
+	// frontmatter are not workflows. None of them may block reconciliation.
+	write("worker.md", "---\non:\n  schedule: daily\n  workflow_dispatch:\ntools:\n  work-queue:\n    worker: true\n---\nRun the assignment.\n")
+	write("shared.md", "---\ntools:\n  github:\n    toolsets: [issues]\n---\nShared instructions.\n")
+	write("notes.md", "# Notes\n\nNot a workflow.\n")
+
+	compiler := workflow.NewCompiler(workflow.WithNoEmit(true))
+	path := filepath.Join(workflowsDir, "worker.md")
+	setWorkflowFileContext(compiler, path)
+	data, err := compiler.ParseWorkflowFile(path)
+	require.NoError(t, err)
+	result, err := compiler.CompileWorkflowDataWithResult(data, path)
+	require.NoError(t, err)
+	require.NotEmpty(t, result.WorkQueue.PolicyJSON)
+
+	if err := ensureMaintenanceWorkflow(context.Background(), false); err != nil {
+		t.Fatalf("ensureMaintenanceWorkflow returned error: %v", err)
+	}
+	maintenance, err := os.ReadFile(filepath.Join(workflowsDir, "agentics-maintenance.yml"))
+	require.NoError(t, err)
+	require.Contains(t, string(maintenance), strconv.Quote(result.WorkQueue.PolicyJSON))
+	for _, pool := range []string{"reports", "default"} {
+		content, err := os.ReadFile(filepath.Join(workflowsDir, "wq-"+pool+".yml"))
+		if err != nil {
+			t.Fatalf("init did not generate the %s dispatcher workflow: %v", pool, err)
+		}
+		assert.Contains(t, string(content), `\"workers\":[\"worker\"]`, "the dispatcher carries the compiled queue policy")
+		assert.Contains(t, string(content), strconv.Quote(result.WorkQueue.PolicyJSON))
+	}
+
+	// A workflow that fails to parse may be a queue participant: existing dispatchers stay.
+	write("aw.json", `{"work_queue":{}}`)
+	write("broken.md", "---\non: [\n---\nBroken.\n")
+	if err := ensureMaintenanceWorkflow(context.Background(), false); err != nil {
+		t.Fatalf("ensureMaintenanceWorkflow returned error: %v", err)
+	}
+	assert.FileExists(t, filepath.Join(workflowsDir, "wq-reports.yml"), "an unparsable workflow keeps existing dispatchers")
+
+	if err := os.Remove(filepath.Join(workflowsDir, "broken.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMaintenanceWorkflow(context.Background(), false); err != nil {
+		t.Fatalf("ensureMaintenanceWorkflow returned error: %v", err)
+	}
+	assert.NoFileExists(t, filepath.Join(workflowsDir, "wq-reports.yml"), "a removed pool's dispatcher is deleted")
+	assert.FileExists(t, filepath.Join(workflowsDir, "wq-default.yml"))
 }

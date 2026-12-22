@@ -20,7 +20,7 @@ permissions:
   pull-requests: read
   copilot-requests: write
 name: Smoke Crush
-model: copilot/auto
+model: copilot/gpt-5.6-luna
 engine:
   id: crush
 max-turn-cache-misses: 15
@@ -60,7 +60,7 @@ safe-outputs:
     expires: 2h
     close-older-issues: true
     close-older-key: "smoke-crush"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
   add-labels:
     allowed: [smoke-crush]
   messages:
@@ -69,8 +69,6 @@ safe-outputs:
     run-success: "🎯 [{workflow_name}]({run_url}) Crush delivered."
     run-failure: "⚠️ [{workflow_name}]({run_url}) {status}. Crush encountered unexpected challenges..."
 timeout-minutes: 15
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf

@@ -11,14 +11,15 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/github/gh-aw/pkg/workflow"
-	"gopkg.in/yaml.v3"
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
+	"go.yaml.in/yaml/v3"
 )
 
 type document struct {
-	Permissions map[string]string                     `yaml:"permissions"`
-	Jobs        map[string]job                        `yaml:"jobs"`
-	Policy      *workflow.GHAWManifestDetectionPolicy `yaml:"-"`
+	Permissions map[string]string             `yaml:"permissions"`
+	Jobs        map[string]job                `yaml:"jobs"`
+	Policy      *lockmanifest.DetectionPolicy `yaml:"-"`
 }
 
 type job struct {
@@ -39,15 +40,16 @@ type step struct {
 }
 
 type report struct {
-	Profile     string                                `json:"profile"`
-	Lock        string                                `json:"lock"`
-	Conforms    bool                                  `json:"conforms"`
-	Obligations []string                              `json:"obligations"`
-	Violations  []string                              `json:"violations"`
-	Detection   *workflow.GHAWManifestDetectionPolicy `json:"detection_policy"`
+	Profile     string                        `json:"profile"`
+	Lock        string                        `json:"lock"`
+	Conforms    bool                          `json:"conforms"`
+	Obligations []string                      `json:"obligations"`
+	Violations  []string                      `json:"violations"`
+	Detection   *lockmanifest.DetectionPolicy `json:"detection_policy"`
 }
 
 var pinnedAction = regexp.MustCompile(`^[^@]+@[0-9a-f]{40}$`)
+var pinnedDockerAction = regexp.MustCompile(`^docker://[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$`)
 
 func dependencies(node yaml.Node) ([]string, error) {
 	switch node.Kind {
@@ -128,7 +130,11 @@ func verify(doc document, profile string) []string {
 	violations = append(violations, checkArtifacts(doc)...)
 	for name, j := range doc.Jobs {
 		for _, s := range j.Steps {
-			if s.Uses != "" && !strings.HasPrefix(s.Uses, "./") && !pinnedAction.MatchString(s.Uses) {
+			pinned := pinnedAction.MatchString(s.Uses)
+			if strings.HasPrefix(s.Uses, "docker://") {
+				pinned = pinnedDockerAction.MatchString(s.Uses)
+			}
+			if s.Uses != "" && !strings.HasPrefix(s.Uses, "./") && !pinned {
 				violations = append(violations, "TrustedConfiguration: unpinned action in "+name)
 			}
 		}
@@ -155,7 +161,7 @@ func Run() error {
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return fmt.Errorf("parse compiled YAML: %w", err)
 	}
-	manifest, err := workflow.ExtractGHAWManifestFromLockFile(string(data))
+	manifest, err := lockmanifest.Extract(string(data))
 	if err != nil {
 		return err
 	}

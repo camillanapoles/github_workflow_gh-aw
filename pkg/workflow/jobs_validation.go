@@ -58,11 +58,12 @@ func validateJobDefinition(job *Job) error {
 func (jm *JobManager) ValidateDependencies() error {
 	jobLog.Printf("Validating dependencies for %d jobs", len(jm.jobs))
 	// First check that all dependencies reference existing jobs
-	for jobName, job := range jm.jobs {
+	for _, jobName := range jm.jobOrder {
+		job := jm.jobs[jobName]
 		for _, dep := range job.Needs {
 			if _, exists := jm.jobs[dep]; !exists {
 				jobLog.Printf("Validation failed: job %s depends on non-existent job %s", jobName, dep)
-				return fmt.Errorf("job '%s' depends on non-existent job '%s'", jobName, dep)
+				return fmt.Errorf("job '%s' depends on non-existent job '%s'; defined job IDs: [%s]", jobName, dep, strings.Join(jm.jobOrder, ", "))
 			}
 		}
 	}
@@ -76,37 +77,11 @@ func (jm *JobManager) ValidateDependencies() error {
 func (jm *JobManager) ValidateDuplicateSteps() error {
 	jobLog.Printf("Validating for duplicate steps in %d jobs", len(jm.jobs))
 
-	for jobName, job := range jm.jobs {
-		if len(job.Steps) == 0 {
-			continue
-		}
-
-		// Track seen steps to detect duplicates
-		seen := make(map[string]int)
-
-		for i, step := range job.Steps {
-			// job.Steps entries may be either complete step blocks (multi-line) or
-			// individual YAML line fragments. Only elements that begin with the step
-			// leader "- " represent a new step definition; property lines (e.g.,
-			// "continue-on-error:", "name:" inside a "with:" block) start with
-			// plain indentation and should not be treated as step definitions.
-			if !strings.HasPrefix(strings.TrimSpace(step), "-") {
-				continue
-			}
-
-			// Extract step name from YAML for comparison
-			stepName := extractStepName(step)
-			if stepName == "" {
-				// Steps without names can't be checked for duplicates
-				continue
-			}
-
-			if firstIndex, exists := seen[stepName]; exists {
-				jobLog.Printf("Duplicate step detected in job '%s': step '%s' at positions %d and %d", jobName, stepName, firstIndex, i)
-				return fmt.Errorf("compiler bug: duplicate step '%s' found in job '%s' (positions %d and %d)", stepName, jobName, firstIndex, i)
-			}
-
-			seen[stepName] = i
+	for _, jobName := range jm.jobOrder {
+		job := jm.jobs[jobName]
+		if stepName, firstIndex, i := job.steps.DuplicateName(); stepName != "" {
+			jobLog.Printf("Duplicate step detected in job '%s': step '%s' at positions %d and %d", jobName, stepName, firstIndex, i)
+			return fmt.Errorf("compiler bug: duplicate step '%s' found in job '%s' (positions %d and %d)", stepName, jobName, firstIndex, i)
 		}
 	}
 

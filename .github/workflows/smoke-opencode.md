@@ -19,7 +19,7 @@ permissions:
   issues: read
   pull-requests: read
 name: Smoke OpenCode
-model: copilot/auto
+model: copilot/claude-haiku-5.5
 engine:
   id: opencode
 strict: true
@@ -56,7 +56,7 @@ safe-outputs:
       expires: 2h
       close-older-issues: true
       close-older-key: "smoke-opencode"
-      labels: [automation, testing]
+      labels: [automation, testing, "backlog:smoke-tests"]
     add-labels:
       allowed: [smoke-opencode]
     messages:
@@ -65,8 +65,6 @@ safe-outputs:
       run-success: "🚀 [{workflow_name}]({run_url}) **MISSION COMPLETE!** OpenCode delivered. 🔥"
       run-failure: "⚠️ [{workflow_name}]({run_url}) {status}. OpenCode encountered unexpected challenges..."
 timeout-minutes: 10
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf

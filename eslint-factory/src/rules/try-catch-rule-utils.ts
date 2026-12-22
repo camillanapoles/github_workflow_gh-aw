@@ -70,14 +70,18 @@ export function isDeferredCallback(funcNode: TSESTree.Node): boolean {
   return false;
 }
 
-export function isInsideTryBlock(sourceCode: TSESLint.SourceCode, node: TSESTree.Node): boolean {
+export function isInsideTryBlock(sourceCode: TSESLint.SourceCode, node: TSESTree.Node, options: { callbackBoundary?: boolean; functionDeclarationBoundary?: boolean } = {}): boolean {
   const ancestors = sourceCode.getAncestors(node);
   let crossedDeferredBoundary = false;
 
   for (let i = ancestors.length - 1; i >= 0; i--) {
     const ancestor = ancestors[i];
 
-    if (isDeferredCallback(ancestor)) {
+    if (
+      isDeferredCallback(ancestor) ||
+      (options.functionDeclarationBoundary && ancestor.type === AST_NODE_TYPES.FunctionDeclaration) ||
+      (options.callbackBoundary && isFunctionExpressionLike(ancestor) && (ancestor.async || (ancestor.parent?.type === AST_NODE_TYPES.NewExpression && ancestor.parent.arguments.includes(ancestor))))
+    ) {
       crossedDeferredBoundary = true;
     }
 
@@ -96,6 +100,9 @@ export function findEnclosingStatement(sourceCode: TSESLint.SourceCode, node: TS
   const ancestors = sourceCode.getAncestors(node);
   for (let i = ancestors.length - 1; i >= 0; i--) {
     const ancestor = ancestors[i];
+    if (isFunctionExpressionLike(ancestor) || ancestor.type === AST_NODE_TYPES.FunctionDeclaration) {
+      return null;
+    }
     if (SAFE_WRAPPABLE_STATEMENT_TYPES.has(ancestor.type)) {
       return ancestor as TSESTree.Statement;
     }
@@ -177,6 +184,8 @@ function getFsMethodFromImportBinding(definition: FsBindingDefinition, fsSyncMet
 
 type FsSyncMethodResolverOptions = {
   allowUnboundFsIdentifier?: boolean;
+  allowInlineRequire?: boolean;
+  allowRealpathSyncNative?: boolean;
 };
 
 export function createFsSyncMethodResolver(sourceCode: TSESLint.SourceCode, fsSyncMethods: ReadonlySet<string>, options: FsSyncMethodResolverOptions = {}): (node: TSESTree.CallExpression) => string | null {
@@ -196,13 +205,14 @@ export function createFsSyncMethodResolver(sourceCode: TSESLint.SourceCode, fsSy
     while (scope) {
       const variable = scope.set.get(identifierName);
       if (variable && variable.defs.length > 0) {
+        if (variable.references.some(reference => reference.isWrite() && !reference.init)) return false;
         for (const def of variable.defs) {
-          if (isFsImportBinding(def)) {
+          if (isFsImportBinding(def) && (def.node.type === AST_NODE_TYPES.ImportNamespaceSpecifier || def.node.type === AST_NODE_TYPES.ImportDefaultSpecifier)) {
             return true;
           }
           if (def.type !== "Variable") continue;
           const declarator = def.node as TSESTree.VariableDeclarator;
-          if (declarator.id.type === AST_NODE_TYPES.Identifier && isRequireFsCall(declarator.init)) {
+          if (declarator.id.type === AST_NODE_TYPES.Identifier && isRequireFsCall(declarator.init) && !hasAnyBinding("require", declarator)) {
             return true;
           }
         }
@@ -225,14 +235,12 @@ export function createFsSyncMethodResolver(sourceCode: TSESLint.SourceCode, fsSy
     return false;
   }
 
-  function resolveFsSyncMethodFromIdentifier(node: TSESTree.CallExpression): string | null {
-    const callee = node.callee;
-    if (callee.type !== AST_NODE_TYPES.Identifier) return null;
-
-    let scope: SourceCodeScope | null = sourceCode.getScope(node);
+  function resolveFsSyncMethodFromIdentifier(callee: TSESTree.Identifier): string | null {
+    let scope: SourceCodeScope | null = sourceCode.getScope(callee);
     while (scope) {
       const variable = scope.set.get(callee.name);
       if (variable && variable.defs.length > 0) {
+        if (variable.references.some(reference => reference.isWrite() && !reference.init)) return null;
         for (const def of variable.defs) {
           const importedMethod = getFsMethodFromImportBinding(def, fsSyncMethods);
           if (importedMethod !== null) {
@@ -244,7 +252,10 @@ export function createFsSyncMethodResolver(sourceCode: TSESLint.SourceCode, fsSy
           if (def.type !== "Variable") continue;
           const declarator = def.node as TSESTree.VariableDeclarator;
 
-          if (declarator.id.type === AST_NODE_TYPES.ObjectPattern && isRequireFsCall(declarator.init)) {
+          if (
+            declarator.id.type === AST_NODE_TYPES.ObjectPattern &&
+            ((isRequireFsCall(declarator.init) && !hasAnyBinding("require", declarator)) || (declarator.init?.type === AST_NODE_TYPES.Identifier && isIdentifierBoundToFsModule(declarator.init.name, declarator.init)))
+          ) {
             for (const prop of declarator.id.properties) {
               if (prop.type !== AST_NODE_TYPES.Property) continue;
               if (prop.key.type !== AST_NODE_TYPES.Identifier) continue;
@@ -271,10 +282,22 @@ export function createFsSyncMethodResolver(sourceCode: TSESLint.SourceCode, fsSy
     return null;
   }
 
-  return function resolveFsSyncMethod(node: TSESTree.CallExpression): string | null {
-    const callee = node.callee;
-
+  function resolveFsSyncCallee(callee: TSESTree.Node): string | null {
+    if (callee.type === AST_NODE_TYPES.SequenceExpression) {
+      return resolveFsSyncCallee(callee.expressions[callee.expressions.length - 1]);
+    }
     if (callee.type === AST_NODE_TYPES.MemberExpression) {
+      const isNativeProperty =
+        (!callee.computed && callee.property.type === AST_NODE_TYPES.Identifier && callee.property.name === "native") || (callee.computed && callee.property.type === AST_NODE_TYPES.Literal && callee.property.value === "native");
+      if (
+        options.allowRealpathSyncNative &&
+        isNativeProperty &&
+        (callee.object.type === AST_NODE_TYPES.Identifier || (callee.object.type === AST_NODE_TYPES.MemberExpression && getFsSyncMethodFromProperty(callee.object) === "realpathSync")) &&
+        resolveFsSyncCallee(callee.object) === "realpathSync"
+      ) {
+        return "realpathSync";
+      }
+      if (options.allowInlineRequire && isRequireFsCall(callee.object) && !hasAnyBinding("require", callee.object)) return getFsSyncMethodFromProperty(callee);
       if (callee.object.type !== AST_NODE_TYPES.Identifier) return null;
       const canUseUnboundFsIdentifier = options.allowUnboundFsIdentifier === true && callee.object.name === "fs" && !hasAnyBinding(callee.object.name, callee.object);
       if (!canUseUnboundFsIdentifier && !isIdentifierBoundToFsModule(callee.object.name, callee.object)) return null;
@@ -282,21 +305,24 @@ export function createFsSyncMethodResolver(sourceCode: TSESLint.SourceCode, fsSy
     }
 
     if (callee.type === AST_NODE_TYPES.Identifier) {
-      return resolveFsSyncMethodFromIdentifier(node);
+      return resolveFsSyncMethodFromIdentifier(callee);
     }
 
     return null;
-  };
+  }
+
+  return node => resolveFsSyncCallee(node.callee);
 }
 
 type TryCatchSuggestionOptions = {
   indent: string;
   todoComment?: string;
   errorPrefix: string;
+  errorPrefixExpression?: string;
 };
 
 export function buildTryCatchSuggestion(stmtText: string, options: TryCatchSuggestionOptions): string {
-  const { indent, todoComment, errorPrefix } = options;
+  const { indent, todoComment, errorPrefix, errorPrefixExpression } = options;
   const lines = stmtText.split("\n");
   const continuationIndent = getCommonContinuationIndent(lines.slice(1));
   const continuationIndentPattern = continuationIndent.length > 0 ? new RegExp(`^${escapeRegex(continuationIndent)}`) : null;
@@ -313,7 +339,7 @@ export function buildTryCatchSuggestion(stmtText: string, options: TryCatchSugge
     `${indent}} catch (err) {`,
     ...(todoComment ? [`${indent}  // ${todoComment}`] : []),
     `${indent}  throw new Error(`,
-    `${indent}    "${errorPrefix}" + (err instanceof Error ? err.message : String(err)),`,
+    `${indent}    ${errorPrefixExpression ?? `"${errorPrefix}"`} + (err instanceof Error ? err.message : String(err)),`,
     `${indent}    { cause: err },`,
     `${indent}  );`,
     `${indent}}`,

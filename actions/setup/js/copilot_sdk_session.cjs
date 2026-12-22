@@ -3,7 +3,7 @@
 /**
  * Copilot SDK Session Runner
  *
- * Runs a single Copilot agentic session using the @github/copilot-sdk.
+ * Runs a single Copilot agentic session using the @microsoft/copilot-sdk.
  * Serializes all SDK session events to a JSONL file so that
  * unified_session.cjs can collect them for the unified session step summary.
  *
@@ -28,8 +28,8 @@ const { getErrorMessage } = require("./error_helpers.cjs");
 const { TMP_GH_AW_PATH } = require("./constants.cjs");
 const fs = require("fs");
 const path = require("path");
-const os = require("os");
 const { openDurableSession } = require("./durable_native_session.cjs");
+const { nativeSkillPaths } = require("./system_prompt_skills.cjs");
 const { isDeepStrictEqual } = require("node:util");
 const { buildCopilotSDKPermissionHandler, getEnvPositiveIntOrDefault, parseMaxToolDenialsLimit, MAX_TOOL_DENIALS_DEFAULT } = require("./copilot_sdk_permissions.cjs");
 const { buildCopilotSDKSessionToolConfig } = require("./copilot_sdk_tool_config.cjs");
@@ -37,12 +37,24 @@ const { buildCopilotSDKToolCallBudget } = require("./copilot_sdk_tool_budget.cjs
 const { resolveModelWithFallback } = require("./model_fallback.cjs");
 const { COPILOT_WORKFLOW_EVENT_TYPES } = require("./copilot_workflow_events.cjs");
 const { copilotSessionContext, getCopilotMessageRefusal } = require("./copilot_session.cjs");
-const { loadCopilotSDKCustomAgents } = require("./extract_inline_sub_agents.cjs");
+const { defaultCopilotSDKAgentsBaseDir, loadCopilotSDKCustomAgents } = require("./extract_inline_sub_agents.cjs");
 const { qualifyModelForMultiProvider, parseMultiProviderJson } = require("./copilot_sdk_multi_provider.cjs");
+const { isRoutingReasoningEffort } = require("./copilot_routing_effort.cjs");
 const { COPILOT_MODEL_VERIFICATION_EXIT_CODE, createCopilotSDKModelObserver, copilotSessionStateDirectories } = require("./copilot_model_selection.cjs");
 const { WORKFLOW_TOOL_PERMISSION_DENIED_EXIT_CODE } = require("./permission_denied_helpers.cjs");
+const { isOutputTokenTruncatedTurn, isTaskInteraction } = require("./output_token_exhaustion.cjs");
 
-const CAPTURED_EPHEMERAL_EVENTS = new Set([...COPILOT_WORKFLOW_EVENT_TYPES, "assistant.usage", "assistant.message_delta", "assistant.reasoning_delta", "model.call_failure", "model.call_final_result", "model.call_finished"]);
+const CAPTURED_EPHEMERAL_EVENTS = new Set([
+  ...COPILOT_WORKFLOW_EVENT_TYPES,
+  "assistant.usage",
+  "assistant.message_delta",
+  "assistant.reasoning_delta",
+  "model.call_failure",
+  "model.call_final_result",
+  "model.call_finished",
+  "session.compaction_start",
+  "session.compaction_complete",
+]);
 
 // Default timeout for a single sendAndWait call: 10 minutes.
 // This is intentionally generous — the headless Copilot CLI has its own internal
@@ -130,7 +142,26 @@ function parseSubagentModelsJson(value) {
 }
 
 /**
- * Run a Copilot agentic session using the @github/copilot-sdk.
+ * Parse GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS: custom agent name → reasoning effort selected by the harness.
+ * @param {string | undefined} value
+ * @returns {Record<string, string>}
+ */
+function parseSubagentEffortsJson(value) {
+  if (!value) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(value);
+  } catch (error) {
+    throw new Error(`GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS must be valid JSON: ${getErrorMessage(error)}`, { cause: error });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Object.values(parsed).every(effort => typeof effort === "string" && isRoutingReasoningEffort(effort))) {
+    throw new Error("GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS must map custom agent names to valid reasoning efforts");
+  }
+  return parsed;
+}
+
+/**
+ * Run a Copilot agentic session using the @microsoft/copilot-sdk.
  *
  * Connects to the already-running headless Copilot CLI server at sdkUri, creates
  * a session, sends the prompt, waits for the session to go idle, and returns a
@@ -148,24 +179,25 @@ function parseSubagentModelsJson(value) {
  *   model?: string,
  *   reasoningEffort?: string,
  *   connectionToken?: string,
- *   providers?: import("@github/copilot-sdk").NamedProviderConfig[],
- *   models?: import("@github/copilot-sdk").ProviderModelConfig[],
+ *   providers?: import("@microsoft/copilot-sdk").NamedProviderConfig[],
+ *   models?: import("@microsoft/copilot-sdk").ProviderModelConfig[],
  *   maxToolDenials?: number | string,
  *   permissionConfig?: {
  *     allowAllTools?: boolean,
  *     allowedTools?: string[],
  *   },
  *   toolConfig?: import("./copilot_sdk_tool_config.cjs").CopilotSDKToolConfig,
- *   mcpServers?: Record<string, import("@github/copilot-sdk").MCPServerConfig>,
+ *   mcpServers?: Record<string, import("@microsoft/copilot-sdk").MCPServerConfig>,
+ *   mcpOnly?: boolean,
  *   webFetchOptions?: {fetchImpl?: typeof fetch, timeoutMs?: number, maxRedirects?: number},
  *   coreLogger?: import("./copilot_sdk_permissions.cjs").CopilotSDKCoreLogger,
  *   sdkModule?: {
- *     CopilotClient: typeof import("@github/copilot-sdk").CopilotClient,
- *     RuntimeConnection: typeof import("@github/copilot-sdk").RuntimeConnection,
- *     approveAll: typeof import("@github/copilot-sdk").approveAll,
- *     ToolSet?: typeof import("@github/copilot-sdk").ToolSet,
- *     BuiltInTools?: typeof import("@github/copilot-sdk").BuiltInTools,
- *     defineTool?: typeof import("@github/copilot-sdk").defineTool,
+ *     CopilotClient: typeof import("@microsoft/copilot-sdk").CopilotClient,
+ *     RuntimeConnection: typeof import("@microsoft/copilot-sdk").RuntimeConnection,
+ *     approveAll: typeof import("@microsoft/copilot-sdk").approveAll,
+ *     ToolSet?: typeof import("@microsoft/copilot-sdk").ToolSet,
+ *     BuiltInTools?: typeof import("@microsoft/copilot-sdk").BuiltInTools,
+ *     defineTool?: typeof import("@microsoft/copilot-sdk").defineTool,
  *   },
  *   sessionStateBaseDir?: string,
  *   workingDirectory?: string,
@@ -203,18 +235,19 @@ async function runCopilotSDKSession({
   permissionConfig,
   toolConfig,
   mcpServers,
+  mcpOnly = false,
   webFetchOptions,
   coreLogger,
   sdkModule,
   sessionStateBaseDir,
   workingDirectory = resolveCopilotSDKWorkingDirectory(),
-  agentsBaseDir = path.join(os.tmpdir(), "gh-aw"),
+  agentsBaseDir = defaultCopilotSDKAgentsBaseDir(),
   bare = isCopilotSDKBareMode(process.env.GH_AW_COPILOT_SDK_SERVER_ARGS, logger),
   verification,
 }) {
   // Lazy-require to avoid loading the SDK when it is not needed.
   // The SDK is large and has side-effects on import (worker threads, etc.).
-  const sdk = sdkModule ?? require("@github/copilot-sdk");
+  const sdk = sdkModule ?? require("@microsoft/copilot-sdk");
   const { CopilotClient, RuntimeConnection, approveAll } = sdk;
 
   const startTime = Date.now();
@@ -239,28 +272,30 @@ async function runCopilotSDKSession({
   const defaultSessionStateBase = path.join(TMP_GH_AW_PATH, "sandbox", "agent", "logs", "copilot-session-state");
   const sessionStateBase = sessionStateBaseDir ?? process.env.GH_AW_SESSION_STATE_BASE_DIR ?? defaultSessionStateBase;
 
-  /** @type {ReadonlyArray<NonNullable<import("@github/copilot-sdk").CopilotClientOptions["logLevel"]>>} */
+  /** @typedef {NonNullable<NonNullable<import("@microsoft/copilot-sdk").CopilotClientOptions["observability"]>["logLevel"]>} SDKLogLevel */
+  /** @type {ReadonlyArray<SDKLogLevel>} */
   const VALID_LOG_LEVELS = ["none", "error", "warning", "info", "debug", "all"];
   const rawLogLevel = process.env.COPILOT_SDK_LOG_LEVEL ?? "";
   /**
    * @param {string} value
-   * @returns {value is NonNullable<import("@github/copilot-sdk").CopilotClientOptions["logLevel"]>}
+   * @returns {value is SDKLogLevel}
    */
   const isValidLogLevel = value => {
     /** @type {readonly string[]} */
     const validLogLevels = VALID_LOG_LEVELS;
     return validLogLevels.includes(value);
   };
-  /** @type {import("@github/copilot-sdk").CopilotClientOptions["logLevel"]} */
   const logLevel = isValidLogLevel(rawLogLevel) ? rawLogLevel : "warning";
 
-  const connection = RuntimeConnection.forUri(sdkUri, {
-    connectionToken,
-  });
+  const endpoint = new URL(sdkUri);
+  const port = endpoint.port || (endpoint.protocol === "http:" ? "80" : "");
+  if (!port || !["http:", "tcp:"].includes(endpoint.protocol)) {
+    throw new Error("COPILOT_SDK_URI must identify a plaintext HTTP endpoint or a TCP endpoint with an explicit port");
+  }
   const client = new CopilotClient({
-    connection,
-    workingDirectory,
-    logLevel,
+    mode: "coding-agent",
+    runtime: RuntimeConnection.forTcp(endpoint.hostname.replace(/^\[|\]$/g, ""), Number(port), { connectionToken }),
+    observability: { logLevel },
   });
   /** @type {any} */
   let session = null;
@@ -270,6 +305,8 @@ async function runCopilotSDKSession({
   let toolDenialCount = 0;
   let workflowToolPermissionDenied = false;
   let assistantTurnCount = 0;
+  /** Usage, text, and tool calls of the latest top-level model call. @type {{ finishReason?: unknown, outputTokens?: unknown, content: string, toolCalls: number }} */
+  let finalTurn = { content: "", toolCalls: 0 };
   let contentFiltered = false;
   /** @type {any} */
   let catastrophicToolDenialsError = null;
@@ -343,6 +380,15 @@ async function runCopilotSDKSession({
     process.stderr.write(jsonl);
   }
 
+  // The SDK resolves an empty, tool-less final response as success; name the cause
+  // so the run log explains why no terminal output followed.
+  function reportFinalTurnTruncation() {
+    if (!isOutputTokenTruncatedTurn(finalTurn)) return;
+    const finishReason = typeof finalTurn.finishReason === "string" && finalTurn.finishReason ? finalTurn.finishReason : "missing";
+    const outputTokens = Number.isSafeInteger(finalTurn.outputTokens) ? finalTurn.outputTokens : "unknown";
+    log(`warning: final assistant response hit the output-token limit (output_token_exhaustion outputTokens=${outputTokens} finishReason=${finishReason}); the final response was truncated`);
+  }
+
   /**
    * @param {string} reason
    */
@@ -386,13 +432,15 @@ async function runCopilotSDKSession({
 
     /**
      * Build the session on-permission handler from configuration input.
-     * @type {import("@github/copilot-sdk").PermissionHandler}
+     * @type {import("@microsoft/copilot-sdk").PermissionHandler}
      */
     const onPermissionRequest = buildCopilotSDKPermissionHandler(permissionConfig, approveAll, {
       coreLogger,
       logger: log,
       onDenied: requestSummary => recordToolDenial(`permission denied: ${requestSummary}`),
       workspaceRoot: workingDirectory,
+      mcpOnly,
+      trustedReadPaths: nativeSkillPaths(process.env),
     });
     const toolCallBudget = buildCopilotSDKToolCallBudget(toolConfig?.maxToolCalls, event => {
       writeDriverEvent(event.exhausted ? "guard.tool_call_budget_exceeded" : "guard.tool_call_budget_debit", event);
@@ -413,16 +461,24 @@ async function runCopilotSDKSession({
     // stops the run when a workflow-declared sub-agent fails. A repository agent whose model
     // the harness could not resolve is absent from the map and inherits the session model.
     const resolvedSubagentModels = parseSubagentModelsJson(process.env.GH_AW_COPILOT_SDK_SUBAGENT_MODELS);
+    const resolvedSubagentEfforts = parseSubagentEffortsJson(process.env.GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS);
     const unavailableModels = [];
-    const customAgents = loadCopilotSDKCustomAgents(workingDirectory, agentsBaseDir, log).map(agent => {
+    const customAgents = (mcpOnly ? [] : loadCopilotSDKCustomAgents(agentsBaseDir, log)).map(agent => {
       if (!agent.model || agent.model.trim().toLowerCase() === "inherited") return { ...agent, model: sessionModel || undefined };
       if (Object.prototype.hasOwnProperty.call(resolvedSubagentModels, agent.name)) {
         const resolved = resolvedSubagentModels[agent.name];
         const qualified = providerConfig ? qualifyModelForMultiProvider(resolved, providerConfig) : resolved;
         if (!qualified) throw new Error(`Cannot qualify custom agent "${agent.name}" model "${resolved}" against the configured provider models`);
-        return { ...agent, model: qualified };
+        const effort = Object.prototype.hasOwnProperty.call(resolvedSubagentEfforts, agent.name) ? resolvedSubagentEfforts[agent.name] : undefined;
+        return { ...agent, model: qualified, ...(effort ? { reasoningEffort: effort } : {}) };
       }
-      const qualified = providerConfig ? qualifyModelForMultiProvider(agent.model, providerConfig) : agent.model;
+      /** @type {string | null} */
+      let qualified = null;
+      try {
+        qualified = providerConfig ? qualifyModelForMultiProvider(agent.model, providerConfig) : agent.model;
+      } catch {
+        qualified = null;
+      }
       if (qualified) return { ...agent, model: qualified };
       log(`warning: custom agent "${agent.name}" model "${agent.model}" is not in the configured provider models; using session model "${sessionModel || "(none)"}"`);
       unavailableModels.push({ agentName: agent.name, declaredModel: agent.model, model: sessionModel || undefined });
@@ -445,22 +501,19 @@ async function runCopilotSDKSession({
     const skillsStat = fs.lstatSync(skillsDirectory, { throwIfNoEntry: false });
     if (skillsStat && !skillsStat.isDirectory()) throw new Error(`Staged Copilot skills must be a directory: ${skillsDirectory}`);
     const skillDirectories = skillsStat ? [skillsDirectory] : [];
-    /** @type {import("@github/copilot-sdk").SessionConfig} */
+    /** @type {import("@microsoft/copilot-sdk").CreateSessionOptions} */
     const sessionConfig = {
       model: sessionModel || undefined,
-      ...(sdkReasoningEffort ? { reasoningEffort: sdkReasoningEffort } : {}),
-      providers,
-      models: providerModels,
+      inference: { reasoningEffort: sdkReasoningEffort, providers, models: providerModels },
       workingDirectory,
-      skipCustomInstructions: bare,
-      customAgents,
+      instructions: { skipCustomInstructions: bare },
+      agents: { definitions: customAgents },
       enableConfigDiscovery: false,
-      skillDirectories,
-      ...(skillDirectories.length ? { enableSkills: true } : {}),
-      ...(mcpServers === undefined ? {} : { mcpServers }),
-      onPermissionRequest,
-      ...(toolCallBudget ? { hooks: { onPreToolUse: toolCallBudget.onPreToolUse } } : {}),
-      ...buildCopilotSDKSessionToolConfig(toolConfig, sdk, webFetchOptions),
+      skills: { directories: skillDirectories, ...(skillDirectories.length ? { enabled: true } : {}) },
+      ...(mcpServers === undefined ? {} : { mcp: { servers: mcpServers } }),
+      permissions: { onRequest: onPermissionRequest },
+      ...(toolCallBudget ? { hooks: { handlers: { onPreToolUse: toolCallBudget.onPreToolUse } } } : {}),
+      tools: buildCopilotSDKSessionToolConfig(toolConfig, sdk, { ...webFetchOptions, mcpOnly }),
     };
     log(`creating session with model="${sessionConfig.model || "(none)"}" providers=${providers?.length ?? 0} models=${providerModels?.length ?? 0}`);
     session = restoredSessionId
@@ -469,11 +522,12 @@ async function runCopilotSDKSession({
     durableSession?.save(session.sessionId);
     durableSession?.started(session.sessionId);
     log(`session created: sessionId=${session.sessionId}`);
-    verification.sessionId = session.sessionId;
-    modelObserver.setSessionId(session.sessionId);
+    const sessionId = session.sessionId;
+    verification.sessionId = sessionId;
+    modelObserver.setSessionId(sessionId);
 
     // Prepare JSONL output file for this session.
-    const sessionDir = path.join(sessionStateBase, session.sessionId);
+    const sessionDir = path.join(sessionStateBase, sessionId);
     fs.mkdirSync(sessionDir, { recursive: true });
     const eventsPath = path.join(sessionDir, "events.jsonl");
     eventsStream = fs.createWriteStream(eventsPath, { flags: "a" });
@@ -517,7 +571,21 @@ async function runCopilotSDKSession({
       // Background output must not extend the post-completion watchdog either.
       if (event.type === "tool.shell_output") return;
       if (event.ephemeral && !CAPTURED_EPHEMERAL_EVENTS.has(event.type)) return;
+      if (event.ephemeral && (event.type === "session.compaction_start" || event.type === "session.compaction_complete")) {
+        const { compactionAttemptId, trigger } = event.data;
+        const data = { sessionId, compactionAttemptId, trigger };
+        if (event.type === "session.compaction_complete") {
+          const { success, outcome, outcomeReason } = event.data;
+          // The runtime schema exposes attemptMetrics before the public SDK type does.
+          const metrics = "attemptMetrics" in event.data ? event.data.attemptMetrics : undefined;
+          const durationMs = metrics && typeof metrics === "object" && "durationMs" in metrics ? metrics.durationMs : undefined;
+          Object.assign(data, { success, outcome, outcomeReason, ...(typeof durationMs === "number" ? { attemptMetrics: { durationMs } } : {}) });
+        }
+        writeEvent(event.type, data, event.timestamp, event);
+        return;
+      }
       const data = { ...event.data };
+      if (event.type === "session.compaction_start" || event.type === "session.compaction_complete") data.sessionId ??= sessionId;
       if (event.type.startsWith("subagent.") && data.agentName && data.agentDisplayName) data.agentDisplayName = data.agentName;
       if (data.agentMetrics) {
         data.agentMetrics = Object.fromEntries(Object.entries(data.agentMetrics).map(([id, metric]) => [id, metric.agentName ? { ...metric, agentDisplayName: metric.agentName } : metric]));
@@ -526,9 +594,23 @@ async function runCopilotSDKSession({
       const scope = JSON.stringify([context.agentId, context.parentToolUseId]);
       const toolKey = JSON.stringify([scope, data.toolCallId]);
 
+      const topLevel = context.agentId === undefined && !context.parentToolUseId;
+
       switch (event.type) {
         case "tool.execution_start": {
           if (data.toolCallId !== undefined) pendingToolCalls.add(toolKey);
+          if (topLevel) finalTurn.toolCalls++;
+          break;
+        }
+
+        case "assistant.usage": {
+          // Update in place: the turn's assistant.message or tool start may already have arrived.
+          // Compaction and auxiliary receipts are not the task turn's response.
+          if (topLevel && isTaskInteraction(data.interactionType)) {
+            finalTurn.finishReason = data.finishReason;
+            finalTurn.outputTokens = data.outputTokens;
+            if (Number.isSafeInteger(data.numToolCalls)) finalTurn.toolCalls = Math.max(finalTurn.toolCalls, data.numToolCalls);
+          }
           break;
         }
 
@@ -540,6 +622,10 @@ async function runCopilotSDKSession({
         case "assistant.message": {
           assistantEvents.push(event);
           const content = data.content;
+          if (topLevel) {
+            if (typeof content === "string") finalTurn.content += content;
+            if (Array.isArray(data.toolRequests)) finalTurn.toolCalls += data.toolRequests.length;
+          }
           if (getCopilotMessageRefusal(data)?.reason === "content_filter") {
             if (context.agentId === undefined && !context.parentToolUseId) contentFiltered = true;
             break;
@@ -558,6 +644,7 @@ async function runCopilotSDKSession({
           // empty while real work is still in progress.
           activeAssistantTurns.add(scope);
           inAssistantTurn = true;
+          if (topLevel) finalTurn = { content: "", toolCalls: 0 };
           if (postCompletionWatchdog) {
             clearTimeout(postCompletionWatchdog);
             postCompletionWatchdog = null;
@@ -637,6 +724,7 @@ async function runCopilotSDKSession({
     }
 
     const durationMs = Date.now() - startTime;
+    reportFinalTurnTruncation();
     log(`session completed: hasOutput=${hasOutput} assistantTurns=${assistantTurnCount} durationMs=${durationMs}`);
 
     return { exitCode: 0, output, hasOutput, durationMs };
@@ -650,6 +738,7 @@ async function runCopilotSDKSession({
     // the final tool result was returned.  Treat it as a successful completion.
     if (postCompletionWatchdogTriggered && !catastrophicToolDenialsError && !modelSubstitutionError && !contentFiltered && hasOutput && pendingToolCalls.size === 0) {
       log(`warning: post-completion watchdog triggered disconnect — treating as completed`);
+      reportFinalTurnTruncation();
       log(`session completed: hasOutput=${hasOutput} assistantTurns=${assistantTurnCount} durationMs=${durationMs}`);
       return { exitCode: 0, output, hasOutput, durationMs };
     }
@@ -661,6 +750,7 @@ async function runCopilotSDKSession({
     const isIdleTimeout = !catastrophicToolDenialsError && !modelSubstitutionError && !contentFiltered && SDK_IDLE_TIMEOUT_PATTERN.test(failure.message);
     if (isIdleTimeout && hasOutput && pendingToolCalls.size === 0) {
       log(`warning: SDK idle-timeout with collected output and no pending tool calls — treating as completed`);
+      reportFinalTurnTruncation();
       log(`session completed: hasOutput=${hasOutput} assistantTurns=${assistantTurnCount} durationMs=${durationMs}`);
       return { exitCode: 0, output, hasOutput, durationMs };
     }

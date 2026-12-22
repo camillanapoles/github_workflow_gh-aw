@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/nodejs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,7 +44,7 @@ func regradeTestRun(t *testing.T, root string, id int64, session string) Process
 
 func regradeTestRequireNode(t *testing.T) {
 	t.Helper()
-	if _, err := exec.LookPath("node"); err != nil {
+	if _, err := nodejs.Executable(); err != nil {
 		t.Skip("node unavailable")
 	}
 }
@@ -98,6 +99,41 @@ func TestRegradeProcessedRunsPreservesEvidenceAndProvenance(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, regradeTestEvent+"\n"+regradeTestEvent+"\n", string(sessionAfter)) //nolint:testifylint // Exact evidence bytes, not semantic JSON.
 	require.Equal(t, "z-count", definitions[0].ID, "caller-owned definitions must not be sorted in place")
+}
+
+func TestRegradeShellExitPreservesVersion3Results(t *testing.T) {
+	root := t.TempDir()
+	session := `{"type":"tool.execution_start","data":{"toolName":"bash","toolCallId":"first"},"provenance":{"component":"agent","phase":"agent","path":"agent.jsonl","index":0}}
+{"type":"tool.execution_complete","data":{"toolCallId":"first","success":true,"exitCode":128},"provenance":{"component":"agent","phase":"agent","path":"agent.jsonl","index":1}}
+{"type":"tool.execution_start","data":{"toolName":"bash","toolCallId":"second"},"provenance":{"component":"agent","phase":"agent","path":"agent.jsonl","index":2}}
+{"type":"tool.execution_complete","data":{"toolCallId":"second","success":true,"exitCode":0},"provenance":{"component":"agent","phase":"agent","path":"agent.jsonl","index":3}}
+`
+	run := regradeTestRun(t, root, 21, session)
+	const original = `{"version":2,"results":[{"id":"tool-failure-count","value":0,"implementation":{"id":"gh-aw/graders","version":3}},{"id":"tool-success-rate","value":1,"implementation":{"id":"gh-aw/graders","version":3}}]}`
+	originalPath := regradeTestFile(t, run.Run.LogsPath, "usage/graders/grader_results.json", original)
+	definitions := []graderRunDefinition{
+		{ID: "tool-failure-count", Source: "builtin"},
+		{ID: "tool-success-rate", Source: "builtin"},
+	}
+
+	results, err := regradeProcessedRuns(t.Context(), root, []ProcessedRun{run}, definitions)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.JSONEq(t, original, string(results[0].OriginalGraders))
+	require.Len(t, results[0].Results, 2)
+	for index, want := range []float64{1, 0.5} {
+		var result nativeGraderResult
+		require.NoError(t, json.Unmarshal(results[0].Results[index], &result))
+		require.NotNil(t, result.Value)
+		assert.InDelta(t, want, *result.Value, 0)
+		assert.Equal(t, nativeImplementation{ID: "gh-aw/graders", Version: 4}, result.Implementation)
+	}
+	after, err := os.ReadFile(originalPath)
+	require.NoError(t, err)
+	assert.Equal(t, original, string(after)) //nolint:testifylint // Exact evidence bytes, not semantic JSON.
+	after, err = os.ReadFile(results[0].SessionPath)
+	require.NoError(t, err)
+	assert.Equal(t, session, string(after))
 }
 
 func TestRegradeMultipleRunsAndFailuresAreDeterministic(t *testing.T) {
@@ -247,13 +283,21 @@ func TestRegradeRuntimeFailureIsExplicit(t *testing.T) {
 	root := t.TempDir()
 	run := regradeTestRun(t, root, 1, regradeTestEvent)
 	t.Setenv("PATH", root)
-	results, err := regradeProcessedRuns(t.Context(), root, []ProcessedRun{run}, []graderRunDefinition{{ID: "loops", Source: "builtin"}})
+	results, err := regradeProcessedRuns(t.Context(), root, []ProcessedRun{run}, []graderRunDefinition{{
+		ID: "custom", Source: "inline", Script: "return 1",
+	}})
 	require.NoError(t, err)
 	var record map[string]any
 	require.NoError(t, json.Unmarshal(results[0].Results[0], &record))
 	assert.Equal(t, "error", record["status"])
 	assert.Contains(t, record["error"], "node is required")
 	assert.NotEmpty(t, record["implementation"])
+
+	results, err = regradeProcessedRuns(t.Context(), root, []ProcessedRun{run}, []graderRunDefinition{{ID: "loops", Source: "builtin"}})
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(results[0].Results[0], &record))
+	assert.Equal(t, "pass", record["status"])
+	assert.Equal(t, nativeGraderImplementationID, record["implementation"].(map[string]any)["id"])
 }
 
 func TestRegradeOriginalInvalidEvidenceExplicit(t *testing.T) {
@@ -286,6 +330,40 @@ func TestRegradeDefinitionProvenanceTracksChanges(t *testing.T) {
 	var out bytes.Buffer
 	require.NoError(t, json.NewEncoder(&out).Encode(third))
 	assert.NotContains(t, out.String(), "return 2")
+}
+
+func TestRegradeNativeRuntimeDigestTracksImplementation(t *testing.T) {
+	base := []byte("shared JavaScript runtime")
+	first := regradeRuntimeDigest(base, true, []byte("native source one"), 3)
+	changedSource := regradeRuntimeDigest(base, true, []byte("native source two"), 3)
+	changedVersion := regradeRuntimeDigest(base, true, []byte("native source one"), 4)
+	custom := regradeRuntimeDigest(base, false, []byte("native source one"), 3)
+	assert.NotEqual(t, first, changedSource)
+	assert.NotEqual(t, first, changedVersion)
+	assert.NotEqual(t, first, custom)
+	assert.Equal(t, custom, regradeRuntimeDigest(base, false, []byte("another native source"), 99))
+}
+
+func TestRegradeFirewallRuntimeDigestMatchesDispatch(t *testing.T) {
+	native := graderRunDefinition{ID: "token-accounting-coverage", Source: "builtin"}
+	configured := native
+	configured.Config = map[string]any{"note": "JavaScript fallback"}
+	metadata, err := regradeDefinitionsMetadata([]graderRunDefinition{
+		native, configured, {ID: "tool-result-coverage", Source: "builtin"}, {ID: "loops", Source: "builtin"},
+	})
+	require.NoError(t, err)
+	assert.NotEqual(t, metadata[0].RuntimeDigest, metadata[1].RuntimeDigest)
+	assert.Equal(t, metadata[1].RuntimeDigest, metadata[2].RuntimeDigest)
+	assert.NotEqual(t, metadata[0].RuntimeDigest, metadata[3].RuntimeDigest)
+	assert.NotEqual(t, metadata[0].ConfigDigest, metadata[1].ConfigDigest)
+
+	original := nativeJSONGraderSource
+	t.Cleanup(func() { nativeJSONGraderSource = original })
+	nativeJSONGraderSource = append(bytes.Clone(original), '\n')
+	updated, err := regradeDefinitionsMetadata([]graderRunDefinition{native, configured})
+	require.NoError(t, err)
+	assert.NotEqual(t, metadata[0].RuntimeDigest, updated[0].RuntimeDigest)
+	assert.Equal(t, metadata[1].RuntimeDigest, updated[1].RuntimeDigest)
 }
 
 func TestRegradeInfrastructureErrorsAreDeterministic(t *testing.T) {

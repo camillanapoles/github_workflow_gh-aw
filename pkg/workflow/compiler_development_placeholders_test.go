@@ -3,12 +3,15 @@
 package workflow
 
 import (
+	"context"
 	"io"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/workflow/actions"
 	"github.com/github/gh-aw/pkg/workflow/compilerenv"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
+	"github.com/github/gh-aw/pkg/workflow/lint"
 	"github.com/goccy/go-yaml"
 	"github.com/rhysd/actionlint"
 	"github.com/stretchr/testify/assert"
@@ -18,8 +21,8 @@ import (
 func TestDryRunPlaceholderReusableOutputContract(t *testing.T) {
 	for _, dryRun := range []bool{false, true} {
 		t.Run(map[bool]string{false: "normal", true: "dry-run"}[dryRun], func(t *testing.T) {
-			c := NewCompiler()
-			c.SetDryRun(dryRun)
+			c := withTestJobs(NewFileCompiler(CompilerOptions{DryRun: dryRun}))
+
 			c.repoConfigLoaded = true
 			producer := &Job{
 				Name: "prepare", Uses: "owner/repo/.github/workflows/prepare.yml@main",
@@ -28,7 +31,7 @@ func TestDryRunPlaceholderReusableOutputContract(t *testing.T) {
 			consumer := &Job{
 				Name: "consumer", RunsOn: "runs-on: ubuntu-latest", Needs: []string{"prepare"},
 				If:    "needs.prepare.outputs.ready == 'true'",
-				Steps: []string{"      - run: echo '${{ needs.prepare.outputs.value }}'\n"},
+				steps: jobsteps.New([]string{"      - run: echo '${{ needs.prepare.outputs.value }}'\n"}),
 				Env: map[string]string{
 					"BRACKET_OUTPUT": "${{ needs['prepare']['outputs']['bracket-value'] }}",
 				},
@@ -41,10 +44,10 @@ func TestDryRunPlaceholderReusableOutputContract(t *testing.T) {
 			require.NoError(t, c.jobManager.AddJob(producer))
 			require.NoError(t, c.jobManager.AddJob(consumer))
 			data := &WorkflowData{
-				On:   "workflow_call:\n  outputs:\n    result:\n      value: ${{ jobs.prepare.outputs.workflow_result }}\n",
-				Jobs: map[string]any{"prepare": nil},
+				Triggers: TriggerSummary{YAML: "workflow_call:\n  outputs:\n    result:\n      value: ${{ jobs.prepare.outputs.workflow_result }}\n"},
+				Jobs:     map[string]any{"prepare": nil},
 			}
-			c.disableDryRunCustomJobs(data)
+			c.disableDryRunCustomJobs(c.jobManager, data)
 			if !dryRun {
 				assert.NotEmpty(t, producer.Uses)
 				assert.Nil(t, producer.Outputs)
@@ -52,16 +55,21 @@ func TestDryRunPlaceholderReusableOutputContract(t *testing.T) {
 				return
 			}
 			assert.Equal(t, map[string]string{
-				"value": "${{ '' }}", "bracket-value": "${{ '' }}", "typed": "${{ '' }}",
-				"workflow_result": "${{ '' }}", "ready": "${{ '' }}",
+				"value": "''", "bracket-value": "''", "typed": "''",
+				"workflow_result": "''", "ready": "''",
 			}, producer.Outputs)
 			assert.Empty(t, producer.Uses)
 			assert.False(t, producer.SecretsInherit)
 			require.NoError(t, c.jobManager.resolveActions(), "typed consumers must retain a declared producer output")
 			var rendered strings.Builder
 			c.jobManager.WriteJobsYAML(&rendered)
-			_, err := actions.Parse([]byte("on: workflow_dispatch\n" + rendered.String()))
+			parsed, err := actions.Parse([]byte("on: workflow_dispatch\n" + rendered.String()))
 			require.NoError(t, err)
+			runner, err := lint.Default().Select("obfuscation")
+			require.NoError(t, err)
+			findings, err := runner.Run(context.Background(), lint.Input{Workflow: parsed})
+			require.NoError(t, err)
+			assert.Empty(t, findings, "compiler-generated placeholders must not hide literals in expressions")
 			linter, err := actionlint.NewLinter(io.Discard, &actionlint.LinterOptions{})
 			require.NoError(t, err)
 			diagnostics, err := linter.Lint("workflow.yml", []byte("on: workflow_dispatch\n"+rendered.String()), nil)
@@ -84,10 +92,10 @@ func TestDryRunPlaceholderPreservesTypedDeclarations(t *testing.T) {
 	makeDryRunJobInert(job, "runs-on: self-hosted")
 	assert.Equal(t, []string{"activation", "other"}, job.Needs)
 	assert.Equal(t, map[string]string{
-		"legacy": "${{ '' }}", "typed": "${{ '' }}", "callee": "${{ '' }}",
+		"legacy": "''", "typed": "''", "callee": "''",
 	}, job.Outputs)
 	assert.Nil(t, job.Actions)
-	assert.Equal(t, "permissions: {}", job.Permissions)
+	assert.Equal(t, "permissions: {}", job.Permissions.RenderToYAML())
 }
 
 func TestDryRunReferencedOutputsImplicitConditions(t *testing.T) {
@@ -112,8 +120,8 @@ func TestDryRunReferencedOutputsImplicitConditions(t *testing.T) {
 	)
 	assert.Equal(t, map[string]map[string]string{
 		"prepare": {
-			"ready": "${{ '' }}", "bracket-ready": "${{ '' }}", "wrapped": "${{ '' }}",
-			"typed": "${{ '' }}", "explicit": "${{ '' }}",
+			"ready": "''", "bracket-ready": "''", "wrapped": "''",
+			"typed": "''", "explicit": "''",
 		},
 	}, outputs)
 }
@@ -126,7 +134,7 @@ func TestDryRunPlaceholderBuiltinConditionOutputContract(t *testing.T) {
 	} {
 		t.Run(condition, func(t *testing.T) {
 			c := NewCompiler(WithNoEmit(true), WithSkipValidation(true))
-			c.SetDryRun(true)
+			c.dryRun = true
 			c.repoConfigLoaded = true
 			c.repoConfig = &RepoConfig{}
 			source := `---
@@ -152,7 +160,7 @@ Analyze the repository.
 			require.NoError(t, yaml.Unmarshal([]byte(compiled), &workflow))
 			jobs := workflow["jobs"].(map[string]any)
 			prepare := jobs["prepare"].(map[string]any)
-			assert.Equal(t, map[string]any{"ready": "${{ '' }}"}, prepare["outputs"])
+			assert.Equal(t, map[string]any{"ready": ""}, prepare["outputs"])
 			assert.Equal(t, "${{ !always() }}", prepare["if"])
 			assert.Equal(t, map[string]any{}, prepare["permissions"])
 			assert.NotContains(t, compiled, "secrets: inherit")
@@ -188,12 +196,12 @@ func TestDryRunPlaceholderSelfHostedPolicy(t *testing.T) {
 	for _, policy := range []string{"flag", "env", "repo"} {
 		t.Run(policy, func(t *testing.T) {
 			t.Setenv(compilerenv.RequireSelfHostedRunners, "")
-			c := NewCompiler()
-			c.SetDryRun(true)
+			c := withTestJobs(NewFileCompiler(CompilerOptions{DryRun: true}))
+
 			c.repoConfigLoaded = true
 			switch policy {
 			case "flag":
-				c.SetRequireSelfHostedRunners(true)
+				c.requireSelfHosted = true
 			case "env":
 				t.Setenv(compilerenv.RequireSelfHostedRunners, "true")
 			case "repo":
@@ -201,18 +209,19 @@ func TestDryRunPlaceholderSelfHostedPolicy(t *testing.T) {
 			}
 
 			data := &WorkflowData{
-				Jobs: map[string]any{"prepare": nil},
-				On:   "workflow_call:\n  outputs:\n    result:\n      value: ${{ jobs.call-worker.outputs.result }}\n",
+				Jobs:     map[string]any{"prepare": nil},
+				Triggers: TriggerSummary{YAML: "workflow_call:\n  outputs:\n    result:\n      value: ${{ jobs.call-worker.outputs.result }}\n"},
 				SafeOutputs: &SafeOutputsConfig{CallWorkflow: &CallWorkflowConfig{
 					Workflows: []string{"worker"},
 				}},
 			}
 			custom := &Job{Name: "prepare", RunsOn: "runs-on: ${{ matrix.runner }}", Strategy: "strategy:\n  matrix:\n    runner: [self-hosted]"}
 			require.NoError(t, c.jobManager.AddJob(custom))
-			managed := c.buildCallWorkflowJob(data, "worker", "")
-			assert.Equal(t, map[string]string{"result": "${{ '' }}"}, managed.Outputs)
+			managed, err := c.buildCallWorkflowJob(c.jobManager, data, "worker", "")
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"result": "''"}, managed.Outputs)
 			require.NoError(t, c.jobManager.AddJob(managed))
-			c.disableDryRunCustomJobs(data)
+			c.disableDryRunCustomJobs(c.jobManager, data)
 			for _, name := range []string{"prepare", "call-worker"} {
 				job, ok := c.jobManager.GetJob(name)
 				require.True(t, ok)
@@ -259,12 +268,12 @@ Analyze the repository using ${{ needs.prepare.outputs.value }}.
 		t.Run(policy, func(t *testing.T) {
 			t.Setenv(compilerenv.RequireSelfHostedRunners, "")
 			c := NewCompiler(WithNoEmit(true), WithSkipValidation(true))
-			c.SetDryRun(true)
+			c.dryRun = true
 			c.repoConfigLoaded = true
 			c.repoConfig = &RepoConfig{}
 			switch policy {
 			case "flag":
-				c.SetRequireSelfHostedRunners(true)
+				c.requireSelfHosted = true
 			case "env":
 				t.Setenv(compilerenv.RequireSelfHostedRunners, "true")
 			case "repo":
@@ -279,7 +288,7 @@ Analyze the repository using ${{ needs.prepare.outputs.value }}.
 			require.NoError(t, validateSelfHostedRunners(workflow))
 			jobs := workflow["jobs"].(map[string]any)
 			prepare := jobs["prepare"].(map[string]any)
-			assert.Equal(t, map[string]any{"value": "${{ '' }}"}, prepare["outputs"])
+			assert.Equal(t, map[string]any{"value": ""}, prepare["outputs"])
 			assert.NotContains(t, compiled, "echo unsafe")
 			assert.NotContains(t, compiled, "secrets: inherit")
 			assert.NotContains(t, compiled, "${{ matrix.runner }}")

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -92,8 +93,8 @@ func TestApplyDefaultGitCommandsForSafeOutputs(t *testing.T) {
 			tools = compiler.applyDefaultTools(tools, tt.safeOutputs, nil, nil)
 
 			// Extract cache-memory config
-			cacheMemoryConfig, _ := compiler.extractCacheMemoryConfigFromMap(tools)
-			result := engine.computeAllowedClaudeToolsStringWithDynamicWorkflows(tools, tt.safeOutputs, cacheMemoryConfig, nil, nil, nil, false)
+			cacheMemoryConfig, _ := testDecodeCacheMemory(tools)
+			result := engine.computeAllowedClaudeToolsStringWithDynamicWorkflows(tools, tt.safeOutputs != nil, cacheMemoryConfig, nil, nil, nil, false)
 
 			// Parse the result string into individual tools
 			resultTools := []string{}
@@ -198,8 +199,8 @@ func TestAdditionalClaudeToolsForSafeOutputs(t *testing.T) {
 			tools = compiler.applyDefaultTools(tools, tt.safeOutputs, nil, nil)
 
 			// Extract cache-memory config
-			cacheMemoryConfig, _ := compiler.extractCacheMemoryConfigFromMap(tools)
-			result := engine.computeAllowedClaudeToolsStringWithDynamicWorkflows(tools, tt.safeOutputs, cacheMemoryConfig, nil, nil, nil, false)
+			cacheMemoryConfig, _ := testDecodeCacheMemory(tools)
+			result := engine.computeAllowedClaudeToolsStringWithDynamicWorkflows(tools, tt.safeOutputs != nil, cacheMemoryConfig, nil, nil, nil, false)
 
 			// Parse the result string into individual tools
 			resultTools := []string{}
@@ -298,7 +299,7 @@ func TestNeedsGitCommands(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := needsGitCommands(tt.safeOutputs)
+			result := safeoutputs.NeedsGitCommands(tt.safeOutputs)
 			if result != tt.expected {
 				t.Errorf("needsGitCommands() = %v, expected %v", result, tt.expected)
 			}

@@ -30,6 +30,7 @@ safe-outputs:
     exclude-lock-yml: true
     title-prefix: "[safeoutputs] "
     labels: [bug, safe-outputs, tool-improvement, automated-analysis, cookie]
+    fallback-labels: ["backlog:safe-outputs-git", bug, safe-outputs, tool-improvement, automated-analysis, cookie]
     max: 1
 
 timeout-minutes: 30
@@ -84,7 +85,7 @@ evals:
   - id: pull_requests_created_or_noop
     question: Were validated pull requests created to correct tool descriptions or workflow prompts, or was noop used when no actionable errors were found?
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 ---
 
 # Safe Output Tool Optimizer
@@ -123,7 +124,7 @@ Implement focused tool-description fixes when the workflow prompt is correct but
 
 {{#if experiments.log_fetch_strategy == "eager"}}
 {{#runtime-import? shared/aw-logs-24h-fetch-prompt.md}}
-{{else}}
+{{#else}}
 The gh-aw binary has been built and configured as an MCP server. Ignore any pre-downloaded log bundle and use the MCP tools directly.
 
 1. **Download Logs with Safe Output Filter**:
@@ -340,7 +341,7 @@ Analysis of the last 24 hours of workflow runs identified **[N] errors** where a
 <summary>Current description from safe_outputs_tools.json</summary>
 
 ```json
-[Include relevant excerpt from pkg/workflow/js/safe_outputs_tools.json]
+[Include relevant excerpt from actions/setup/js/safe_outputs_tools.json]
 ```
 
 </details>
@@ -356,7 +357,7 @@ The tool description issues:
 
 #### Update Tool Description
 
-Modify the description in `pkg/workflow/js/safe_outputs_tools.json`:
+Modify the description in `actions/setup/js/safe_outputs_tools.json`:
 
 1. **Clarify field `[field_name]`**:
    - Current: "[current description]"
@@ -397,7 +398,7 @@ After updating the tool description:
 
 ### Implementation Checklist
 
-- [ ] Update tool description in `pkg/workflow/js/safe_outputs_tools.json`
+- [ ] Update tool description in `actions/setup/js/safe_outputs_tools.json`
 - [ ] Update field descriptions in inputSchema
 - [ ] Add clarifying examples or notes
 - [ ] Run `make build` to rebuild binary
@@ -407,7 +408,7 @@ After updating the tool description:
 
 ### References
 
-- Tool schema: `pkg/workflow/js/safe_outputs_tools.json`
+- Tool schema: `actions/setup/js/safe_outputs_tools.json`
 - MCP server loader: `actions/setup/js/safe_outputs_tools_loader.cjs`
 - Validator: `actions/setup/js/safe_output_validator.cjs`
 

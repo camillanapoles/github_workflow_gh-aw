@@ -40,6 +40,7 @@ func scannerJSONTestRepo(t *testing.T) string {
 
 func installScannerJSONFakes(t *testing.T, dir string) {
 	t.Helper()
+	t.Setenv(localScannerTrustEnv, "true")
 	bin := filepath.Join(dir, "bin")
 	require.NoError(t, os.MkdirAll(bin, 0o755))
 	for name, script := range map[string]string{
@@ -74,9 +75,9 @@ exit 1
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755))
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	version, stats := actionlintVersion, actionlintStats
-	actionlintVersion, actionlintStats = "", nil
-	t.Cleanup(func() { actionlintVersion, actionlintStats = version, stats })
+	version := actionlintVersion
+	actionlintVersion = ""
+	t.Cleanup(func() { actionlintVersion = version })
 }
 
 func captureScannerCompileJSON(t *testing.T, dir string, config CompileConfig) ([]ValidationResult, error) {
@@ -95,6 +96,48 @@ func captureScannerCompileJSON(t *testing.T, dir string, config CompileConfig) (
 	var results []ValidationResult
 	require.NoError(t, json.Unmarshal(data, &results), string(data))
 	return results, compileErr
+}
+
+func TestCompilePropagatesShellcheckCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test scanners use POSIX shell scripts")
+	}
+	dir := scannerJSONTestRepo(t)
+	installScannerJSONFakes(t, dir)
+	workflowDir := filepath.Join(dir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(workflowDir, 0o755))
+	file := filepath.Join(workflowDir, "test.md")
+	require.NoError(t, os.WriteFile(file, []byte(`---
+name: test
+on: workflow_dispatch
+permissions:
+  contents: read
+engine: copilot
+safe-outputs:
+  noop:
+---
+Say Done.
+`), 0o600))
+	original := runBatchShellcheckOnLockFilesAndResources
+	t.Cleanup(func() { runBatchShellcheckOnLockFilesAndResources = original })
+	for _, cancellation := range []error{context.Canceled, context.DeadlineExceeded} {
+		for _, directory := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v/directory=%t", cancellation, directory), func(t *testing.T) {
+				called := false
+				runBatchShellcheckOnLockFilesAndResources = func(context.Context, []string, []workflow.ShellScriptResource, bool, bool) error {
+					called = true
+					return fmt.Errorf("shellcheck: %w", cancellation)
+				}
+				config := CompileConfig{Shellcheck: true}
+				if !directory {
+					config.MarkdownFiles = []string{file}
+				}
+				_, err := CompileWorkflows(context.Background(), config)
+				require.True(t, called)
+				require.ErrorIs(t, err, cancellation)
+			})
+		}
+	}
 }
 
 func TestCompileJSONOptionalScannerFindings(t *testing.T) {
@@ -224,7 +267,7 @@ func TestOptionalScannerPublicRunnersRemainNonStrict(t *testing.T) {
 	t.Setenv("SCANNER_TEST_LEVEL", "note")
 	lock := filepath.Join(dir, "test.lock.yml")
 	require.NoError(t, os.WriteFile(lock, []byte("jobs:\n  test:\n    steps:\n      - run: echo hello\n"), 0o600))
-	require.NoError(t, runActionlintOnFiles(context.Background(), []string{lock}, false, false))
+	require.NoError(t, runActionlintOnFiles(context.Background(), []string{lock}, false, false, nil))
 	require.NoError(t, RunActionlintOnFiles(context.Background(), []string{lock}, false, false))
 	var findings *scannerFindingsError
 	require.ErrorAs(t, runShellcheckOnLockFilesAndResources(context.Background(), []string{lock}, nil, false, false), &findings)
@@ -370,6 +413,7 @@ func TestDryRunScannerFiltersAdvisoryFromMixedFailure(t *testing.T) {
 }
 
 func TestScannerValidationIssueSanitizationPreservesFields(t *testing.T) {
+	t.Parallel()
 	issue := ValidationIssue{
 		Type: "shellcheck_finding", Message: "secrets.PRIVATE_TOKEN must not be exposed",
 		RuleID: "SC2086", File: "workflow.lock.yml", Line: 9, Column: 17, Severity: scanfindings.SeverityMedium,
@@ -412,6 +456,37 @@ func TestScannerValidationIssueSanitizationPreservesFields(t *testing.T) {
 	assert.Equal(t, issue.RuleID, finding.RuleID)
 	assert.Equal(t, issue.Column, finding.Column)
 	assert.Equal(t, issue.Severity, finding.Severity)
+}
+
+func TestConnectorRemediationPreservesDeclarationLiterals(t *testing.T) {
+	t.Parallel()
+	payload := workflow.ConnectorRemediationMetadata{
+		Remediation: "Set PROJECT_KEY to IN_PROGRESS.",
+		Failures: []workflow.ConnectorRemediationFailure{{
+			Path: "/on/PRIVATE_TOKEN", SchemaPath: "/properties/PRIVATE_TOKEN/type",
+			Keyword: "enum", Message: "must be one of PROJECT_KEY, IN_PROGRESS",
+			Properties: []string{"PRIVATE_TOKEN"},
+		}},
+	}
+	sanitized := sanitizeConnectorRemediation([]workflow.ConnectorRemediationMetadata{payload})
+	require.Len(t, sanitized, 1)
+	assert.Equal(t, payload.Remediation, sanitized[0].Remediation)
+	assert.Equal(t, payload.Failures[0].Message, sanitized[0].Failures[0].Message)
+	assert.Equal(t, "/on/[REDACTED]", sanitized[0].Failures[0].Path)
+	assert.Equal(t, "/properties/[REDACTED]/type", sanitized[0].Failures[0].SchemaPath)
+	assert.Equal(t, []string{"[REDACTED]"}, sanitized[0].Failures[0].Properties)
+	assert.Equal(t, "/on/PRIVATE_TOKEN", payload.Failures[0].Path, "sanitization must not mutate the payload")
+}
+
+func TestConnectorRemediationOmitsEmptyPayloads(t *testing.T) {
+	t.Parallel()
+	for _, payloads := range [][]workflow.ConnectorRemediationMetadata{nil, {}} {
+		result := sanitizeValidationResults([]ValidationResult{{ConnectorRemediation: payloads}})
+		require.Nil(t, result[0].ConnectorRemediation)
+		output, err := formatValidationOutput(result)
+		require.NoError(t, err)
+		assert.NotContains(t, output, `"connector_remediation"`)
+	}
 }
 
 func TestScannerReportingPreservesNonStrictFatalFindings(t *testing.T) {
@@ -553,6 +628,6 @@ func TestDryRunLowScannerWarningsDoNotMaskCompilerWarnings(t *testing.T) {
 		Scope: "batch", Workflow: "shellcheck", Valid: true,
 		Warnings: []ValidationIssue{{Message: "advice", Severity: scanfindings.SeverityInfo}},
 	}}
-	err := enforceDevelopmentDiagnostics(CompileConfig{DryRun: true}, compiler, &CompilationStats{}, &results)
+	err := enforceDevelopmentDiagnostics(CompileConfig{DryRun: true}, compiler.BatchReport(), &CompilationStats{}, &results)
 	require.ErrorContains(t, err, "compiler reported warnings")
 }

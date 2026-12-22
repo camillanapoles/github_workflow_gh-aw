@@ -3,20 +3,23 @@ package workflow
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
+	yamlparser "github.com/goccy/go-yaml"
 )
 
-// buildDetectionJob creates a separate detection job that runs after the agent job.
+// assembleDetectionJob creates a separate detection job that runs after the agent job.
 // The job downloads the agent artifact to access output files, then runs all threat detection
 // steps. It outputs detection_success and detection_conclusion for downstream jobs.
 // Returns nil if threat detection is not configured.
-func (c *Compiler) buildDetectionJob(data *WorkflowData) (*Job, error) { //nolint:largefunc // Keep detection job assembly and its ordered setup steps together.
+func (c *compilation) assembleDetectionJob(engines engineBinding, data *WorkflowData, prompt activationResult, selected []detectionCheckout) (*Job, error) { //nolint:largefunc // Keep detection job assembly and its ordered setup steps together.
 	threatLog.Print("Building separate detection job")
 	if data.SafeOutputs == nil || data.SafeOutputs.ThreatDetection == nil {
 		threatLog.Print("Threat detection not configured, skipping detection job")
@@ -25,30 +28,86 @@ func (c *Compiler) buildDetectionJob(data *WorkflowData) (*Job, error) { //nolin
 
 	// When the engine is explicitly disabled and there are no custom steps,
 	// there is nothing to run in the detection job — skip it entirely.
-	// The detection job would only create an empty detection.log and the parser
-	// would correctly fail with "No THREAT_DETECTION_RESULT found".
+	// No scanner could produce a verdict in this configuration.
 	if !IsDetectionJobEnabled(data.SafeOutputs) {
 		threatLog.Print("Threat detection engine disabled with no custom steps, skipping detection job")
 		return nil, nil
 	}
+	if err := engines.validateBundledDetectionEngine(data); err != nil {
+		return nil, err
+	}
+	checkouts, err := replayCheckouts(selected, c.workflowEnvForJobs(data))
+	if err != nil {
+		return nil, err
+	}
+	detectionEngineID := engines.getThreatDetectionEngineID(data)
+	needs := []string{string(constants.AgentJobName)}
+	if prompt.hasActivation {
+		needs = append(needs, string(constants.ActivationJobName))
+	}
+	needs = appendDeferredPromptProducers(needs, prompt.bindings)
+	if !data.SafeOutputs.ThreatDetection.EngineDisabled && !isThreatDetectionCapableEngineID(detectionEngineID) {
+		engine, err := engines.getAgenticEngine(detectionEngineID)
+		if err != nil {
+			return nil, fmt.Errorf("resolving imported detection engine %q: %w", detectionEngineID, err)
+		}
+		imported, ok := engine.(*BehaviorDefinedEngine)
+		if !ok || imported.GetID() != detectionEngineID {
+			return nil, fmt.Errorf("detection engine %q does not have a behavior-defined execution", detectionEngineID)
+		}
+		if _, exists := data.EnginePrerequisites[detectionEngineID]; !exists {
+			return nil, fmt.Errorf("self-detecting imported engine %q has no captured runtime/setup prerequisites; import its definition instead of declaring it inline", detectionEngineID)
+		}
+		model := data.SafeOutputs.ThreatDetection.Model
+		if model == "" {
+			model = inheritedDetectionModel(data, detectionEngineID)
+		}
+		if model == "" {
+			model = imported.GetDefaultDetectionModel()
+		}
+		providerPrefix := ""
+		if behavior := imported.behavior(); behavior != nil && behavior.Execution != nil {
+			providerPrefix = behavior.Execution.ModelEnvProviderPrefix
+		}
+		provider, name, qualified := strings.Cut(model, "/")
+		if model == "" || (!conditions.IsExpression(model) && ((qualified && (provider == "" || name == "")) || (!qualified && providerPrefix == ""))) {
+			return nil, fmt.Errorf("imported detection engine %q requires a provider-qualified model in safe-outputs.threat-detection.model or engine.models.default", detectionEngineID)
+		}
+		detectionData := engines.externalDetectorSetupData(data, detectionEngineID, c.pinServicesFor(engines))
+		if imported.behavior() == nil || imported.behavior().Execution == nil || imported.behavior().Execution.CommandName == "" {
+			return nil, fmt.Errorf("imported detection engine %q requires behaviors.execution.command-name", detectionEngineID)
+		}
+		prerequisiteJobs, err := detectorPrerequisiteJobs(data.EnginePrerequisites[detectionEngineID], detectionData.EngineConfig().Version, data.Jobs, needs)
+		if err != nil {
+			return nil, fmt.Errorf("imported detection engine %q prerequisites: %w", detectionEngineID, err)
+		}
+		needs = append(needs, prerequisiteJobs...)
+	}
 
+	var setup setupResult
 	var steps []string
 
 	// Add setup action steps (same as agent job - installs the agentic engine)
 	setupActionRef := c.resolveActionReference("./actions/setup", data)
-	if setupActionRef != "" || c.actionMode.IsScript() {
-		// For dev mode (local action path), checkout the actions folder first
-		steps = append(steps, c.generateCheckoutActionsFolder(data)...)
+	hasSetup := setupActionRef != "" || c.GetActionMode().IsScript()
+	if hasSetup {
+		checkout := c.generateCheckoutActionsFolder(data)
 		// Detection job depends on agent job; reuse the agent's trace ID so all jobs share one OTLP trace
-		detectionTraceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.ActivationJobName)
-		detectionParentSpanID := setupParentSpanNeedsExpr(constants.ActivationJobName)
-		steps = append(steps, c.generateSetupStepForJob("detection", data, setupActionRef, SetupActionDestination, false, detectionTraceID, detectionParentSpanID, "")...)
+		traceSourceJob := constants.ActivationJobName
+		if !prompt.hasActivation {
+			traceSourceJob = constants.AgentJobName
+		}
+		detectionTraceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", traceSourceJob)
+		detectionParentSpanID := setupParentSpanNeedsExpr(traceSourceJob)
+		setup = c.generateBoundSetupStep(engines, checkout, "detection", data, setupActionRef, SetupActionDestination, false, detectionTraceID, detectionParentSpanID, "")
+		steps = append(steps, setup.steps...)
 	}
 
-	// Download the activation artifact first because it is the durable source of the
-	// generated prompt files. The larger agent artifact also contains prompt files,
-	// but that upload is best-effort and may be unavailable when detection runs.
-	steps = append(steps, buildDetectionActivationArtifactDownloadSteps(data, c.getActionPin)...)
+	// Keep activation's prompt separate from the agent's diagnostic copy.
+	// Without an activation job there is no trusted prompt; the agent copy is never a substitute.
+	if prompt.hasActivation {
+		steps = append(steps, buildDetectionActivationArtifactDownloadSteps(data, c.getActionPin)...)
+	}
 
 	// Download agent output artifact to access output files (agent_output.json, patches).
 	// Use agent-downstream prefix since this job depends on the agent job.
@@ -60,31 +119,32 @@ func (c *Compiler) buildDetectionJob(data *WorkflowData) (*Job, error) { //nolin
 		"        if: always()\n",
 		"        run: rm -f /tmp/gh-aw/agent_usage.json\n",
 	)
+	if prompt.hasActivation {
+		steps = append(steps, buildDetectionActivationMetadataRestoreStep(hasSetup)...)
+		// Download experiment artifact so the detection agent can read the current variant assignments.
+		// The experiment artifact is uploaded by the activation job.
+		steps = append(steps, buildExperimentArtifactDownloadSteps(data, c.getActionPin)...)
+	}
 
-	// Download experiment artifact so the detection agent can read the current variant assignments.
-	// The experiment artifact is uploaded by the activation job.
-	steps = append(steps, buildExperimentArtifactDownloadSteps(data, c.getActionPin)...)
-
-	// Conditionally checkout the target repository so the detection engine can
-	// analyze patches in the context of the surrounding codebase.
-	steps = append(steps, c.buildWorkspaceCheckoutForDetectionStep(data)...)
+	// Restore the agent's prepared repositories for offline bundle inspection.
+	checkoutSteps, checkoutNeeds := c.renderDetectionCheckouts(data, checkouts)
+	steps = append(steps, checkoutSteps...)
 
 	// Add all threat detection steps
-	detectionStepsContent := c.buildDetectionJobSteps(data, steps...)
+	detectionStepsContent := c.assembleDetectionSteps(engines, data, prompt, hasSetup, steps...)
 	steps = append(steps, detectionStepsContent...)
 
 	// Build job outputs
 	outputs := map[string]string{
-		"detection_success":      "${{ steps.detection_conclusion.outputs.success }}",
-		"detection_conclusion":   "${{ steps.detection_conclusion.outputs.conclusion }}",
-		"detection_reason":       "${{ steps.detection_conclusion.outputs.reason }}",
-		"detection_threat_kinds": "${{ steps.detection_conclusion.outputs.threat_kinds }}",
-		"run_detection":          "${{ steps.detection_guard.outputs.run_detection }}",
-		"aic":                    "${{ steps.parse_detection_token_usage.outputs.aic }}",
+		"detection_success":                 "${{ steps.detection_conclusion.outputs.success }}",
+		"detection_conclusion":              "${{ steps.detection_conclusion.outputs.conclusion }}",
+		"detection_reason":                  "${{ steps.detection_conclusion.outputs.reason }}",
+		"detection_threat_kinds":            "${{ steps.detection_conclusion.outputs.threat_kinds }}",
+		"detection_models":                  "${{ steps.parse_detection_token_usage.outputs.models }}",
+		"detection_model_names_unavailable": "${{ steps.parse_detection_token_usage.outputs.model_names_unavailable }}",
+		"run_detection":                     "${{ steps.detection_guard.outputs.run_detection }}",
+		"aic":                               "${{ steps.parse_detection_token_usage.outputs.aic }}",
 	}
-
-	// Detection job depends on agent job and activation job (for trace ID)
-	needs := []string{string(constants.AgentJobName), string(constants.ActivationJobName)}
 
 	// Scan the effective detection engine config for needs.<customJob>.outputs.*
 	// expressions and add the referenced custom jobs as direct dependencies of the
@@ -94,7 +154,6 @@ func (c *Compiler) buildDetectionJob(data *WorkflowData) (*Job, error) { //nolin
 	if data.SafeOutputs != nil && data.SafeOutputs.ThreatDetection != nil && data.SafeOutputs.ThreatDetection.EngineConfig != nil {
 		detectionSpecificEnv = data.SafeOutputs.ThreatDetection.EngineConfig.Env
 	}
-	detectionEngineID := c.getThreatDetectionEngineID(data)
 	effectiveDetectionEnv := mergeThreatDetectionEngineEnv(data, detectionEngineID, detectionSpecificEnv)
 	var engineConfigBuilder strings.Builder
 	for _, envValue := range effectiveDetectionEnv {
@@ -124,36 +183,23 @@ func (c *Compiler) buildDetectionJob(data *WorkflowData) (*Job, error) { //nolin
 		}
 	}
 	engineConfigContent := engineConfigBuilder.String()
-	if engineConfigContent != "" {
-		hasNeedsReference := strings.Contains(engineConfigContent, "needs.")
-		if len(data.Jobs) > 0 {
-			engineConfigJobs := c.getReferencedCustomJobs(engineConfigContent, data.Jobs)
-			for _, jobName := range engineConfigJobs {
-				if isBuiltinJobName(jobName) {
-					continue
-				}
-				if !slices.Contains(needs, jobName) {
-					needs = append(needs, jobName)
-					threatLog.Printf("Added custom job '%s' to detection needs because it's referenced in engine configuration", jobName)
-				}
-			}
+	// Use the same parsed reference discovery as prompt dependencies so dotted
+	// and bracket access are equivalent, and quoted data is not a dependency.
+	references := append(checkoutNeeds, extractNeedsJobReferencesFromPrompt(engineConfigContent)...)
+	slices.Sort(references)
+	for _, jobName := range slices.Compact(references) {
+		if slices.Contains(needs, jobName) {
+			continue
 		}
-		if hasNeedsReference {
-			for _, builtinJobName := range sliceutil.SortedKeys(constants.KnownBuiltInJobNames) {
-				if slices.Contains(needs, builtinJobName) {
-					continue
-				}
-				if strings.Contains(engineConfigContent, fmt.Sprintf("needs.%s.", builtinJobName)) {
-					warningMsg := fmt.Sprintf(
-						"Detection engine configuration references built-in job '%s' in a detection-job needs expression. "+
-							"Built-in jobs are managed by the compiler and cannot be added as direct detection dependencies; "+
-							"this expression will silently evaluate to an empty string at runtime.",
-						builtinJobName,
-					)
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(warningMsg))
-					c.IncrementWarningCount()
-				}
-			}
+		if isBuiltinJobName(jobName) {
+			warningMsg := fmt.Sprintf(
+				"Detection engine configuration references built-in job '%s' in a detection-job needs expression. "+
+					"Built-in jobs are managed by the compiler and cannot be added as direct detection dependencies; "+
+					"this expression will silently evaluate to an empty string at runtime.", jobName)
+			c.emitCountedWarning(console.FormatWarningMessage(warningMsg))
+		} else if _, exists := data.Jobs[jobName]; exists {
+			needs = append(needs, jobName)
+			threatLog.Printf("Added custom job '%s' to detection needs because it's referenced in engine configuration", jobName)
 		}
 	}
 
@@ -184,7 +230,7 @@ func (c *Compiler) buildDetectionJob(data *WorkflowData) (*Job, error) { //nolin
 	// GitHub Actions skips the detection job at runtime when the expression evaluates to false.
 	if data.SafeOutputs.ThreatDetection.EnabledExpr != nil {
 		rawExpr := extractRawExpression(*data.SafeOutputs.ThreatDetection.EnabledExpr)
-		jobConditionNode = BuildAnd(jobConditionNode, &ExpressionNode{Expression: rawExpr})
+		jobConditionNode = BuildAnd(jobConditionNode, &conditions.ExpressionNode{Expression: rawExpr})
 		threatLog.Printf("Detection job condition includes runtime expression: %s", rawExpr)
 	}
 
@@ -202,26 +248,24 @@ func (c *Compiler) buildDetectionJob(data *WorkflowData) (*Job, error) { //nolin
 	//   to mint a GitHub OIDC token for the token exchange. Without id-token: write,
 	//   ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN are not set in the runner environment and the
 	//   api-proxy returns HTTP 401 on every request (mirrors validateOIDCPermissions logic).
-	// - When observability.otlp.github-app is configured without app-id/private-key
-	//   credentials, id-token: write is also needed (mirrors validateOIDCPermissions).
-	detectionAuthData := buildExternalDetectorWorkflowData(data, detectionEngineID)
-	detectionAuthData.Model = inheritedDetectionModel(data, detectionEngineID)
-	if model := data.SafeOutputs.ThreatDetection.Model; model != "" {
-		detectionAuthData.Model = model
+	detectionAuthData := c.detectorAuthRun(data, detectionEngineID)
+	engineEnabled := !data.SafeOutputs.ThreatDetection.EngineDisabled
+	brokeredInference := engineEnabled && usesTokenBrokerInference(detectionAuthData)
+	if engineEnabled {
+		steps = append(steps, c.buildTokenBrokerInvalidationStep(detectionAuthData)...)
 	}
-	brokeredInference := usesTokenBrokerInference(detectionAuthData)
-	steps = append(steps, c.buildTokenBrokerInvalidationStep(detectionAuthData)...)
-	copilotRequestsEnabled := hasCopilotRequestsWritePermission(data) && !brokeredInference
-	perms := NewPermissionsContentsRead()
+	copilotRequestsEnabled := engineEnabled && data.Permissions.HasCopilotRequestsWrite() && !brokeredInference
+	perms := permissions.NewContentsRead()
 	if copilotRequestsEnabled {
 		perms.Set(PermissionCopilotRequests, PermissionWrite)
 	}
 	if brokeredInference {
 		perms.Set(PermissionIdToken, PermissionWrite)
 	}
-	if detectionAuthData.EngineConfig != nil &&
-		detectionAuthData.EngineConfig.Auth != nil &&
-		detectionAuthData.EngineConfig.Auth.Type == "github-oidc" {
+	// Custom steps do not need engine-derived token-minting permission.
+	if engineEnabled && detectionAuthData.EngineConfig() != nil &&
+		detectionAuthData.EngineConfig().Auth != nil &&
+		detectionAuthData.EngineConfig().Auth.Type == "github-oidc" {
 		if !awfSupportsExcludeEnv(getFirewallConfig(detectionAuthData)) {
 			return nil, fmt.Errorf(
 				"safe-outputs.threat-detection.engine.auth.type: github-oidc requires AWF %s or newer to keep Actions OIDC credentials out of the agent container. Set sandbox.agent.version to %s or newer",
@@ -231,10 +275,6 @@ func (c *Compiler) buildDetectionJob(data *WorkflowData) (*Job, error) { //nolin
 		}
 		perms.Set(PermissionIdToken, PermissionWrite)
 	}
-	if hasOTLPGitHubOIDCAuth(data.ParsedFrontmatter, data.RawFrontmatter) {
-		perms.Set(PermissionIdToken, PermissionWrite)
-	}
-	permissions := perms.RenderToYAML()
 
 	// Determine environment: use threat detection override if set, otherwise inherit from
 	// the top-level environment (matching the same unconditional fallback used by agent
@@ -247,13 +287,15 @@ func (c *Compiler) buildDetectionJob(data *WorkflowData) (*Job, error) { //nolin
 	}
 
 	job := &Job{
-		Name:                     string(constants.DetectionJobName),
-		Needs:                    needs,
-		If:                       jobCondition,
-		RunsOn:                   c.indentYAMLLines(runsOn, "    "),
-		Environment:              c.indentYAMLLines(environment, "    "),
-		Permissions:              permissions,
-		Steps:                    steps,
+		Name:        string(constants.DetectionJobName),
+		Needs:       needs,
+		If:          jobCondition,
+		RunsOn:      c.indentYAMLLines(runsOn, "    "),
+		Environment: c.indentYAMLLines(environment, "    "),
+		Permissions: perms,
+		steps:       jobsteps.New(steps, setup.preStepSlots()...),
+		setup:       setup.requirements,
+
 		Outputs:                  outputs,
 		TimeoutMinutesExpression: resolveDetectionJobTimeoutValue(data),
 	}
@@ -262,10 +304,93 @@ func (c *Compiler) buildDetectionJob(data *WorkflowData) (*Job, error) { //nolin
 	return job, nil
 }
 
+const detectionActivationArtifactDir = "/gh-aw-detection-activation"
+const detectionActivationDownloadID = "download-detection-activation"
+
 func buildDetectionActivationArtifactDownloadSteps(data *WorkflowData, pinAction func(string) string) []string {
 	return buildArtifactDownloadSteps(ArtifactDownloadConfig{
 		ArtifactName: artifactPrefixExprForDownstreamJob(data) + constants.ActivationArtifactName.String(),
-		DownloadPath: constants.TmpGhAwDir,
+		DownloadPath: "${{ runner.temp }}" + detectionActivationArtifactDir,
 		StepName:     "Download activation artifact",
+		StepID:       detectionActivationDownloadID,
 	}, pinAction)
+}
+
+// Restore activation metadata after the agent download so agent-artifact copies never win.
+// Runs even when detection is skipped because later steps read these paths.
+func buildDetectionActivationMetadataRestoreStep(hasSetup bool) []string {
+	return []string{
+		"      - name: Restore activation metadata\n",
+		"        if: " + detectionSetupCondition(hasSetup) + "\n",
+		"        run: |\n",
+		"          bash \"${RUNNER_TEMP}/gh-aw/actions/restore_detection_activation_metadata.sh\" \"${RUNNER_TEMP}" + detectionActivationArtifactDir + "\" \"/tmp/gh-aw\"\n",
+	}
+}
+
+// Inspect Actions expressions, not YAML source text: ordinary script text is
+// not a dependency, and a bare step condition is already an expression.
+func detectorPrerequisiteJobs(prereqs enginePrerequisites, version string, jobs map[string]any, needs []string) ([]string, error) {
+	var section struct {
+		Steps []map[string]any `yaml:"pre-agent-steps"`
+	}
+	if err := yamlparser.Unmarshal([]byte(prereqs.PreAgentSteps), &section); err != nil {
+		return nil, err
+	}
+	references := make(map[string]struct{})
+	var inspect func(any)
+	inspect = func(value any) {
+		switch v := value.(type) {
+		case map[string]any:
+			for _, child := range v {
+				inspect(child)
+			}
+		case []any:
+			for _, child := range v {
+				inspect(child)
+			}
+		case string:
+			for _, path := range conditions.InterpolationReferences(v) {
+				if len(path) >= 2 {
+					root := [2]string(path)
+					if strings.EqualFold(root[0], "needs") {
+						references[strings.ToLower(root[1])] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	for _, entry := range prereqs.Runtimes {
+		inspect(entry.Version)
+		inspect(entry.If)
+		inspect(entry.ActionRepo)
+		inspect(entry.ActionVersion)
+	}
+	inspect(version)
+	for _, step := range section.Steps {
+		if condition, ok := step["if"].(string); ok && !conditions.IsExpression(condition) {
+			step["if"] = "${{ " + condition + " }}"
+		}
+		inspect(step)
+	}
+	var result []string
+	for _, ref := range sliceutil.SortedKeys(references) {
+		if slices.Contains(needs, ref) {
+			continue
+		}
+		if isBuiltinJobName(ref) {
+			return nil, fmt.Errorf("built-in job %q is not available to detection setup", ref)
+		}
+		name := ""
+		for job := range jobs {
+			if strings.EqualFold(job, ref) {
+				name = job
+				break
+			}
+		}
+		if name == "" {
+			return nil, fmt.Errorf("unknown job %q in detection setup needs expression", ref)
+		}
+		result = append(result, name)
+	}
+	return result, nil
 }

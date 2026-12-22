@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/workflow/aw"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -22,9 +23,9 @@ func TestCustomJobDetectionReservedNameCompilation(t *testing.T) {
 }
 
 func TestCustomJobDetectionBuiltinCustomization(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
-	agent := &Job{Name: "agent", Steps: []string{"      - run: echo generated\n"}}
+	compiler := newJobBuilderCompiler()
+
+	agent := &Job{Name: "agent", steps: jobsteps.New([]string{"      - run: echo generated\n"})}
 	require.NoError(t, compiler.jobManager.AddJob(agent))
 	require.NoError(t, compiler.buildCustomJobs(&WorkflowData{
 		Jobs: map[string]any{"agent": map[string]any{"needs": "prepare"}},
@@ -42,12 +43,13 @@ func TestCustomJobDetectionAuthoredMaintenanceCompilation(t *testing.T) {
 			compiler := NewCompiler(WithNoEmit(true))
 			data, err := compiler.ParseWorkflowDocument(document, filepath.Join(t.TempDir(), "test.md"))
 			require.NoError(t, err)
-			_, err = compiler.CompileToYAML(data, "test.md")
+			output, err := compiler.CompileToYAML(data, "test.md")
 			require.NoError(t, err)
-			job, exists := compiler.jobManager.GetJob(name)
+			emitted := lockJobs(t, output)
+			job, exists := emitted[name]
 			require.True(t, exists)
-			assert.Contains(t, job.Needs, "detection")
-			assert.Contains(t, job.If, "needs.detection.outputs.detection_success == 'true'")
+			assert.Contains(t, parseNeedsField(job["needs"]), "detection")
+			assert.Contains(t, job["if"], "needs.detection.outputs.detection_success == 'true'")
 		})
 	}
 }

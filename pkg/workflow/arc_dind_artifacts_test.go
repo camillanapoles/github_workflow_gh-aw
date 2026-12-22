@@ -4,11 +4,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/runner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestRewriteTmpGhAwPathsForArcDind(t *testing.T) {
+	t.Run("rewrites conditional metrics path and preserves runtime opt-out", func(t *testing.T) {
+		assert.Equal(t, "${{ env.GH_AW_OTEL_METRICS == 'true' && '/tmp/gh-aw/otel-metrics.jsonl' || '' }}", conditionalOTLPMetricsArtifactPath)
+		result := rewriteTmpGhAwPathsForArcDind([]string{conditionalOTLPMetricsArtifactPath})
+		assert.Equal(t, []string{"${{ env.GH_AW_OTEL_METRICS == 'true' && format('{0}/gh-aw/otel-metrics.jsonl', runner.temp) || '' }}"}, result)
+		assert.Empty(t, recoveryArtifactScanRoots(result))
+	})
+
 	t.Run("rewrites /tmp/gh-aw/ prefixed paths to runner.temp expression", func(t *testing.T) {
 		input := []string{
 			"/tmp/gh-aw/agent_output.json",
@@ -45,8 +53,8 @@ func TestRewriteTmpGhAwPathsForArcDind(t *testing.T) {
 }
 
 func TestArcDindPostAgentStepsUseRunnerTempPaths(t *testing.T) {
-	data := &WorkflowData{RunnerConfig: &RunnerConfig{Topology: RunnerTopologyArcDind}}
-	compiler := &Compiler{}
+	data := &WorkflowData{Runner: runner.Config{Topology: runner.TopologyArcDind}}
+	compiler := withTestJobs(&Compiler{})
 
 	var output strings.Builder
 	compiler.generateTokenUsageSummary(&output, data)
@@ -60,15 +68,18 @@ func TestArcDindPostAgentStepsUseRunnerTempPaths(t *testing.T) {
 	compiler.generateAgentOutputPlaceholderStep(&output, data)
 	assert.Contains(t, output.String(), "/tmp/gh-aw/agent_output.json")
 	assert.NotContains(t, output.String(), "${RUNNER_TEMP}/gh-aw/agent_output.json")
+	assert.Contains(t, output.String(), "docker_lease.cjs\" assert")
+	assert.Contains(t, output.String(), "Skipping shared agent output finalization without a validated Docker lease.")
 }
 
 func TestArcDindFailureHandlerUsesDownloadedArtifactPaths(t *testing.T) {
 	data := &WorkflowData{
-		AI:           "copilot",
-		SafeOutputs:  &SafeOutputsConfig{},
-		RunnerConfig: &RunnerConfig{Topology: RunnerTopologyArcDind},
+		Engine:      &EngineConfig{ID: "copilot"},
+		SafeOutputs: &SafeOutputsConfig{},
+		Runner:      runner.Config{Topology: runner.TopologyArcDind},
 	}
-	steps, err := NewCompiler().buildAgentFailureStep(data, "agent", "", "")
+	compiler := newJobBuilderCompiler()
+	steps, err := compiler.buildAgentFailureStep(compiler.outputInputs(""), data, "agent", conclusionFailureInputs{})
 	require.NoError(t, err)
 	assert.NotContains(t, strings.Join(steps, ""), "GH_AW_TMP_DIR:")
 }
@@ -76,12 +87,12 @@ func TestArcDindFailureHandlerUsesDownloadedArtifactPaths(t *testing.T) {
 func TestArcDindDetectionHarnessRetryTelemetryCollection(t *testing.T) {
 	compiler := NewCompiler()
 	data := &WorkflowData{
-		RunnerConfig:  &RunnerConfig{Topology: RunnerTopologyArcDind},
-		SandboxConfig: &SandboxConfig{Agent: &AgentSandboxConfig{ID: "awf", Disabled: true}},
+		Runner:  runner.Config{Topology: runner.TopologyArcDind},
+		Sandbox: SandboxConfig{Agent: &AgentSandboxConfig{ID: "awf", Disabled: true}},
 	}
-	detectionData := buildThreatDetectionWorkflowData(data, "")
-	assert.False(t, isFirewallEnabled(data))
-	assert.True(t, isFirewallEnabled(detectionData))
+	detectionData := newDetectionBase(data, "", actionPinServices{})
+	assert.False(t, workflowFirewallEnabled(data))
+	assert.True(t, runFirewallEnabled(detectionData))
 	detection := strings.Join(compiler.buildCopyDetectionFirewallLogsStep(detectionData), "")
 	assert.Contains(t, detection, `"${RUNNER_TEMP}/gh-aw/sandbox/agent/detection_harness_retry.json" /tmp/gh-aw/threat-detection/detection_harness_retry.json`)
 }

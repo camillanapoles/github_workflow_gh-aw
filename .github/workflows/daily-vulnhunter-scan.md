@@ -12,6 +12,8 @@ permissions:
   copilot-requests: write
   issues: read
 model: router/balanced
+model-routing:
+  adaptive: true
 engine:
   id: claude
   model-provider: github
@@ -151,7 +153,7 @@ evals:
   - id: issue_created_or_noop
     question: Was a security issue created for verified exploitable findings, or was noop used when VulnHunter found nothing actionable?
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 ---
 
 # Daily VulnHunter Scan

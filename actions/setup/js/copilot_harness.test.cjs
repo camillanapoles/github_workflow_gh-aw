@@ -46,7 +46,6 @@ const {
   isConnectionRefusedError,
   shouldRetryFirstConnectionRefused,
   FIRST_CONNECTION_REFUSED_RETRY_DELAY_MS,
-  isRetryableProxyAuthenticationFailure,
   isMCPGatewayShutdownError,
   isModelAvailableInReflectData,
   isModelAvailableInReflectFile,
@@ -56,6 +55,7 @@ const {
   fetchAWFReflect,
   fetchModelsFromUrl,
   generateCopilotConnectionToken,
+  resolveCopilotConnectionToken,
   GEMINI_MODEL_NAME_PREFIX,
   isCAPIQuotaExceededError,
   isCAPIServerError,
@@ -153,6 +153,115 @@ const harnessChildEnv = {
   GH_AW_SKIP_REFLECT: "true",
 };
 
+describe("Copilot command pre-flight", () => {
+  function launch(command) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-command-"));
+    try {
+      const cwd = path.join(directory, "workspace");
+      const bin = path.join(directory, "bin");
+      fs.mkdirSync(cwd);
+      fs.mkdirSync(bin);
+      fs.writeFileSync(path.join(bin, "copilot"), "#!/bin/sh\nprintf 'stub copilot launched\\n'\n", { mode: 0o755 });
+      fs.writeFileSync(path.join(cwd, "copilot"), "", { mode: 0o644 });
+      fs.writeFileSync(path.join(cwd, "blocked-copilot"), "", { mode: 0o644 });
+      return spawnProcessSync(process.execPath, [require.resolve("./copilot_harness.cjs"), command, "--prompt", "test"], {
+        cwd: directory,
+        env: { ...harnessChildEnv, PATH: [".", "../bin"].join(path.delimiter), GITHUB_WORKSPACE: cwd, GH_AW_ENGINE_CWD: cwd, GH_AW_TMP_DIR: directory, GH_AW_PHASE: "detection" },
+        encoding: "utf8",
+        timeout: 10000,
+      });
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  it("launches a later executable on PATH after a non-executable candidate", ({ skip }) => {
+    if (process.platform === "win32") skip();
+    const result = launch("copilot");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain("pre-flight: command is accessible and executable: copilot");
+    expect(result.stdout).toContain("stub copilot launched");
+    expect(result.stderr).not.toContain("pre-flight: command not found");
+    expect(result.stderr).not.toContain("pre-flight: command exists but is not executable");
+  });
+
+  it("reports a missing command on PATH", ({ skip }) => {
+    if (process.platform === "win32") skip();
+    const result = launch("absent-copilot");
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain("pre-flight: command not found: absent-copilot (on PATH)");
+  });
+
+  it("reports a missing relative command", ({ skip }) => {
+    if (process.platform === "win32") skip();
+    const result = launch("./missing-copilot");
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain("pre-flight: command not found: ./missing-copilot (at this path)");
+  });
+
+  it("reports a non-executable relative command", ({ skip }) => {
+    if (process.platform === "win32") skip();
+    const result = launch("./blocked-copilot");
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain("pre-flight: command exists but is not executable: ./blocked-copilot (at this path)");
+  });
+});
+
+describe("native Copilot model effort suffix", () => {
+  it.each([
+    ["gpt-6-luna?effort=high", ["--prompt", "test"], "gpt-6-luna", ["--prompt", "test", "--reasoning-effort", "high"]],
+    ["gpt-6-luna?effort=low", ["--prompt", "--reasoning-effort=high", "--", "positional"], "gpt-6-luna", ["--prompt", "--reasoning-effort=high", "--reasoning-effort", "low", "--", "positional"]],
+    ["gpt-6-luna?effort=high", ["--reasoning-effort=low"], "gpt-6-luna", ["--reasoning-effort=low"]],
+    ["gpt-6-luna?effort=high", ["--reasoning-effort", "low"], "gpt-6-luna", ["--reasoning-effort", "low"]],
+    ["gpt-6-luna", ["--model=gpt-6-luna?effort=medium"], "gpt-6-luna", ["--model=gpt-6-luna", "--reasoning-effort", "medium"]],
+    ["gpt-6-luna?effort=auto", ["--prompt", "test"], "gpt-6-luna?effort=auto", ["--prompt", "test"]],
+    ["gpt-6-luna", [], "gpt-6-luna", []],
+  ])("launches with the bare model ID and native effort arguments (%s, %j)", (model, cliArgs, expectedModel, expectedArgs) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-model-effort-"));
+    try {
+      const stubPath = path.join(directory, "copilot.cjs");
+      const invocationPath = path.join(directory, "invocation.json");
+      fs.writeFileSync(stubPath, `require("fs").writeFileSync(${JSON.stringify(invocationPath)}, JSON.stringify({ model: process.env.COPILOT_MODEL, args: process.argv.slice(2) }));`);
+      const harnessPath = require.resolve("./copilot_harness.cjs");
+      const result = spawnProcessSync(process.execPath, [harnessPath, process.execPath, stubPath, ...cliArgs], {
+        cwd: directory,
+        env: { ...harnessChildEnv, GITHUB_WORKSPACE: directory, GH_AW_TMP_DIR: directory, GH_AW_PHASE: "detection", COPILOT_MODEL: model },
+        encoding: "utf8",
+        timeout: 10000,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const invocation = JSON.parse(fs.readFileSync(invocationPath, "utf8"));
+      const sessionIndex = invocation.args.indexOf("--session-id");
+      expect(invocation.args[sessionIndex + 1]).toMatch(/^[0-9a-f-]{36}$/);
+      invocation.args.splice(sessionIndex, 2);
+      expect(invocation).toEqual({ model: expectedModel, args: expectedArgs });
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects CLI effort values that have no native flag before launching Copilot", () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-model-effort-"));
+    try {
+      const stubPath = path.join(directory, "copilot.cjs");
+      const invocationPath = path.join(directory, "invocation.json");
+      fs.writeFileSync(stubPath, `require("fs").writeFileSync(${JSON.stringify(invocationPath)}, "started");`);
+      const harnessPath = require.resolve("./copilot_harness.cjs");
+      const result = spawnProcessSync(process.execPath, [harnessPath, process.execPath, stubPath, "--prompt", "test"], {
+        cwd: directory,
+        env: { ...harnessChildEnv, GITHUB_WORKSPACE: directory, GH_AW_TMP_DIR: directory, GH_AW_PHASE: "detection", COPILOT_MODEL: "gpt-6-luna?effort=xhigh" },
+        encoding: "utf8",
+        timeout: 10000,
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("Copilot model suffix ?effort= expects low, medium, or high");
+      expect(fs.existsSync(invocationPath)).toBe(false);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
 // Child processes restore compiler provenance from aw_info.json, not this worker's in-memory fixture records.
 function spawnSync(command, args, options) {
   const env = { ...(options.env || process.env) };
@@ -227,7 +336,7 @@ function withTemporaryPromptTemplate(prefix, sourceTemplateDir, promptDirResolve
 
 describe("copilot_harness.cjs", () => {
   it.each([false, true])("records the actual CLI continuation strategy and attempt lifecycle with initial resume: %s", initialResume => {
-    const directory = makeHarnessTempDir("copilot-retry-telemetry-");
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-retry-telemetry-"));
     const stubPath = path.join(directory, "stub.cjs");
     const callsPath = path.join(directory, "calls.jsonl");
     fs.writeFileSync(
@@ -236,6 +345,7 @@ describe("copilot_harness.cjs", () => {
       const fs = require("fs");
       const calls = process.env.COPILOT_HARNESS_STUB_CALLS;
       fs.appendFileSync(calls, JSON.stringify(process.argv.slice(2)) + "\\n");
+      console.log(JSON.stringify({type:"assistant.message", data:{content:"Working"}}));
       if (fs.readFileSync(calls, "utf8").trim().split("\\n").length === 1) {
         console.error("Some work completed before the connection failed");
         process.exitCode = 1;
@@ -243,7 +353,7 @@ describe("copilot_harness.cjs", () => {
     `
     );
     try {
-      const result = spawnSync(process.execPath, ["copilot_harness.cjs", process.execPath, stubPath, "--prompt", "test", ...(initialResume ? ["--resume", "private-session"] : [])], {
+      const result = spawnSync(process.execPath, ["copilot_harness.cjs", process.execPath, stubPath, "--prompt", "test", ...(initialResume ? ["--resume", "aabbccdd-1122-3344-5566-778899aabbcc"] : [])], {
         cwd: path.dirname(require.resolve("./copilot_harness.cjs")),
         env: {
           ...harnessChildEnv,
@@ -263,7 +373,8 @@ describe("copilot_harness.cjs", () => {
         .trim()
         .split("\n")
         .map(line => JSON.parse(line));
-      expect(calls.map(args => args.includes("--continue"))).toEqual([false, true]);
+      expect(calls.map(args => args.includes("--continue"))).toEqual([false, false]);
+      expect(calls[1]).toEqual(calls[0]);
       const telemetry = JSON.parse(fs.readFileSync(path.join(directory, "harness_retry.json"), "utf8"));
       expect(telemetry.attempt_results.map(attempt => attempt.strategy)).toEqual([initialResume ? "resume" : "restart", "resume"]);
       expect(telemetry.attempt_results.map(attempt => attempt.outcome)).toEqual(["failure", "success"]);
@@ -622,6 +733,21 @@ describe("copilot_harness.cjs", () => {
     it("generates a 32-byte hex token", () => {
       const token = generateCopilotConnectionToken();
       expect(token).toMatch(/^[a-f0-9]{64}$/);
+    });
+
+    describe("resolveCopilotConnectionToken", () => {
+      it("reuses the host-masked token without generating a new credential", () => {
+        const token = generateCopilotConnectionToken();
+        expect(resolveCopilotConnectionToken({ COPILOT_CONNECTION_TOKEN: token })).toBe(token);
+      });
+
+      it("generates a credential for standalone execution", () => {
+        expect(resolveCopilotConnectionToken({})).toMatch(/^[a-f0-9]{64}$/);
+      });
+
+      it("rejects malformed inherited credentials without logging their value", () => {
+        expect(() => resolveCopilotConnectionToken({ COPILOT_CONNECTION_TOKEN: "invalid\n::error::injected" })).toThrow(/^COPILOT_CONNECTION_TOKEN must be a 32-byte hexadecimal token$/);
+      });
     });
 
     it("uses a pluggable random byte source", () => {
@@ -2237,21 +2363,6 @@ describe("copilot_harness.cjs", () => {
 
   const PROXY_AUTH_FAILURE_OUTPUT = "Authentication failed with provider at http://api-proxy:10002 (HTTP 403).";
 
-  describe("isRetryableProxyAuthenticationFailure", () => {
-    it("returns true for gh-aw proxy auth failures after partial execution", () => {
-      expect(isRetryableProxyAuthenticationFailure(PROXY_AUTH_FAILURE_OUTPUT, true)).toBe(true);
-    });
-
-    it("returns false when the auth failure happened before any output was produced", () => {
-      expect(isRetryableProxyAuthenticationFailure(PROXY_AUTH_FAILURE_OUTPUT, false)).toBe(false);
-    });
-
-    it("returns false for non-proxy authentication failures", () => {
-      expect(isRetryableProxyAuthenticationFailure("Authentication failed (Request ID: ABC123)", true)).toBe(false);
-      expect(isRetryableProxyAuthenticationFailure("Authentication failed with provider at https://api.openai.com/v1 (HTTP 401).", true)).toBe(false);
-    });
-  });
-
   describe("envFlagEnabled", () => {
     it.each(["true", "TRUE", "True", "1", "yes", " YES "])("returns true for '%s'", v => {
       expect(envFlagEnabled(v)).toBe(true);
@@ -2283,7 +2394,7 @@ describe("copilot_harness.cjs", () => {
       // MCP policy errors are persistent — never retry
       if (MCP_POLICY_BLOCKED_PATTERN.test(result.output)) return false;
       if (isAuthenticationFailedError(result.output)) {
-        return attempt === 0 && isRetryableProxyAuthenticationFailure(result.output, result.hasOutput);
+        return false;
       }
       // Auth error on --continue: fall back to fresh run once; on fresh run: bail
       if (NO_AUTH_INFO_PATTERN.test(result.output)) {
@@ -2297,13 +2408,13 @@ describe("copilot_harness.cjs", () => {
       expect(shouldRetry(result, 0, false)).toBe(false);
     });
 
-    it("retries once when the first attempt hits a proxy auth failure after partial execution", () => {
+    it("stops when the first attempt hits a proxy credential failure after partial execution", () => {
       const result = {
         exitCode: 1,
         hasOutput: true,
         output: PROXY_AUTH_FAILURE_OUTPUT,
       };
-      expect(shouldRetry(result, 0, false)).toBe(true);
+      expect(shouldRetry(result, 0, false)).toBe(false);
     });
 
     it("does not retry when proxy auth fails before any output was produced", () => {
@@ -2320,13 +2431,13 @@ describe("copilot_harness.cjs", () => {
       expect(shouldRetry(result, 0, false)).toBe(false);
     });
 
-    it("retries the first proxy auth failure only once", () => {
+    it("stops proxy credential failures at every attempt", () => {
       const result = {
         exitCode: 1,
         hasOutput: true,
         output: PROXY_AUTH_FAILURE_OUTPUT,
       };
-      expect(shouldRetry(result, 0, false)).toBe(true);
+      expect(shouldRetry(result, 0, false)).toBe(false);
       expect(shouldRetry(result, 1, false)).toBe(false);
       expect(shouldRetry(result, 2, false)).toBe(false);
     });
@@ -3190,6 +3301,210 @@ process.stdin.on("end", () => fs.writeFileSync(process.env.COPILOT_HARNESS_STUB_
   });
 
   describe("noop pre-flight and retry guard", () => {
+    it.each(
+      ["session.start", "session.resume"].flatMap(type =>
+        ["stdout", "stderr"].flatMap(channel =>
+          [
+            { identity: "omitted", established: false },
+            { identity: "null", established: false },
+            { identity: "wrong", established: false },
+            { identity: "matching", established: true },
+            { identity: "matching", agentId: "subagent", established: false },
+            { identity: "matching", parentToolUseId: "parent-tool", established: false },
+          ].map(context => ({ type, channel, ...context }))
+        )
+      )
+    )("requires an exact main-session identity for native lifecycle establishment: %j", ({ type, channel, identity, agentId, parentToolUseId, established }) => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-lifecycle-retry-"));
+      const stubPath = path.join(tempDir, "stub.cjs");
+      const callsPath = path.join(tempDir, "calls.jsonl");
+      try {
+        fs.writeFileSync(
+          stubPath,
+          `const fs = require("fs");
+const args = process.argv.slice(2);
+const callsPath = ${JSON.stringify(callsPath)};
+const firstAttempt = !fs.existsSync(callsPath);
+fs.appendFileSync(callsPath, JSON.stringify(args) + "\\n");
+if (!firstAttempt) process.exit(0);
+const sessionId = args[args.indexOf("--session-id") + 1];
+const data = ${JSON.stringify({ agentId, parentToolUseId })};
+if (${JSON.stringify(identity)} === "matching") data.sessionId = sessionId;
+if (${JSON.stringify(identity)} === "wrong") data.sessionId = "aabbccdd-1122-3344-5566-778899aabbcc";
+if (${JSON.stringify(identity)} === "null") data.sessionId = null;
+process.${channel}.write(JSON.stringify({type:${JSON.stringify(type)}, data}) + "\\n");
+console.error(JSON.stringify({type:"session.error", data:{message:"Authentication failed: HTTP 403: Just a moment..."}}));
+process.exit(1);`
+        );
+        const result = spawnSync(process.execPath, ["copilot_harness.cjs", process.execPath, stubPath, "--prompt", "test lifecycle retry"], {
+          cwd: path.dirname(require.resolve("./copilot_harness.cjs")),
+          env: {
+            ...harnessChildEnv,
+            GH_AW_TMP_DIR: tempDir,
+            RUNNER_TEMP: tempDir,
+            GH_AW_HARNESS_TELEMETRY_DIR: tempDir,
+            COPILOT_HOME: path.join(tempDir, ".copilot"),
+            COPILOT_MODEL: "",
+            COPILOT_SDK_URI: "",
+            GH_AW_DURABLE_STORAGE: "",
+            GH_AW_PHASE: "agent",
+            GH_AW_SAFE_OUTPUTS: "",
+            GH_AW_HARNESS_MAX_RETRIES: "1",
+          },
+          encoding: "utf8",
+          timeout: 10000,
+        });
+        expect(result.status, result.stderr).toBe(0);
+        const calls = fs
+          .readFileSync(callsPath, "utf8")
+          .trim()
+          .split("\n")
+          .map(line => JSON.parse(line));
+        expect(calls).toHaveLength(2);
+        expect(calls[1]).not.toContain("--continue");
+        const sessionId = args => args[args.indexOf("--session-id") + 1];
+        expect(sessionId(calls[1]) === sessionId(calls[0])).toBe(established);
+        const telemetry = JSON.parse(fs.readFileSync(path.join(tempDir, "harness_retry.json"), "utf8"));
+        expect(telemetry.attempt_results.map(attempt => attempt.strategy)).toEqual(["restart", established ? "resume" : "restart"]);
+        expect(telemetry.attempt_results[0].failure_classes).toEqual(["transient_error"]);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      { progress: true, challenge: true, retries: true, channel: "stdout" },
+      { progress: true, challenge: true, retries: true, channel: "native" },
+      { progress: true, challenge: true, retries: true, channel: "native", phase: "detection" },
+      { progress: true, challenge: true, retries: true, channel: "native", token: false },
+      { progress: false, challenge: true, retries: true, channel: "stdout" },
+      { progress: true, challenge: false, retries: false, channel: "stdout" },
+      { progress: false, challenge: false, retries: false, channel: "stdout" },
+      { progress: true, challenge: true, retries: false, channel: "stderr", sdk: true },
+      { progress: true, challenge: true, retries: true, channel: "stderr", sdk: true, durable: true },
+      { progress: false, challenge: true, retries: true, channel: "stderr", sdk: true },
+      { progress: true, challenge: true, retries: true, channel: "stderr", sdk: true, rte: true },
+      { progress: true, challenge: false, retries: false, channel: "stderr", sdk: true },
+    ])("handles Copilot edge and credential failures: %j", ({ progress, challenge, retries, channel, phase = "agent", sdk = false, rte = false, durable = false, token = true }) => {
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-auth-retry-"));
+      const stubPath = path.join(tempDir, "stub.cjs");
+      const callsPath = path.join(tempDir, "calls.jsonl");
+      const preloadPath = path.join(tempDir, "sdk-fixture.cjs");
+      const message = challenge ? "Authentication failed: HTTP 403: Just a moment..." : "Authentication failed (Request ID: abc)";
+      try {
+        fs.writeFileSync(
+          preloadPath,
+          `const sidecar = require(${JSON.stringify(require.resolve("./copilot_sdk_sidecar.cjs"))});
+sidecar.startCopilotSDKServer = async () => ({});
+sidecar.stopCopilotSDKServer = async () => {};
+require(${JSON.stringify(require.resolve("./awf_reflect.cjs"))}).resolveMultiProviderFromReflect = () => ({
+  model:"github/test-model", providers:[{name:"github",type:"openai",baseUrl:""}],
+  models:[{id:"test-model",provider:"github"}],
+});`
+        );
+        fs.writeFileSync(
+          stubPath,
+          `const fs = require("fs");
+const callsPath = ${JSON.stringify(callsPath)};
+const firstAttempt = !fs.existsSync(callsPath);
+if ((process.env.COPILOT_GITHUB_TOKEN || "") !== ${JSON.stringify(token ? "fixture-token" : "")}) throw new Error("retry changed credential environment");
+if (${durable}) {
+  const session = require(${JSON.stringify(require.resolve("./durable_native_session.cjs"))}).openDurableSession("copilot");
+  session.save(session.id || "aabbccdd-1122-3344-5566-778899aabbcc");
+}
+fs.appendFileSync(callsPath, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (!firstAttempt) process.exit(0);
+if (${progress}) {
+  const event = JSON.stringify({type:"assistant.message", data:{content:"Working", rte:${rte}}});
+  if (${JSON.stringify(channel)} === "native") {
+    const id = process.argv[process.argv.indexOf("--session-id") + 1];
+    const dir = require("path").join(process.env.COPILOT_HOME, "session-state", id);
+    fs.mkdirSync(dir, {recursive:true});
+    fs.appendFileSync(require("path").join(dir, "events.jsonl"), event + "\\n");
+    console.log("Working on the task");
+  } else if (${JSON.stringify(channel)} === "stderr") console.error(event);
+  else console.log(event);
+}
+console.error(JSON.stringify({type:"session.error", data:{message:${JSON.stringify(message)}}}));
+process.exit(1);`
+        );
+        const result = spawnSync(process.execPath, ["copilot_harness.cjs", process.execPath, stubPath, "--prompt", "test retry handling"], {
+          cwd: path.dirname(require.resolve("./copilot_harness.cjs")),
+          env: {
+            ...harnessChildEnv,
+            GH_AW_TMP_DIR: tempDir,
+            RUNNER_TEMP: tempDir,
+            GH_AW_HARNESS_TELEMETRY_DIR: tempDir,
+            COPILOT_HOME: path.join(tempDir, ".copilot"),
+            COPILOT_MODEL: "",
+            COPILOT_GITHUB_TOKEN: token ? "fixture-token" : "",
+            GH_AW_DURABLE_STORAGE: durable ? "artifact" : "",
+            GH_AW_DURABLE_ENGINE: durable ? "copilot" : "",
+            GH_AW_DURABLE_SESSION_DIR: durable ? path.join(tempDir, "durable-session") : "",
+            COPILOT_SDK_URI: sdk ? "http://127.0.0.1:1" : "",
+            NODE_OPTIONS: sdk ? `${harnessChildEnv.NODE_OPTIONS || ""} --require=${JSON.stringify(preloadPath)}` : harnessChildEnv.NODE_OPTIONS || "",
+            GH_AW_PHASE: phase,
+            GH_AW_SAFE_OUTPUTS: "",
+            GH_AW_HARNESS_MAX_RETRIES: "1",
+          },
+          encoding: "utf8",
+          timeout: 10000,
+        });
+        expect(result.status, result.stderr).toBe(retries ? 0 : 1);
+        const calls = fs
+          .readFileSync(callsPath, "utf8")
+          .trim()
+          .split("\n")
+          .map(line => JSON.parse(line));
+        expect(calls).toHaveLength(retries ? 2 : 1);
+        if (retries && !sdk) {
+          expect(calls[1]).not.toContain("--continue");
+          const sessionId = args => args[args.indexOf("--session-id") + 1];
+          expect(sessionId(calls[1]) === sessionId(calls[0])).toBe(progress && !rte);
+        }
+        if (sdk && progress && challenge && !rte && !durable) expect(result.stderr).toContain("without resumable durable state");
+        if (durable) {
+          expect(JSON.parse(fs.readFileSync(path.join(tempDir, "durable-session", "session.json"), "utf8")).id).toBe("aabbccdd-1122-3344-5566-778899aabbcc");
+          expect(JSON.parse(fs.readFileSync(path.join(tempDir, "harness_retry.json"), "utf8")).attempt_results.map(result => result.strategy)).toEqual(["restart", "resume"]);
+        }
+        expect(result.stderr).toContain(`failureClass=${challenge ? "transient_error" : "authentication_failed"}`);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it("classifies independent credentials before a separate challenge and stops on attempt 1", () => {
+      const mixed = "Authentication failed: invalid credential\nUnrelated diagnostic\nHTTP 403: Just a moment...";
+      expect(classifyCopilotFailure({ isAuthenticationFailed: isAuthenticationFailedError(mixed), isTransientHTMLResponse: true, hasOutput: true })).toBe("authentication_failed");
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-mixed-auth-"));
+      try {
+        const stub = path.join(directory, "stub.cjs");
+        const calls = path.join(directory, "calls.jsonl");
+        fs.writeFileSync(
+          stub,
+          `const fs = require("fs");
+const file = ${JSON.stringify(calls)};
+const attempt = fs.existsSync(file) ? fs.readFileSync(file,"utf8").trim().split("\\n").length : 0;
+fs.appendFileSync(file, "call\\n");
+console.log(JSON.stringify({type:"assistant.message",data:{content:"Working"}}));
+console.error(attempt === 0 ? "HTTP 403: Just a moment..." : ${JSON.stringify(mixed)});
+process.exit(1);`
+        );
+        const result = spawnSync(process.execPath, [require.resolve("./copilot_harness.cjs"), process.execPath, stub, "--prompt", "test"], {
+          cwd: directory,
+          env: { ...harnessChildEnv, GH_AW_TMP_DIR: directory, GH_AW_HARNESS_TELEMETRY_DIR: directory, COPILOT_HOME: path.join(directory, ".copilot"), COPILOT_MODEL: "", GH_AW_SAFE_OUTPUTS: "", GH_AW_HARNESS_MAX_RETRIES: "3" },
+          encoding: "utf8",
+          timeout: 10000,
+        });
+        expect(result.status, result.stderr).toBe(1);
+        expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(2);
+        expect(result.stderr).toContain("failureClass=authentication_failed");
+        expect(result.stderr).toContain("authentication failed — not retrying");
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+      }
+    });
+
     const filterEvents = [
       { type: "assistant.message", data: { content: "The model returned no content because the response was blocked by content filtering.", rte: true, toolRequests: [] } },
       { type: "session.error", data: { errorType: "query", message: CYBERSECURITY_POLICY_REJECTION_PREFIX, statusCode: 422 } },
@@ -3298,47 +3613,308 @@ process.exit(1);`,
       expect(result.stderr).toContain("noop message found in safe-outputs — not retrying");
     });
 
-    it("exits 1 and emits soft-timeout signal when guard deadline is exceeded before next retry", () => {
-      const tempDir = makeHarnessTempDir("copilot-soft-timeout-");
-      const safeOutputsPath = path.join(tempDir, "safe-outputs.jsonl");
-      const stubPath = path.join(tempDir, "stub.cjs");
-      const promptPath = path.join(tempDir, "prompt.txt");
-      const callsPath = path.join(tempDir, "calls.jsonl");
-      // Stub records the call, writes a line to stdout so hasOutput=true (enabling retry),
-      // then sleeps past the soft-timeout window before exiting 1.
-      fs.writeFileSync(
-        stubPath,
-        `const fs = require("fs");
-const callsPath = process.env.COPILOT_HARNESS_STUB_CALLS;
-fs.appendFileSync(callsPath, JSON.stringify({args: process.argv.slice(2)}) + "\\n");
-process.stdout.write("running\\n");
-// Sleep 1.5 s so the soft deadline (clamped to start+1 s for 0.001-min timeout) is elapsed
-const end = Date.now() + 1500;
-while (Date.now() < end) {}
-process.exit(1);`,
-        "utf8"
-      );
-      fs.writeFileSync(promptPath, "fix the bug", "utf8");
+    describe("active execution soft-timeout guard", () => {
+      const { routingOutcome } = require("./routing_observation.cjs");
+      const { normalizeHarnessRetryRecord } = require("./harness_retry_record.cjs");
+      const { isAgenticEngineTimeout } = require("./agent_error_patterns.cjs");
 
-      const result = spawnSync(process.execPath, ["copilot_harness.cjs", process.execPath, stubPath, "--prompt-file", promptPath], {
-        cwd: path.dirname(require.resolve("./copilot_harness.cjs")),
-        env: {
-          ...harnessChildEnv,
-          COPILOT_HARNESS_STUB_CALLS: callsPath,
-          GH_AW_SAFE_OUTPUTS: safeOutputsPath,
-          GH_AW_SAFEOUTPUTS_CLI: "true",
-          GH_AW_TIMEOUT_MINUTES: "0.001",
-        },
-        encoding: "utf8",
-        timeout: 20000,
+      /**
+       * @param {{
+       *   mode?: "CLI" | "SDK",
+       *   stubScript: string,
+       *   extraEnv?: Record<string, string>,
+       *   extraPreload?: string,
+       * }} options
+       */
+      function runActiveSoftTimeoutFixture({ mode = "CLI", stubScript, extraEnv = {}, extraPreload = "" }) {
+        const directory = makeHarnessTempDir("copilot-active-soft-timeout-");
+        const stubPath = path.join(directory, "stub.cjs");
+        const preloadPath = path.join(directory, "preload.cjs");
+        const callsPath = path.join(directory, "calls.jsonl");
+        const safeOutputsPath = path.join(directory, "safe-outputs.jsonl");
+        fs.writeFileSync(
+          preloadPath,
+          `const sidecar = require(${JSON.stringify(require.resolve("./copilot_sdk_sidecar.cjs"))});
+sidecar.startCopilotSDKServer = async () => ({});
+sidecar.stopCopilotSDKServer = async () => {};
+require(${JSON.stringify(require.resolve("./awf_reflect.cjs"))}).resolveMultiProviderFromReflect = () => ({
+  model: "openai/test-model",
+  models: [{ id: "test-model", provider: "openai" }],
+  providers: [{ name: "openai", type: "openai", baseUrl: "http://127.0.0.1:3002" }],
+});
+require(${JSON.stringify(require.resolve("./awf_reflect.cjs"))}).waitForProviderListenerReady = async () => ({ ok: true });
+${extraPreload}`,
+          "utf8"
+        );
+        fs.writeFileSync(stubPath, stubScript, "utf8");
+        const result = spawnSync(process.execPath, ["--require", preloadPath, "copilot_harness.cjs", process.execPath, stubPath, process.execPath], {
+          cwd: path.dirname(require.resolve("./copilot_harness.cjs")),
+          env: {
+            ...harnessChildEnv,
+            COPILOT_SDK_URI: mode === "SDK" ? "http://127.0.0.1:3002" : "",
+            COPILOT_MODEL: "",
+            GH_AW_MODEL_ROUTING: "",
+            GH_AW_MODEL_FALLBACK: "",
+            GITHUB_WORKSPACE: directory,
+            GH_AW_ENGINE_CWD: directory,
+            GH_AW_TMP_DIR: directory,
+            GH_AW_HARNESS_TELEMETRY_DIR: directory,
+            GH_AW_HARNESS_MAX_RETRIES: "2",
+            GH_AW_SAFE_OUTPUTS: safeOutputsPath,
+            GH_AW_TIMEOUT_MINUTES: "0.001",
+            COPILOT_HARNESS_STUB_CALLS: callsPath,
+            ...extraEnv,
+          },
+          encoding: "utf8",
+          timeout: 15000,
+        });
+        const calls = fs.existsSync(callsPath) ? fs.readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean) : [];
+        const telemetry = JSON.parse(fs.readFileSync(path.join(directory, "harness_retry.json"), "utf8"));
+        const safeOutputs = fs.existsSync(safeOutputsPath)
+          ? fs
+              .readFileSync(safeOutputsPath, "utf8")
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .map(line => JSON.parse(line))
+          : [];
+        return { result, calls, telemetry, safeOutputs };
+      }
+
+      it.each(["CLI", "SDK"])("stops active execution at soft deadline in %s mode and records agent_time_limit_exceeded", mode => {
+        const { result, calls, telemetry } = runActiveSoftTimeoutFixture({
+          mode: /** @type {"CLI" | "SDK"} */ mode,
+          stubScript: `const fs = require("fs");
+fs.appendFileSync(process.env.COPILOT_HARNESS_STUB_CALLS, "{}\\n");
+process.stdout.write("working...\\n");
+setInterval(() => {}, 1000);`,
+        });
+        expect(result.status, result.stderr).toBe(1);
+        expect(calls).toHaveLength(1);
+        expect(result.stderr).toContain("soft-timeout guard reached during execution");
+        const attempt = telemetry.attempt_results[0];
+        expect(attempt.failure_classes).toEqual(["runtime_guard", "agent_time_limit_exceeded", "partial_execution"]);
+        expect(normalizeHarnessRetryRecord(telemetry)?.attemptResults[0].failureClasses).toEqual(attempt.failure_classes);
+        expect(
+          routingOutcome({
+            pair: "match",
+            agentResult: "failure",
+            harness: { outcome: attempt.outcome, failureClasses: attempt.failure_classes },
+            startupFailed: false,
+            execution: { categories: ["agentic_engine_timeout"], errorCodes: [] },
+            proxyStatuses: [],
+            refused: false,
+            output: undefined,
+            detection: "clean",
+          })
+        ).toEqual({ outcome: "failure" });
       });
-      const callCount = fs.readFileSync(callsPath, "utf8").trim().split("\n").filter(Boolean).length;
-      // Stub was called once; soft deadline fires before attempt 2
-      expect(callCount).toBe(1);
-      // Harness exits 1 (soft-timeout signal)
-      expect(result.status).toBe(1);
-      // Guard log appears in stderr
-      expect(result.stderr).toContain("soft-timeout guard reached");
+
+      it.each(["CLI", "SDK"])("finalizes through the validated watchdog success path in %s mode when terminal safe-output exists and stdout continues", mode => {
+        const { result, calls, telemetry, safeOutputs } = runActiveSoftTimeoutFixture({
+          mode: /** @type {"CLI" | "SDK"} */ mode,
+          extraEnv: { GH_AW_HARNESS_WATCHDOG_TIMEOUT_MS: "60000" },
+          stubScript: `const fs = require("fs");
+fs.appendFileSync(process.env.COPILOT_HARNESS_STUB_CALLS, "{}\\n");
+fs.appendFileSync(process.env.GH_AW_SAFE_OUTPUTS, JSON.stringify({ type: "add_comment", body: "Completed" }) + "\\n");
+setInterval(() => process.stdout.write("still streaming...\\n"), 100);`,
+        });
+        expect(result.status, result.stderr).toBe(0);
+        expect(calls).toHaveLength(1);
+        expect(result.stderr).toContain("soft-timeout guard stopped process after terminal safe-output was emitted");
+        expect(result.stderr).toContain("late-activity exit suppressed");
+        expect(result.stderr).not.toContain("soft-timeout guard reached during execution");
+        expect(isAgenticEngineTimeout(result.stderr, result.status === 0)).toBe(false);
+        expect(telemetry.exit_code).toBe(0);
+        expect(telemetry.attempt_results[0].failure_classes).not.toContain("agent_time_limit_exceeded");
+        expect(safeOutputs).toEqual([{ type: "add_comment", body: "Completed" }]);
+      });
+
+      it("does not treat terminal safe-output written only during SIGTERM shutdown as pre-deadline completion", () => {
+        const { result, calls, telemetry } = runActiveSoftTimeoutFixture({
+          extraEnv: { GH_AW_HARNESS_WATCHDOG_TIMEOUT_MS: "60000" },
+          stubScript: `const fs = require("fs");
+fs.appendFileSync(process.env.COPILOT_HARNESS_STUB_CALLS, "{}\\n");
+process.stdout.write("working...\\n");
+process.on("SIGTERM", () => {
+  fs.appendFileSync(process.env.GH_AW_SAFE_OUTPUTS, JSON.stringify({ type: "add_comment", body: "Late shutdown write" }) + "\\n");
+  process.exit(1);
+});
+setInterval(() => {}, 1000);`,
+        });
+        expect(result.status, result.stderr).toBe(1);
+        expect(calls).toHaveLength(1);
+        expect(result.stderr).toContain("soft-timeout guard reached during execution");
+        expect(result.stderr).not.toContain("late-activity exit suppressed");
+        expect(telemetry.attempt_results[0].failure_classes).toEqual(["runtime_guard", "agent_time_limit_exceeded", "partial_execution"]);
+      });
+
+      it("accepts terminal safe-output when CLI stdout and SDK transcript records quote platform errors", () => {
+        const quotedErrors = [
+          "Failed to get response from the AI model; retried 5 times. Last error: 503 Service Unavailable",
+          "Timeout after 30000ms waiting for session.idle",
+          '{"message":"Gateway shutdown initiated","serversTerminated":2,"status":"closed"}',
+        ];
+        const transcript = [
+          { type: "assistant.message", data: { content: quotedErrors.join("\n") } },
+          { type: "tool.execution_complete", data: { result: { content: quotedErrors.join("\n") } } },
+        ];
+        const { result, telemetry } = runActiveSoftTimeoutFixture({
+          mode: "SDK",
+          extraEnv: { GH_AW_HARNESS_WATCHDOG_TIMEOUT_MS: "60000" },
+          stubScript: `const fs = require("fs");
+fs.appendFileSync(process.env.GH_AW_SAFE_OUTPUTS, JSON.stringify({ type: "add_comment", body: "Completed" }) + "\\n");
+process.stdout.write(${JSON.stringify(quotedErrors.join("\n") + "\n")});
+process.stderr.write(${JSON.stringify(transcript.map(event => JSON.stringify(event)).join("\n") + "\n")});
+setInterval(() => {}, 1000);`,
+        });
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stderr).toContain("late-activity exit suppressed");
+        expect(telemetry.attempt_results[0].failure_classes).not.toContain("agent_time_limit_exceeded");
+      });
+
+      it.each([
+        [
+          "provider 5xx outage with terminal output",
+          { type: "add_comment", body: "Partial" },
+          "process.stderr.write('Failed to get response from the AI model; retried 5 times. Last error: 503 Service Unavailable\\n');",
+          "capi_server_error",
+          "infrastructure",
+        ],
+        ["rate limit with terminal output", { type: "add_comment", body: "Partial" }, "process.stderr.write('HTTP 429 Too Many Requests\\n');", "rate_limit_error", "rate_limited"],
+        ["connection refused with noop output", { type: "noop", message: "No work" }, "process.stderr.write('Error: connect ECONNREFUSED 127.0.0.1:10002\\n');", "connection_refused", "infrastructure"],
+        ["SDK session idle timeout", null, "process.stderr.write('[sdk-driver] error: Timeout after 30000ms waiting for session.idle\\n');", "sdk_session_idle_timeout", "infrastructure"],
+        [
+          "MCP gateway shutdown with terminal output",
+          { type: "add_comment", body: "Partial" },
+          `process.stderr.write('Response: {"message":"Gateway shutdown initiated","serversTerminated":2,"status":"closed"}\\n');`,
+          "mcp_gateway_shutdown",
+          "infrastructure",
+        ],
+        ["authentication failure", null, "process.stderr.write('Authentication failed (Request ID: req-1)\\n');", "authentication_failed", "infrastructure"],
+      ])("preserves %s alongside agent_time_limit_exceeded and keeps platform veto independent", (_label, safeOutput, outputStmt, expectedClass, expectedSkip) => {
+        const writeSafeOutput = safeOutput ? `fs.appendFileSync(process.env.GH_AW_SAFE_OUTPUTS, ${JSON.stringify(JSON.stringify(safeOutput) + "\n")});` : "";
+        const { result, calls, telemetry } = runActiveSoftTimeoutFixture({
+          extraEnv: { GH_AW_HARNESS_WATCHDOG_TIMEOUT_MS: "60000" },
+          stubScript: `const fs = require("fs");
+fs.appendFileSync(process.env.COPILOT_HARNESS_STUB_CALLS, "{}\\n");
+${writeSafeOutput}
+${outputStmt}
+setInterval(() => process.stdout.write("still streaming...\\n"), 100);`,
+        });
+        expect(result.status, result.stderr).toBe(1);
+        expect(calls).toHaveLength(1);
+        expect(result.stderr).toContain("soft-timeout guard reached during execution");
+        expect(result.stderr).not.toContain("late-activity exit suppressed");
+        const attempt = telemetry.attempt_results[0];
+        expect(attempt.failure_classes).toEqual(expect.arrayContaining(["runtime_guard", "agent_time_limit_exceeded", expectedClass]));
+        expect(normalizeHarnessRetryRecord(telemetry)?.attemptResults[0].failureClasses).toEqual(expect.arrayContaining(["runtime_guard", "agent_time_limit_exceeded", expectedClass]));
+        expect(
+          routingOutcome({
+            pair: "match",
+            agentResult: "failure",
+            harness: { outcome: attempt.outcome, failureClasses: attempt.failure_classes },
+            startupFailed: false,
+            execution: { categories: ["agentic_engine_timeout"], errorCodes: [] },
+            proxyStatuses: [],
+            refused: false,
+            output: undefined,
+            detection: "clean",
+          })
+        ).toEqual({ outcome: "skip", reason: expectedSkip });
+      });
+
+      it.each([
+        [
+          "ignores SDK assistant prose mentioning rate limits or ECONNREFUSED",
+          JSON.stringify({ type: "assistant.message", data: { content: "I will check the rate limit (HTTP 429) and ECONNREFUSED handling next." } }),
+          ["runtime_guard", "agent_time_limit_exceeded", "partial_execution"],
+          { outcome: "failure" },
+        ],
+        [
+          "records rate_limit_error for native SDK session.error events",
+          JSON.stringify({ type: "session.error", data: { errorType: "sdk_driver", message: "HTTP 429 Too Many Requests" } }),
+          ["runtime_guard", "agent_time_limit_exceeded", "rate_limit_error", "partial_execution"],
+          { outcome: "skip", reason: "rate_limited" },
+        ],
+        [
+          "records rate_limit_error for untyped JSON stderr errors",
+          JSON.stringify({ error: { status: 429, message: "Too Many Requests" } }),
+          ["runtime_guard", "agent_time_limit_exceeded", "rate_limit_error", "partial_execution"],
+          { outcome: "skip", reason: "rate_limited" },
+        ],
+      ])("SDK stderr attribution: %s", (_label, stderrLine, expectedClasses, expectedOutcome) => {
+        const { result, telemetry } = runActiveSoftTimeoutFixture({
+          mode: "SDK",
+          stubScript: `const fs = require("fs");
+fs.appendFileSync(process.env.COPILOT_HARNESS_STUB_CALLS, "{}\\n");
+process.stderr.write(${JSON.stringify(stderrLine + "\n")});
+setInterval(() => {}, 1000);`,
+        });
+        expect(result.status, result.stderr).toBe(1);
+        const attempt = telemetry.attempt_results[0];
+        expect(attempt.failure_classes).toEqual(expectedClasses);
+        expect(
+          routingOutcome({
+            pair: "match",
+            agentResult: "failure",
+            harness: { outcome: attempt.outcome, failureClasses: attempt.failure_classes },
+            startupFailed: false,
+            execution: { categories: ["agentic_engine_timeout"], errorCodes: [] },
+            proxyStatuses: [],
+            refused: false,
+            output: undefined,
+            detection: "clean",
+          })
+        ).toEqual(expectedOutcome);
+      });
+
+      it.each([
+        ["content filter", `process.stderr.write(${JSON.stringify(JSON.stringify({ type: "assistant.message", data: { content: "", finishReason: "content_filter" } }) + "\n")});`, "content_filter", { outcome: "failure" }],
+        ["model endpoint mismatch", `process.stderr.write("Error: Model 'gpt-5' is not accessible via the /chat/completions endpoint\\n");`, "model_endpoint_mismatch", { outcome: "skip", reason: "infrastructure" }],
+      ])("routes %s through the soft-timeout contract with exit 1 instead of raw signal status", (_label, outputStmt, expectedClass, expectedOutcome) => {
+        const { result, telemetry } = runActiveSoftTimeoutFixture({
+          stubScript: `const fs = require("fs");
+fs.appendFileSync(process.env.COPILOT_HARNESS_STUB_CALLS, "{}\\n");
+${outputStmt}
+setInterval(() => {}, 1000);`,
+        });
+        expect(result.status, result.stderr).toBe(1);
+        expect(result.stderr).toContain("soft-timeout guard reached during execution");
+        const attempt = telemetry.attempt_results[0];
+        expect(attempt.failure_classes).toEqual(expect.arrayContaining(["runtime_guard", "agent_time_limit_exceeded", expectedClass]));
+        expect(
+          routingOutcome({
+            pair: "match",
+            agentResult: "failure",
+            harness: { outcome: attempt.outcome, failureClasses: attempt.failure_classes },
+            startupFailed: false,
+            execution: { categories: ["agentic_engine_timeout"], errorCodes: [] },
+            proxyStatuses: [],
+            refused: false,
+            output: undefined,
+            detection: "clean",
+          })
+        ).toEqual(expectedOutcome);
+      });
+
+      it.each(["CLI", "SDK"])("keeps model verification isolated from soft timeout in %s mode", mode => {
+        const { result, telemetry } = runActiveSoftTimeoutFixture({
+          mode: /** @type {"CLI" | "SDK"} */ mode,
+          extraPreload:
+            mode === "CLI"
+              ? `const selection = require(${JSON.stringify(require.resolve("./copilot_model_selection.cjs"))});
+selection.createCopilotModelObserver = () => ({ check: () => "Copilot model mismatch detected" });`
+              : "",
+          stubScript: `const fs = require("fs");
+fs.appendFileSync(process.env.COPILOT_HARNESS_STUB_CALLS, "{}\\n");
+process.on("SIGTERM", () => process.exit(${mode === "SDK" ? COPILOT_MODEL_VERIFICATION_EXIT_CODE : 1}));
+setInterval(() => {}, 1000);`,
+        });
+        expect(result.status, result.stderr).toBe(1);
+        expect(telemetry.attempt_results[0].failure_classes).toEqual(["copilot_model_verification"]);
+        expect(result.stderr).not.toContain("soft-timeout guard reached during execution");
+      });
     });
   });
 
@@ -3632,18 +4208,57 @@ process.exit(1);`,
         .split("\n")
         .map(line => JSON.parse(line));
       expect(calls).toHaveLength(firstAttemptPartial ? 2 : 1);
-      if (firstAttemptPartial) expect(calls[1]).toContain("--continue");
+      if (firstAttemptPartial) expect(calls[1]).not.toContain("--continue");
       expect(result.stderr).toContain("failureClass=tool_call_id_schema_error");
       expect(result.stderr).toContain("tool-call ID schema error — not retrying");
     });
   });
 
   describe("post-result watchdog suppression when terminal safe-output already produced", () => {
-    it.each([false, true].flatMap(sdk => [false, true].map(currentOutput => ({ sdk, currentOutput }))))("scopes late-exit success and watchdog arming to each attempt: %j", ({ sdk, currentOutput }) => {
-      const directory = makeHarnessTempDir("copilot-attempt-output-");
+    it.each([
+      { output: "HTTP 403: Just a moment...", watchdog: false, expectedStatus: 0 },
+      { output: "HTTP 403: Just a moment...", watchdog: true, expectedStatus: 0 },
+      { output: "MCP servers were blocked by policy:\nHTTP 403: Just a moment...", watchdog: false, expectedStatus: 1 },
+      { output: "Authentication failed: invalid credential\nUnrelated diagnostic\nHTTP 403: Just a moment...", watchdog: false, expectedStatus: 1 },
+    ])("handles HTML late exits without bypassing terminal policy: %j", ({ output, watchdog, expectedStatus }) => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-html-late-exit-"));
+      try {
+        const safeOutputsPath = path.join(directory, "safe-outputs.jsonl");
+        const preload = path.join(directory, "fixture.cjs");
+        fs.writeFileSync(
+          preload,
+          `const fs = require("fs");
+require(${JSON.stringify(require.resolve("./process_runner.cjs"))}).runProcess = async () => {
+  fs.appendFileSync(process.env.GH_AW_SAFE_OUTPUTS, JSON.stringify({type:"add_comment",body:"Completed"}) + "\\n");
+  return {exitCode:1,hasOutput:true,output:${JSON.stringify(output)},watchdogFired:${watchdog}};
+};`
+        );
+        const result = spawnSync(process.execPath, [require.resolve("./copilot_harness.cjs"), process.execPath, "unused.cjs", "--prompt", "test"], {
+          cwd: directory,
+          env: {
+            ...harnessChildEnv,
+            NODE_OPTIONS: `${harnessChildEnv.NODE_OPTIONS || ""} --require=${JSON.stringify(preload)}`,
+            GH_AW_TMP_DIR: directory,
+            GH_AW_HARNESS_TELEMETRY_DIR: directory,
+            GH_AW_SAFE_OUTPUTS: safeOutputsPath,
+            COPILOT_MODEL: "",
+          },
+          encoding: "utf8",
+          timeout: 10000,
+        });
+        expect(result.status, result.stderr).toBe(expectedStatus);
+        expect(result.stderr.includes("late-activity exit suppressed")).toBe(expectedStatus === 0);
+        expect(JSON.parse(fs.readFileSync(path.join(directory, "harness_retry.json"), "utf8")).attempt_results).toHaveLength(1);
+      } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+      }
+    });
+    it.each([false, true].flatMap(sdk => [false, true].map(currentOutput => ({ sdk, currentOutput }))))("distinguishes pre-existing from current terminal output for late exits and watchdog arming: %j", ({ sdk, currentOutput }) => {
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-attempt-output-"));
       const safeOutputsPath = path.join(directory, "safe-outputs.jsonl");
       const callsPath = path.join(directory, "calls.jsonl");
       const preloadPath = path.join(directory, "attempt-fixture.cjs");
+      fs.writeFileSync(safeOutputsPath, JSON.stringify({ type: "add_comment", body: "prior attempt" }) + "\n");
       fs.writeFileSync(
         preloadPath,
         `
@@ -3658,15 +4273,15 @@ require(${JSON.stringify(require.resolve("./awf_reflect.cjs"))}).resolveMultiPro
 require(${JSON.stringify(require.resolve("./process_runner.cjs"))}).runProcess = async options => {
   const file = process.env.GH_AW_SAFE_OUTPUTS;
   const before = options.postResultWatchdog.shouldArm();
-  if (options.attempt === 0 || ${currentOutput}) {
+  if (${currentOutput}) {
     fs.appendFileSync(file, JSON.stringify({type:"add_comment",body:"attempt " + options.attempt}) + "\\n");
   }
   const armed = options.postResultWatchdog.shouldArm();
   fs.appendFileSync(process.env.COPILOT_HARNESS_STUB_CALLS, JSON.stringify({attempt:options.attempt,before,armed}) + "\\n");
   return {
     exitCode:1, hasOutput:true,
-    output:options.attempt === 0 ? "Authentication failed with provider at http://localhost:10002 (HTTP 401)." : "partial work",
-    watchdogFired:options.attempt > 0 && armed,
+    output:"HTTP 403: Just a moment...",
+    watchdogFired:armed,
   };
 };`
       );
@@ -3675,6 +4290,7 @@ require(${JSON.stringify(require.resolve("./process_runner.cjs"))}).runProcess =
           cwd: path.dirname(require.resolve("./copilot_harness.cjs")),
           env: {
             ...harnessChildEnv,
+            GH_AW_TMP_DIR: directory,
             NODE_OPTIONS: `${harnessChildEnv.NODE_OPTIONS || ""} --require=${JSON.stringify(preloadPath)}`,
             COPILOT_SDK_URI: sdk ? "http://127.0.0.1:1" : "",
             COPILOT_MODEL: "",
@@ -3687,14 +4303,11 @@ require(${JSON.stringify(require.resolve("./process_runner.cjs"))}).runProcess =
           timeout: 15000,
         });
         expect(result.status, result.stderr).toBe(currentOutput ? 0 : 1);
-        expect(fs.readFileSync(callsPath, "utf8").trim().split("\n").map(JSON.parse)).toEqual([
-          { attempt: 0, before: false, armed: true },
-          { attempt: 1, before: false, armed: currentOutput },
-        ]);
+        expect(fs.readFileSync(callsPath, "utf8").trim().split("\n").map(JSON.parse)).toEqual([{ attempt: 0, before: false, armed: currentOutput }]);
         expect(result.stderr.includes("late-activity exit suppressed")).toBe(currentOutput);
         if (!currentOutput) expect(result.stderr).toContain("task output already staged — preserving output and not retrying");
         const telemetry = JSON.parse(fs.readFileSync(path.join(directory, "harness_retry.json"), "utf8"));
-        expect(telemetry.attempt_results).toHaveLength(2);
+        expect(telemetry.attempt_results).toHaveLength(1);
         expect(telemetry.exit_code).toBe(currentOutput ? 0 : 1);
       } finally {
         fs.rmSync(directory, { recursive: true, force: true });
@@ -3922,7 +4535,7 @@ process.exit(1);`,
 
     it.each([
       { used: 240.22396, expectedExit: 0, expectedAttempts: 1 },
-      { used: 239.9, expectedExit: 1, expectedAttempts: 2 },
+      { used: 239.9, expectedExit: 1, expectedAttempts: 1 },
     ])("classifies proxy HTTP 403 with network-only audit and compiled cap at usage $used", ({ used, expectedExit, expectedAttempts }) => {
       const tempDir = makeHarnessTempDir("copilot-proxy-403-compiled-cap-");
       const auditDir = path.join(tempDir, "sandbox", "firewall", "logs");
@@ -3963,6 +4576,8 @@ process.exit(1);`
         expect(result.stderr).not.toContain("centralized Copilot billing");
       } else {
         expect(result.stderr).toContain("failureClass=authentication_failed");
+        expect(result.stderr).toContain("not retrying");
+        expect(result.stderr).not.toContain("will retry");
         expect(result.stderr).not.toContain("AI credits budget enforced");
       }
     });
@@ -4233,7 +4848,7 @@ process.exit(1);`
         .split("\n")
         .map(line => JSON.parse(line));
       expect(calls).toHaveLength(partial ? 2 : 1);
-      if (partial) expect(calls[1]).toContain("--continue");
+      if (partial) expect(calls[1]).not.toContain("--continue");
       expect(result.stderr).toContain("failureClass=model_endpoint_mismatch");
       expect(result.stderr).toContain("model endpoint mismatch — not retrying");
       expect(JSON.parse(fs.readFileSync(path.join(tempDir, "agent", "model-endpoint-mismatch.json"), "utf8"))).toMatchObject({ phase: "runtime", category: "model_endpoint_mismatch", detail: message });
@@ -4344,13 +4959,26 @@ process.exit(1);`
       expect(logs.join("\n")).not.toContain("source=AWF /reflect");
     });
 
-    it("preserves a model-name preference when both endpoints are supported", () => {
-      process.env.COPILOT_MODEL = "gpt-5-unknown";
+    it.each([
+      ["gpt-5-unknown", "gpt-5-unknown"],
+      ["mai-code-2", "mai-code-2"],
+      ["mai-code-2-flash", "mai-code-2-flash"],
+      ["MAI-CODE-2-FLASH?effort=high", "mai-code-2-flash"],
+    ])("preserves the model-name preference for %s when both endpoints are supported", (model, modelId) => {
+      process.env.COPILOT_MODEL = model;
       const logs = [];
-      applyCopilotWireAPI({ modelsJson: null, awfReflectData: reflectModels([["gpt-5-unknown", ["/chat/completions", "/responses"]]]), logger: message => logs.push(message) });
+      applyCopilotWireAPI({ modelsJson: null, awfReflectData: reflectModels([[modelId, ["/chat/completions", "/responses"]]]), logger: message => logs.push(message) });
       expect(process.env.COPILOT_PROVIDER_WIRE_API).toBe("responses");
       expect(logs.join("\n")).toContain("source=model-name rule");
       expect(logs.join("\n")).not.toContain("source=AWF /reflect");
+    });
+
+    it.each(["mai-code-1.1-flash", "mai-code-2-preview"])("retains the CLI completions default for %s when both endpoints are supported", model => {
+      process.env.COPILOT_MODEL = model;
+      const logs = [];
+      applyCopilotWireAPI({ modelsJson: null, awfReflectData: reflectModels([[model, ["/chat/completions", "/responses"]]]), logger: message => logs.push(message) });
+      expect(process.env.COPILOT_PROVIDER_WIRE_API).toBe("completions");
+      expect(logs.join("\n")).toContain("source=CLI default");
     });
 
     it("labels a routing-selected endpoint as routing rather than an override", () => {
@@ -4677,6 +5305,56 @@ process.exit(1);`
       }
     });
 
+    describe("BYOK provider without a /models route", () => {
+      const { loadBuiltinModelAliases } = require("./resolve_model_alias.cjs");
+      const emptyReflect = { models_fetch_complete: false, endpoints: [{ configured: true, provider: "copilot", models: [] }] };
+      let exitSpy;
+      beforeEach(() => {
+        vi.stubEnv("GH_AW_TMP_DIR", makeHarnessTempDir("copilot-model-catalog-"));
+        vi.stubEnv("COPILOT_PROVIDER_BASE_URL", "https://example.ai.gateway.azure.com/default/models/openai/v1");
+        writeAwfConfig(loadBuiltinModelAliases());
+        exitSpy = vi.spyOn(process, "exit").mockImplementation(() => undefined);
+      });
+      afterEach(() => {
+        fs.rmSync(process.env.GH_AW_TMP_DIR, { recursive: true, force: true });
+        vi.unstubAllEnvs();
+      });
+
+      it("uses a model that matches a built-in alias verbatim without a catalogue", async () => {
+        vi.stubEnv("GH_AW_MODEL_CATALOG", "false");
+        process.env.COPILOT_MODEL = "gpt-5-mini";
+        const refetch = vi.fn();
+
+        const resolved = await applyCopilotModelAliasResolution({ awfReflectData: emptyReflect, logger: () => {}, refetchReflectData: refetch });
+
+        expect(resolved).toBe("gpt-5-mini");
+        expect(process.env.COPILOT_MODEL).toBe("gpt-5-mini");
+        expect(exitSpy).not.toHaveBeenCalled();
+        expect(refetch).not.toHaveBeenCalled();
+      });
+
+      it("does not resolve aliases at all", async () => {
+        vi.stubEnv("GH_AW_MODEL_CATALOG", "false");
+        process.env.COPILOT_MODEL = "small";
+
+        const resolved = await applyCopilotModelAliasResolution({ awfReflectData: emptyReflect, logger: () => {}, refetchReflectData: async () => null });
+
+        expect(resolved).toBe("small");
+        expect(exitSpy).not.toHaveBeenCalled();
+      });
+
+      it("still resolves aliases when the gateway supplies a provider URL without a workflow opt-out", async () => {
+        vi.stubEnv("GH_AW_MODEL_CATALOG", "true");
+        process.env.COPILOT_MODEL = "gpt-5-mini";
+        const refetch = vi.fn().mockResolvedValue(null);
+
+        await applyCopilotModelAliasResolution({ awfReflectData: emptyReflect, logger: () => {}, refetchReflectData: refetch });
+
+        expect(refetch).toHaveBeenCalledOnce();
+        expect(exitSpy).toHaveBeenCalledWith(1);
+      });
+    });
+
     it("stops before spawning Copilot when catalog retries are exhausted for a known alias", async () => {
       process.env.COPILOT_MODEL = "sol";
       writeAwfConfig({ sol: ["copilot/gpt-5.6-sol"] });
@@ -4710,14 +5388,14 @@ describe("Copilot CLI model-selection evidence through harness startup", () => {
     for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function runHarness(envOverrides, { routed, providerPort = 0, sdk = false }) {
+  function runHarness(envOverrides, { routed, providerPort = 0, sdk = false, modelAliases, cliArgs = ["--prompt", "Hello"] }) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-selection-startup-"));
     tempDirs.push(tmpDir);
     const preloadPath = path.join(tmpDir, "reflect-preload.cjs");
     const stubPath = path.join(tmpDir, "copilot-stub.cjs");
     const argsPath = path.join(tmpDir, "stub-args.json");
     const configPath = path.join(tmpDir, "awf-config.json");
-    fs.writeFileSync(configPath, JSON.stringify({ network: { allowDomains: [] } }));
+    fs.writeFileSync(configPath, JSON.stringify({ network: { allowDomains: [] }, ...(modelAliases ? { apiProxy: { models: modelAliases } } : {}) }));
     const reflect = JSON.parse(fs.readFileSync(path.join(fixtureDir, "awf-reflect.json"), "utf8"));
     if (!routed) delete reflect.routing;
     if (providerPort) Object.assign(reflect.endpoints[0], { base_url: `http://127.0.0.1:${providerPort}`, models_url: `http://127.0.0.1:${providerPort}/models` });
@@ -4774,7 +5452,7 @@ process.stdout.write("done\\n");`
     ])
       delete env[key];
     Object.assign(env, envOverrides);
-    const result = spawnSync(process.execPath, ["copilot_harness.cjs", process.execPath, ...(sdk ? [stubPath, sidecarPath] : [stubPath, "--prompt", "Hello"])], {
+    const result = spawnSync(process.execPath, ["copilot_harness.cjs", process.execPath, ...(sdk ? [stubPath, sidecarPath] : [stubPath, ...cliArgs])], {
       cwd: path.dirname(require.resolve("./copilot_harness.cjs")),
       env,
       encoding: "utf8",
@@ -4832,6 +5510,35 @@ process.stdout.write("done\\n");`
 
     expect(result.status, result.stderr).toBe(0);
     expect(selection).toEqual({ status: "observed", configured_model: "gpt-5.6-luna", resolved_model: "gpt-5.6-luna", effective_model: "gpt-5.6-luna" });
+  });
+
+  it.each([
+    ["inherits alias effort", [], "high"],
+    ["lets caller effort override alias effort", ["--reasoning-effort", "low", "--prompt", "Hello"], "low"],
+  ])("translates effort inherited from an alias after resolution (%s)", (caseName, cliArgs, expectedEffort) => {
+    const { result, args, selection } = runHarness(
+      { AWF_REFLECT_ENABLED: "1", COPILOT_MODEL: "effort-high" },
+      {
+        routed: false,
+        modelAliases: { "effort-high": ["copilot/gpt-6-luna?effort=high"] },
+        cliArgs: cliArgs.length ? cliArgs : ["--prompt", "Hello"],
+      }
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(args).toContain("--reasoning-effort");
+    expect(args[args.indexOf("--reasoning-effort") + 1]).toBe(expectedEffort);
+    expect(args).not.toContain("gpt-6-luna?effort=high");
+    expect(selection).toMatchObject({ status: "observed", resolved_model: "gpt-6-luna", effective_model: "gpt-6-luna" });
+  });
+
+  it("leaves effort suffixes to existing SDK handling rather than applying CLI translation", () => {
+    const { result, sidecarArgs } = runHarness({ AWF_REFLECT_ENABLED: "1", COPILOT_MODEL: "gpt-6-luna?effort=high", COPILOT_SDK_URI: "http://127.0.0.1:1" }, { routed: false, sdk: true });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("configured model 'gpt-6-luna?effort=high'");
+    expect(result.stderr).not.toContain("copilot-sdk driver mode: starting sidecar");
+    expect(sidecarArgs).toBeNull();
   });
 
   it.each([true, false])("does not create a CLI selection record in SDK mode (routed=%s)", async routed => {
@@ -5156,9 +5863,9 @@ describe("Copilot sub-agent model resolution (recorded /reflect from run 3930457
   };
 
   /** In-process: the harness sub-agent resolution step against the recorded catalogue. */
-  async function resolveAgents(agents, { reflect = recordedReflect(), refreshed = [], providerConfig = null, refreshProviderConfig } = {}) {
+  async function resolveAgents(agents, { reflect = recordedReflect(), refreshed = [], providerConfig = null, refreshProviderConfig, extraEnv = {} } = {}) {
     const dir = tempDir("copilot-subagent-models-");
-    const env = { GH_AW_TMP_DIR: dir, AWF_REFLECT_ENABLED: "1" };
+    const env = { GH_AW_TMP_DIR: dir, AWF_REFLECT_ENABLED: "1", ...extraEnv };
     const logs = [];
     const refetch = vi.fn().mockResolvedValue(null);
     for (const data of refreshed) refetch.mockResolvedValueOnce(data);
@@ -5193,6 +5900,18 @@ describe("Copilot sub-agent model resolution (recorded /reflect from run 3930457
     expect(run.refetch).not.toHaveBeenCalled();
     expect(run.resolutions).toEqual([{ name: "haiku-whoami", configuredModel: "claude-haiku-4.5", resolvedModel: "claude-haiku-4.5", model: "claude-haiku-4.5" }]);
     expect(run.records).toEqual([{ engine: "copilot", role: "haiku-whoami", configured_model: "claude-haiku-4.5", resolved_model: "claude-haiku-4.5", provider: "copilot", status: "exact", cause: null }]);
+  });
+
+  it("passes a declared model through verbatim with model-catalog false and no catalogue", async () => {
+    // Fixture mutation: a BYOK provider without a /models route (empty inventory).
+    const reflect = recordedReflect();
+    reflect.models_fetch_complete = false;
+    reflect.endpoints.forEach(endpoint => (endpoint.models = null));
+    const run = await resolveAgents([{ name: "gateway-worker", model: "gpt-5.4-mini" }], { reflect, extraEnv: { GH_AW_MODEL_CATALOG: "false" } });
+    expect(run.error).toBeNull();
+    expect(run.refetch).not.toHaveBeenCalled();
+    expect(run.resolutions).toEqual([{ name: "gateway-worker", configuredModel: "gpt-5.4-mini", resolvedModel: "gpt-5.4-mini", model: "gpt-5.4-mini" }]);
+    expect(run.records).toEqual([expect.objectContaining({ role: "gateway-worker", resolved_model: "gpt-5.4-mini", status: "exact", cause: null })]);
   });
 
   it("case 3: a dead id gpt-5.4-mini fails closed with model_unavailable after one refresh", async () => {
@@ -5305,39 +6024,81 @@ describe("Copilot sub-agent model resolution (recorded /reflect from run 3930457
     expect(run.resolutions).toEqual([{ name: "haiku-small", configuredModel: "small", resolvedModel: "claude-haiku-5.5", model: expected }]);
 
     // The harness hands the resolved models to the SDK driver, which passes them to the session.
-    const { runWithCopilotSDK } = require("../../../scripts/markdown_metadata_test_adapter.cjs").withCompilerFixtures(require("./copilot_sdk_session.cjs"));
     const base = tempDir("copilot-subagent-sdk-session-");
     fs.mkdirSync(path.join(base, ".github/agents"), { recursive: true });
     fs.writeFileSync(path.join(base, ".github/agents/haiku-small.agent.md"), "---\nmodel: small\n---\nWho are you?");
     fs.writeFileSync(path.join(base, ".github/agents/helper.agent.md"), "---\ndescription: helper\nmodel: inherited\n---\nHelp.");
-    vi.stubEnv("GH_AW_SESSION_STATE_BASE_DIR", base);
-    vi.stubEnv("COPILOT_MODEL", "");
-    vi.stubEnv("GH_AW_MODEL_FALLBACK", "");
-    vi.stubEnv("GH_AW_MODEL_ROUTING", "");
-    vi.stubEnv("GH_AW_COPILOT_SDK_MULTI_PROVIDER_JSON", JSON.stringify(providerConfig));
-    vi.stubEnv("GH_AW_COPILOT_SDK_SUBAGENT_MODELS", JSON.stringify(Object.fromEntries(run.resolutions.map(resolution => [resolution.name, resolution.model]))));
-    const createSession = vi.fn().mockResolvedValue({ sessionId: "subagent-models", on: () => {}, sendAndWait: async () => ({ data: { content: "done" } }), disconnect: async () => {} });
+    const session = await captureSDKSessionConfig({
+      sessionId: "subagent-models",
+      workingDirectory: base,
+      agentsBaseDir: base,
+      sessionStateBaseDir: base,
+      bare: true,
+      env: {
+        GH_AW_COPILOT_SDK_MULTI_PROVIDER_JSON: JSON.stringify(providerConfig),
+        GH_AW_COPILOT_SDK_SUBAGENT_MODELS: JSON.stringify(Object.fromEntries(run.resolutions.map(resolution => [resolution.name, resolution.model]))),
+      },
+    });
+    expect(session.model).toBe(providerConfig.model);
+    expect(session.agents.definitions.find(agent => agent.name === "haiku-small").model).toBe(expected);
+    expect(session.agents.definitions.find(agent => agent.name === "haiku-small").model).not.toBe(session.model);
+    expect(session.agents.definitions.find(agent => agent.name === "helper").model).toBe(session.model);
+  });
+
+  /**
+   * Run `runWithCopilotSDK` with the supplied environment payload and return the
+   * `createSession` call options so regressions inspect the real SDK configuration.
+   */
+  async function captureSDKSessionConfig({ sessionId = "sdk-subagent-test", workingDirectory, agentsBaseDir, sessionStateBaseDir, bare, logger = () => {}, env = {} }) {
+    const { runWithCopilotSDK } = require("../../../scripts/markdown_metadata_test_adapter.cjs").withCompilerFixtures(require("./copilot_sdk_session.cjs"));
+    const createSession = vi.fn().mockResolvedValue({ sessionId, on: () => {}, sendAndWait: async () => ({ data: { content: "done" } }), disconnect: async () => {} });
     class FakeCopilotClient {
       start = async () => {};
       stop = async () => {};
       createSession = createSession;
     }
-    const result = await runWithCopilotSDK({
-      sdkUri: "http://127.0.0.1:3002",
-      prompt: "test",
-      logger: () => {},
-      workingDirectory: base,
-      agentsBaseDir: base,
-      bare: true,
-      sdkModule: { CopilotClient: FakeCopilotClient, RuntimeConnection: { forUri: () => ({}) }, approveAll: () => "allow" },
+    const baseEnv = {
+      COPILOT_MODEL: "",
+      GH_AW_MODEL_FALLBACK: "",
+      GH_AW_MODEL_ROUTING: "",
+      GH_AW_COPILOT_SDK_MULTI_PROVIDER_JSON: "",
+      GH_AW_COPILOT_SDK_SUBAGENT_MODELS: "",
+      GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS: "",
+      ...env,
+    };
+    for (const [key, value] of Object.entries(baseEnv)) vi.stubEnv(key, value);
+    try {
+      const outcome = await runWithCopilotSDK({
+        sdkUri: "http://127.0.0.1:3002",
+        prompt: "test",
+        logger,
+        workingDirectory,
+        agentsBaseDir,
+        sessionStateBaseDir,
+        ...(bare !== undefined ? { bare } : {}),
+        sdkModule: { CopilotClient: FakeCopilotClient, RuntimeConnection: { forTcp: () => ({}) }, approveAll: () => "allow" },
+      });
+      expect(outcome.exitCode).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(createSession).toHaveBeenCalledTimes(1);
+    return createSession.mock.calls[0][0];
+  }
+
+  const captureHarnessSDKSession = run =>
+    captureSDKSessionConfig({
+      workingDirectory: run.workspace,
+      agentsBaseDir: path.join(run.ostmp, "gh-aw"),
+      sessionStateBaseDir: path.join(run.rootDir, "sdk-session-state"),
+      env: {
+        GH_AW_TMP_DIR: run.rootDir,
+        COPILOT_MODEL: run.started.copilotModel || "",
+        GH_AW_COPILOT_SDK_MULTI_PROVIDER_JSON: run.started.multiProvider || "",
+        GH_AW_COPILOT_SDK_SUBAGENT_MODELS: run.started.subagentModels || "",
+        GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS: run.started.subagentEfforts || "",
+      },
     });
-    expect(result.exitCode).toBe(0);
-    const session = createSession.mock.calls[0][0];
-    expect(session.model).toBe(providerConfig.model);
-    expect(session.customAgents.find(agent => agent.name === "haiku-small").model).toBe(expected);
-    expect(session.customAgents.find(agent => agent.name === "haiku-small").model).not.toBe(session.model);
-    expect(session.customAgents.find(agent => agent.name === "helper").model).toBe(session.model);
-  });
 
   const vscodePinnedAgent = "---\nname: planner\ndescription: Plans work\nmodel: GPT-5.4 (copilot)\n---\nPlan the work.\n";
 
@@ -5375,37 +6136,32 @@ describe("Copilot sub-agent model resolution (recorded /reflect from run 3930457
     expect(run.records).toContainEqual({ engine: "copilot", role: "planner", configured_model: "GPT-5.4 (copilot)", resolved_model: null, provider: "copilot", status: "failed", cause: "model_unavailable" });
     expect(run.resolutions.map(resolution => resolution.name)).toEqual(["haiku-small"]);
 
-    const { runWithCopilotSDK } = require("../../../scripts/markdown_metadata_test_adapter.cjs").withCompilerFixtures(require("./copilot_sdk_session.cjs"));
     const base = tempDir("copilot-subagent-sdk-repository-");
+    const activation = path.join(base, "activation");
+    const stagedAgents = path.join(activation, "base/copilot-agents");
+    fs.mkdirSync(stagedAgents, { recursive: true });
+    fs.writeFileSync(path.join(stagedAgents, "planner.agent.md"), vscodePinnedAgent);
+    fs.writeFileSync(path.join(stagedAgents, "haiku-small.agent.md"), "---\nmodel: small\n---\nWho are you?");
     fs.mkdirSync(path.join(base, ".github/agents"), { recursive: true });
-    fs.writeFileSync(path.join(base, ".github/agents/planner.agent.md"), vscodePinnedAgent);
-    fs.writeFileSync(path.join(base, ".github/agents/haiku-small.agent.md"), "---\nmodel: small\n---\nWho are you?");
-    vi.stubEnv("GH_AW_SESSION_STATE_BASE_DIR", base);
-    vi.stubEnv("COPILOT_MODEL", "");
-    vi.stubEnv("GH_AW_MODEL_FALLBACK", "");
-    vi.stubEnv("GH_AW_MODEL_ROUTING", "");
-    vi.stubEnv("GH_AW_COPILOT_SDK_MULTI_PROVIDER_JSON", JSON.stringify(providerConfig));
-    vi.stubEnv("GH_AW_COPILOT_SDK_SUBAGENT_MODELS", JSON.stringify(Object.fromEntries(run.resolutions.map(resolution => [resolution.name, resolution.model]))));
-    const createSession = vi.fn().mockResolvedValue({ sessionId: "repository-agent-models", on: () => {}, sendAndWait: async () => ({ data: { content: "done" } }), disconnect: async () => {} });
-    class FakeCopilotClient {
-      start = async () => {};
-      stop = async () => {};
-      createSession = createSession;
-    }
+    fs.writeFileSync(path.join(base, ".github/agents/planner.agent.md"), "Checkout version.");
+    fs.writeFileSync(path.join(base, ".github/agents/checkout-only.agent.md"), "Checkout only.");
     const logs = [];
-    const result = await runWithCopilotSDK({
-      sdkUri: "http://127.0.0.1:3002",
-      prompt: "test",
-      logger: message => logs.push(message),
+    const session = await captureSDKSessionConfig({
+      sessionId: "repository-agent-models",
       workingDirectory: base,
-      agentsBaseDir: base,
+      agentsBaseDir: activation,
+      sessionStateBaseDir: base,
       bare: true,
-      sdkModule: { CopilotClient: FakeCopilotClient, RuntimeConnection: { forUri: () => ({}) }, approveAll: () => "allow" },
+      logger: message => logs.push(message),
+      env: {
+        GH_AW_COPILOT_SDK_MULTI_PROVIDER_JSON: JSON.stringify(providerConfig),
+        GH_AW_COPILOT_SDK_SUBAGENT_MODELS: JSON.stringify(Object.fromEntries(run.resolutions.map(resolution => [resolution.name, resolution.model]))),
+      },
     });
-    expect(result.exitCode).toBe(0);
-    const session = createSession.mock.calls[0][0];
-    expect(session.customAgents.find(agent => agent.name === "planner").model).toBe(session.model);
-    expect(session.customAgents.find(agent => agent.name === "haiku-small").model).toBe(qualifyModelForMultiProvider("claude-haiku-5.5", providerConfig));
+    expect(session.agents.definitions.map(agent => agent.name)).toEqual(["haiku-small", "planner"]);
+    expect(session.agents.definitions.find(agent => agent.name === "planner").prompt).toBe("Plan the work.");
+    expect(session.agents.definitions.find(agent => agent.name === "planner").model).toBe(session.model);
+    expect(session.agents.definitions.find(agent => agent.name === "haiku-small").model).toBe(qualifyModelForMultiProvider("claude-haiku-5.5", providerConfig));
     expect(logs).toContainEqual(expect.stringMatching(/warning: custom agent "planner" model "GPT-5\.4 \(copilot\)".*using session model/));
   });
 
@@ -5525,7 +6281,7 @@ Module._load = function(request, ...args) {
    * working directory; `inlineAgents` are workflow-declared sub-agents, staged under `<os.tmpdir()>/gh-aw`
    * and restored (untracked) into the workspace as `restore_inline_sub_agents.sh` does.
    */
-  async function runHarness({ sdk = false, agents = {}, inlineAgents = {}, workspaceAgents = {}, noop = false, reflect = recordedReflect(), env: envOverrides = {} }) {
+  async function runHarness({ sdk = false, agents = {}, inlineAgents = {}, workspaceAgents = {}, noop = false, reflect = recordedReflect(), env: envOverrides = {}, cliArgs = [], selectorResponses = [] }) {
     const dir = tempDir("copilot-subagent-harness-");
     const markdownMetadata = require("../../../scripts/markdown_metadata_test_adapter.cjs").prepareMarkdownFixtures(...Object.values(agents), ...Object.values(inlineAgents), ...Object.values(workspaceAgents));
     fs.writeFileSync(path.join(dir, "aw_info.json"), JSON.stringify(require("./markdown_metadata.cjs").metadataManifestFields(markdownMetadata)));
@@ -5539,6 +6295,9 @@ Module._load = function(request, ...args) {
     if (engineCwd !== workspace) initGitRepo(engineCwd);
     const ostmp = path.join(dir, "ostmp");
     fs.mkdirSync(path.join(ostmp, "gh-aw", ".github/agents"), { recursive: true });
+    const stagedAgents = path.join(ostmp, "gh-aw", "base/copilot-agents");
+    fs.mkdirSync(stagedAgents, { recursive: true });
+    for (const [name, content] of Object.entries(agents)) fs.writeFileSync(path.join(stagedAgents, name), content);
     for (const [name, content] of Object.entries(inlineAgents)) {
       fs.writeFileSync(path.join(ostmp, "gh-aw", ".github/agents", name), content);
       fs.writeFileSync(path.join(workspace, ".github/agents", name), content);
@@ -5559,10 +6318,18 @@ Module._load = function(request, ...args) {
     }
     fs.writeFileSync(path.join(dir, "reflect.json"), JSON.stringify(reflect));
     const preloadPath = path.join(dir, "reflect-preload.cjs");
+    const selectorRequestsPath = path.join(dir, "selector-requests.jsonl");
     fs.writeFileSync(
       preloadPath,
       `const body = require("fs").readFileSync(${JSON.stringify(path.join(dir, "reflect.json"))}, "utf8");
 require(${JSON.stringify(require.resolve("./awf_reflect.cjs"))}).fetchAWFReflect = async () => ({ ok: true, reflectData: JSON.parse(body) });
+const selectorResponses = ${JSON.stringify(selectorResponses)};
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (new URL(url).pathname !== "/select-model") return realFetch(url, init);
+  require("fs").appendFileSync(${JSON.stringify(selectorRequestsPath)}, init.body + "\\n");
+  return Response.json(selectorResponses.shift() || { status: "no_eligible_candidate", provider: JSON.parse(init.body).provider });
+};
 if (${providerPort} && process.argv[1].endsWith("copilot_harness.cjs")) require("net").createServer(socket => socket.end()).listen(${providerPort}, "127.0.0.1").unref();`
     );
     const stubPath = path.join(dir, "copilot-stub.cjs");
@@ -5575,7 +6342,19 @@ const agentsDir = path.join(process.env.GH_AW_ENGINE_CWD || process.env.GITHUB_W
 const readAgents = dir => (fs.existsSync(dir) ? Object.fromEntries(fs.readdirSync(dir).filter(name => name.endsWith(".agent.md")).map(name => [name, fs.readFileSync(path.join(dir, name), "utf8")])) : {});
 const agentFiles = readAgents(agentsDir);
 const personalAgents = readAgents(path.join(process.env.COPILOT_HOME, "agents"));
-fs.writeFileSync(${JSON.stringify(startedPath)}, JSON.stringify({ args, agentFiles, personalAgents, subagentModels: process.env.GH_AW_COPILOT_SDK_SUBAGENT_MODELS || null }));
+fs.writeFileSync(
+  ${JSON.stringify(startedPath)},
+  JSON.stringify({
+    args,
+    agentFiles,
+    personalAgents,
+    wireApi: process.env.COPILOT_PROVIDER_WIRE_API,
+    copilotModel: process.env.COPILOT_MODEL || null,
+    multiProvider: process.env.GH_AW_COPILOT_SDK_MULTI_PROVIDER_JSON || null,
+    subagentModels: process.env.GH_AW_COPILOT_SDK_SUBAGENT_MODELS || null,
+    subagentEfforts: process.env.GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS || null,
+  })
+);
 if (args.includes("--session-id")) {
   const model = args.includes("--model") ? args[args.lastIndexOf("--model") + 1] : process.env.COPILOT_MODEL;
   const sessionDir = path.join(process.env.COPILOT_HOME, "session-state", args[args.indexOf("--session-id") + 1]);
@@ -5594,6 +6373,7 @@ process.stdout.write("done\\n");`
       ...harnessChildEnv,
       GH_AW_TMP_DIR: dir,
       TMPDIR: ostmp,
+      GITHUB_ACTIONS: "false",
       GITHUB_WORKSPACE: workspace,
       ...(noop ? { GH_AW_SAFE_OUTPUTS: safeOutputsPath } : {}),
       COPILOT_HOME: path.join(dir, "copilot-home"),
@@ -5615,11 +6395,16 @@ process.stdout.write("done\\n");`
       "GH_AW_SUB_AGENT_DIR",
       "GH_AW_SUB_AGENT_EXT",
       "GH_AW_COPILOT_SDK_SUBAGENT_MODELS",
+      "GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS",
+      "GH_AW_COPILOT_ROUTING_EFFORT",
+      "GH_AW_COPILOT_TIER_EFFORT",
+      "GH_AW_LLM_PROVIDER",
+      "GH_AW_MODEL_CATALOG",
     ])
       delete env[key];
     if (noop) env.GH_AW_SAFE_OUTPUTS = safeOutputsPath;
     Object.assign(env, { AWF_REFLECT_ENABLED: "1", GH_AW_AWF_CONFIG_PATH: awfConfigPath, COPILOT_MODEL: "gpt-5.3-codex", ...(sdk ? { COPILOT_SDK_URI: `http://127.0.0.1:${sdkPort}` } : {}) }, envOverrides);
-    const result = spawnSync(process.execPath, ["copilot_harness.cjs", process.execPath, ...(sdk ? [stubPath, sidecarPath] : [stubPath, "--prompt", "Hello"])], {
+    const result = spawnSync(process.execPath, ["copilot_harness.cjs", process.execPath, ...(sdk ? [stubPath, sidecarPath] : [stubPath, "--prompt", "Hello", ...cliArgs])], {
       cwd: path.dirname(require.resolve("./copilot_harness.cjs")),
       env,
       encoding: "utf8",
@@ -5627,10 +6412,19 @@ process.stdout.write("done\\n");`
     });
     return {
       result,
+      rootDir: dir,
+      ostmp,
       workspace,
       engineCwd,
       started: fs.existsSync(startedPath) ? JSON.parse(fs.readFileSync(startedPath, "utf8")) : null,
       records: readRecords(dir),
+      selectorRequests: fs.existsSync(selectorRequestsPath)
+        ? fs
+            .readFileSync(selectorRequestsPath, "utf8")
+            .trim()
+            .split("\n")
+            .map(line => JSON.parse(line))
+        : [],
       agentFile: name => fs.readFileSync(path.join(engineCwd, ".github/agents", name), "utf8"),
       personalAgentsDir: path.join(dir, "copilot-home", "agents"),
       gitStatus: () => require("child_process").execFileSync("git", ["status", "--porcelain"], { cwd: workspace, encoding: "utf8" }),
@@ -5641,6 +6435,530 @@ process.stdout.write("done\\n");`
     "haiku-whoami.agent.md": "---\nname: haiku-whoami\nmodel: claude-haiku-4.5\n---\nWho are you?\n",
     "mini54-whoami.agent.md": "---\nname: mini54-whoami\nmodel: gpt-5.4-mini\n---\nWho are you?\n",
   };
+
+  const selectorReflect = () => ({ ...recordedReflect(), model_selector: { endpoint: "/select-model", method: "POST", supported_providers: ["copilot", "openai"] } });
+  const autoAgent = "---\nname: reviewer\nmodel: auto\n---\nReview the changes.\n";
+  const resolvedAgent = model => `---\n${JSON.stringify({ model, name: "reviewer" })}\n---\nReview the changes.\n`;
+  const selected = (model, effort, endpoint = "/chat/completions", provider = "copilot") => ({
+    status: "selected",
+    provider,
+    wire_model: model,
+    endpoint,
+    effort,
+    tier: "standard",
+    selection_source: "tier_fallback",
+  });
+
+  it("uses the CLI main tier selection before resolving an automatic child with the active session effort", async () => {
+    const run = await runHarness({
+      reflect: selectorReflect(),
+      env: { COPILOT_MODEL: "auto" },
+      inlineAgents: {
+        "reviewer.agent.md": autoAgent,
+        "inherit.agent.md": "---\nname: inherit\nmodel: inherited\n---\nInherit the model.\n",
+        "no-model.agent.md": "---\nname: no-model\n---\nUse the default model.\n",
+      },
+      selectorResponses: [selected("claude-sonnet-5.5", "medium"), selected("claude-haiku-5.5", "medium")],
+    });
+    expect(run.result.status, run.result.stderr).toBe(0);
+    expect(run.selectorRequests).toEqual([
+      expect.objectContaining({ provider: "copilot", endpoints: ["/responses", "/chat/completions"] }),
+      { provider: "copilot", endpoints: ["/chat/completions"], candidate_models: ["claude-*"], supported_efforts: ["medium"], effort_override: "medium", allow_no_effort: false },
+    ]);
+    expect(run.started.args).toEqual(expect.arrayContaining(["--reasoning-effort", "medium"]));
+    expect(run.started.wireApi).toBe("completions");
+    expect(run.started.personalAgents).toEqual({ "reviewer.agent.md": resolvedAgent("claude-haiku-5.5") });
+    expect(run.agentFile("reviewer.agent.md")).toBe(autoAgent);
+    const { writeUnifiedSession } = require("./unified_session.cjs");
+    writeUnifiedSession({ rootDir: run.rootDir });
+    const events = fs
+      .readFileSync(path.join(run.rootDir, "usage", "aw_session.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map(line => JSON.parse(line));
+    expect(events.filter(event => event.type === "model.resolution").map(event => event.data)).toEqual([
+      expect.objectContaining({ role: "main", resolved_model: "claude-sonnet-5.5" }),
+      { engine: "copilot", role: "reviewer", configured_model: "auto", resolved_model: "claude-haiku-5.5", provider: "copilot", status: "resolved", cause: null, effort: "medium", tier: "standard", selection_source: "tier_fallback" },
+    ]);
+  });
+
+  it.each([
+    ["claude-haiku-5.5", "medium", "auto"],
+    ["claude-haiku-4.5", null, "auto?effort=auto"],
+  ])("constrains unset CLI effort to its default or omission (%s)", async (model, effort, requested) => {
+    const run = await runHarness({
+      reflect: selectorReflect(),
+      env: { COPILOT_MODEL: "claude-sonnet-5.5" },
+      inlineAgents: { "reviewer.agent.md": autoAgent.replace("model: auto", `model: ${requested}`) },
+      selectorResponses: [selected(model, effort)],
+    });
+    expect(run.result.status, run.result.stderr).toBe(0);
+    expect(run.selectorRequests).toEqual([{ provider: "copilot", endpoints: ["/chat/completions"], candidate_models: ["claude-*"], supported_efforts: ["medium"] }]);
+    expect(run.started.args).not.toContain("--reasoning-effort");
+    expect(run.started.personalAgents["reviewer.agent.md"]).toBe(resolvedAgent(model));
+    expect(run.records).toContainEqual(expect.objectContaining({ role: "reviewer", configured_model: requested, resolved_model: model, effort, selection_source: "tier_fallback" }));
+  });
+
+  it("reports an invalid native CLI effort flag before requesting a child selection", async () => {
+    const run = await runHarness({
+      reflect: selectorReflect(),
+      env: { COPILOT_MODEL: "claude-sonnet-5.5" },
+      cliArgs: ["--reasoning-effort", "auto"],
+      inlineAgents: { "reviewer.agent.md": autoAgent },
+    });
+    expect(run.result.status).toBe(1);
+    expect(run.result.stderr).toContain("Unsupported Copilot CLI --reasoning-effort value 'auto'. Omit the flag to use the CLI default.");
+    expect(run.started).toBeNull();
+    expect(run.selectorRequests).toEqual([]);
+  });
+
+  it("keeps the configured provider and endpoint when the CLI main model family is unknown", async () => {
+    const reflect = selectorReflect();
+    Object.assign(
+      reflect.endpoints.find(endpoint => endpoint.provider === "openai"),
+      { configured: true, models: ["deployment-alias", "gpt-5.3-codex"] }
+    );
+    const run = await runHarness({
+      reflect,
+      env: { COPILOT_MODEL: "deployment-alias", GH_AW_LLM_PROVIDER: "openai", COPILOT_PROVIDER_WIRE_API: "responses" },
+      cliArgs: ["--reasoning-effort=low"],
+      inlineAgents: { "reviewer.agent.md": autoAgent },
+      selectorResponses: [selected("gpt-5.3-codex", "low", "/responses", "openai")],
+    });
+    expect(run.result.status, run.result.stderr).toBe(0);
+    expect(run.selectorRequests).toEqual([{ provider: "openai", endpoints: ["/responses"], supported_efforts: ["low"], effort_override: "low", allow_no_effort: false }]);
+    expect(run.started.personalAgents["reviewer.agent.md"]).toBe(resolvedAgent("gpt-5.3-codex"));
+  });
+
+  it.each([
+    [undefined, "/chat/completions", "claude-haiku-5.5"],
+    ["responses", "/responses", "gpt-5.3-codex"],
+  ])("constrains the child to %s wire API inferred for the main invocation", async (wireApi, endpoint, child) => {
+    const reflect = selectorReflect();
+    const main = reflect.endpoints.find(endpoint => endpoint.provider === "copilot");
+    main.models.push("deployment-alias");
+    if (wireApi) main.routing_models.push({ model_id: "deployment-alias", supported_endpoints: [endpoint], candidate_metadata_complete: true });
+    const run = await runHarness({
+      reflect,
+      env: { COPILOT_MODEL: "deployment-alias" },
+      inlineAgents: { "reviewer.agent.md": autoAgent },
+      selectorResponses: [selected(child, "medium", endpoint)],
+    });
+    expect(run.result.status, run.result.stderr).toBe(0);
+    expect(run.started.wireApi).toBe(wireApi);
+    expect(run.selectorRequests).toEqual([{ provider: "copilot", endpoints: [endpoint], supported_efforts: ["medium"] }]);
+    expect(run.started.personalAgents["reviewer.agent.md"]).toBe(resolvedAgent(child));
+  });
+
+  it("uses the compatibility alias when the configured provider does not support tier selection", async () => {
+    const run = await runHarness({
+      reflect: selectorReflect(),
+      inlineAgents: { "reviewer.agent.md": autoAgent },
+      selectorResponses: [{ status: "unsupported_provider", provider: "copilot" }],
+    });
+    expect(run.result.status, run.result.stderr).toBe(0);
+    expect(run.selectorRequests).toHaveLength(1);
+    expect(run.started.personalAgents["reviewer.agent.md"]).toBe(resolvedAgent("claude-sonnet-5.5"));
+    const record = run.records.find(record => record.role === "reviewer");
+    expect(record).toMatchObject({ status: "resolved", resolved_model: "claude-sonnet-5.5" });
+    expect(record).not.toHaveProperty("selection_source");
+  });
+
+  it.each([null, "high"])("rejects incompatible selected effort %s, failing startup only for a workflow-declared agent", async effort => {
+    const child = { "reviewer.agent.md": autoAgent };
+    const options = {
+      reflect: selectorReflect(),
+      env: { COPILOT_MODEL: "claude-sonnet-5.5" },
+      cliArgs: ["--reasoning-effort", "medium"],
+      selectorResponses: [selected("claude-haiku-5.5", effort)],
+    };
+    const repository = await runHarness({ ...options, agents: child });
+    expect(repository.result.status, repository.result.stderr).toBe(0);
+    expect(repository.started.personalAgents).toEqual({});
+    expect(repository.result.stderr).toContain("warning: repository agent 'reviewer'");
+    const declared = await runHarness({ ...options, inlineAgents: child });
+    expect(declared.result.status, declared.result.stderr).toBe(1);
+    expect(declared.started).toBeNull();
+    for (const run of [repository, declared]) {
+      expect(run.records).toContainEqual(expect.objectContaining({ role: "reviewer", status: "failed", cause: "no_eligible_candidate", selection_source: "tier_fallback" }));
+    }
+  });
+
+  it.each([false, true])("reserves the main role without overwriting its resolution (sdk=%s)", async sdk => {
+    const reserved = "---\nname: main\nmodel: auto\n---\nUse this custom role.\n";
+    const repoRun = await runHarness({ sdk, agents: { "main.agent.md": reserved }, reflect: selectorReflect() });
+    expect(repoRun.result.status, repoRun.result.stderr).toBe(0);
+    expect(repoRun.result.stderr).toMatch(/warning: repository agent 'main'.*reserved/);
+    expect(repoRun.selectorRequests).toEqual([]);
+    expect(repoRun.records).toEqual([expect.objectContaining({ role: "main", configured_model: "gpt-5.3-codex" })]);
+    const declared = await runHarness({ sdk, inlineAgents: { "main.agent.md": reserved.replace("model: auto\n", "") }, reflect: selectorReflect() });
+    expect(declared.result.status, declared.result.stderr).toBe(1);
+    expect(declared.result.stderr).toContain("sub-agent name 'main' is reserved");
+    expect(declared.started).toBeNull();
+    expect(declared.selectorRequests).toEqual([]);
+  });
+
+  it("SDK mode selects mixed-family automatic children, binds provider/endpoint/effort in SDK config, and publishes provenance", async () => {
+    const reflect = selectorReflect();
+    reflect.endpoints.find(endpoint => endpoint.provider === "copilot").model_metadata = ["gpt-5.6-luna", "claude-haiku-4.5"].map(id => ({ id, capabilities: { supports: { vision: true } } }));
+    const run = await runHarness({
+      sdk: true,
+      reflect,
+      env: { COPILOT_MODEL: "claude-sonnet-5.5" },
+      inlineAgents: {
+        "reviewer.agent.md": autoAgent,
+        "fast.agent.md": "---\nname: fast\nmodel: auto?effort=auto\n---\nFast check.\n",
+        "pinned.agent.md": "---\nname: pinned\nmodel: claude-haiku-4.5\n---\nPinned check.\n",
+        "inherit.agent.md": "---\nname: inherit\nmodel: inherited\n---\nInherit model.\n",
+        "no-model.agent.md": "---\nname: no-model\n---\nDefault model.\n",
+      },
+      selectorResponses: [
+        // Alphabetical order: fast runs before reviewer.
+        selected("claude-haiku-4.5", null, "/chat/completions"),
+        selected("gpt-5.6-luna", "high", "/responses"),
+      ],
+    });
+    expect(run.result.status, run.result.stderr).toBe(0);
+    expect(run.selectorRequests).toEqual([
+      { provider: "copilot", endpoints: ["/responses", "/chat/completions"], supported_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
+      { provider: "copilot", endpoints: ["/responses", "/chat/completions"], supported_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
+    ]);
+    const session = await captureHarnessSDKSession(run);
+    expect(session.model).toBe("copilot-completions/claude-sonnet-5.5");
+    expect(session.inference.providers).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: "copilot-responses", type: "openai", wireApi: "responses" }), expect.objectContaining({ name: "copilot-completions", type: "openai", wireApi: "completions" })])
+    );
+    expect(session.inference.models).toEqual(
+      expect.arrayContaining([
+        { id: "gpt-5.6-luna", provider: "copilot-responses", capabilities: { supports: { vision: true } } },
+        { id: "claude-haiku-4.5", provider: "copilot-completions", capabilities: { supports: { vision: true } } },
+      ])
+    );
+    const byName = Object.fromEntries(session.agents.definitions.map(agent => [agent.name, agent]));
+    expect(byName.reviewer).toMatchObject({ model: "copilot-responses/gpt-5.6-luna", reasoningEffort: "high" });
+    expect(byName.fast).toMatchObject({ model: "copilot-completions/claude-haiku-4.5" });
+    expect(byName.fast).not.toHaveProperty("reasoningEffort");
+    expect(byName.pinned).toMatchObject({ model: "copilot-completions/claude-haiku-4.5" });
+    expect(byName.pinned).not.toHaveProperty("reasoningEffort");
+    expect(byName.inherit).toMatchObject({ model: "copilot-completions/claude-sonnet-5.5" });
+    expect(byName["no-model"]).toMatchObject({ model: "copilot-completions/claude-sonnet-5.5" });
+
+    const { writeUnifiedSession } = require("./unified_session.cjs");
+    writeUnifiedSession({ rootDir: run.rootDir });
+    const events = fs
+      .readFileSync(path.join(run.rootDir, "usage", "aw_session.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map(line => JSON.parse(line));
+    expect(events.filter(event => event.type === "model.resolution").map(event => event.data)).toEqual([
+      expect.objectContaining({ role: "main", resolved_model: "claude-sonnet-5.5" }),
+      { engine: "copilot", role: "pinned", configured_model: "claude-haiku-4.5", resolved_model: "claude-haiku-4.5", provider: "copilot", status: "exact", cause: null },
+      { engine: "copilot", role: "fast", configured_model: "auto?effort=auto", resolved_model: "claude-haiku-4.5", provider: "copilot", status: "resolved", cause: null, effort: null, tier: "standard", selection_source: "tier_fallback" },
+      { engine: "copilot", role: "reviewer", configured_model: "auto", resolved_model: "gpt-5.6-luna", provider: "copilot", status: "resolved", cause: null, effort: "high", tier: "standard", selection_source: "tier_fallback" },
+    ]);
+  });
+
+  it("SDK mode narrows native OpenAI child selection to the bound wire API and rejects an incompatible endpoint", async () => {
+    const openaiReflect = () => ({
+      models_fetch_complete: true,
+      endpoints: [
+        {
+          provider: "openai",
+          configured: true,
+          models: ["gpt-4o", "gpt-4o-mini", "gpt-5.3-codex"],
+        },
+      ],
+      model_selector: { endpoint: "/select-model", method: "POST", supported_providers: ["copilot", "openai", "anthropic"] },
+    });
+    const okRun = await runHarness({
+      sdk: true,
+      reflect: openaiReflect(),
+      env: { COPILOT_MODEL: "gpt-4o", GH_AW_LLM_PROVIDER: "openai" },
+      inlineAgents: { "reviewer.agent.md": autoAgent },
+      selectorResponses: [selected("gpt-4o-mini", null, "/chat/completions", "openai")],
+    });
+    expect(okRun.result.status, okRun.result.stderr).toBe(0);
+    expect(okRun.selectorRequests).toEqual([{ provider: "openai", endpoints: ["/chat/completions"], supported_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] }]);
+    const session = await captureHarnessSDKSession(okRun);
+    expect(session.model).toBe("openai/gpt-4o");
+    expect(session.inference.providers).toEqual([expect.objectContaining({ name: "openai", type: "openai", wireApi: "completions" })]);
+    expect(session.inference.models).toContainEqual({ id: "gpt-4o-mini", provider: "openai" });
+    expect(session.agents.definitions).toEqual([expect.objectContaining({ name: "reviewer", model: "openai/gpt-4o-mini" })]);
+    expect(session.agents.definitions[0]).not.toHaveProperty("reasoningEffort");
+
+    // If AWF returns a Responses-only pick against the Chat Completions OpenAI binding,
+    // shared selector validation rejects it with unsupported_endpoint and fails closed.
+    const mismatchRun = await runHarness({
+      sdk: true,
+      reflect: openaiReflect(),
+      env: { COPILOT_MODEL: "gpt-4o", GH_AW_LLM_PROVIDER: "openai" },
+      inlineAgents: { "reviewer.agent.md": autoAgent },
+      selectorResponses: [selected("gpt-5.3-codex", "medium", "/responses", "openai")],
+    });
+    expect(mismatchRun.result.status, mismatchRun.result.stderr).toBe(1);
+    expect(mismatchRun.started).toBeNull();
+    expect(mismatchRun.records).toContainEqual(expect.objectContaining({ role: "reviewer", provider: "openai", status: "failed", cause: "unsupported_endpoint", selection_source: "tier_fallback" }));
+  });
+
+  it("SDK mode binds a dual-endpoint automatic child without making a sibling bare pin ambiguous", async () => {
+    const reflect = selectorReflect();
+    reflect.endpoints.find(endpoint => endpoint.provider === "copilot").model_metadata = [{ id: "gpt-5.3-codex", capabilities: { supports: { vision: true } } }];
+    const run = await runHarness({
+      sdk: true,
+      reflect,
+      env: { COPILOT_MODEL: "claude-sonnet-5.5" },
+      inlineAgents: {
+        // Alphabetical order: auto-child runs before z-pinned, so deferred model-entry binding is exercised.
+        "auto-child.agent.md": "---\nname: auto-child\nmodel: auto?effort=low\n---\nAuto.\n",
+        "z-pinned.agent.md": "---\nname: z-pinned\nmodel: gpt-5.3-codex\n---\nPinned.\n",
+      },
+      selectorResponses: [selected("gpt-5.3-codex", "low", "/chat/completions")],
+    });
+    expect(run.result.status, run.result.stderr).toBe(0);
+    expect(run.selectorRequests).toEqual([
+      { provider: "copilot", endpoints: ["/responses", "/chat/completions"], supported_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], effort_override: "low", allow_no_effort: false },
+    ]);
+    const session = await captureHarnessSDKSession(run);
+    expect(session.inference.models).toEqual(
+      expect.arrayContaining([
+        { id: "gpt-5.3-codex", provider: "copilot-responses", capabilities: { supports: { vision: true } } },
+        { id: "gpt-5.3-codex", provider: "copilot-completions", capabilities: { supports: { vision: true } } },
+      ])
+    );
+    const byName = Object.fromEntries(session.agents.definitions.map(agent => [agent.name, agent]));
+    expect(byName["auto-child"]).toMatchObject({ model: "copilot-completions/gpt-5.3-codex", reasoningEffort: "low" });
+    expect(byName["z-pinned"]).toMatchObject({ model: "copilot-responses/gpt-5.3-codex" });
+    expect(byName["z-pinned"]).not.toHaveProperty("reasoningEffort");
+  });
+
+  it("SDK mode rejects an omitted-effort child that lands on the main model when the main session sets reasoning effort", async () => {
+    const options = {
+      sdk: true,
+      reflect: selectorReflect(),
+      env: { COPILOT_MODEL: "auto" },
+      selectorResponses: [selected("gpt-5.6-luna", "high", "/responses"), selected("gpt-5.6-luna", null, "/responses")],
+    };
+    const declared = await runHarness({ ...options, inlineAgents: { "reviewer.agent.md": autoAgent } });
+    expect(declared.result.status, declared.result.stderr).toBe(1);
+    expect(declared.started).toBeNull();
+    expect(declared.records).toContainEqual(expect.objectContaining({ role: "reviewer", status: "failed", cause: "no_eligible_candidate", selection_source: "tier_fallback" }));
+
+    const repo = await runHarness({ ...options, agents: { "reviewer.agent.md": autoAgent } });
+    expect(repo.result.status, repo.result.stderr).toBe(0);
+    expect(repo.result.stderr).toContain("warning: repository agent 'reviewer'");
+    expect(JSON.parse(repo.started.subagentModels)).toEqual({});
+    expect(repo.records).toContainEqual(expect.objectContaining({ role: "reviewer", status: "failed", cause: "no_eligible_candidate", selection_source: "tier_fallback" }));
+  });
+
+  it("SDK mode supports multi-provider <provider>/auto and preserves shadowed auto, catalog opt-out, older AWF, and unsupported_provider", async () => {
+    const multiReflect = () => {
+      const r = selectorReflect();
+      r.endpoints.push({ provider: "anthropic", configured: true, models: ["claude-sonnet-5"] });
+      r.model_selector.supported_providers.push("anthropic");
+      return r;
+    };
+    const multiRun = await runHarness({
+      sdk: true,
+      reflect: multiReflect(),
+      inlineAgents: { "anth.agent.md": "---\nname: anth\nmodel: anthropic/auto?effort=medium\n---\nAnthropic child.\n" },
+      selectorResponses: [selected("claude-sonnet-5", "medium", "/v1/messages", "anthropic")],
+    });
+    expect(multiRun.result.status, multiRun.result.stderr).toBe(0);
+    expect(multiRun.selectorRequests).toEqual([{ provider: "anthropic", endpoints: ["/v1/messages"], supported_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], effort_override: "medium", allow_no_effort: false }]);
+    const multiSession = await captureHarnessSDKSession(multiRun);
+    expect(multiSession.inference.providers).toContainEqual(expect.objectContaining({ name: "anthropic", type: "anthropic" }));
+    expect(multiSession.agents.definitions).toContainEqual(expect.objectContaining({ name: "anth", model: "anthropic/claude-sonnet-5", reasoningEffort: "medium" }));
+
+    // Mismatched provider prefix when anthropic is not configured fails closed with zero selector requests.
+    const mismatched = await runHarness({
+      sdk: true,
+      reflect: selectorReflect(),
+      inlineAgents: { "anth.agent.md": "---\nname: anth\nmodel: anthropic/auto\n---\nAnthropic child.\n" },
+    });
+    expect(mismatched.result.status, mismatched.result.stderr).toBe(1);
+    expect(mismatched.selectorRequests).toEqual([]);
+    expect(mismatched.records).toContainEqual(expect.objectContaining({ role: "anth", provider: "anthropic", status: "failed", cause: "model_unavailable" }));
+
+    // Workflow-defined models.auto shadows built-in auto and makes zero selector calls.
+    const shadowedAwfConfig = JSON.parse(fs.readFileSync(awfConfigFixturePath, "utf8"));
+    shadowedAwfConfig.apiProxy.models = { ...shadowedAwfConfig.apiProxy.models, auto: ["claude-haiku-4.5"] };
+    const shadowedAwfConfigPath = path.join(tempDir("copilot-shadowed-auto-"), "awf-config.json");
+    fs.writeFileSync(shadowedAwfConfigPath, JSON.stringify(shadowedAwfConfig));
+    const shadowed = await runHarness({
+      sdk: true,
+      reflect: selectorReflect(),
+      env: { GH_AW_AWF_CONFIG_PATH: shadowedAwfConfigPath, GH_AW_MODEL_ALIASES: JSON.stringify({ auto: ["claude-haiku-4.5"] }) },
+      inlineAgents: { "reviewer.agent.md": autoAgent },
+    });
+    expect(shadowed.result.status, shadowed.result.stderr).toBe(0);
+    expect(shadowed.selectorRequests).toEqual([]);
+    expect(JSON.parse(shadowed.started.subagentModels)).toEqual({ reviewer: "copilot-completions/claude-haiku-4.5" });
+
+    // engine.model-catalog: false makes zero selector calls.
+    const catalogOff = await runHarness({
+      sdk: true,
+      reflect: selectorReflect(),
+      env: { GH_AW_MODEL_CATALOG: "false" },
+      inlineAgents: { "reviewer.agent.md": "---\nname: reviewer\nmodel: claude-haiku-4.5\n---\nReview.\n" },
+    });
+    expect(catalogOff.result.status, catalogOff.result.stderr).toBe(0);
+    expect(catalogOff.selectorRequests).toEqual([]);
+
+    // Older AWF without model_selector falls back to legacy alias resolution with zero selector calls.
+    const olderAwf = await runHarness({
+      sdk: true,
+      reflect: recordedReflect(),
+      inlineAgents: { "reviewer.agent.md": autoAgent },
+    });
+    expect(olderAwf.result.status, olderAwf.result.stderr).toBe(0);
+    expect(olderAwf.selectorRequests).toEqual([]);
+    expect(JSON.parse(olderAwf.started.subagentModels)).toEqual({ reviewer: "copilot-completions/claude-sonnet-5.5" });
+
+    // unsupported_provider falls back to compatibility resolution without selection_source.
+    const unsupported = await runHarness({
+      sdk: true,
+      reflect: selectorReflect(),
+      inlineAgents: { "reviewer.agent.md": autoAgent },
+      selectorResponses: [{ status: "unsupported_provider", provider: "copilot" }],
+    });
+    expect(unsupported.result.status, unsupported.result.stderr).toBe(0);
+    expect(unsupported.selectorRequests).toHaveLength(1);
+    expect(JSON.parse(unsupported.started.subagentModels)).toEqual({ reviewer: "copilot-completions/claude-sonnet-5.5" });
+    const record = unsupported.records.find(entry => entry.role === "reviewer");
+    expect(record).toMatchObject({ status: "resolved", resolved_model: "claude-sonnet-5.5" });
+    expect(record).not.toHaveProperty("selection_source");
+  });
+
+  it("SDK mode warns without aborting on an invalid effort in an optional repository agent and skips unloadable agent files before selection", async () => {
+    const invalidEffortRepo = await runHarness({
+      sdk: true,
+      reflect: selectorReflect(),
+      agents: { "reviewer.agent.md": "---\nname: reviewer\nmodel: auto?effort=bogus\n---\nReview.\n" },
+    });
+    expect(invalidEffortRepo.result.status, invalidEffortRepo.result.stderr).toBe(0);
+    expect(invalidEffortRepo.selectorRequests).toEqual([]);
+    expect(invalidEffortRepo.result.stderr).toContain("warning: repository agent 'reviewer'");
+    expect(JSON.parse(invalidEffortRepo.started.subagentModels)).toEqual({});
+    expect(invalidEffortRepo.records).toContainEqual(expect.objectContaining({ role: "reviewer", status: "failed", cause: "no_eligible_candidate", selection_source: "tier_fallback" }));
+
+    const badToolsAgent = "---\nname: broken\ntools:\n  - 123\nmodel: auto\n---\nBroken tools.\n";
+    const badToolsRun = await runHarness({
+      sdk: true,
+      reflect: selectorReflect(),
+      agents: { "broken.agent.md": badToolsAgent },
+      selectorResponses: [selected("gpt-5.6-luna", "high", "/responses")],
+    });
+    expect(badToolsRun.result.status, badToolsRun.result.stderr).toBe(0);
+    expect(badToolsRun.selectorRequests).toEqual([]);
+    expect(badToolsRun.result.stderr).toContain("agent tools must be a list of names or a comma-separated string");
+    expect(badToolsRun.records.filter(entry => entry.role === "broken")).toEqual([]);
+
+    // Reserved `main` is still rejected even if its tools field is malformed.
+    const badToolsMain = await runHarness({
+      sdk: true,
+      reflect: selectorReflect(),
+      inlineAgents: { "main.agent.md": "---\nname: main\ntools:\n  - 123\n---\nReserved.\n" },
+    });
+    expect(badToolsMain.result.status, badToolsMain.result.stderr).toBe(1);
+    expect(badToolsMain.result.stderr).toContain("sub-agent name 'main' is reserved");
+    expect(badToolsMain.started).toBeNull();
+
+    // Inherited GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS is overwritten with "{}" when an automatic child selects effort: null.
+    const clearedEffortRun = await runHarness({
+      sdk: true,
+      reflect: selectorReflect(),
+      env: { COPILOT_MODEL: "claude-sonnet-5.5", GH_AW_COPILOT_SDK_SUBAGENT_EFFORTS: JSON.stringify({ reviewer: "high" }) },
+      inlineAgents: { "reviewer.agent.md": autoAgent },
+      selectorResponses: [selected("claude-haiku-4.5", null, "/chat/completions")],
+    });
+    expect(clearedEffortRun.result.status, clearedEffortRun.result.stderr).toBe(0);
+    expect(JSON.parse(clearedEffortRun.started.subagentEfforts)).toEqual({});
+    const clearedSession = await captureHarnessSDKSession(clearedEffortRun);
+    expect(clearedSession.agents.definitions[0]).not.toHaveProperty("reasoningEffort");
+  });
+
+  it("SDK mode binds multi-endpoint selections to the model's matching baseUrl, fails closed on ambiguity, and avoids crashing unmapped repository agents", async () => {
+    const tmpDir = tempDir("copilot-sdk-multi-ep-");
+    const env = { AWF_REFLECT_ENABLED: "1", GH_AW_TMP_DIR: tmpDir };
+    const providerConfig = {
+      model: "copilot-responses/gpt-5.4",
+      providers: [
+        { name: "copilot-responses", type: "openai", baseUrl: "http://api-proxy:10002", wireApi: "responses" },
+        { name: "copilot-completions", type: "openai", baseUrl: "http://api-proxy:10002", wireApi: "completions" },
+        { name: "copilot-responses-1", type: "openai", baseUrl: "http://api-proxy:10003", wireApi: "responses" },
+        { name: "copilot-completions-1", type: "openai", baseUrl: "http://api-proxy:10003", wireApi: "completions" },
+      ],
+      models: [
+        { id: "gpt-5.4", provider: "copilot-responses" },
+        { id: "gpt-5.3-codex", provider: "copilot-completions-1", capabilities: { supports: { vision: true } } },
+      ],
+    };
+    const multiReflect = {
+      models_fetch_complete: true,
+      endpoints: [
+        { provider: "copilot", configured: true, models: ["gpt-5.4"] },
+        { provider: "copilot", configured: true, models: ["gpt-5.3-codex"] },
+      ],
+      model_selector: { endpoint: "/select-model", method: "POST", supported_providers: ["copilot"] },
+    };
+    const resolutions = await resolveCopilotSubagentModels({
+      agents: [{ name: "reviewer", model: "auto", declared: true }],
+      reflectData: multiReflect,
+      providerConfig,
+      fetchSelectModel: vi.fn(async () => Response.json(selected("gpt-5.3-codex", "medium", "/responses"))),
+      env,
+      logger: () => {},
+    });
+    expect(resolutions[0].model).toBe("copilot-responses-1/gpt-5.3-codex");
+    expect(providerConfig.models).toContainEqual({
+      id: "gpt-5.3-codex",
+      provider: "copilot-responses-1",
+      capabilities: { supports: { vision: true } },
+    });
+
+    const noVisionConfig = {
+      ...providerConfig,
+      models: [{ id: "gpt-5.3-codex", provider: "copilot-completions-1" }],
+    };
+    await resolveCopilotSubagentModels({
+      agents: [{ name: "reviewer", model: "auto", declared: true }],
+      reflectData: multiReflect,
+      providerConfig: noVisionConfig,
+      modelsJson: { providers: { "github-copilot": { models: { "gpt-5.3-codex": { capabilities: { supports: { vision: true } } } } } } },
+      fetchSelectModel: vi.fn(async () => Response.json(selected("gpt-5.3-codex", "medium", "/responses"))),
+      env,
+      logger: () => {},
+    });
+    expect(noVisionConfig.models).toContainEqual({ id: "gpt-5.3-codex", provider: "copilot-responses-1" });
+
+    // Unlisted model across two distinct endpoints is ambiguous and fails closed.
+    await expect(
+      resolveCopilotSubagentModels({
+        agents: [{ name: "ambiguous", model: "auto", declared: true }],
+        reflectData: multiReflect,
+        providerConfig,
+        fetchSelectModel: vi.fn(async () => Response.json(selected("unlisted-model", "medium", "/responses"))),
+        env,
+        logger: () => {},
+      })
+    ).rejects.toMatchObject({ name: "ModelAliasResolutionError", reason: "unsupported_endpoint" });
+
+    // An unmapped repository agent (e.g. skipped reserved `main`) whose raw pin becomes dual-endpoint
+    // after an automatic child binds the second wire API falls back to sessionModel instead of crashing.
+    const repoMainRun = await runHarness({
+      sdk: true,
+      reflect: selectorReflect(),
+      env: { COPILOT_MODEL: "claude-sonnet-5.5" },
+      agents: { "main.agent.md": "---\nname: main\nmodel: gpt-5.3-codex\n---\nRepo main.\n" },
+      inlineAgents: { "auto-child.agent.md": "---\nname: auto-child\nmodel: auto\n---\nAuto.\n" },
+      selectorResponses: [selected("gpt-5.3-codex", "low", "/chat/completions")],
+    });
+    expect(repoMainRun.result.status, repoMainRun.result.stderr).toBe(0);
+    const repoMainSession = await captureHarnessSDKSession(repoMainRun);
+    const byName = Object.fromEntries(repoMainSession.agents.definitions.map(agent => [agent.name, agent]));
+    expect(byName["auto-child"]).toMatchObject({ model: "copilot-completions/gpt-5.3-codex", reasoningEffort: "low" });
+    expect(byName.main).toMatchObject({ model: "copilot-completions/claude-sonnet-5.5" });
+  });
 
   it.each([false, true])("case 3 end to end: a dead declared sub-agent model stops the harness before Copilot starts (sdk=%s)", async sdk => {
     const run = await runHarness({ sdk, inlineAgents: smokeAgents });
@@ -5758,5 +7076,350 @@ process.stdout.write("done\\n");`
       expect(run.started).toBeNull();
       expect(run.records).toEqual([{ engine: "copilot", role: "opus", configured_model: "claude-opus-4.8", resolved_model: null, provider: "copilot", status: "failed", cause: "model_unavailable" }]);
     });
+  });
+});
+
+describe("Copilot non-routed AWF POST /select-model and unlisted-pin recovery handoff", () => {
+  const { applyCopilotTierSelector, resolveCopilotInvocationModel } = require("./copilot_harness.cjs");
+  const selectorReflect = {
+    models_fetch_complete: true,
+    endpoints: [{ provider: "copilot", configured: true, models_url: "http://api-proxy:10002/models", models: ["gpt-5.6-luna", "claude-sonnet-5"] }],
+    model_selector: { endpoint: "/select-model", method: "POST", supported_providers: ["copilot"] },
+  };
+
+  it("CLI mode replaces -m auto in place, honors runtime wire API and --reasoning-effort, and preserves COPILOT_PROVIDER_WIRE_MODEL", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-tier-cli-"));
+    try {
+      expect(resolveCopilotInvocationModel(["-m", "auto", "--prompt", "hi"], "")).toEqual({ model: "auto", hasOverride: true });
+
+      let body = null;
+      const env = { AWF_REFLECT_ENABLED: "1", GH_AW_TMP_DIR: tmpDir, COPILOT_MODEL: "auto" };
+      const res = await applyCopilotTierSelector({
+        args: ["-m", "auto", "--prompt", "hi"],
+        copilotSDKMode: false,
+        awfReflectData: selectorReflect,
+        configuredModel: "auto",
+        configuredWireAPI: "responses",
+        env,
+        fetchImpl: async (_url, init) => {
+          body = JSON.parse(String(init?.body || "{}"));
+          return /** @type {any} */ {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: "selected", provider: "copilot", wire_model: "gpt-5.6-luna", endpoint: "/responses", effort: "medium", tier: "standard", selection_source: "tier_fallback" }),
+          };
+        },
+        logger: () => {},
+      });
+      expect(body).toEqual({
+        provider: "copilot",
+        endpoints: ["/responses"],
+        supported_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      });
+      expect(res.selected).toBe(true);
+      expect(res.args).toEqual(["-m", "gpt-5.6-luna", "--prompt", "hi", "--reasoning-effort", "medium"]);
+      expect(env.COPILOT_MODEL).toBe("gpt-5.6-luna");
+
+      const fetchSkipped = vi.fn();
+      const wirePin = await applyCopilotTierSelector({
+        args: [],
+        copilotSDKMode: false,
+        awfReflectData: selectorReflect,
+        configuredModel: "auto",
+        env: { AWF_REFLECT_ENABLED: "1", COPILOT_PROVIDER_WIRE_MODEL: "gpt-5.6-sol", GH_AW_TMP_DIR: tmpDir },
+        fetchImpl: fetchSkipped,
+        logger: () => {},
+      });
+      expect(wirePin.selected).toBe(false);
+      expect(fetchSkipped).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("SDK mode carries selected provider and endpoint into qualification and sets GH_AW_COPILOT_TIER_EFFORT", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-tier-sdk-"));
+    try {
+      const env = { AWF_REFLECT_ENABLED: "1", GH_AW_TMP_DIR: tmpDir, COPILOT_MODEL: "" };
+      const res = await applyCopilotTierSelector({
+        args: [],
+        copilotSDKMode: true,
+        awfReflectData: selectorReflect,
+        configuredModel: "",
+        env,
+        fetchImpl: async () => /** @type {any} */ ({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: "selected", provider: "copilot", wire_model: "gpt-5.6-luna", endpoint: "/responses", effort: "xhigh", tier: "standard", selection_source: "tier_fallback" }),
+        }),
+        logger: () => {},
+      });
+      expect(res.selected).toBe(true);
+      expect(res.sdkQualifiedModel).toBe("copilot-responses/gpt-5.6-luna");
+      expect(env.GH_AW_COPILOT_ROUTING_EFFORT).toBe("xhigh");
+      expect(env.GH_AW_COPILOT_TIER_EFFORT).toBe("1");
+
+      // Stale initial /reflect (models: null) must refresh once and bind the validated selector pick.
+      const staleReflect = {
+        models_fetch_complete: false,
+        endpoints: [{ provider: "copilot", configured: true, models_url: "http://api-proxy:10002/models", models: null }],
+        model_selector: selectorReflect.model_selector,
+      };
+      const refetch = vi.fn().mockResolvedValue(selectorReflect);
+      const sdkConfig = await resolveCopilotSDKMultiProvider({
+        configuredModel: res.sdkQualifiedModel,
+        requestedModel: "",
+        routed: false,
+        tierSelected: true,
+        wireApi: "responses",
+        reflectData: staleReflect,
+        refetchReflectData: refetch,
+        logger: () => {},
+      });
+      expect(refetch).toHaveBeenCalledTimes(1);
+      expect(sdkConfig.model).toBe("copilot-responses/gpt-5.6-luna");
+
+      // Even if the bounded refresh still has no inventory (models: null), a validated selector pick binds directly.
+      const emptyRefresh = vi.fn().mockResolvedValue(staleReflect);
+      const directBound = await resolveCopilotSDKMultiProvider({
+        configuredModel: res.sdkQualifiedModel,
+        requestedModel: "",
+        routed: false,
+        tierSelected: true,
+        wireApi: "responses",
+        reflectData: staleReflect,
+        refetchReflectData: emptyRefresh,
+        logger: () => {},
+      });
+      expect(directBound.model).toBe("copilot-responses/gpt-5.6-luna");
+      expect(directBound.providers).toContainEqual(expect.objectContaining({ name: "copilot-responses", wireApi: "responses" }));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips POST /select-model and binds literal auto verbatim when engine.model-catalog is false", async () => {
+    const fetchImpl = vi.fn();
+    const env = { AWF_REFLECT_ENABLED: "1", GH_AW_MODEL_CATALOG: "false" };
+    const skipped = await applyCopilotTierSelector({
+      args: [],
+      copilotSDKMode: true,
+      awfReflectData: selectorReflect,
+      configuredModel: "auto",
+      env,
+      fetchImpl,
+      logger: () => {},
+    });
+    expect(skipped.selected).toBe(false);
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    const bound = await resolveCopilotSDKMultiProvider({
+      configuredModel: "auto",
+      requestedModel: "auto",
+      reflectData: selectorReflect,
+      env,
+      logger: () => {},
+    });
+    expect(bound.model).toBe("copilot-completions/auto");
+  });
+
+  it("hands off an unlisted concrete pin to AWF recovery when binding is unambiguous and fails clearly when ambiguous", async () => {
+    const recoveryReflect = {
+      models_fetch_complete: true,
+      endpoints: [{ provider: "copilot", configured: true, models_url: "http://api-proxy:10002/models", models: ["gpt-5.6-luna"] }],
+      model_fallback_effective: { copilot: { enabled: true, excludeEngines: [], suppressed: false } },
+    };
+    const handedOff = await resolveCopilotSDKMultiProvider({
+      configuredModel: "retired-model",
+      requestedModel: "retired-model",
+      reflectData: recoveryReflect,
+      refetchReflectData: async () => recoveryReflect,
+      modelsJson: { providers: { "github-copilot": { models: { "retired-model": { capabilities: { supports: { vision: true } } } } } } },
+      logger: () => {},
+    });
+    expect(handedOff.model).toBe("copilot-completions/retired-model");
+    expect(handedOff.models).toContainEqual({
+      id: "retired-model",
+      provider: "copilot-completions",
+      capabilities: { supports: { vision: true } },
+    });
+    const unknownHandoff = await resolveCopilotSDKMultiProvider({
+      configuredModel: "retired-model-utility",
+      requestedModel: "retired-model-utility",
+      reflectData: recoveryReflect,
+      refetchReflectData: async () => recoveryReflect,
+      modelsJson: { providers: { "github-copilot": { models: { "retired-model": { capabilities: { supports: { vision: true } } } } } } },
+      logger: () => {},
+    });
+    expect(unknownHandoff.models).toContainEqual({ id: "retired-model-utility", provider: "copilot-completions" });
+    const conflictingReflect = {
+      ...recoveryReflect,
+      endpoints: [{ ...recoveryReflect.endpoints[0], model_metadata: [{ id: "retired-model", capabilities: { supports: { vision: false } } }] }],
+    };
+    const conflictingHandoff = await resolveCopilotSDKMultiProvider({
+      configuredModel: "retired-model",
+      requestedModel: "retired-model",
+      reflectData: conflictingReflect,
+      refetchReflectData: async () => conflictingReflect,
+      modelsJson: { providers: { "github-copilot": { models: { "retired-model": { capabilities: { supports: { vision: true } } } } } } },
+      logger: () => {},
+    });
+    expect(conflictingHandoff.models).toContainEqual({ id: "retired-model", provider: "copilot-completions" });
+
+    // Unlisted native OpenAI pin with explicit wireApi carries wireApi into the SDK provider entry.
+    const openaiReflect = {
+      models_fetch_complete: true,
+      endpoints: [{ provider: "openai", configured: true, models_url: "http://api-proxy:10000/v1/models", models: ["gpt-4o"] }],
+      model_fallback_effective: { openai: { enabled: false, excludeEngines: [], suppressed: false } },
+    };
+    const openaiHandoff = await resolveCopilotSDKMultiProvider({
+      configuredModel: "openai/retired-openai-model",
+      requestedModel: "openai/retired-openai-model",
+      wireApi: "responses",
+      reflectData: openaiReflect,
+      awfConfig: { apiProxy: { fallbackModels: ["gpt-5.6-luna"] } },
+      refetchReflectData: async () => openaiReflect,
+      logger: () => {},
+    });
+    expect(openaiHandoff.model).toBe("openai/retired-openai-model");
+    expect(openaiHandoff.providers).toContainEqual(expect.objectContaining({ name: "openai", wireApi: "responses" }));
+    expect(openaiHandoff.models).toContainEqual({ id: "retired-openai-model", provider: "openai" });
+
+    const anthropicReflect = {
+      models_fetch_complete: true,
+      endpoints: [{ provider: "anthropic", configured: true, models_url: "http://api-proxy:10001/v1/models", models: ["claude-sonnet-4.6"] }],
+      model_fallback_effective: { anthropic: { enabled: true, excludeEngines: [], suppressed: false } },
+    };
+    const anthropicHandoff = await resolveCopilotSDKMultiProvider({
+      configuredModel: "anthropic/retired-model",
+      requestedModel: "anthropic/retired-model",
+      reflectData: anthropicReflect,
+      refetchReflectData: async () => anthropicReflect,
+      logger: () => {},
+    });
+    expect(anthropicHandoff.models).toContainEqual({ id: "retired-model", provider: "anthropic" });
+
+    // Without explicit wireApi, unlisted native OpenAI pin infers wireApi from its own catalog metadata
+    // instead of inheriting completions from an unrelated model (gpt-4o) in /reflect.
+    const inferredOpenaiHandoff = await resolveCopilotSDKMultiProvider({
+      configuredModel: "openai/gpt-5.3-codex",
+      requestedModel: "openai/gpt-5.3-codex",
+      reflectData: openaiReflect,
+      modelsJson: { providers: { openai: { models: { "gpt-5.3-codex": { wire_api: "responses" } } } } },
+      awfConfig: { apiProxy: { fallbackModels: ["openai/gpt-5.6-luna"] } },
+      refetchReflectData: async () => openaiReflect,
+      logger: () => {},
+    });
+    expect(inferredOpenaiHandoff.model).toBe("openai/gpt-5.3-codex");
+    expect(inferredOpenaiHandoff.providers).toContainEqual(expect.objectContaining({ name: "openai", wireApi: "responses" }));
+
+    // Unlisted native OpenAI deployment without explicit wireApi or catalog metadata fails clearly
+    // instead of guessing completions.
+    const unknownOpenaiLogs = [];
+    const unknownOpenaiExit = vi.spyOn(process, "exit").mockImplementation(code => {
+      throw new Error(`exit ${code}`);
+    });
+    try {
+      await expect(
+        resolveCopilotSDKMultiProvider({
+          configuredModel: "openai/custom-deployment",
+          requestedModel: "openai/custom-deployment",
+          reflectData: openaiReflect,
+          modelsJson: { providers: {} },
+          awfConfig: { apiProxy: { fallbackModels: ["openai/gpt-5.6-luna"] } },
+          refetchReflectData: async () => openaiReflect,
+          logger: msg => unknownOpenaiLogs.push(msg),
+        })
+      ).rejects.toThrow("exit 1");
+      expect(unknownOpenaiLogs.join("\n")).toContain("Cannot determine wire API for unlisted openai model 'openai/custom-deployment'");
+    } finally {
+      unknownOpenaiExit.mockRestore();
+    }
+
+    const multiProviderReflect = {
+      models_fetch_complete: true,
+      endpoints: [
+        { provider: "copilot", configured: true, models_url: "http://api-proxy:10002/models", models: ["gpt-5.6-luna"] },
+        { provider: "openai", configured: true, models_url: "http://api-proxy:10000/v1/models", models: ["gpt-5.6-sol"] },
+      ],
+      model_fallback_effective: {
+        copilot: { enabled: true, excludeEngines: [], suppressed: false },
+        openai: { enabled: true, excludeEngines: [], suppressed: false },
+      },
+    };
+    const logs = [];
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation(code => {
+      throw new Error(`exit ${code}`);
+    });
+    try {
+      await expect(
+        resolveCopilotSDKMultiProvider({
+          configuredModel: "retired-model",
+          requestedModel: "retired-model",
+          reflectData: multiProviderReflect,
+          refetchReflectData: async () => multiProviderReflect,
+          logger: msg => logs.push(msg),
+        })
+      ).rejects.toThrow("exit 1");
+      expect(logs.join("\n")).toContain("Cannot bind unlisted model 'retired-model' unambiguously across multiple configured providers");
+    } finally {
+      exitSpy.mockRestore();
+    }
+  });
+
+  it("uses POST /select-model during threat detection only for explicit/inherited auto when catalog is enabled", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-detection-selector-"));
+    try {
+      const skippedFetch = vi.fn();
+      // Default detection alias, empty model, model-catalog: false, unsandboxed, and older AWF make zero selector calls.
+      for (const [configuredModel, env, reflect] of [
+        ["detection", { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "detection", GH_AW_TMP_DIR: tmpDir }, selectorReflect],
+        ["", { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "detection", GH_AW_TMP_DIR: tmpDir }, selectorReflect],
+        ["auto", { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "detection", GH_AW_MODEL_CATALOG: "false", GH_AW_TMP_DIR: tmpDir }, selectorReflect],
+        ["auto", { GH_AW_PHASE: "detection", GH_AW_TMP_DIR: tmpDir }, selectorReflect],
+        ["auto", { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "detection", GH_AW_TMP_DIR: tmpDir }, { endpoints: selectorReflect.endpoints }],
+      ]) {
+        const skipped = await applyCopilotTierSelector({
+          args: ["--prompt", "scan"],
+          copilotSDKMode: false,
+          awfReflectData: reflect,
+          configuredModel,
+          env,
+          fetchImpl: skippedFetch,
+          logger: () => {},
+        });
+        expect(skipped.selected).toBe(false);
+      }
+      expect(skippedFetch).not.toHaveBeenCalled();
+
+      // Explicit/inherited auto during detection calls POST /select-model and does not write agent/model-resolution.json.
+      let capturedBody = null;
+      const env = { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "detection", GH_AW_TMP_DIR: tmpDir };
+      const selected = await applyCopilotTierSelector({
+        args: ["--prompt", "scan"],
+        copilotSDKMode: false,
+        awfReflectData: selectorReflect,
+        configuredModel: "copilot/auto?effort=low",
+        env,
+        fetchImpl: async (_url, init) => {
+          capturedBody = JSON.parse(String(init?.body || "{}"));
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: "selected", provider: "copilot", wire_model: "gpt-6-sol", endpoint: "/responses", effort: "low", tier: "standard", selection_source: "tier_fallback" }),
+          };
+        },
+        logger: () => {},
+      });
+      expect(selected.selected).toBe(true);
+      expect(capturedBody).toMatchObject({ provider: "copilot", effort_override: "low" });
+      expect(env.COPILOT_MODEL).toBe("gpt-6-sol");
+      expect(env.COPILOT_PROVIDER_WIRE_API).toBe("responses");
+      expect(selected.args).toContain("--reasoning-effort");
+      expect(selected.args).toContain("low");
+      expect(fs.existsSync(path.join(tmpDir, "agent", "model-resolution.json"))).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

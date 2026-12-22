@@ -9,6 +9,103 @@ This page covers pull-request-focused safe outputs: [`create-pull-request`](#pul
 
 `create-pull-request`, `push-to-pull-request-branch`, and `merge-pull-request` enforce [Protected Files](#protected-files) by default. For other safe-output types, see [Safe Outputs](/gh-aw/reference/safe-outputs/).
 
+## Pull request artifacts (`create-pull-request-artifact:`)
+
+:::caution[Experimental]
+`gh aw compile` warns when you enable `create-pull-request-artifact`. Its configuration and behavior may change during GitHub's public preview.
+:::
+
+Publish a report on the PR's **Artifacts** tab with the [GitHub.com public preview](https://docs.github.com/en/pull-requests/reference/pull-request-artifacts). Enable **Pull Request Artifacts** in your account's feature preview. The trusted safe-output job needs `pull-requests: write`; the agent does not. Fork PR tokens may be read-only. No CLI extension or writable GitHub MCP server is required.
+
+```yaml wrap
+safe-outputs:
+  create-pull-request-artifact:
+    max: 3
+    max-size: 16kb
+    allowed-types: [generic, embedded_html]
+    allowed-extensions: [.md, .html, .png]
+    max-attachments: 2
+    max-attachments-size: 12kb
+    target: triggering
+```
+
+`max` counts attempts across the run (1–5, default 1). `allowed-types` defaults to both types. Use `[generic]` for Markdown only. `target` defaults to the triggering PR. A fixed PR number or `"*"` selects another PR in the same repository. With `"*"`, pass `pull_request_number` on every call. If the event does not include that PR's head, read the PR **before** evaluating it and pass the evaluated `head_sha`. The publisher compares it with the live head and rejects stale reports. A push racing the final write cannot move the report to the new commit.
+
+Use the same `name` and `artifact_type` for subsequent versions. The name belongs to the authenticated publisher, not the workflow. Workflows using the same bot should choose distinct names. A type change needs a new name. GitHub retains version history. Use a PR comment for conversation, a check run for pass/fail status, an Actions artifact for downloadable files tied to a run, or an artifact attestation for signed provenance. A PR artifact is review evidence, not proof that a check passed.
+
+### Verify Markdown and interactive HTML
+
+Save this workflow as `.github/workflows/pr-evidence.md` in a test repository with a configured engine. Compile with `gh aw compile pr-evidence` and commit both the source and lock file. Open a same-repository PR and compare the two reports with its head SHA. Expand the HTML report, then push another commit. Check that the same reports have new versions and that the previous versions still reference the original SHA. Set `staged: true` under `create-pull-request-artifact` to validate without publishing or uploading.
+
+```aw wrap
+---
+on:
+  pull_request:
+    types: [opened, synchronize]
+permissions:
+  contents: read
+  pull-requests: read
+tools:
+  github:
+    toolsets: [pull_requests, repos]
+safe-outputs:
+  create-pull-request-artifact:
+    max: 2
+---
+# Verify the change
+
+Inspect the changed files at the event's PR head, not the merge commit.
+Call create_pull_request_artifact twice. Do not claim tests you did not run.
+
+1. Use name "Verification", artifact_type "generic", and Markdown content
+   describing the checks performed and any remaining uncertainty.
+2. Use name "Code tour", artifact_type "embedded_html", and HTML content
+   with one expandable section per change, for example:
+   <details><summary>Parser</summary><p>Explain the change here.</p></details>
+```
+
+### Include visual evidence
+
+For a visual regression workflow, have the screenshot step save cropped, nonsensitive PNGs directly in `/tmp/gh-aw/agent/`. Supply basenames only, not paths or URLs.
+
+```aw wrap
+---
+on:
+  pull_request:
+    types: [opened, synchronize]
+permissions:
+  contents: read
+  pull-requests: read
+safe-outputs:
+  create-pull-request-artifact:
+    allowed-types: [generic]
+---
+# Compare screenshots
+
+If before.png and after.png were captured for this comparison, call
+create_pull_request_artifact with name "Visual comparison",
+content "![Before](before.png)\n\n![After](after.png)" and
+attachments ["before.png", "after.png"]. Otherwise report missing evidence.
+```
+
+### Content limits and troubleshooting
+
+Pass exactly one of `content` or `file` (a basename in `/tmp/gh-aw/agent/`). Use `allowed-types` to restrict the published format, including inline reports. `allowed-extensions` filters local filenames only. It matches the final extension case-insensitively against lowercase entries such as `.md`. Omit it to accept any UTF-8 report filename. If you set it, include `.png` to permit screenshots. Other attachment formats are never allowed.
+
+| Setting | Per-report limit | Default and maximum |
+|---|---|---|
+| `max-size` | UTF-8 body bytes before and after sanitization, including final image URLs | 32 KiB |
+| `max-attachments` | Distinct PNGs in Markdown; set `0` to disable | 3 |
+| `max-attachments-size` | Combined PNG bytes before base64 encoding | 32 KiB |
+
+Use positive byte counts or sizes such as `1536` or `1.5kb` for either size setting. The complete serialized agent output, including base64 images and other requests, must fit the 64 KiB threat-detection budget. These are **gh-aw limits**, not guaranteed GitHub API limits. Use Actions artifacts for larger files or video. Review screenshots for sensitive pixels; removing metadata cannot redact what is visible.
+
+GitHub's preview reference does not specify a stable script or network sandbox. gh-aw allows attribute-free HTML report fragments with headings, paragraphs, lists, tables, inline formatting, and interactive `details`/`summary` elements. It rejects scripts, CSS, external resource elements, and HTML attachments. Escape literal `<` as `&lt;`. Never include credentials, unfiltered logs, or private workflow data.
+
+AI threat detection reviews the PR target, complete report (including file contents), links, and attachment records. A warning, failure, or missing verdict blocks both screenshot uploads and publication. Detection does not guarantee that screenshot pixels are free of secrets.
+
+For authorization or not-found errors, check repository access and preview availability. Wait for the rate limit to reset before rerunning. If the outcome is indeterminate, inspect the Artifacts tab first: retrying can create another version. Uploads occur before publication, so an interrupted run can leave an unreferenced upload.
+
 ## Pull Request Creation (`create-pull-request:`)
 
 Creates a PR with the agent's code changes. If PR creation is blocked (for example, by organization settings), it falls back to opening an issue; set `fallback-as-issue: false` to disable this. The default `max: 1` is a **per-workflow-run quota shared by all agents and sub-agents**, not a per-agent limit. Raise `max` when parallel agents or multiple independent PRs are needed. Excess `create_pull_request` calls are rejected.
@@ -40,13 +137,14 @@ safe-outputs:
     auto-close-issue: false       # don't auto-add "Fixes #N" to PR description (default: true)
     normalize-closing-keywords: true # strip backticks around recognized issue-closing keywords in PR body text
     preserve-branch-name: true    # omit random salt suffix from branch name (default: false)
-    recreate-ref: true            # force-recreate remote branch when it already exists (requires preserve-branch-name; default: false)
+    recreate-ref: true            # replace an existing remote branch in place (requires preserve-branch-name; default: false)
     exclude-lock-yml: true        # omit compiled workflow locks (default: false)
     excluded-files:               # strip these files from the patch entirely
       - "**/*.lock"
       - "dist/**"
     max-patch-files: 300          # max unique files in the patch (default: 100)
     max-patch-size: 2048          # max patch size in KB (default: 4096)
+    max-artifacts: 1              # opt in to PR artifacts per created PR (default: 0; max: 5)
     github-token: ${{ secrets.UPSTREAM_PR_TOKEN }} # optional credential for upstream PR creation
     head-github-token: ${{ secrets.FORK_PUSH_TOKEN }} # optional credential for fork branch writes
     head-github-app:                 # optional GitHub App to mint the fork credential at runtime
@@ -59,15 +157,37 @@ safe-outputs:
 
 `target-repo` names the upstream repository that owns the base branch. `head-repo`, when set, names the automation-owned fork that receives the pushed branch. When they differ, the created PR uses an owner-qualified head (`fork-owner:branch`), and both repositories must be allowlisted. See [Cross-Repository Operations](/gh-aw/reference/cross-repository/) for `target-repo`, `allowed-repos`, and authentication.
 
+When a separate fork uses `head-github-token` or `head-github-app` to publish the branch, the upstream credential opens the PR with maintainer edits disabled (`maintainer_can_modify: false`). This avoids asking the upstream credential to grant write access to the fork, but upstream maintainers can no longer push fixes to that fork branch. Existing PRs keep their current maintainer edit setting.
+
 ### Steering issues
 
 Configure steering independently at [`safe-outputs.steer`](/gh-aw/reference/safe-outputs/#steering-issues-steer). Steering does not pre-create or override a branch, so `branch-prefix`, cross-repository targets, branch policies, multiple outputs, and checkout configuration behave as usual.
+
+### Caution review credentials
+
+`create-pull-request.review` optionally supplies a separate identity for the automated `REQUEST_CHANGES` review posted when protected-files `request-review` or detection caution requires independent review. This does not change `reviewers` or `team-reviewers`, which request human or bot reviewers.
+
+```aw wrap
+safe-outputs:
+  create-pull-request:
+    protected-files: request-review
+    review:
+      github-token: ${{ secrets.CAUTION_REVIEW_TOKEN }}
+```
+
+Alternatively, replace `review.github-token` with `review.github-app`, using the standard `client-id` and `private-key` fields. Configure exactly one credential, belonging to an identity distinct from the PR author, with `pull-requests: write` on the upstream PR repository. Use a different GitHub App or PAT user: another token from the same App still has the same bot identity. The App token requests only that permission and is revoked after the job. It defaults to `target-repo` (or the current repository); for multiple or dynamic targets, configure the App's `owner` and `repositories` with the target repository names, not `owner/repo` slugs. Org-wide `repositories: ["*"]` and extra App permissions are not supported here.
+
+Reviewer App tokens are prepared before the safe-output handler runs, even when no caution review is needed. This incurs a token request and may emit a nonfatal authentication warning on ordinary runs; the token is only used for caution reviews. Repository names must be nonempty literals, not expressions, so an unset variable cannot grant installation-wide access.
+
+Review credentials are available only in the trusted safe-output job, never to the agent, and are used only to publish the caution review. Checkout, branch writes, PR creation, labels, and reviewer requests retain their existing credentials. Without `review`, the PR author's client remains the default. Review-only App preparation and minting failures do not stop PR creation or unrelated safe outputs. If review credentials are unavailable at publication time (for example, minting failed or was skipped by `ignore-if-missing`) or review publication fails, the PR remains created with a warning; the handler never substitutes a `COMMENT` review or falls back to the author's credentials. Auto-merge remains disabled for caution PRs even when the review succeeds.
 
 ### Branch targeting
 
 `base-branch` sets the PR target. It defaults to `github.base_ref` on pull request events and `github.ref_name` on push events. To let the agent pick the target at runtime, use `allowed-base-branches`: the agent's `base` value is accepted only if it matches a configured glob.
 
-`allowed-branches` restricts which _source_ branch names the agent may use. The effective branch (agent-provided, or the checkout branch as a fallback) must match a configured glob.
+`allowed-branches` restricts which _source_ branch names the agent may use. The effective branch (agent-provided, or the checkout branch as a fallback) must match a configured glob before `branch-prefix` is applied. For example, with `branch-prefix: signed/` and `allowed-branches: ["*"]`, `fix-foo` is accepted and the resulting branch starts with `signed/fix-foo`, but `fix/foo` is rejected. `*` matches within a single segment, while `**` also matches across `/`.
+
+Previously, `allowed-branches: ["*"]` also accepted names containing `/`. To retain that behavior, replace `"*"` with `"**"` or list the specific patterns to allow.
 
 ### Stacked pull requests
 
@@ -93,7 +213,7 @@ Behavior:
 - A `base` that names a branch from a PR created earlier in the same run is accepted without `allowed-base-branches`. It resolves to the branch actually pushed, which is salted unless `preserve-branch-name: true` is set. Any other `base` override requires `allowed-base-branches`.
 - The base branch must exist before the PR is created, or the output fails.
 - Circular dependencies are rejected.
-- The PR body records the stack: a `Depends on #N` reference for each same-run dependency, and a `<!-- gh-aw-stack: ... -->` comment holding `base`, `stack_position`, `stack_root`, and `dependencies`.
+- The PR body records the stack: a `Depends on #N` reference for each same-run PR dependency, and a `<!-- gh-aw-stack: ... -->` comment. Its JSON keys are `base`, `position`, `root`, `dependencies`, and `depends_on`, when applicable. The output fields `stack_position` and `stack_root` become `position` and `root` in the marker.
 
 #### Disabling stacked pull requests (GitHub Enterprise Server)
 
@@ -124,7 +244,20 @@ safe-outputs:
 
 ### Branch naming
 
-By default, a random hex suffix is appended to the agent-provided branch name to avoid collisions. Set `preserve-branch-name: true` to omit it, for example in repositories that enforce naming conventions such as Jira keys. If the branch already exists on the remote, `recreate-ref: true` (which requires `preserve-branch-name`) force-deletes and recreates it. Use this for long-lived branches whose previous PR was merged.
+By default, a random hex suffix is appended to the agent-provided branch name to avoid collisions. Set `preserve-branch-name: true` to omit it, for example in repositories that enforce naming conventions such as Jira keys. With `recreate-ref: true`, an existing branch is replaced in place only if its head has not changed since the collision check. A rejected push leaves the branch and its open pull request intact. After a successful replacement, the handler reuses an open pull request with the same head and base. Repository rules must permit the update and, for signed pushes, creation of a temporary branch.
+
+Before replacement, an existing pull request must match the configured draft state. When independent review is required, replacement is refused if auto-merge is enabled, approvals exist, or those conditions cannot be verified. Protected changes configured to fall back to an issue use an artifact instead of replacing an existing branch. Reused pull requests receive the current title and body.
+
+### Pull request artifacts on creation
+
+`create_pull_request` can publish [pull request artifacts](#pull-request-artifacts-create-pull-request-artifact) on the PR it creates, without enabling `create-pull-request-artifact`. Set `max-artifacts` to 1–5 to opt in, then pass up to that many entries in `artifacts`; the default is `0` (disabled). If `create-pull-request-artifact` is configured, its allowed types, extensions, and size limits also apply to inline reports. Each entry otherwise uses the same default size limits:
+
+```text wrap
+create_pull_request with title "Fix flaky retry", body "...", temporary_id "aw_fix",
+  artifacts [{ name: "Verification", file: "verification.md", attachments: ["before.png", "after.png"] }]
+```
+
+Reference each attachment in Markdown as `![description](filename.png)`. `#aw_ID` references in artifact content, including the PR's own `temporary_id`, become real issue or PR numbers before publishing. Artifacts are published on the final PR head after the PR is created and only when threat detection succeeds, on GitHub.com, in the workflow repository. A failed artifact produces a warning and does not fail the PR. Staged runs do not publish artifacts.
 
 ### Patch limits
 
@@ -146,13 +279,27 @@ The agent's commits are packaged as a **git bundle** and uploaded as an Actions 
 
 1. Checks out the target repository at the base branch (shallow, depth 1), and fetches any additional `fetch:` refs declared in `checkout:` for that repository.
 2. Imports the bundle offline with `git bundle unbundle`. If prerequisite commits are missing, the handler fails by default. Provision the objects during authenticated checkout, or opt in to recovery with `allow-full-history-fetch: true` on that handler (see [Bundle prerequisites and history downloads](#bundle-prerequisites-and-history-downloads)).
-3. Publishes signed commits through GitHub's APIs and creates the PR. For a new branch, the first commit is created through the REST API, GitHub must verify its signature, and the branch is then created at that commit. Later commits use GraphQL `createCommitOnBranch`.
+3. Publishes signed commits through GitHub's APIs and creates the PR. By default, a new branch is created at the base commit, then commits are replayed with GraphQL `createCommitOnBranch`.
 
-The new branch appears already containing the proposed changes, rather than briefly pointing at the base commit. This avoids skipped or cancelled CI runs against the base. If GitHub does not verify the initial signature, the handler refuses to publish the branch.
+The default `initial-commit: graphql` restores GraphQL signing compatibility, but briefly publishes the branch at the base SHA. External CI can build that intermediate ref and overwrite the base commit's status with a skipped or cancelled result ([#76888](https://github.com/github/gh-aw/issues/76888)).
+
+GraphQL commits on new PR branches include a `GH-AW-Publication-ID` marker before the original commit body, preserving existing sign-off and co-author trailers. If GitHub does not acknowledge the write, gh-aw uses the marker, expected parent, submitted file changes, and verified signature to check the remote commit. If the check succeeds, PR creation continues without pushing that commit again. Otherwise, publication is reported as unconfirmed and PR creation stops. A configured CI-trigger commit is only added when exactly one new commit was confirmed; after recovery, the branch must still point to the verified tip.
+
+Set `initial-commit: rest` to create and verify the first commit before publishing the branch, so the new branch first appears containing the proposed changes. Remaining commits still use GraphQL. This option applies only to new branches with signed commits enabled; existing branches continue to use GraphQL.
+
+```yaml wrap
+safe-outputs:
+  create-pull-request:
+    initial-commit: rest
+```
+
+In REST mode, if GitHub does not verify the initial signature, the handler refuses to publish the branch and reports GitHub's sanitized verification reason; it does not retry with GraphQL or an unsigned push. Whether GitHub signs REST-created commits depends on the publishing credential class. Use a publishing credential whose REST commits GitHub verifies. Check handler-specific `github-token` overrides and, for fork branches, `head-github-token` or `head-github-app`: a shared `safe-outputs.github-app` does not replace them. `GITHUB_TOKEN` may not trigger follow-up CI without a separate trigger credential; see [Triggering CI](/gh-aw/reference/triggering-ci/). Maintainers can compare REST and GraphQL signing per credential class in an authorized disposable test repository with `scripts/probe-commit-signing.cjs`. Set `GITHUB_API_URL` and, if needed, `GITHUB_GRAPHQL_URL` for GitHub Enterprise Server. A cleanup warning means a temporary branch may remain; the probe exits unsuccessfully in that case.
 
 If the base advances between agent start and apply, the PR can be rebased when the necessary bundle objects are available. Otherwise, missing prerequisites fail the handler unless recovery is enabled. If a non-fast-forward race occurs during the push, the job creates a fallback PR from a temporary branch so no changes are lost.
 
 For unsigned bundle pushes, the handler validates against the exact pinned base tip. Older-ancestor baselines are opt-in through `allow-merged-base-baseline: true` under `safe-outputs.push-to-pull-request-branch`. That setting enables only bounded metadata discovery. It does not fetch base objects or enable history recovery.
+
+For incremental bundle pushes without file exclusions, the merge preview and bundle omit commits reachable from an independently verified pre-run base commit pinned outside the agent workspace. If that commit is unavailable or missing locally, both retain the full history for inspection. The push job validates the actual bundle independently. With `patch-format: am`, a merge is represented by a single patch from the old PR head to the resolved tree, so the patch still includes any net upstream file changes.
 
 An older **patch transport** (`git format-patch` / `git am --3way`) is used when bundle data is unavailable. If `--3way` cannot resolve cleanly against an updated base, the patch is applied at the agent's original base commit, and the PR UI shows the conflicts for manual resolution.
 
@@ -189,10 +336,13 @@ safe-outputs:
     target-repo: "owner/repo" # cross-repository
     required-labels: [automated]     # only update if PR has ALL these labels
     required-title-prefix: "[bot] "  # only update if PR title starts with this prefix
+    required-author: app/workflow-bot # only update PRs opened by this GitHub App
     github-token: ${{ secrets.SOME_CUSTOM_TOKEN }} # optional custom token for permissions
 ```
 
 **Target**: `"triggering"` (requires a PR event), `"*"` (any PR; the agent must supply `pull_request_number`), or a specific number.
+
+Set `required-author` to the GitHub login that must have opened the PR, or use `app/<slug>` for a GitHub App bot (whose login is `<slug>[bot]`). Comparisons are case-insensitive; a missing author or a different identity causes the update to be skipped.
 
 When `update-branch: true` is set, the handler calls the REST `pulls.updateBranch` API to merge the latest base branch into the PR branch before applying title or body updates. This requires `contents: write`. With `contents: read` only, the field cannot be used. It can also be used alone, with `title: false` and `body: false`, to update the branch without changing the description. If GitHub reports `There are no new commits on the base branch.` or `merge conflict between base and head`, the workflow logs a warning and continues.
 
@@ -340,6 +490,17 @@ safe-outputs:
 
 With `target: "*"`, the agent must supply `pull_request_number` in each call, or the comment fails. For cross-repository use, the agent can also supply `repo` (`owner/repo` format), which must match `target-repo` or appear in `allowed-repos`.
 
+An inline comment can include an optional `temporary_id`: `aw_` followed by 3 to 12 letters, digits, or underscores, with an optional leading `#`. Use a unique ID within the review, and reference it as a Markdown link destination in the summary:
+
+```jsonl wrap
+{"type":"create_pull_request_review_comment","temporary_id":"aw_find1","path":"src/a.ts","line":42,"body":"Validate this input before using it."}
+{"type":"submit_pull_request_review","event":"COMMENT","body":"- [Unvalidated input](#aw_find1) `src/a.ts:42`"}
+```
+
+The published summary links to the inline comment in the same review. Unresolved references stay unchanged and produce a warning. These IDs are not available in other outputs or inline comment bodies.
+
+If GitHub already has a pending review for the caller, gh-aw leaves it untouched, publishes the new review, then attempts one summary update after resolving comment URLs. The unresolved IDs may be briefly visible; if the update fails, they remain unchanged.
+
 ## Submit PR Review (`submit-pull-request-review:`)
 
 Submits a consolidated PR review. Inline comments buffered by `create-pull-request-review-comment` are included automatically.
@@ -365,6 +526,27 @@ Use `allowed-events` to control review decisions (`APPROVE`, `COMMENT`, `REQUEST
 If you allow `REQUEST_CHANGES`, set `supersede-older-reviews: true` to dismiss older blocking reviews from the same workflow after posting a clean `COMMENT` review with no inline findings. Only reviews older than the clean replacement are eligible. A new blocking review, or one with inline findings, does not dismiss earlier findings. This is best-effort. It uses a review-body provenance marker even when the visible footer is disabled.
 
 With `target: "*"`, the agent must supply `pull_request_number` in each call, or the review fails. For cross-repository use, the agent can supply `repo`, which must match `target-repo` or appear in `allowed-repos`.
+
+### Require a fresh review snapshot
+
+Set `require-fresh-snapshot: true` on either `submit-pull-request-review` or `create-pull-request-review-comment`. It protects the entire buffered review, including comment-only reviews. The default is `false`.
+
+```aw wrap
+on: pull_request
+safe-outputs:
+  create-pull-request-review-comment:
+  submit-pull-request-review:
+    require-fresh-snapshot: true
+    allowed-events: [COMMENT]
+```
+
+The expected head and base SHAs come from the `pull_request` or `pull_request_target` event. Only that event's PR can be reviewed in this mode. Missing snapshot data fails closed, and every `commit-id` supplied by either review handler must match the event's head SHA. This setting skips publication with `stale_review_snapshot` if either SHA changed or the PR closed after an open-PR trigger. For a closed-event trigger, unchanged SHAs still allow publication.
+
+For the same workflow, repository, PR, head and base, an already submitted complete review from the same authenticated account causes `duplicate_review_snapshot`. The lookup uses a marker in the review body, independent of the visible footer. If a matching marker is found but the publishing account cannot be verified, publication fails closed.
+
+A failed agent job, an explicit `report-incomplete`, or a request to continue later prevents publication. The compiler rejects `jobs.agent.continue-on-error: true` with this option because it can mask an agent failure. The marker is added only after all requested review outputs for the target have been accounted for, including across dependency passes. Rejected outputs for that target or an unknown target, unresolved summary links, dropped or moved inline findings, or size-redacted summaries or inline comments withhold the marker without blocking otherwise valid review publication. Pending, failed, and incomplete reviews do not block retries.
+
+GitHub does not accept a conditional review write for both SHAs. A branch can change between the final read and publication, and concurrent runs can both pass the deduplication check before either review is visible. This setting is a freshness check, not an atomic or exactly-once guarantee.
 
 ## Reply to PR Review Comment (`reply-to-pull-request-review-comment:`)
 
@@ -413,7 +595,7 @@ GitHub can return `Resource not accessible by integration` for `resolveReviewThr
 
 ## Push to PR Branch (`push-to-pull-request-branch:`)
 
-Pushes changes to a PR's branch. Gate pushes with `required-title-prefix` and `required-labels` so that only approved PRs receive changes. Set `max` above `1` to allow multiple pushes per run.
+Pushes changes to a PR's branch. Gate pushes with `required-author`, `required-title-prefix`, and `required-labels` so only PRs meeting the configured checks receive changes. Title prefixes and labels can be shared by unrelated PRs; `required-author` additionally checks the PR's GitHub author login. Set `max` above `1` to allow multiple pushes per run.
 
 :::caution[Fork PRs Are Restricted]
 This safe output can push only to same-repository PRs, or to fork-backed PRs whose head repository exactly matches the configured `head-repo`. Other contributor forks are unsupported and fail early with a clear error.
@@ -423,6 +605,7 @@ This safe output can push only to same-repository PRs, or to fork-backed PRs who
 safe-outputs:
   push-to-pull-request-branch:
     target: "*"                 # "triggering" (default), "*", or number
+    required-author: app/workflow-bot # only push to PRs opened by this GitHub App
     required-title-prefix: "[bot] "      # require title prefix
     required-labels: [automated]         # require all labels
     max: 3                      # max pushes per run (default: 1)
@@ -446,6 +629,8 @@ safe-outputs:
       private-key: ${{ secrets.FORK_APP_PRIVATE_KEY }}
 ```
 
+`required-author` is optional and compares the PR's GitHub login case-insensitively. Use `app/<slug>` to require a GitHub App bot author. If omitted, behavior is unchanged; when set, an absent or different author causes the push to be rejected before any branch write.
+
 Git commands (`checkout`, `branch`, `switch`, `add`, `rm`, `commit`, `merge`) are enabled automatically when this output is configured. An explicit `target` accepts a positive integer (`123`), a numeric string (`"123"`), or a hash-prefixed string (`"#123"`). With `target: "*"`, the same forms are accepted in the message's `pull_request_number` field. Quote hash-prefixed values in YAML so they are not read as comments.
 
 `create_pull_request` stages a patch for processing after the agent finishes, and its response does not return a PR number. A `push_to_pull_request_branch` call cannot target a PR created earlier in the same run, even with a `temporary_id`, because the branch is not yet available remotely. Push follow-up commits in a later run, once the PR exists.
@@ -462,6 +647,8 @@ This prevents failures from a wrong or synthetic branch name (see [issue #37835]
 With `signed-commits: true` (the default), pushes are replayed through GitHub's signed commit API. Set `signed-commits: false` only for repositories that do not require signed commits. That uses direct `git push`, which can preserve merge commits the signed API cannot represent. Both `create-pull-request` and `push-to-pull-request-branch` support this field.
 
 Signed replay checks each commit's synthesized file changes before it creates a remote branch or publishes commits. Each commit is limited to 4096 additions and deletions combined, within the configured patch limits. Exceeding that bound fails the push, with no unsigned fallback.
+
+For a signed incremental bundle push containing a merge, replay linearizes the resolved tree against the original PR head. Although the compact preview can omit upstream history, signed publication still needs the full contents of additions absent from that head, including upstream-only files. Their decoded bytes count toward `max-patch-size` (4096 KB by default, or the configured override), so a large upstream addition can prevent publication even when the resolution is small.
 
 For unsigned bundle pushes, the handler pins the current PR base tip with an exact-ref, metadata-only `git ls-remote`. It then uses that tip to exempt the base's own changes from protected-file and history checks. Only the exact pinned tip qualifies. Other ancestors keep PR-head protection, because reachability does not prove a historical base state. Agent changes and conflict resolutions remain subject to every check. Agent-created octopus merges (three or more parents) are rejected. Discovery is bounded by per-command timeouts, output caps, and a small REST request budget. When a limit is reached, the handler keeps conservative PR-head validation. Discovery never fetches base objects or deepens a shallow checkout. Local bundle import denies all Git transports, including lazy promisor downloads. The push is append-only, so merge an already-provisioned base ref rather than rebasing existing PR commits.
 
@@ -640,7 +827,7 @@ safe-outputs:
         - .cursor/                # allow updates to the .cursor/ directory
 ```
 
-`exclude` entries match by **basename** (for example, `AGENTS.md`) or **path prefix** (for example, `.agents/`). To exclude only an exact repository path, start the entry with `/`. For example, `"/pyproject.toml"` allows the root file while `lib/foo/pyproject.toml` stays protected. Rooted entries also support globs, such as `"/.changeset/*.md"`. A dot-folder prefix such as `.cursor/` also opts that directory out of the top-level dot-folder rule. The remaining protected files still enforce the policy.
+`exclude` entries match by **basename** (for example, `AGENTS.md`) or **path prefix** (for example, `.agents/`). To exclude only an exact repository path, start the entry with `/`. For example, `"/pyproject.toml"` allows the root file while `lib/foo/pyproject.toml` stays protected. Rooted entries also support globs, such as `"/.changeset/*.md"`; in these globs, as in branch patterns, `**/` still requires at least one directory, so an exception never widens to the files directly above it. A dot-folder prefix such as `.cursor/` also opts that directory out of the top-level dot-folder rule. The remaining protected files still enforce the policy.
 
 :::tip[Workflows that update top-level Markdown files]
 `CHANGELOG.md` is excluded by default. If your workflow is designed to modify another root-level Markdown file, such as `README.md`, add it to `exclude`:
@@ -723,7 +910,7 @@ safe-outputs:
       - .github/aw/instructions.md  # only this one file may be modified
 ```
 
-Patterns support `*` (any characters except `/`) and `**` (any characters, including `/`):
+Patterns support `*` (any characters except `/`) and `**` (any characters, including `/`). In `allowed-files` and `excluded-files`, a whole `**/` segment matches zero or more directories:
 
 | Pattern | Matches |
 |---------|---------|
@@ -732,7 +919,8 @@ Patterns support `*` (any characters except `/`) and `**` (any characters, inclu
 | `go.*` | `go.mod`, `go.sum`, etc. at the root |
 | `.github/**` | All files under `.github/` at any depth |
 | `.github/workflows/*.yml` | Only YAML files directly in `.github/workflows/` |
-| `**/package.json` | `package.json` at any path depth |
+| `**/package.json` | `package.json` at any path depth, including the root |
+| `src/**/*.go` | Go files directly in `src/` and in any subdirectory |
 
 > [!NOTE]
 > When `allowed-files` is not set, only the `protected-files` policy applies, and all non-protected files are permitted.

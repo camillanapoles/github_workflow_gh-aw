@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/sandbox"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,7 +35,6 @@ mcp-servers:
 Use the MCP servers.
 `), 0600))
 			compiler := NewCompiler()
-			compiler.SetSkipValidation(true)
 			data, err := compiler.ParseWorkflowFile(file)
 			require.NoError(t, err)
 			output, _, _, err := compiler.generateYAML(data, file)
@@ -45,22 +45,6 @@ Use the MCP servers.
 			require.NotContains(t, output, "update-ca-certificates")
 		})
 	}
-}
-
-func TestMCPCACertFileValidation(t *testing.T) {
-	for _, value := range []any{"", false, "../ca.pem", "$(id)", "${{ secrets.CA }}"} {
-		config := map[string]any{"type": "http", "url": "https://example.com", "ca-cert-file": value}
-		require.ErrorContains(t, validateMCPRequirements("private", config, config), "ca-cert-file")
-	}
-	config := map[string]any{"container": "example/server", "ca-cert-file": "ca.pem"}
-	require.ErrorContains(t, validateMCPRequirements("private", config, config), "only supported for HTTP")
-	config = map[string]any{"url": "http://example.com", "ca-cert-file": "ca.pem"}
-	require.ErrorContains(t, validateMCPRequirements("private", config, config), "requires an HTTPS URL")
-	config["url"] = "https://example.com"
-	require.NoError(t, validateMCPRequirements("private", config, config))
-	require.Equal(t, "ca.pem", buildSchemaMCPConfig(config)["ca-cert-file"])
-	_, err := getRawMCPConfig(config)
-	require.NoError(t, err)
 }
 
 func TestMCPCACertFileTypedRoundTrip(t *testing.T) {
@@ -90,7 +74,7 @@ func TestMCPCACertFileTypedRoundTrip(t *testing.T) {
 }
 
 func TestMCPCACertFileOldGateway(t *testing.T) {
-	data := &WorkflowData{SandboxConfig: &SandboxConfig{MCP: &MCPGatewayRuntimeConfig{Version: "v0.4.34"}}}
+	data := &WorkflowData{Sandbox: SandboxConfig{MCP: &sandbox.MCPConfig{Version: "v0.4.34"}}}
 	tools := map[string]any{"private": map[string]any{"url": "https://private.example", "ca-cert-file": "ca.pem"}}
 	var output strings.Builder
 	err := generateMCPGatewaySetup(&output, tools, []string{"private"}, NewCopilotEngine(), data, false, nil)

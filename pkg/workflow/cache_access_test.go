@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/workflow/actions"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -180,8 +182,8 @@ func TestCompiledCacheAccessNonemptyDependencyArray(t *testing.T) {
 func TestBuildMainJobRejectsMalformedDependencyCache(t *testing.T) {
 	for _, cache := range []string{"cache: [", "other: []"} {
 		t.Run(cache, func(t *testing.T) {
-			compiler := NewCompiler()
-			job, err := compiler.buildMainJob(&WorkflowData{Cache: cache}, false)
+			compiler := newJobBuilderCompiler()
+			job, _, err := compiler.buildMainJob(&WorkflowData{Cache: cache}, activationResult{})
 			require.ErrorContains(t, err, "failed to parse cache configuration:")
 			assert.Nil(t, job)
 		})
@@ -190,13 +192,13 @@ func TestBuildMainJobRejectsMalformedDependencyCache(t *testing.T) {
 
 func TestCachePublisherRequiresDetectionAcceptance(t *testing.T) {
 	data := &WorkflowData{
-		CacheMemoryConfig: &CacheMemoryConfig{Caches: []CacheMemoryEntry{{ID: "default"}}},
+		Tools: &ToolsConfig{Memory: memory.Config{Cache: &CacheMemoryConfig{Caches: []CacheMemoryEntry{{ID: "default"}}}}},
 	}
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	job, err := compiler.buildUpdateCacheMemoryJob(data, true)
 	require.NoError(t, err)
 	require.NotNil(t, job)
-	node, err := ParseExpression(stripExpressionWrapper(job.If))
+	node, err := conditions.ParseExpression(conditions.StripExpressionWrapper(job.If))
 	require.NoError(t, err)
 	for _, agent := range []string{"success", "failure", "cancelled", "skipped", ""} {
 		for _, detection := range []string{"success", "failure", "cancelled", "skipped", ""} {
@@ -227,7 +229,7 @@ func assertDependencyCacheTrustGates(t *testing.T, agent map[string]any) {
 			if step["name"] != "Cache (dependencies)" {
 				continue
 			}
-			condition, err := ParseExpression(stripExpressionWrapper(step["if"].(string)))
+			condition, err := conditions.ParseExpression(conditions.StripExpressionWrapper(step["if"].(string)))
 			require.NoError(t, err)
 			if evaluateCacheTrustGate(t, condition, map[string]string{"github.event_name": event}) {
 				activeActions = append(activeActions, step["uses"].(string))
@@ -255,16 +257,16 @@ func cacheAccessTestAllowsWrite(event string) bool {
 	}
 }
 
-func evaluateCacheTrustGate(t *testing.T, node ConditionNode, values map[string]string) bool {
+func evaluateCacheTrustGate(t *testing.T, node conditions.ConditionNode, values map[string]string) bool {
 	t.Helper()
 	switch node := node.(type) {
-	case *AndNode:
+	case *conditions.AndNode:
 		return evaluateCacheTrustGate(t, node.Left, values) && evaluateCacheTrustGate(t, node.Right, values)
-	case *OrNode:
+	case *conditions.OrNode:
 		return evaluateCacheTrustGate(t, node.Left, values) || evaluateCacheTrustGate(t, node.Right, values)
-	case *NotNode:
+	case *conditions.NotNode:
 		return !evaluateCacheTrustGate(t, node.Child, values)
-	case *ExpressionNode:
+	case *conditions.ExpressionNode:
 		if property, expected, found := strings.Cut(node.Expression, " != '"); found {
 			expected, quoted := strings.CutSuffix(expected, "'")
 			require.True(t, quoted)
@@ -309,9 +311,9 @@ Test cache access separation.
 	require.NoError(t, os.WriteFile(path, []byte(source), 0600))
 	compiler := NewCompiler()
 	compiler.gitRoot = dir
-	compiler.SetSkipValidation(true)
-	compiler.SetGHESCompat(ghes)
-	compiler.SetDryRun(dryRun)
+	compiler.skipValidation = true
+	compiler.ghesCompatFromCLI = ghes
+	compiler.dryRun = dryRun
 	require.NoError(t, compiler.CompileWorkflow(path))
 	content, err := os.ReadFile(filepath.Join(dir, "cache.lock.yml"))
 	require.NoError(t, err)

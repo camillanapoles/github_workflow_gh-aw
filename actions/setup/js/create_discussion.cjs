@@ -32,11 +32,8 @@ const { parseBoolTemplatable, parseIntTemplatable } = require("./templatable.cjs
 const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
 const { generateHistoryLink, generateHistoryUrl } = require("./generate_history_link.cjs");
 const { MAX_LABELS } = require("./constants.cjs");
-const { fetchAllRepoLabels } = require("./github_api_helpers.cjs");
+const { fetchAllRepoLabels, applyIssueLabelChanges } = require("./github_api_helpers.cjs");
 const { resolveDefaultMentions, resolveMentionsForItem } = require("./resolve_mentions_from_payload.cjs");
-const { captureDiscussionDelivery } = require("./work_queue_native_creation_delivery.cjs");
-const { graphEffectIdentity } = require("./work_queue_effect_client.cjs");
-const { currentClaimHandle } = require("./work_queue_claim_scope.cjs");
 
 /**
  * Fetch repository ID and discussion categories for a repository
@@ -179,41 +176,27 @@ async function fetchLabelIds(githubClient, owner, repo, labelNames) {
 
 /**
  * Applies labels to a discussion using GraphQL
+ * @param {string} owner - Repository owner
+ * @param {string} repo - Repository name
  * @param {string} discussionId - Discussion node ID
- * @param {string[]} labelIds - Array of label node IDs to add
+ * @param {Array<{name: string, id: string}>} labels - Repository labels to add
  * @returns {Promise<boolean>} True if labels were applied successfully
  */
-async function applyLabelsToDiscussion(githubClient, discussionId, labelIds, effectIds = []) {
-  if (!labelIds || labelIds.length === 0) {
+async function applyLabelsToDiscussion(githubClient, owner, repo, discussionId, labels) {
+  if (!labels || labels.length === 0) {
     return true; // Nothing to do
   }
 
   try {
-    const addLabelsMutation = `
-      mutation($labelableId: ID!, $labelIds: [ID!]!) {
-        addLabelsToLabelable(input: {
-          labelableId: $labelableId,
-          labelIds: $labelIds
-        }) {
-          labelable {
-            id
-            labels(first: 10) {
-              nodes {
-                name
-              }
-            }
-          }
-        }
-      }
-    `;
-
-    const mutationResult = await githubClient.graphql(addLabelsMutation, {
+    const appliedLabels = await applyIssueLabelChanges(githubClient, {
+      owner,
+      repo,
       labelableId: discussionId,
-      labelIds: labelIds,
+      labelsToAdd: labels.map(label => ({ name: label.name })),
+      labelsToRemove: [],
+      repositoryLabels: labels,
     });
-    if (currentClaimHandle()) effectIds.push(graphEffectIdentity(addLabelsMutation, { labelableId: discussionId, labelIds }, mutationResult));
 
-    const appliedLabels = mutationResult?.addLabelsToLabelable?.labelable?.labels?.nodes || [];
     core.info(`Successfully applied ${appliedLabels.length} labels to discussion`);
     return true;
   } catch (error) {
@@ -659,8 +642,6 @@ async function main(config = {}) {
     // an issue — the discussion already exists.
     /** @type {any} */
     let createdDiscussion = null;
-    const effectIds = [];
-    const cleanup = [];
 
     try {
       const createDiscussionMutation = `
@@ -687,7 +668,6 @@ async function main(config = {}) {
         title: title,
         body: body,
       });
-      if (currentClaimHandle()) effectIds.push(graphEffectIdentity(createDiscussionMutation, { repositoryId: repoInfo.repositoryId, categoryId, title, body }, mutationResult));
 
       const discussion = mutationResult.createDiscussion.discussion;
       if (!discussion) {
@@ -711,7 +691,7 @@ async function main(config = {}) {
           core.info(`Attempting to close older discussions for ${qualifiedItemRepo}#${discussion.number} using ${searchKey}`);
           try {
             const closedDiscussions = await closeOlderDiscussionsFunc(
-              github,
+              githubClient,
               repoParts.owner,
               repoParts.repo,
               workflowId,
@@ -720,8 +700,7 @@ async function main(config = {}) {
               workflowName,
               runUrl,
               callerWorkflowId,
-              closeOlderKey,
-              cleanup
+              closeOlderKey
             );
             if (closedDiscussions.length > 0) {
               core.info(`Closed ${closedDiscussions.length} older discussion(s)`);
@@ -740,8 +719,7 @@ async function main(config = {}) {
         core.info(`Applying ${discussionLabels.length} labels to discussion: ${discussionLabels.join(", ")}`);
         const labelIdsData = await fetchLabelIds(githubClient, repoParts.owner, repoParts.repo, discussionLabels);
         if (labelIdsData.length > 0) {
-          const labelIds = labelIdsData.map(l => l.id);
-          const labelsApplied = await applyLabelsToDiscussion(githubClient, discussion.id, labelIds, effectIds);
+          const labelsApplied = await applyLabelsToDiscussion(githubClient, repoParts.owner, repoParts.repo, discussion.id, labelIdsData);
           if (labelsApplied) {
             core.info(`✓ Applied labels: ${labelIdsData.map(l => l.name).join(", ")}`);
           }
@@ -750,18 +728,14 @@ async function main(config = {}) {
         }
       }
 
-      return captureDiscussionDelivery(
-        {
-          success: true,
-          repo: qualifiedItemRepo,
-          number: discussion.number,
-          url: discussion.url,
-          temporaryId,
-          body,
-        },
-        message,
-        { id: discussion.id, number: discussion.number, url: discussion.url, repository: qualifiedItemRepo, repositoryNodeId: repoInfo.repositoryId, category: categoryId, title, body, labels: discussionLabels, effectIds, cleanup }
-      );
+      return {
+        success: true,
+        repo: qualifiedItemRepo,
+        number: discussion.number,
+        url: discussion.url,
+        temporaryId,
+        body,
+      };
     } catch (error) {
       const errorMessage = getErrorMessage(error);
 
@@ -789,30 +763,14 @@ async function main(config = {}) {
       const resolvedDiscussion = createdDiscussion || partialDiscussion;
       if (resolvedDiscussion) {
         core.warning(`Discussion ${qualifiedItemRepo}#${resolvedDiscussion.number} was created but a post-creation operation failed: ${errorMessage}`);
-        return captureDiscussionDelivery(
-          {
-            success: true,
-            repo: qualifiedItemRepo,
-            number: resolvedDiscussion.number,
-            url: resolvedDiscussion.url,
-            temporaryId,
-            body,
-          },
-          message,
-          {
-            id: resolvedDiscussion.id,
-            number: resolvedDiscussion.number,
-            url: resolvedDiscussion.url,
-            repository: qualifiedItemRepo,
-            repositoryNodeId: repoInfo.repositoryId,
-            category: categoryId,
-            title,
-            body,
-            labels: discussionLabels,
-            effectIds,
-            cleanup,
-          }
-        );
+        return {
+          success: true,
+          repo: qualifiedItemRepo,
+          number: resolvedDiscussion.number,
+          url: resolvedDiscussion.url,
+          temporaryId,
+          body,
+        };
       }
 
       // Check if this is a permissions error and fallback is enabled

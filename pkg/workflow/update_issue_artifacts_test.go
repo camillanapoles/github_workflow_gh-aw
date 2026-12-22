@@ -11,7 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/actions/setup"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/goccy/go-yaml"
 )
 
@@ -42,12 +44,12 @@ func TestUpdateIssueArtifactLimits(t *testing.T) {
 			if err := yaml.Unmarshal([]byte("update-issue:\n    "+tc.config+"\n"), &outputMap); err != nil {
 				t.Fatal(err)
 			}
-			cfg := NewCompiler().parseUpdateIssuesConfig(outputMap)
-			if cfg == nil || cfg.artifactSizeParseError != nil {
+			cfg := decodedConfig(outputMap).UpdateIssues
+			if cfg == nil || cfg.ArtifactSizeParseError != nil {
 				t.Fatalf("Expected valid update-issue configuration, got %+v", cfg)
 			}
-			if cfg.maxIssueArtifacts() != tc.count || cfg.maxIssueArtifactSize() != tc.size {
-				t.Fatalf("Parsed limits = %d, %d; want %d, %d", cfg.maxIssueArtifacts(), cfg.maxIssueArtifactSize(), tc.count, tc.size)
+			if cfg.EffectiveMaxIssueArtifacts() != tc.count || cfg.EffectiveMaxIssueArtifactSize() != tc.size {
+				t.Fatalf("Parsed limits = %d, %d; want %d, %d", cfg.EffectiveMaxIssueArtifacts(), cfg.EffectiveMaxIssueArtifactSize(), tc.count, tc.size)
 			}
 
 			dir := testutil.TempDir(t, "update-artifact-limits")
@@ -142,26 +144,13 @@ func TestUpdateIssueArtifactLimitsRejectInvalid(t *testing.T) {
 	}
 }
 
-func TestUpdateIssueArtifactSizeParseError(t *testing.T) {
-	cfg := NewCompiler().parseUpdateIssuesConfig(map[string]any{
-		"update-issue": map[string]any{"max-issue-artifact-size": "0.1kb"},
-	})
-	if cfg == nil || cfg.artifactSizeParseError == nil {
-		t.Fatal("Invalid human size must retain a parse error")
-	}
-	err := validateSafeOutputsMax(&SafeOutputsConfig{UpdateIssues: cfg})
-	if err == nil || !strings.Contains(err.Error(), "safe-outputs.update-issue.max-issue-artifact-size") {
-		t.Fatalf("Expected qualified artifact-size validation error, got %v", err)
-	}
-}
-
 func TestUpdateIssueArtifactOnlyToolEnabled(t *testing.T) {
-	cfg := NewCompiler().parseUpdateIssuesConfig(map[string]any{
+	cfg := decodedConfig(map[string]any{
 		"update-issue": map[string]any{
 			"body":                false,
 			"max-issue-artifacts": 2,
 		},
-	})
+	}).UpdateIssues
 	if cfg == nil || cfg.Title != nil || cfg.Status != nil || cfg.Body == nil || *cfg.Body {
 		t.Fatalf("Expected title/status/body updates disabled, got %+v", cfg)
 	}
@@ -169,7 +158,7 @@ func TestUpdateIssueArtifactOnlyToolEnabled(t *testing.T) {
 	if _, enabled := computeEnabledToolNames(data)["update_issue"]; !enabled {
 		t.Fatal("Artifact-only update_issue tool must remain enabled")
 	}
-	metaJSON, err := generateToolsMetaJSON(data, "")
+	metaJSON, err := generateToolsMetaJSON(new(workflowReadRecorder), data, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +176,8 @@ func TestUpdateIssueArtifactOnlyToolEnabled(t *testing.T) {
 			Required   []string       `json:"required"`
 		} `json:"inputSchema"`
 	}
-	if err := json.Unmarshal([]byte(safeOutputsToolsJSONContent), &tools); err != nil {
+	if err := json.Unmarshal([]byte(setup.SafeOutputsTools), &tools); err != nil {
+
 		t.Fatal(err)
 	}
 	found := false
@@ -208,11 +198,11 @@ func TestUpdateIssueArtifactOnlyToolEnabled(t *testing.T) {
 	if !found {
 		t.Fatal("Missing update_issue tool schema")
 	}
-	configJSON, err := GetValidationConfigJSONWithDataSchema([]string{"update_issue"}, nil, false, nil)
+	configJSON, err := safeoutputs.GetValidationConfigJSONWithDataSchema([]string{"update_issue"}, nil, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var configs map[string]TypeValidationConfig
+	var configs map[string]safeoutputs.TypeValidationConfig
 	if err := json.Unmarshal([]byte(configJSON), &configs); err != nil {
 		t.Fatal(err)
 	}

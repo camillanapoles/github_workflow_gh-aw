@@ -12,6 +12,9 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/aw"
+	"github.com/github/gh-aw/pkg/workflow/model"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -19,6 +22,27 @@ func TestMCPInspectIntervalSchedule(t *testing.T) {
 	workflowID := writeGraderRunWorkflow(t, "---\non:\n  schedule: every 2 days\n---\nTest.\n")
 	if err := InspectWorkflowMCP(context.Background(), workflowID, "", "", false, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDisplayDetailedToolInfoPlainConsoleOutput(t *testing.T) {
+	info := &parser.MCPServerInfo{
+		Tools: []*mcp.Tool{{
+			Name:         "example",
+			Description:  "Example tool",
+			InputSchema:  map[string]any{"type": "object"},
+			OutputSchema: map[string]any{"type": "object"},
+			Annotations:  &mcp.ToolAnnotations{ReadOnlyHint: true},
+		}},
+	}
+	output := captureAuditGroupStderr(t, func() { displayDetailedToolInfo(info, "example") })
+	for _, want := range []string{"📋 Name: example", "✅ Status: Allowed", "Read-only:", "Input Schema", "Output Schema", `"type": "object"`} {
+		if !strings.Contains(output, want) {
+			t.Errorf("missing %q in %q", want, output)
+		}
+	}
+	if strings.Contains(output, "**") || strings.Contains(output, "```") {
+		t.Errorf("unexpected Markdown markup in %q", output)
 	}
 }
 
@@ -193,7 +217,8 @@ func TestDisplayToolAllowanceHint(t *testing.T) {
 				},
 			},
 			expected: []string{
-				"To allow blocked tools",
+				"i To allow blocked tools",
+				"tools:\n  test-server:\n    allowed:\n      - tool1\n      - tool2\n      - tool3\n      - tool4\n",
 				"tools:",
 				"test-server:",
 				"allowed:",
@@ -216,7 +241,8 @@ func TestDisplayToolAllowanceHint(t *testing.T) {
 				},
 			},
 			expected: []string{
-				"All tools are currently allowed",
+				"i All tools are currently allowed",
+				"tools:\n  open-server:\n    allowed:\n      - tool1  # Allow only specific tools\n      - tool2\n",
 				"To restrict tools",
 				"tools:",
 				"open-server:",
@@ -237,17 +263,22 @@ func TestDisplayToolAllowanceHint(t *testing.T) {
 				},
 			},
 			expected: []string{
-				"All available tools are explicitly allowed",
+				"✓ All available tools are explicitly allowed",
 			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Capture output by redirecting stdout
-			// For now, just call the function to ensure it doesn't panic
-			// In a real scenario, we'd capture the output to verify content
-			displayToolAllowanceHint(tt.serverInfo)
+			output := captureAuditGroupStderr(t, func() { displayToolAllowanceHint(tt.serverInfo) })
+			for _, expected := range tt.expected {
+				if !strings.Contains(output, expected) {
+					t.Errorf("missing %q in %q", expected, output)
+				}
+			}
+			if strings.Contains(output, "```") {
+				t.Errorf("unexpected Markdown fence in %q", output)
+			}
 		})
 	}
 }
@@ -332,6 +363,7 @@ func TestMCPInspectFiltersSafeOutputs(t *testing.T) {
 }
 
 func TestFilterOutSafeOutputs(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name     string
 		input    []parser.RegistryMCPServerConfig
@@ -376,6 +408,7 @@ func TestFilterOutSafeOutputs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			result := filterOutSafeOutputs(tt.input)
 
 			if len(result) != len(tt.expected) {
@@ -446,5 +479,77 @@ func TestDisplayServerCapabilities_WithoutPrompts(t *testing.T) {
 
 	if strings.Contains(stdout, "Arguments") {
 		t.Fatalf("did not expect prompts table headers in stdout, got %q", stdout)
+	}
+}
+
+func TestBuildFrontmatterFromWorkflowDataExcludesGitHubCLI(t *testing.T) {
+	data, err := workflow.NewCompiler().ParseWorkflowString(`---
+on: workflow_dispatch
+mcp-servers:
+  github:
+    type: http
+    url: https://example.com/github
+  custom:
+    type: http
+    url: https://example.com/custom
+---
+Prompt
+`, "cli-inspect.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data.Tools.GitHub.Mode = workflow.GitHubMCPModeGHProxy
+	frontmatter := buildFrontmatterFromWorkflowData(data)
+	if _, found := frontmatter["tools"].(map[string]any)["github"]; found {
+		t.Fatal("gh-proxy must not be inspected as a GitHub MCP backend")
+	}
+	servers := frontmatter["mcp-servers"].(map[string]any)
+	if _, found := servers["github"]; found {
+		t.Fatal("merged MCP declarations must not restore the CLI-only GitHub backend")
+	}
+	if _, found := servers["custom"]; !found {
+		t.Fatal("custom MCP declarations must remain inspectable")
+	}
+}
+
+func TestBuildFrontmatterFromWorkflowData_UsesSourceDocument(t *testing.T) {
+	t.Parallel()
+	doc, err := aw.Parse("---\non: workflow_dispatch\nmcp-scripts:\n  helper:\n    description: test\n    run: echo hi\nmcp-servers:\n  stale:\n    url: https://stale.example.com\n---\nPrompt\n")
+	if err != nil {
+		t.Fatalf("aw.Parse failed: %v", err)
+	}
+
+	wd, err := workflow.NewCompiler().ParseWorkflowString(`---
+on: workflow_dispatch
+tools:
+  github:
+    mode: remote
+mcp-servers:
+  imported:
+    type: http
+    url: https://imported.example.com
+---
+Prompt
+`, "cli-inspect.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd.Document.Source = model.NewSourceDocument(doc)
+
+	got := buildFrontmatterFromWorkflowData(wd)
+	if _, ok := got["mcp-scripts"]; !ok {
+		t.Fatalf("expected mcp-scripts from SourceDocument, got %#v", got)
+	}
+	if _, ok := got["tools"]; !ok {
+		t.Fatalf("expected overlaid tools, got %#v", got)
+	}
+	servers, ok := got["mcp-servers"].(map[string]any)
+	if !ok || servers["imported"] == nil || servers["stale"] != nil {
+		t.Fatalf("expected resolved MCP overlay without stale server, got %#v", got["mcp-servers"])
+	}
+	// Verify SourceDocument was not mutated by the overlay.
+	authoredServers, ok := doc.Frontmatter["mcp-servers"].(map[string]any)
+	if !ok || authoredServers["stale"] == nil || authoredServers["imported"] != nil {
+		t.Fatalf("SourceDocument.Frontmatter was mutated: %#v", doc.Frontmatter["mcp-servers"])
 	}
 }

@@ -338,6 +338,28 @@ func TestAuditEngineStepFailure_ErrorLineSanitized(t *testing.T) {
 	assert.NotContains(t, description, "ANTHROPIC_API_KEY", "secret names must not reach the finding")
 }
 
+func TestAuditEngineStepFailure_InstallationTokenRedacted(t *testing.T) {
+	stateless := "gh" + "s_123456_" + strings.Repeat("aZ_-", 38) + ".FOO_BAR." + strings.Repeat("Q9_-", 90)
+	for _, tt := range []struct {
+		name   string
+		prefix string
+		token  string
+	}{
+		{name: "classic", token: "gh" + "s_" + strings.Repeat("Ab12", 9)},
+		{name: "stateless", token: stateless},
+		{name: "stateless adjacent to text", prefix: "prefix", token: stateless},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			failed, diagnostic := engineStepFailureFromLog([]string{
+				"[health-check][ERROR] Rejected " + tt.prefix + tt.token + " by server",
+				"##[error]Process completed with exit code 1.",
+			})
+			require.True(t, failed)
+			assert.Equal(t, "Rejected "+tt.prefix+"[REDACTED] by server", diagnostic)
+		})
+	}
+}
+
 func TestAuditEngineStepFailure_EvalsSummaryOnlyAuditedRun(t *testing.T) {
 	runDir := t.TempDir()
 	olderRunRow := `{"id":"legacy_question","question":"Removed question","answer":"YES","model":"","timestamp":"2026-10-20T10:00:00.000Z","runid":"40000000000"}` + "\n"
@@ -710,13 +732,22 @@ func TestAuditEngineStepFailure_EvalsSummaryRerunCountsAuditedAttempt(t *testing
 }
 
 func TestAuditEngineStepFailure_EvalsSummaryFlattenedPrefixedArtifact(t *testing.T) {
+	for _, prefix := range []string{"aaaaaaaa-", "call-12345678901-"} {
+		t.Run(prefix, func(t *testing.T) {
+			testEvalsSummaryFlattenedPrefixedArtifact(t, prefix)
+		})
+	}
+}
+
+func testEvalsSummaryFlattenedPrefixedArtifact(t *testing.T, prefix string) {
+	t.Helper()
 	runDir := t.TempDir()
 	writeEngineStepFixture(t, runDir, map[string]string{
 		jobsAPIResponseFileName:              reusableEvalsJobs40955414354,
-		"workflow-logs/3_caller _ evals.txt": evalsUploadJobLog("aaaaaaaa-"),
-		// The single-file aaaaaaaa-evals artifact was flattened to the run root.
+		"workflow-logs/3_caller _ evals.txt": evalsUploadJobLog(prefix),
+		// The single-file evals artifact was flattened to the run root.
 		"evals.jsonl":                evalsPreflightResults40955414354,
-		"aaaaaaaa-usage/evals.jsonl": evalsPreflightResults40955414354,
+		prefix + "usage/evals.jsonl": evalsPreflightResults40955414354,
 	})
 	processedRun := engineStepFixtureRun(t, runDir, 40955414354, "Reusable Evals", "success")
 
@@ -726,7 +757,7 @@ func TestAuditEngineStepFailure_EvalsSummaryFlattenedPrefixedArtifact(t *testing
 	assert.Equal(t, EvalsSummary{Questions: 2, Unknown: 2}, *summary, "the flattened root copy is not counted as another invocation")
 
 	t.Run("root copy is used when it is the only copy", func(t *testing.T) {
-		require.NoError(t, os.RemoveAll(filepath.Join(runDir, "aaaaaaaa-usage")))
+		require.NoError(t, os.RemoveAll(filepath.Join(runDir, prefix+"usage")))
 
 		summary := buildEvalsSummary(processedRun.Run)
 

@@ -4,7 +4,7 @@ emoji: "🔍"
 name: Go Pattern Detector
 description: Detects common Go code patterns and anti-patterns to maintain code quality and consistency
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 on:
   schedule:
     - cron: "daily around 14:00 on weekdays"  # ~2 PM UTC weekdays
@@ -63,11 +63,15 @@ safe-outputs:
   create-issue:
     expires: 2d
     title-prefix: "[ast-grep] "
-    labels: [code-quality, ast-grep, cookie]
+    labels: [code-quality, ast-grep, scooby-snack]
     max: 1
 strict: true
 
 tools:
+  lsp:
+    agent: false
+    mcp: true
+    languages: [go]
   cli-proxy: true
 
 evals:

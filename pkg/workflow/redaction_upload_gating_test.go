@@ -10,25 +10,28 @@ import (
 
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/feature/secretmasking"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestCustomSecretMaskingStepIDs(t *testing.T) {
-	data := &WorkflowData{SecretMasking: &SecretMaskingConfig{
-		Steps: []map[string]any{
-			{"name": "Unnamed", "run": "echo redacted"},
-			{"id": "redact_secrets_custom_0", "run": "echo redacted"},
-			{"id": "explicit-hook", "run": "echo redacted"},
+	data := &WorkflowData{
+		SecretMasking: secretmasking.Config{
+			Steps: []map[string]any{
+				{"name": "Unnamed", "run": "echo redacted"},
+				{"id": "redact_secrets_custom_0", "run": "echo redacted"},
+				{"id": "explicit-hook", "run": "echo redacted"},
+			},
 		},
-	}}
+	}
 	ids := customSecretMaskingStepIDs(data)
 	require.Equal(t, []string{"redact_secrets_custom_0_", "redact_secrets_custom_0", "explicit-hook"}, ids)
-	compiler := NewCompiler()
-	compiler.stepOrderTracker = NewStepOrderTracker()
+	compiler := newJobBuilderCompiler()
 	var generated strings.Builder
-	compiler.generateTrackedSecretRedactionStep(&generated, "", data, false)
+	compiler.generateTrackedSecretRedactionStep(compiler.stepOrderTracker, &generated, "", data, nil)
 	for _, id := range ids {
 		assert.Contains(t, generated.String(), "id: "+id+"\n")
 		assert.Contains(t, secretRedactionSuccessCondition(data), "steps."+id+".outcome == 'success'")
@@ -157,7 +160,7 @@ sandbox:
 							expectedCondition.WriteString(".outcome == 'success'")
 						}
 						require.Equal(t, expectedCondition.String(), step.If, step.Name)
-						condition, err := ParseExpression(step.If)
+						condition, err := conditions.ParseExpression(step.If)
 						require.NoError(t, err)
 						assert.True(t, evaluateRedactionUploadGate(t, condition, outcomes), "all successful redactors permit upload independently of the agent outcome")
 						for _, id := range requiredIDs {
@@ -176,12 +179,12 @@ sandbox:
 }
 
 // Evaluate only the status function and outcome comparisons used by these upload gates.
-func evaluateRedactionUploadGate(t *testing.T, node ConditionNode, outcomes map[string]string) bool {
+func evaluateRedactionUploadGate(t *testing.T, node conditions.ConditionNode, outcomes map[string]string) bool {
 	t.Helper()
 	switch node := node.(type) {
-	case *AndNode:
+	case *conditions.AndNode:
 		return evaluateRedactionUploadGate(t, node.Left, outcomes) && evaluateRedactionUploadGate(t, node.Right, outcomes)
-	case *ExpressionNode:
+	case *conditions.ExpressionNode:
 		if node.Expression == "always()" {
 			return true
 		}
@@ -198,12 +201,15 @@ func evaluateRedactionUploadGate(t *testing.T, node ConditionNode, outcomes map[
 }
 
 func TestCustomSecretMaskingWorkQueueUploadGates(t *testing.T) {
-	data := &WorkflowData{SecretMasking: &SecretMaskingConfig{
-		Steps: []map[string]any{{"id": "custom_mask", "run": "exit 1"}},
-	}}
-	compiler := NewCompiler()
-	compiler.stepOrderTracker = NewStepOrderTracker()
-	adapter := strings.Join(compiler.finishWorkQueuePreparedAdapterSteps(data, "test", 0, nil), "")
+	data := &WorkflowData{
+		Engine: &EngineConfig{ID: "copilot", Durable: &DurableConfig{RetentionDays: 7}},
+		SecretMasking: secretmasking.Config{
+			Steps: []map[string]any{{"id": "custom_mask", "run": "exit 1"}},
+		},
+	}
+	compiler := newJobBuilderCompiler()
+	adapter := strings.Join(compiler.finishWorkQueuePreparedAdapterSteps(NewStepOrderTracker(), data, "test", nil), "")
+	assert.NotContains(t, adapter, "GH_AW_DURABLE_")
 	assert.Contains(t, adapter, "steps.claim_adapter_context.outputs.active == 'true' && steps.redact_secrets.outcome == 'success' && steps.custom_mask.outcome == 'success'")
 	assert.Contains(t, adapter, "id: validate_recovery_envelopes\n")
 	assert.Contains(t, adapter, "steps.validate_recovery_envelopes.outcome == 'success'")

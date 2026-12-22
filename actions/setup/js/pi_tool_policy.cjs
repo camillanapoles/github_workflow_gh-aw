@@ -1,7 +1,7 @@
 // @ts-check
 "use strict";
 
-const { splitOnPipelineOperators, extractCommandName } = require("./bash_command_parser.cjs");
+const { splitOnPipelineOperators, extractCommandName, skipRestrictedAssignmentWords, getRestrictedAssignmentNames, isExecutionSensitiveAssignmentName, hasUnsafePrintfOption } = require("./bash_command_parser.cjs");
 const { parseMaxToolCalls } = require("./copilot_sdk_tool_budget.cjs");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -55,6 +55,22 @@ function maskQuotedLiterals(command) {
   return masked;
 }
 
+/**
+ * Resolves the executable Bash would run for a restricted pipeline segment.
+ * Leading `NAME=value` words are split with Bash quoting rules, and a word after
+ * them is always the command name (reserved words lose their meaning there).
+ * @param {string} segment @returns {string|null}
+ */
+function resolvePiExecutable(segment) {
+  const assignmentNames = getRestrictedAssignmentNames(segment);
+  if (!assignmentNames || assignmentNames.some(isExecutionSensitiveAssignmentName)) return null;
+  const commandText = skipRestrictedAssignmentWords(segment);
+  if (!commandText) return null;
+  const executable = extractCommandName(commandText);
+  if (!executable || commandText === segment) return executable;
+  return commandText.split(/[ \t\n]/, 1)[0] === executable ? executable : null;
+}
+
 /** @param {unknown} command @param {unknown} allowed @returns {boolean} */
 function isPiBashAllowed(command, allowed) {
   if (allowed === false || (Array.isArray(allowed) && allowed.length === 0)) return false;
@@ -65,11 +81,12 @@ function isPiBashAllowed(command, allowed) {
   // their executable scope.
   const unquoted = maskQuotedLiterals(command);
   if (unquoted === null || /[$`\\()<>{}#]/.test(unquoted) || /(^|[^&])&([^&]|$)/.test(unquoted)) return false;
-  const segments = splitOnPipelineOperators(command);
+  const segments = splitOnPipelineOperators(command, true);
   return (
     segments.length > 0 &&
     segments.every(segment => {
-      const executable = extractCommandName(segment);
+      if (hasUnsafePrintfOption(segment)) return false;
+      const executable = resolvePiExecutable(segment);
       if (!executable) return false;
       return allowed.some(pattern => {
         if (typeof pattern !== "string") return false;
@@ -81,6 +98,25 @@ function isPiBashAllowed(command, allowed) {
       });
     })
   );
+}
+
+/** @param {unknown} file @param {unknown} allowed @param {string} cwd @returns {boolean} */
+function isPiEditAllowed(file, allowed, cwd) {
+  if (allowed === false) return false;
+  if (!Array.isArray(allowed)) return true;
+  if (typeof file !== "string" || !file) return false;
+  const target = path.resolve(cwd, file);
+  if (!allowed.includes(target)) return false;
+  // Check every existing component, including the leaf: an allowed filename
+  // must not redirect a write through a symlink into repository or host files.
+  for (let part = target; ; part = path.dirname(part)) {
+    try {
+      if (fs.lstatSync(part).isSymbolicLink()) return false;
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") return false;
+    }
+    if (part === path.dirname(part)) return true;
+  }
 }
 
 /** @param {any} pi */
@@ -95,9 +131,10 @@ function piToolPolicy(pi) {
       callCount = reservePiBudget("calls", callCount, limit);
       let reason;
       if (limit !== undefined && callCount > limit) reason = `Workflow tool-call budget exhausted (${limit} calls)`;
-      else if (process.env.GH_AW_PI_SUBAGENT_CHILD === "1" && /(?:^|[^a-z0-9])(?:noop|report_incomplete|create_report_incomplete_issue)$/i.test(event.toolName || "")) reason = "Workflow-completion reporting is owned by the parent agent";
+      else if (process.env.GH_AW_PI_SUBAGENT_CHILD === "1" && /(?:^|[^a-z0-9])(?:noop|request_continuation|report_incomplete|create_report_incomplete_issue)$/i.test(event.toolName || ""))
+        reason = "Workflow-completion reporting is owned by the parent agent";
       else if (event.toolName === "bash" && !isPiBashAllowed(event.input?.command, policy.bash)) reason = "Command is outside the workflow tools.bash allowlist";
-      else if (policy.edit === false && ["edit", "write"].includes(event.toolName)) reason = "File editing is disabled by the workflow";
+      else if (["edit", "write"].includes(event.toolName) && !isPiEditAllowed(event.input?.path, policy.edit, ctx.cwd || process.cwd())) reason = "File editing is disabled for this path by the workflow";
       if (!reason) return;
       denialCount = reservePiBudget("denials", denialCount, denialLimit);
       process.stderr.write(`[gh-aw/pi-tool-policy] denied tool=${event.toolName} calls=${callCount} reason=${reason}\n`);

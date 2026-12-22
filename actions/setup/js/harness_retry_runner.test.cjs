@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
+const { parseCopilotRetryAfterMs } = require("./copilot_retry_after.cjs");
 const {
   captureExecutionEvidenceConfiguration,
   recordStartupAttempt,
@@ -103,9 +104,14 @@ describe("harness_retry_runner.cjs", () => {
 
   it.each([
     [5, 10, null, 2, "rate_limit_error"],
-    [11, 10, null, 1, "rate_limit_wait_exceeded"],
+    [11, 10, null, 2, "rate_limit_error"],
+    [60000, 10, null, 2, "rate_limit_error"],
+    [60001, 100000, null, 1, "rate_limit_wait_exceeded"],
+    [1728000000, 100000, null, 1, "rate_limit_wait_exceeded"],
+    [257000, 60000, 600000, 2, "rate_limit_error"],
+    [2147483648, 60000, null, 1, "rate_limit_wait_exceeded"],
     [1000, 2000, 500, 1, "rate_limit_wait_exceeded"],
-  ])("enforces retry-after %i against delay cap %i and deadline %s", async (requested, cap, deadline, attempts, failureClass) => {
+  ])("honors retry-after %i beyond backoff cap %i within deadline %s", async (requested, cap, deadline, attempts, failureClass) => {
     vi.stubEnv("GH_AW_SAFE_OUTPUTS", "");
     const options = telemetryOptions([1, 0]);
     options.maxDelayMs = cap;
@@ -126,6 +132,27 @@ describe("harness_retry_runner.cjs", () => {
     };
     expect(await runHarnessRetryLoop(options)).toMatchObject({ exitCode: 1, attempts: 1 });
     expect(JSON.parse(fs.readFileSync(options.telemetryPath, "utf8")).attempt_results[0].failure_classes).toEqual(["invocation_cap_exceeded"]);
+  });
+
+  it.each(["257", "Wed, 11 Nov 2026 08:47:17 GMT"])("waits the full Azure token-limit Retry-After %s with default backoff settings", async header => {
+    let now = Date.parse("Wed, 11 Nov 2026 08:43:00 GMT");
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const options = telemetryOptions([1, 0]);
+    options.initialDelayMs = 5000;
+    options.maxDelayMs = 60000;
+    options.softTimeoutGuard = { timeoutMinutes: 10, softDeadlineMs: now + 510000 };
+    options.runAttempt = async attempt => ({
+      exitCode: attempt === 0 ? 1 : 0,
+      output: "429 Token limit is exceeded. Try again in 257 seconds.",
+      hasOutput: true,
+      retryAfterMs: attempt === 0 ? parseCopilotRetryAfterMs(`429 Token limit is exceeded.\nRetry-After: ${header}`) : null,
+    });
+    options.sleepFn = vi.fn(async delay => {
+      now += delay;
+    });
+    expect(await runHarnessRetryLoop(options)).toMatchObject({ attempts: 2, exitCode: 0 });
+    expect(options.sleepFn).toHaveBeenCalledExactlyOnceWith(257000);
+    expect(JSON.parse(fs.readFileSync(options.telemetryPath, "utf8")).attempt_results[1].backoff_ms).toBe(257000);
   });
 
   it.each(["", "[]"])("does not request decisions without nonempty configured questions: %j", async configuration => {
@@ -731,30 +758,69 @@ describe("harness_retry_runner.cjs", () => {
     expect(result.exitCode).toBe(1);
   });
 
-  it("stops after backoff when the soft deadline expires during sleep", async () => {
+  it("stops after backoff when the soft deadline expires during sleep and records agent_time_limit_exceeded", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-retry-soft-timeout-"));
+    const telemetryPath = path.join(tmpDir, "harness_retry.json");
     const softTimeoutGuard = { timeoutMinutes: 1, softDeadlineMs: Date.now() + 1000 };
     let runCalls = 0;
-    const result = await runHarnessRetryLoop({
-      maxRetries: 3,
-      initialDelayMs: 1,
-      backoffMultiplier: 2,
-      maxDelayMs: 10,
-      driverStartTime: Date.now(),
-      harnessName: "Test harness",
-      log: () => {},
-      softTimeoutGuard,
-      runAttempt: async () => {
-        runCalls++;
-        return { exitCode: 1, output: "", hasOutput: false, durationMs: 0, watchdogFired: false };
-      },
-      handleFailure: () => ({ action: "retry" }),
-      sleepFn: async () => {
-        softTimeoutGuard.softDeadlineMs = Date.now() - 1;
-      },
-    });
+    try {
+      const result = await runHarnessRetryLoop({
+        maxRetries: 3,
+        initialDelayMs: 1,
+        backoffMultiplier: 2,
+        maxDelayMs: 10,
+        driverStartTime: Date.now(),
+        harnessName: "Test harness",
+        log: () => {},
+        softTimeoutGuard,
+        telemetryPath,
+        runAttempt: async () => {
+          runCalls++;
+          return { exitCode: 1, output: "", hasOutput: false, durationMs: 0, watchdogFired: false };
+        },
+        handleFailure: () => ({ action: "retry" }),
+        sleepFn: async () => {
+          softTimeoutGuard.softDeadlineMs = Date.now() - 1;
+        },
+      });
 
-    expect(result.exitCode).toBe(1);
-    expect(runCalls).toBe(1);
-    expect(result.attempts).toBe(1);
+      expect(result.exitCode).toBe(1);
+      expect(runCalls).toBe(1);
+      expect(result.attempts).toBe(1);
+      const telemetry = JSON.parse(fs.readFileSync(telemetryPath, "utf8"));
+      expect(telemetry.attempt_results[0].failure_classes).toEqual(["no_output", "agent_time_limit_exceeded"]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not append agent_time_limit_exceeded onto a prior attempt classed cancelled_or_timed_out", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-retry-cancelled-timeout-"));
+    const telemetryPath = path.join(tmpDir, "harness_retry.json");
+    const softTimeoutGuard = { timeoutMinutes: 1, softDeadlineMs: Date.now() + 1000 };
+    try {
+      const result = await runHarnessRetryLoop({
+        maxRetries: 2,
+        initialDelayMs: 1,
+        backoffMultiplier: 2,
+        maxDelayMs: 10,
+        driverStartTime: Date.now(),
+        harnessName: "Test harness",
+        log: () => {},
+        softTimeoutGuard,
+        telemetryPath,
+        runAttempt: async () => ({ exitCode: 143, output: "partial", hasOutput: true, failureClasses: ["cancelled_or_timed_out"] }),
+        handleFailure: () => ({ action: "retry" }),
+        sleepFn: async () => {
+          softTimeoutGuard.softDeadlineMs = Date.now() - 1;
+        },
+      });
+
+      expect(result.exitCode).toBe(1);
+      const telemetry = JSON.parse(fs.readFileSync(telemetryPath, "utf8"));
+      expect(telemetry.attempt_results[0].failure_classes).toEqual(["cancelled_or_timed_out"]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

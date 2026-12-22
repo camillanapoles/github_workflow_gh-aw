@@ -46,7 +46,7 @@ imports:
   - shared/otlp.md
   - shared/graders.md
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: artifacts_analyzed
     question: Did the agent analyze GitHub Actions artifacts usage across all workflows in the repository?

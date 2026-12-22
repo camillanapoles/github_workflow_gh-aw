@@ -26,6 +26,7 @@ const BASE_ENV = [
   "GH_AW_INFO_STAGED",
   "GH_AW_INFO_VERSION",
   "GH_AW_INFO_WORKFLOW_NAME",
+  "GH_AW_JOB_RESULT",
   "GH_AW_OTEL_METRICS",
   "GH_AW_OTLP_ATTRIBUTES",
   "GH_AW_OTLP_ENDPOINTS",
@@ -65,6 +66,7 @@ const BASE_ENV = [
   "RUNNER_ENVIRONMENT",
   "RUNNER_NAME",
   "RUNNER_OS",
+  "RUNNER_TEMP",
 ];
 const originalEnv = {};
 
@@ -254,6 +256,7 @@ describe("T-OT-020 default GenAI compatibility golden", () => {
     vi.spyOn(fs, "openSync").mockImplementation((filePath, ...args) => {
       if (filePath === OTEL_METRICS_JSONL_PATH) return 12345;
       if (String(filePath) === "/tmp/gh-aw/otlp-export-errors.jsonl") return EXPORT_ERROR_DETAILS_FD;
+      if (String(filePath).startsWith("/tmp/gh-aw/")) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
       return originalOpenSync.call(fs, filePath, ...args);
     });
     vi.spyOn(fs, "fchmodSync").mockImplementation((fd, ...args) => (fd === 12345 ? undefined : originalFchmodSync.call(fs, fd, ...args)));
@@ -276,13 +279,19 @@ describe("T-OT-020 default GenAI compatibility golden", () => {
     }
   });
 
+  it("does not read unmocked runner files", async () => {
+    originalOpenSync = vi.fn(originalOpenSync);
+    await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs: BASE_MS });
+    expect(originalOpenSync.mock.calls.filter(([file]) => String(file).startsWith("/tmp/gh-aw/"))).toEqual([]);
+  });
+
   it.each([
-    { conclusion: "success", optIn: undefined },
-    { conclusion: "failure", optIn: undefined },
-    { conclusion: "success", optIn: "not_genai" },
-    { conclusion: "failure", optIn: "not_genai" },
+    { conclusion: "success", optIn: "gen_ai_compat" },
+    { conclusion: "failure", optIn: "gen_ai_compat" },
+    { conclusion: "success", optIn: "http, gen_ai_compat" },
+    { conclusion: "failure", optIn: "gen_ai_v1, gen_ai_compat" },
   ])("retains every pre-change fact for $conclusion with opt-in $optIn", async ({ conclusion, optIn }) => {
-    if (optIn) process.env.OTEL_SEMCONV_STABILITY_OPT_IN = optIn;
+    process.env.OTEL_SEMCONV_STABILITY_OPT_IN = optIn;
     process.env.GH_AW_AGENT_CONCLUSION = conclusion;
     const setup = await sendJobSetupSpan({ traceId: "0123456789abcdef0123456789abcdef", startMs: BASE_MS });
     process.env.GITHUB_AW_OTEL_TRACE_ID = setup.traceId;
@@ -295,8 +304,9 @@ describe("T-OT-020 default GenAI compatibility golden", () => {
     expect(digest).toBe(golden[conclusion].sha256);
   });
 
-  it.each(["success", "failure"])("preserves GitHub and gh-aw facts with the latest opt-in on %s", async conclusion => {
+  it.each(["success", "failure"])("preserves GitHub and gh-aw facts in the default GenAI mode on %s", async conclusion => {
     process.env.GH_AW_AGENT_CONCLUSION = conclusion;
+    process.env.OTEL_SEMCONV_STABILITY_OPT_IN = "gen_ai_compat";
     const capture = async () => {
       const setup = await sendJobSetupSpan({ traceId: "0123456789abcdef0123456789abcdef", startMs: BASE_MS });
       process.env.GITHUB_AW_OTEL_TRACE_ID = setup.traceId;
@@ -308,7 +318,7 @@ describe("T-OT-020 default GenAI compatibility golden", () => {
     const compatibleFacts = await capture();
     tracePayloads = [];
     metricPayloads = [];
-    process.env.OTEL_SEMCONV_STABILITY_OPT_IN = "gen_ai_v1";
+    delete process.env.OTEL_SEMCONV_STABILITY_OPT_IN;
 
     expect(await capture()).toEqual(compatibleFacts);
   });

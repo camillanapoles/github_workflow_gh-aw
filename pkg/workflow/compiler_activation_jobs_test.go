@@ -7,6 +7,10 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/feature/activationfeedback"
+	"github.com/github/gh-aw/pkg/workflow/feature/commands"
+	"github.com/github/gh-aw/pkg/workflow/feature/rungating"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,17 +18,17 @@ import (
 
 // TestBuildPreActivationJob_WithPermissionCheck tests building pre-activation job with permission checks
 func TestBuildPreActivationJob_WithPermissionCheck(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:    "Test Workflow",
-		Command: []string{"test"},
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"test"}}}},
 		SafeOutputs: &SafeOutputsConfig{
 			CreateIssues: &CreateIssuesConfig{},
 		},
 	}
 
-	job, err := compiler.buildPreActivationJob(workflowData, true)
+	job, err := compiler.buildPreActivationJob(compiler.engineBinding, workflowData, true)
 	require.NoError(t, err, "buildPreActivationJob should succeed with permission check")
 	require.NotNil(t, job)
 
@@ -36,57 +40,59 @@ func TestBuildPreActivationJob_WithPermissionCheck(t *testing.T) {
 	assert.True(t, hasActivated, "Job should have 'activated' output")
 
 	// Check that steps contain membership check
-	stepsStr := strings.Join(job.Steps, "\n")
+	stepsStr := strings.Join(job.stepFragments(), "\n")
 	assert.Contains(t, stepsStr, constants.CheckMembershipStepID.String(),
 		"Steps should include membership check")
 }
 
 // TestBuildPreActivationJob_WithoutPermissionCheck tests building pre-activation job without permission checks
 func TestBuildPreActivationJob_WithoutPermissionCheck(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:    "Test Workflow",
-		Command: []string{"test"},
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"test"}}}},
 	}
 
-	job, err := compiler.buildPreActivationJob(workflowData, false)
+	job, err := compiler.buildPreActivationJob(compiler.engineBinding, workflowData, false)
 	require.NoError(t, err, "buildPreActivationJob should succeed without permission check")
 	require.NotNil(t, job)
 
 	assert.Equal(t, string(constants.PreActivationJobName), job.Name)
 
 	// Job should still have basic structure even without permission checks
-	assert.NotEmpty(t, job.Steps, "Job should have steps")
+	assert.NotEmpty(t, job.stepFragments(), "Job should have steps")
 }
 
 // TestBuildPreActivationJob_WithStopTime tests building pre-activation job with stop-time validation
 func TestBuildPreActivationJob_WithStopTime(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:     "Test Workflow",
-		Command:  []string{"test"},
-		StopTime: "2024-12-31T23:59:59Z",
+		DisplayName: "Test Workflow",
+		Triggers: TriggerSummary{
+			Commands:  commands.Config{Slash: commands.SlashConfig{Names: []string{"test"}}},
+			RunGating: rungating.Resolved{StopAfter: "2024-12-31T23:59:59Z"},
+		},
 	}
 
-	job, err := compiler.buildPreActivationJob(workflowData, false)
+	job, err := compiler.buildPreActivationJob(compiler.engineBinding, workflowData, false)
 	require.NoError(t, err, "buildPreActivationJob should succeed with stop-time")
 	require.NotNil(t, job)
 
 	// Check that steps contain stop-time check
-	stepsStr := strings.Join(job.Steps, "\n")
+	stepsStr := strings.Join(job.stepFragments(), "\n")
 	assert.Contains(t, stepsStr, constants.CheckStopTimeStepID.String(),
 		"Steps should include stop-time check")
 	assert.Contains(t, stepsStr, "GH_AW_STOP_TIME",
 		"Steps should include stop-time environment variable")
-	assert.Contains(t, stepsStr, workflowData.StopTime,
+	assert.Contains(t, stepsStr, workflowData.Triggers.RunGating.StopAfter,
 		"Steps should include the actual stop-time value")
 }
 
 // TestBuildPreActivationJob_WithReaction tests that reaction step is NOT in pre-activation (it moved to activation)
 func TestBuildPreActivationJob_WithReaction(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	tests := []struct {
 		name               string
@@ -118,24 +124,26 @@ func TestBuildPreActivationJob_WithReaction(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			workflowData := &WorkflowData{
-				Name:       "Test Workflow",
-				Command:    []string{"test"},
-				AIReaction: ReactionType(tt.reaction),
+				DisplayName: "Test Workflow",
+				Triggers: TriggerSummary{
+					Commands:           commands.Config{Slash: commands.SlashConfig{Names: []string{"test"}}},
+					ActivationFeedback: activationfeedback.Config{Reaction: activationfeedback.ReactionConfig{Type: activationfeedback.ReactionType(tt.reaction)}},
+				},
 			}
 
 			// Pre-activation job should NOT contain the reaction step any more
-			preJob, err := compiler.buildPreActivationJob(workflowData, false)
+			preJob, err := compiler.buildPreActivationJob(compiler.engineBinding, workflowData, false)
 			require.NoError(t, err)
 			require.NotNil(t, preJob)
-			preStepsStr := strings.Join(preJob.Steps, "\n")
+			preStepsStr := strings.Join(preJob.stepFragments(), "\n")
 			assert.NotContains(t, preStepsStr, "GH_AW_REACTION",
 				"Pre-activation job should not contain reaction step")
 
 			// Activation job should contain the reaction step
-			activationJob, err := compiler.buildActivationJob(workflowData, true, "", "test.lock.yml")
+			activationJob, _, err := compiler.buildActivationJob(workflowData, true, "", "test.lock.yml")
 			require.NoError(t, err)
 			require.NotNil(t, activationJob)
-			stepsStr := strings.Join(activationJob.Steps, "\n")
+			stepsStr := strings.Join(activationJob.stepFragments(), "\n")
 
 			if tt.shouldHaveReaction {
 				assert.Contains(t, stepsStr, "Add "+tt.reaction+" reaction",
@@ -144,7 +152,7 @@ func TestBuildPreActivationJob_WithReaction(t *testing.T) {
 					"Activation job steps should include reaction environment variable")
 
 				// Check activation job permissions include reaction permissions
-				assert.Contains(t, activationJob.Permissions, "issues: write",
+				assert.Contains(t, activationJob.Permissions.RenderToYAML(), "issues: write",
 					"Activation job permissions should include issues: write for reactions")
 			} else {
 				// When reaction is "none" or empty, no reaction step should be added
@@ -159,12 +167,12 @@ func TestBuildPreActivationJob_WithReaction(t *testing.T) {
 
 // TestBuildPreActivationJob_WithCustomStepsAndOutputs tests custom steps/outputs extraction
 func TestBuildPreActivationJob_WithCustomStepsAndOutputs(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	// Create workflow data with custom pre-activation job
 	workflowData := &WorkflowData{
-		Name:    "Test Workflow",
-		Command: []string{"test"},
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"test"}}}},
 		Jobs: map[string]any{
 			"pre-activation": map[string]any{
 				"steps": []any{
@@ -180,12 +188,12 @@ func TestBuildPreActivationJob_WithCustomStepsAndOutputs(t *testing.T) {
 		},
 	}
 
-	job, err := compiler.buildPreActivationJob(workflowData, false)
+	job, err := compiler.buildPreActivationJob(compiler.engineBinding, workflowData, false)
 	require.NoError(t, err, "buildPreActivationJob should succeed with custom fields")
 	require.NotNil(t, job)
 
 	// Check that custom steps are included
-	stepsStr := strings.Join(job.Steps, "\n")
+	stepsStr := strings.Join(job.stepFragments(), "\n")
 	assert.Contains(t, stepsStr, "Custom setup", "Should include custom step")
 
 	// Check that custom outputs are included
@@ -195,15 +203,15 @@ func TestBuildPreActivationJob_WithCustomStepsAndOutputs(t *testing.T) {
 
 // TestBuildActivationJob_Basic tests building a basic activation job
 func TestBuildActivationJob_Basic(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		Command:         []string{"echo", "test"},
-		MarkdownContent: "# Test\n\nContent",
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"echo", "test"}}}},
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	require.NoError(t, err, "buildActivationJob should succeed")
 	require.NotNil(t, job)
 
@@ -213,15 +221,15 @@ func TestBuildActivationJob_Basic(t *testing.T) {
 
 // TestBuildActivationJob_WithPreActivation tests activation job when pre-activation exists
 func TestBuildActivationJob_WithPreActivation(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		Command:         []string{"echo", "test"},
-		MarkdownContent: "# Test\n\nContent",
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"echo", "test"}}}},
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, true, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, true, "", "test.lock.yml")
 	require.NoError(t, err, "buildActivationJob should succeed with pre-activation")
 	require.NotNil(t, job)
 
@@ -232,21 +240,23 @@ func TestBuildActivationJob_WithPreActivation(t *testing.T) {
 
 // TestBuildActivationJob_WithReaction tests activation job with reaction configuration
 func TestBuildActivationJob_WithReaction(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		Command:         []string{"echo", "test"},
-		MarkdownContent: "# Test\n\nContent",
-		AIReaction:      "rocket",
+		DisplayName: "Test Workflow",
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
+		Triggers: TriggerSummary{
+			Commands:           commands.Config{Slash: commands.SlashConfig{Names: []string{"echo", "test"}}},
+			ActivationFeedback: activationfeedback.Config{Reaction: activationfeedback.ReactionConfig{Type: activationfeedback.ReactionRocket}},
+		},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
 	// Activation job should handle reactions appropriately
-	stepsStr := strings.Join(job.Steps, "\n")
+	stepsStr := strings.Join(job.stepFragments(), "\n")
 	// The reaction is actually added in pre-activation, but activation may reference it
 	assert.NotEmpty(t, stepsStr, "Activation job should have steps")
 }
@@ -255,19 +265,21 @@ func TestBuildActivationJob_WithReaction(t *testing.T) {
 // after generate_aw_info (so aw_info is captured even if reaction fails) and that both appear
 // early in the job before secret validation steps.
 func TestBuildActivationJob_ReactionAfterSetupScripts(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		AIReaction:      "heart",
-		MarkdownContent: "# Test\n\nContent",
+		DisplayName: "Test Workflow",
+		Triggers: TriggerSummary{
+			ActivationFeedback: activationfeedback.Config{Reaction: activationfeedback.ReactionConfig{Type: activationfeedback.ReactionHeart}},
+		},
+		Prompt: PromptConfig{MarkdownContent: "# Test\n\nContent"},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	require.NoError(t, err, "buildActivationJob should succeed")
 	require.NotNil(t, job)
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	setupIdx := strings.Index(stepsStr, "Setup Scripts")
 	awInfoIdx := strings.Index(stepsStr, "id: generate_aw_info")
@@ -286,18 +298,18 @@ func TestBuildActivationJob_ReactionAfterSetupScripts(t *testing.T) {
 // TestBuildActivationJob_SkipsSecretValidationWithEnvironment verifies that top-level
 // environment configuration disables activation token validation.
 func TestBuildActivationJob_SkipsSecretValidationWithEnvironment(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
+		DisplayName: "Test Workflow",
 		Environment: "environment: production",
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	require.NoError(t, err, "buildActivationJob should succeed")
 	require.NotNil(t, job)
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 	assert.NotContains(t, stepsStr, "id: validate-secret", "Activation job should skip validate-secret when top-level environment is configured")
 	assert.NotContains(t, job.Outputs, "secret_verification_result", "Activation job should not expose secret_verification_result output when validate-secret is skipped")
 }
@@ -334,10 +346,10 @@ func TestBuildActivationJob_Environment(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			data := &WorkflowData{
-				Environment:    tt.environment,
-				ManualApproval: tt.approval,
+				Environment: tt.environment,
+				Triggers:    TriggerSummary{RunGating: rungating.Resolved{ManualApproval: tt.approval}},
 			}
-			job, err := NewCompiler().buildActivationJob(data, false, "", "test.lock.yml")
+			job, _, err := newJobBuilderCompiler().buildActivationJob(data, false, "", "test.lock.yml")
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, job.Environment)
 		})
@@ -346,11 +358,11 @@ func TestBuildActivationJob_Environment(t *testing.T) {
 
 func TestBuildActivationJob_ManualApprovalPreservesEnvironmentDeployment(t *testing.T) {
 	data := &WorkflowData{
-		Environment:    "environment:\n  name: production\n  url: https://example.com\n  deployment: false",
-		ManualApproval: "approval",
+		Environment: "environment:\n  name: production\n  url: https://example.com\n  deployment: false",
+		Triggers:    TriggerSummary{RunGating: rungating.Resolved{ManualApproval: "approval"}},
 	}
 
-	job, err := NewCompiler().buildActivationJob(data, false, "", "test.lock.yml")
+	job, _, err := newJobBuilderCompiler().buildActivationJob(data, false, "", "test.lock.yml")
 	require.NoError(t, err)
 
 	var compiled map[string]any
@@ -366,18 +378,18 @@ func TestBuildActivationJob_ManualApprovalPreservesEnvironmentDeployment(t *test
 // includes a step to check for OAuth tokens in COPILOT_GITHUB_TOKEN, GH_AW_GITHUB_TOKEN,
 // and GH_AW_GITHUB_MCP_SERVER_TOKEN.
 func TestBuildActivationJob_OAuthTokenCheckStep(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		MarkdownContent: "# Test\n\nContent",
+		DisplayName: "Test Workflow",
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	require.NoError(t, err, "buildActivationJob should succeed")
 	require.NotNil(t, job)
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	assert.Contains(t, stepsStr, "id: check-oauth-tokens", "Activation job should contain OAuth token check step")
 	assert.Contains(t, stepsStr, "check_oauth_tokens.sh", "OAuth token check step should call the check_oauth_tokens.sh script")
@@ -389,18 +401,18 @@ func TestBuildActivationJob_OAuthTokenCheckStep(t *testing.T) {
 // TestBuildActivationJob_OAuthTokenCheckStep_DefaultTokenExprs verifies that default
 // secret expressions are used when no engine env overrides are set.
 func TestBuildActivationJob_OAuthTokenCheckStep_DefaultTokenExprs(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		MarkdownContent: "# Test\n\nContent",
+		DisplayName: "Test Workflow",
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	assert.Contains(t, stepsStr, "COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}", "Default COPILOT_GITHUB_TOKEN expression should reference secrets.COPILOT_GITHUB_TOKEN")
 	assert.Contains(t, stepsStr, "GH_AW_GITHUB_TOKEN: ${{ secrets.GH_AW_GITHUB_TOKEN }}", "Default GH_AW_GITHUB_TOKEN expression should reference secrets.GH_AW_GITHUB_TOKEN")
@@ -410,12 +422,12 @@ func TestBuildActivationJob_OAuthTokenCheckStep_DefaultTokenExprs(t *testing.T) 
 // TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverride verifies that when
 // engine.env overrides COPILOT_GITHUB_TOKEN, the OAuth check uses the overridden expression.
 func TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverride(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		MarkdownContent: "# Test\n\nContent",
-		EngineConfig: &EngineConfig{
+		DisplayName: "Test Workflow",
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
+		Engine: &EngineConfig{
 			ID: "copilot",
 			Env: map[string]string{
 				constants.CopilotGitHubToken: "${{ secrets.MY_ORG_COPILOT_TOKEN }}",
@@ -423,11 +435,11 @@ func TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverride(t *testing.T) 
 		},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	assert.Contains(t, stepsStr, "COPILOT_GITHUB_TOKEN: ${{ secrets.MY_ORG_COPILOT_TOKEN }}", "Overridden COPILOT_GITHUB_TOKEN expression should be used in OAuth check step")
 	assert.NotContains(t, stepsStr, "COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}", "Default COPILOT_GITHUB_TOKEN expression should not appear when overridden")
@@ -436,12 +448,12 @@ func TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverride(t *testing.T) 
 // TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverrideMultiline verifies that
 // multiline engine.env overrides are emitted as a YAML literal block scalar in the OAuth check step.
 func TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverrideMultiline(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		MarkdownContent: "# Test\n\nContent",
-		EngineConfig: &EngineConfig{
+		DisplayName: "Test Workflow",
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
+		Engine: &EngineConfig{
 			ID: "copilot",
 			Env: map[string]string{
 				constants.CopilotGitHubToken: "${{ secrets.EXAMPLE_TOKEN_A != '' && secrets.EXAMPLE_TOKEN_A ||\n    secrets.EXAMPLE_TOKEN_B != '' && secrets.EXAMPLE_TOKEN_B ||\n    secrets.EXAMPLE_TOKEN_C }}",
@@ -449,11 +461,11 @@ func TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverrideMultiline(t *te
 		},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	assert.Contains(t, stepsStr, "id: check-oauth-tokens", "Activation job should contain OAuth token check step")
 	assert.Contains(t, stepsStr, "          COPILOT_GITHUB_TOKEN: |\n", "Multiline override should be emitted as a literal block scalar")
@@ -466,18 +478,18 @@ func TestBuildActivationJob_OAuthTokenCheckStep_EngineEnvOverrideMultiline(t *te
 // TestBuildActivationJob_OAuthCheckAfterSecretValidation verifies the step order:
 // the OAuth token check appears after the secret validation step.
 func TestBuildActivationJob_OAuthCheckAfterSecretValidation(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		MarkdownContent: "# Test\n\nContent",
+		DisplayName: "Test Workflow",
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	validateIdx := strings.Index(stepsStr, "id: validate-secret")
 	oauthIdx := strings.Index(stepsStr, "id: check-oauth-tokens")
@@ -492,14 +504,14 @@ func TestBuildActivationJob_OAuthCheckAfterSecretValidation(t *testing.T) {
 // TestBuildActivationJob_OAuthTokenCheckFailedOutput verifies that the activation job
 // exposes oauth_token_check_failed as an output derived from the check-oauth-tokens step.
 func TestBuildActivationJob_OAuthTokenCheckFailedOutput(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		MarkdownContent: "# Test\n\nContent",
+		DisplayName: "Test Workflow",
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
@@ -510,35 +522,35 @@ func TestBuildActivationJob_OAuthTokenCheckFailedOutput(t *testing.T) {
 
 // TestBuildMainJob_Basic tests building a basic main job
 func TestBuildMainJob_Basic(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		Command:         []string{"echo", "test"},
-		MarkdownContent: "# Test\n\nContent",
-		AI:              "copilot",
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"echo", "test"}}}},
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
+		Engine:      &EngineConfig{ID: "copilot"},
 	}
 
-	job, err := compiler.buildMainJob(workflowData, false)
+	job, _, err := compiler.buildMainJob(workflowData, activationResult{})
 	require.NoError(t, err, "buildMainJob should succeed")
 	require.NotNil(t, job)
 
 	assert.Equal(t, string(constants.AgentJobName), job.Name)
-	assert.NotEmpty(t, job.Steps, "Main job should have steps")
+	assert.NotEmpty(t, job.stepFragments(), "Main job should have steps")
 }
 
 // TestBuildMainJob_WithActivation tests main job when activation job exists
 func TestBuildMainJob_WithActivation(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		Command:         []string{"echo", "test"},
-		MarkdownContent: "# Test\n\nContent",
-		AI:              "copilot",
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"echo", "test"}}}},
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
+		Engine:      &EngineConfig{ID: "copilot"},
 	}
 
-	job, err := compiler.buildMainJob(workflowData, true)
+	job, _, err := compiler.buildMainJob(workflowData, activationResult{hasActivation: true})
 	require.NoError(t, err, "buildMainJob should succeed with activation")
 	require.NotNil(t, job)
 
@@ -549,23 +561,23 @@ func TestBuildMainJob_WithActivation(t *testing.T) {
 
 // TestBuildMainJob_WithPermissions tests main job permission handling
 func TestBuildMainJob_WithPermissions(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		Command:         []string{"echo", "test"},
-		MarkdownContent: "# Test\n\nContent",
-		AI:              "copilot",
-		Permissions:     "contents: read\nissues: write",
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"echo", "test"}}}},
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
+		Engine:      &EngineConfig{ID: "copilot"},
+		Permissions: permissions.NewContentsReadIssuesWrite(),
 	}
 
-	job, err := compiler.buildMainJob(workflowData, false)
+	job, _, err := compiler.buildMainJob(workflowData, activationResult{})
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
 	// Check permissions are set
 	assert.NotEmpty(t, job.Permissions, "Main job should have permissions")
-	assert.Contains(t, job.Permissions, "contents:",
+	assert.Contains(t, job.Permissions.RenderToYAML(), "contents:",
 		"Permissions should include contents")
 }
 
@@ -637,23 +649,25 @@ func TestExtractPreActivationCustomFields_InvalidSteps(t *testing.T) {
 
 // TestBuildPreActivationJob_Integration tests complete pre-activation job with multiple features
 func TestBuildPreActivationJob_Integration(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:       "Integration Test Workflow",
-		Command:    []string{"test"},
-		StopTime:   "2024-12-31T23:59:59Z",
-		AIReaction: "eyes",
+		DisplayName: "Integration Test Workflow",
+		Triggers: TriggerSummary{
+			Commands:           commands.Config{Slash: commands.SlashConfig{Names: []string{"test"}}},
+			ActivationFeedback: activationfeedback.Config{Reaction: activationfeedback.ReactionConfig{Type: activationfeedback.ReactionEyes}},
+			RunGating:          rungating.Resolved{StopAfter: "2024-12-31T23:59:59Z"},
+		},
 		SafeOutputs: &SafeOutputsConfig{
 			CreateIssues: &CreateIssuesConfig{},
 		},
 	}
 
-	job, err := compiler.buildPreActivationJob(workflowData, true)
+	job, err := compiler.buildPreActivationJob(compiler.engineBinding, workflowData, true)
 	require.NoError(t, err, "buildPreActivationJob should succeed with all features")
 	require.NotNil(t, job)
 
-	stepsStr := strings.Join(job.Steps, "\n")
+	stepsStr := strings.Join(job.stepFragments(), "\n")
 
 	// Should have membership check and stop-time check (reaction moved to activation job)
 	assert.Contains(t, stepsStr, "setup", "Should include setup step")
@@ -663,7 +677,7 @@ func TestBuildPreActivationJob_Integration(t *testing.T) {
 	assert.NotContains(t, stepsStr, "GH_AW_REACTION", "Reaction step should NOT be in pre-activation job")
 
 	// Pre-activation job should NOT have reaction write permissions (reaction moved to activation)
-	assert.NotContains(t, job.Permissions, "issues: write", "Pre-activation should not have issues write for reaction")
+	assert.NotContains(t, job.Permissions.RenderToYAML(), "issues: write", "Pre-activation should not have issues write for reaction")
 
 	// Should have activated output
 	_, hasActivated := job.Outputs["activated"]
@@ -672,20 +686,20 @@ func TestBuildPreActivationJob_Integration(t *testing.T) {
 
 // TestBuildActivationJob_WithWorkflowRunRepoSafety tests activation with workflow_run repo safety
 func TestBuildActivationJob_WithWorkflowRunRepoSafety(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:            "Test Workflow",
-		Command:         []string{"echo", "test"},
-		MarkdownContent: "# Test\n\nContent",
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"echo", "test"}}}},
+		Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
 	}
 
 	// Test with workflow_run repo safety enabled
-	job, err := compiler.buildActivationJob(workflowData, false, "workflow_run", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "workflow_run", "test.lock.yml")
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
-	stepsStr := strings.Join(job.Steps, "\n")
+	stepsStr := strings.Join(job.stepFragments(), "\n")
 	// Should include repository validation for workflow_run
 	assert.NotEmpty(t, stepsStr)
 }
@@ -712,19 +726,19 @@ func TestBuildMainJob_EngineSpecific(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler()
+			compiler := newJobBuilderCompiler()
 
 			workflowData := &WorkflowData{
-				Name:            "Test Workflow",
-				Command:         []string{"echo", "test"},
-				MarkdownContent: "# Test\n\nContent",
-				AI:              tt.engine,
+				DisplayName: "Test Workflow",
+				Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"echo", "test"}}}},
+				Prompt:      PromptConfig{MarkdownContent: "# Test\n\nContent"},
+				Engine:      &EngineConfig{ID: tt.engine},
 			}
 
-			job, err := compiler.buildMainJob(workflowData, false)
+			job, _, err := compiler.buildMainJob(workflowData, activationResult{})
 			require.NoError(t, err, "buildMainJob should succeed for engine %s", tt.engine)
 			require.NotNil(t, job)
-			assert.NotEmpty(t, job.Steps, "Should have steps for engine %s", tt.engine)
+			assert.NotEmpty(t, job.stepFragments(), "Should have steps for engine %s", tt.engine)
 		})
 	}
 }

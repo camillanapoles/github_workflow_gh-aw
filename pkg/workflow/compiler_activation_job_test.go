@@ -4,10 +4,17 @@ package workflow
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/activationchecks"
+	"github.com/github/gh-aw/pkg/workflow/feature/activationcredentials"
+	checkoutslice "github.com/github/gh-aw/pkg/workflow/feature/checkout"
+	"github.com/github/gh-aw/pkg/workflow/feature/commands"
+	"github.com/github/gh-aw/pkg/workflow/feature/workflowpolicy"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,12 +43,12 @@ const pullRequestActivationRef = "${{ (github.event_name == 'pull_request' || gi
 const sameRepoCondition = "steps.resolve-host-repo.outputs.target_repo == github.repository"
 
 func TestActivationArtifactUploadRunsAfterSuccessOrFailure(t *testing.T) {
-	compiler := NewCompiler()
-	job, err := compiler.buildActivationJob(&WorkflowData{Name: "Test Workflow"}, false, "", "test.lock.yml")
+	compiler := newJobBuilderCompiler()
+	job, _, err := compiler.buildActivationJob(&WorkflowData{DisplayName: "Test Workflow"}, false, "", "test.lock.yml")
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
-	steps := strings.Join(job.Steps, "")
+	steps := strings.Join(job.stepFragments(), "")
 	uploadStep := extractWorkflowStepByName(t, steps, "Upload activation artifact")
 	assert.Contains(t, uploadStep, "if: success() || failure()")
 	assert.NotContains(t, uploadStep, "if: always()")
@@ -54,20 +61,19 @@ func TestDynamicWorkflowsSavedWhenPRCheckoutDisabled(t *testing.T) {
 	enabled, disabled := true, false
 	engine := NewClaudeEngine()
 	engine.id = "dynamic-test"
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	require.NoError(t, compiler.engineRegistry.Register(engine))
 	data := &WorkflowData{
-		Name: "Dynamic workflows",
-		AI:   "dynamic-test",
-		EngineConfig: &EngineConfig{
+		DisplayName: "Dynamic workflows",
+		Engine: &EngineConfig{
 			ID:               "dynamic-test",
 			DynamicWorkflows: &enabled,
 		},
-		CheckoutConfigs: []*CheckoutConfig{{PullRequest: &disabled}},
+		Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{PullRequest: &disabled}}},
 	}
-	job, err := compiler.buildActivationJob(data, false, "", "dynamic.lock.yml")
+	job, _, err := compiler.buildActivationJob(data, false, "", "dynamic.lock.yml")
 	require.NoError(t, err)
-	steps := strings.Join(job.Steps, "")
+	steps := strings.Join(job.stepFragments(), "")
 	save := extractWorkflowStepByName(t, steps, "Save agent config folders for base branch restoration")
 	assert.Contains(t, save, `GH_AW_AGENT_FOLDERS: ".agents .claude .github"`)
 	assert.Contains(t, extractWorkflowStepByName(t, steps, "Upload activation artifact"), "/tmp/gh-aw/base")
@@ -77,18 +83,72 @@ func TestDynamicWorkflowsSavedWhenPRCheckoutDisabled(t *testing.T) {
 func TestClaudeWorkflowsNotSavedWhenDynamicWorkflowsDisabled(t *testing.T) {
 	disabled := false
 	data := &WorkflowData{
-		Name: "Claude workflows",
-		AI:   "claude",
-		EngineConfig: &EngineConfig{
+		DisplayName: "Claude workflows",
+		Engine: &EngineConfig{
 			ID:               "claude",
 			DynamicWorkflows: &disabled,
 		},
-		CheckoutConfigs: []*CheckoutConfig{{PullRequest: &disabled}},
+		Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{PullRequest: &disabled}}},
 	}
-	job, err := NewCompiler().buildActivationJob(data, false, "", "claude.lock.yml")
+	job, _, err := newJobBuilderCompiler().buildActivationJob(data, false, "", "claude.lock.yml")
 	require.NoError(t, err)
 
-	assert.NotContains(t, strings.Join(job.Steps, ""), "Save agent config folders for base branch restoration")
+	assert.NotContains(t, strings.Join(job.stepFragments(), ""), "Save agent config folders for base branch restoration")
+}
+
+func TestActivationSnapshotCheckoutIncludesSymlinkTargets(t *testing.T) {
+	disabled := false
+	for _, tt := range []struct {
+		name        string
+		data        *WorkflowData
+		wantFull    bool
+		wantRepoRef bool
+	}{
+		{name: "default snapshot", data: &WorkflowData{DisplayName: "test", Engine: &EngineConfig{ID: "claude"}, Permissions: permissions.NewContentsRead()}, wantFull: true},
+		{name: "no snapshot", data: &WorkflowData{
+			DisplayName: "test",
+			Checkout:    checkoutslice.Resolved{Entries: []*CheckoutConfig{{PullRequest: &disabled}}},
+			Engine:      &EngineConfig{ID: "claude", DynamicWorkflows: &disabled},
+		}},
+		{name: "checkout disabled", data: &WorkflowData{
+			DisplayName: "test",
+			Engine:      &EngineConfig{ID: "claude"},
+			Permissions: permissions.NewContentsRead(),
+			Checkout:    checkoutslice.Resolved{Disabled: true},
+		}},
+		{name: "pull request target", data: &WorkflowData{DisplayName: "test", Engine: &EngineConfig{ID: "claude"}, Permissions: permissions.NewContentsRead(), Triggers: TriggerSummary{HasPullRequestTarget: true}}},
+		{name: "no contents permission", data: &WorkflowData{DisplayName: "test", Engine: &EngineConfig{ID: "claude"}, Permissions: permissions.NewFromMap(map[PermissionScope]PermissionLevel{PermissionIssues: PermissionRead})}},
+		{name: "different root repository", data: &WorkflowData{
+			DisplayName: "test",
+			Engine:      &EngineConfig{ID: "claude"},
+			Permissions: permissions.NewContentsRead(),
+			Checkout:    checkoutslice.Resolved{Entries: []*CheckoutConfig{{Repository: "other/repo"}}},
+		}},
+		{name: "reusable workflow", data: &WorkflowData{DisplayName: "test", Engine: &EngineConfig{ID: "claude"}, Triggers: TriggerSummary{YAML: `"on":
+  workflow_call:`}, Permissions: permissions.NewContentsRead()}, wantFull: true, wantRepoRef: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			job, _, err := newJobBuilderCompiler().buildActivationJob(tt.data, false, "", "test.lock.yml")
+			require.NoError(t, err)
+			steps := strings.Join(job.stepFragments(), "")
+			if tt.wantFull {
+				checkout := extractWorkflowStepByName(t, steps, "Checkout base repository snapshot")
+				assert.NotContains(t, checkout, "sparse-checkout:")
+				assert.Contains(t, checkout, "persist-credentials: false")
+				assert.Contains(t, checkout, "fetch-depth: 1")
+				assert.Less(t, strings.Index(steps, checkout), strings.Index(steps, "Save agent config folders for base branch restoration"))
+				if tt.wantRepoRef {
+					assert.Contains(t, checkout, "repository: "+workflowCallRepo)
+					assert.Contains(t, checkout, "ref: "+workflowCallRef)
+					assert.Contains(t, checkout, sameRepoCondition)
+				}
+			} else {
+				checkout := extractWorkflowStepByName(t, steps, "Checkout .github and .agents folders")
+				assert.Contains(t, checkout, "sparse-checkout:")
+				assert.NotContains(t, steps, "Save agent config folders for base branch restoration")
+			}
+		})
+	}
 }
 
 func TestCopilotDynamicWorkflowsSnapshotWithPRCheckoutDisabled(t *testing.T) {
@@ -104,17 +164,16 @@ func TestCopilotDynamicWorkflowsSnapshotWithPRCheckoutDisabled(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			data := &WorkflowData{
-				Name: "Copilot workflows",
-				AI:   "copilot",
-				EngineConfig: &EngineConfig{
+				DisplayName: "Copilot workflows",
+				Engine: &EngineConfig{
 					ID:               "copilot",
 					DynamicWorkflows: tt.setting,
 				},
-				CheckoutConfigs: []*CheckoutConfig{{PullRequest: &disabled}},
+				Checkout: checkoutslice.Resolved{Entries: []*CheckoutConfig{{PullRequest: &disabled}}},
 			}
-			job, err := NewCompiler().buildActivationJob(data, false, "", "copilot.lock.yml")
+			job, _, err := newJobBuilderCompiler().buildActivationJob(data, false, "", "copilot.lock.yml")
 			require.NoError(t, err)
-			steps := strings.Join(job.Steps, "")
+			steps := strings.Join(job.stepFragments(), "")
 			if tt.want {
 				save := extractWorkflowStepByName(t, steps, "Save agent config folders for base branch restoration")
 				assert.Contains(t, save, `GH_AW_AGENT_FOLDERS: ".agents .github"`)
@@ -127,43 +186,48 @@ func TestCopilotDynamicWorkflowsSnapshotWithPRCheckoutDisabled(t *testing.T) {
 }
 
 func TestWorkQueueSnapshotIsPreparedAndUploaded(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	data := &WorkflowData{
-		Name:  "Work Queue",
-		Tools: map[string]any{"work-queue": true},
+		DisplayName: "Work Queue",
+		Tools:       &ToolsConfig{WorkQueue: workQueueObserverSlice()},
 	}
-	job, err := compiler.buildActivationJob(data, false, "", "queue.lock.yml")
+	job, _, err := compiler.buildActivationJob(data, false, "", "queue.lock.yml")
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
-	steps := strings.Join(job.Steps, "")
+	steps := strings.Join(job.stepFragments(), "")
 	snapshotStep := extractWorkflowStepByName(t, steps, "Snapshot work queue state")
-	assert.Contains(t, snapshotStep, "write_work_queue_snapshot.cjs")
+	assert.Contains(t, snapshotStep, `await main("snapshot");`)
 	uploadStep := extractWorkflowStepByName(t, steps, "Upload activation artifact")
 	assert.Contains(t, uploadStep, "/tmp/gh-aw/work-queue.snapshot.json")
-	assert.Contains(t, job.Permissions, "contents: read")
-	assert.Contains(t, job.Permissions, "actions: read")
-	assert.Equal(t, "${{ steps.work_queue_snapshot.outputs.work_queue_origin }}", job.Outputs["work_queue_origin"])
+	assert.Contains(t, job.Permissions.RenderToYAML(), "contents: read")
+	assert.Contains(t, job.Permissions.RenderToYAML(), "actions: read")
+	assert.NotContains(t, job.Outputs, "work_queue_origin")
+	assert.NotContains(t, job.Outputs, workQueueAssignmentSettledOutput)
 }
 
 func TestWorkQueueWorkerActivationCanPublishOnlyTrustedBindingBeforeEffects(t *testing.T) {
-	data := &WorkflowData{Tools: map[string]any{"work-queue": map[string]any{"worker": true}}, StaleCheckDisabled: true}
+	data := &WorkflowData{
+		Triggers: TriggerSummary{ActivationChecks: activationchecks.Config{StaleCheck: activationchecks.StaleCheckDisabled}},
+		Tools:    &ToolsConfig{WorkQueue: workQueueWorkerSlice()},
+	}
 	require.NoError(t, validateWorkQueueConfiguration(data))
-	job, err := NewCompiler().buildActivationJob(data, false, "", "worker.lock.yml")
+	job, _, err := newJobBuilderCompiler().buildActivationJob(data, false, "", "worker.lock.yml")
 	require.NoError(t, err)
-	assert.Contains(t, job.Permissions, "contents: write")
-	assert.Contains(t, job.Permissions, "actions: read")
-	assert.Contains(t, strings.Join(job.Steps, ""), `GH_AW_WORK_QUEUE_ROLE: "worker"`)
+	assert.Contains(t, job.Permissions.RenderToYAML(), "contents: write")
+	assert.Contains(t, job.Permissions.RenderToYAML(), "actions: read")
+	assert.Contains(t, strings.Join(job.stepFragments(), ""), `GH_AW_WORK_QUEUE_ROLE: "worker"`)
+	assert.Equal(t, "${{ steps.work_queue_snapshot.outputs.work_queue_assignment_settled }}", job.Outputs[workQueueAssignmentSettledOutput])
 }
 
 func TestActivationInfoArtifactUpload(t *testing.T) {
 	t.Run("uploads archived info artifact", func(t *testing.T) {
-		compiler := NewCompiler()
-		job, err := compiler.buildActivationJob(&WorkflowData{Name: "Test Workflow"}, false, "", "test.lock.yml")
+		compiler := newJobBuilderCompiler()
+		job, _, err := compiler.buildActivationJob(&WorkflowData{DisplayName: "Test Workflow"}, false, "", "test.lock.yml")
 		require.NoError(t, err)
 		require.NotNil(t, job)
 
-		uploadStep := extractWorkflowStepByName(t, strings.Join(job.Steps, ""), "Upload info artifact")
+		uploadStep := extractWorkflowStepByName(t, strings.Join(job.stepFragments(), ""), "Upload info artifact")
 		assert.Contains(t, uploadStep, "if: success() || failure()")
 		assert.Contains(t, uploadStep, "name: info")
 		assert.Contains(t, uploadStep, "path: /tmp/gh-aw/aw_info.json")
@@ -174,14 +238,13 @@ func TestActivationInfoArtifactUpload(t *testing.T) {
 	})
 
 	t.Run("uses GHES-compatible upload action", func(t *testing.T) {
-		compiler := NewCompiler()
-		compiler.SetGHESCompat(true)
+		compiler := withTestJobs(NewFileCompiler(CompilerOptions{GHESCompat: true}))
 		compiler.configureGHESCompatibility()
-		job, err := compiler.buildActivationJob(&WorkflowData{Name: "Test Workflow"}, false, "", "test.lock.yml")
+		job, _, err := compiler.buildActivationJob(&WorkflowData{DisplayName: "Test Workflow"}, false, "", "test.lock.yml")
 		require.NoError(t, err)
 		require.NotNil(t, job)
 
-		uploadStep := extractWorkflowStepByName(t, strings.Join(job.Steps, ""), "Upload info artifact")
+		uploadStep := extractWorkflowStepByName(t, strings.Join(job.stepFragments(), ""), "Upload info artifact")
 		assert.Contains(t, uploadStep, "actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2")
 		assert.NotContains(t, uploadStep, "unarchived-artifact")
 	})
@@ -193,6 +256,7 @@ func TestGenerateCheckoutGitHubFolderForActivation_WorkflowCall(t *testing.T) {
 		onSection             string
 		features              map[string]any
 		inlinedImports        bool   // whether InlinedImports is enabled in WorkflowData
+		activationCurrent     bool   // whether on.activation-context: current is set
 		wantRepository        string // expected repository: value ("" means field absent)
 		wantRef               string // expected ref: value ("" means field absent)
 		wantNil               bool   // whether nil is expected (action-tag skip)
@@ -329,6 +393,33 @@ func TestGenerateCheckoutGitHubFolderForActivation_WorkflowCall(t *testing.T) {
 			wantSameRepoCondition: false,
 		},
 		{
+			name: "activation-context current keeps pull_request activation checkout on the run commit",
+			onSection: `"on":
+  pull_request:
+    types: [opened]`,
+			activationCurrent:     true,
+			wantRepository:        "",
+			wantRef:               "",
+			wantGitHubSparse:      true,
+			wantPersistFalse:      true,
+			wantFetchDepth1:       true,
+			wantSameRepoCondition: false,
+		},
+		{
+			name: "activation-context current with workflow_call uses resolved callee ref",
+			onSection: `"on":
+  pull_request:
+    types: [opened]
+  workflow_call:`,
+			activationCurrent:     true,
+			wantRepository:        workflowCallRepo,
+			wantRef:               workflowCallRef,
+			wantGitHubSparse:      true,
+			wantPersistFalse:      true,
+			wantFetchDepth1:       true,
+			wantSameRepoCondition: true,
+		},
+		{
 			name: "issue_comment only - no repository field",
 			onSection: `"on":
   issue_comment:
@@ -352,15 +443,24 @@ func TestGenerateCheckoutGitHubFolderForActivation_WorkflowCall(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewCompiler(WithVersion("dev"))
-			c.SetActionMode(ActionModeDev)
+			c.actionMode = ActionModeDev
 
+			var activationContext activationchecks.ActivationContext
+			if tt.activationCurrent {
+				activationContext = activationchecks.ActivationContextCurrent
+			}
 			data := &WorkflowData{
-				On:             tt.onSection,
-				Features:       tt.features,
-				InlinedImports: tt.inlinedImports,
+				Triggers: TriggerSummary{
+					YAML: tt.onSection,
+					ActivationChecks: activationchecks.Config{
+						ActivationContext: activationContext,
+					},
+				},
+				Prompt:         PromptConfig{InlinedImports: tt.inlinedImports},
+				WorkflowPolicy: workflowpolicy.Resolved{Features: tt.features},
 			}
 
-			result := c.generateCheckoutGitHubFolderForActivation(data)
+			result := c.generateCheckoutGitHubFolderForActivation(c.engineRegistry, data, false)
 
 			if tt.wantNil {
 				assert.Nil(t, result, "expected nil checkout steps for action-tag case")
@@ -484,8 +584,8 @@ func TestGenerateGitHubFolderCheckoutStep(t *testing.T) {
 // TestGenerateResolveHostRepoStep verifies that the resolve-host-repo step uses
 // job.workflow_* context fields to resolve the platform repository.
 func TestGenerateResolveHostRepoStep(t *testing.T) {
-	c := NewCompiler(WithVersion("dev"))
-	c.SetActionMode(ActionModeDev)
+	c := newJobBuilderCompiler(WithVersion("dev"))
+	c.actionMode = ActionModeDev
 
 	result := c.generateResolveHostRepoStep(nil)
 
@@ -510,14 +610,14 @@ func TestGenerateResolveHostRepoStep(t *testing.T) {
 // broken event_name == 'workflow_call' expression.
 func TestCheckoutDoesNotUseEventNameExpression(t *testing.T) {
 	c := NewCompiler(WithVersion("dev"))
-	c.SetActionMode(ActionModeDev)
+	c.actionMode = ActionModeDev
 
 	data := &WorkflowData{
-		On: `"on":
-  workflow_call:`,
+		Triggers: TriggerSummary{YAML: `"on":
+  workflow_call:`},
 	}
 
-	result := c.generateCheckoutGitHubFolderForActivation(data)
+	result := c.generateCheckoutGitHubFolderForActivation(c.engineRegistry, data, false)
 	combined := strings.Join(result, "")
 
 	// Must use the step output, not the broken expression
@@ -556,23 +656,24 @@ func TestActivationCrossRepoGuidanceStepRequiresResolveHostRepo(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler(WithVersion("dev"))
-			compiler.SetActionMode(ActionModeDev)
+			compiler := newJobBuilderCompiler(WithVersion("dev"))
+			compiler.actionMode = ActionModeDev
 
 			workflowData := &WorkflowData{
-				Name:            "Test Workflow",
-				Command:         []string{"echo", "test"},
-				MarkdownContent: "# Test\n\nContent",
-				On: `"on":
+				DisplayName: "Test Workflow",
+				Prompt:      PromptConfig{InlinedImports: tt.inlinedImports, MarkdownContent: "# Test\n\nContent"},
+				Triggers: TriggerSummary{
+					YAML: `"on":
   workflow_call:`,
-				InlinedImports: tt.inlinedImports,
+					Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"echo", "test"}}},
+				},
 			}
 
-			job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+			job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 			require.NoError(t, err, "buildActivationJob should succeed")
 			require.NotNil(t, job, "activation job should be created")
 
-			stepsStr := strings.Join(job.Steps, "\n")
+			stepsStr := strings.Join(job.stepFragments(), "\n")
 
 			if tt.expectGuidanceStep {
 				assert.Contains(t, stepsStr, "Print cross-repo setup guidance",
@@ -639,17 +740,17 @@ func TestActivationJobTargetRepoOutput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler(WithVersion("dev"))
-			compiler.SetActionMode(ActionModeDev)
+			compiler := newJobBuilderCompiler(WithVersion("dev"))
+			compiler.actionMode = ActionModeDev
 
 			data := &WorkflowData{
-				Name:           "test-workflow",
-				On:             tt.onSection,
-				InlinedImports: tt.inlinedImports,
-				AI:             "copilot",
+				DisplayName: "test-workflow",
+				Triggers:    TriggerSummary{YAML: tt.onSection},
+				Prompt:      PromptConfig{InlinedImports: tt.inlinedImports},
+				Engine:      &EngineConfig{ID: "copilot"},
 			}
 
-			job, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
+			job, _, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
 			require.NoError(t, err, "buildActivationJob should succeed")
 			require.NotNil(t, job, "activation job should not be nil")
 
@@ -710,17 +811,17 @@ func TestActivationJobTargetRefOutput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler(WithVersion("dev"))
-			compiler.SetActionMode(ActionModeDev)
+			compiler := newJobBuilderCompiler(WithVersion("dev"))
+			compiler.actionMode = ActionModeDev
 
 			data := &WorkflowData{
-				Name:           "test-workflow",
-				On:             tt.onSection,
-				InlinedImports: tt.inlinedImports,
-				AI:             "copilot",
+				DisplayName: "test-workflow",
+				Triggers:    TriggerSummary{YAML: tt.onSection},
+				Prompt:      PromptConfig{InlinedImports: tt.inlinedImports},
+				Engine:      &EngineConfig{ID: "copilot"},
 			}
 
-			job, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
+			job, _, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
 			require.NoError(t, err, "buildActivationJob should succeed")
 			require.NotNil(t, job, "activation job should not be nil")
 
@@ -783,17 +884,17 @@ func TestActivationJobTargetCheckoutRefOutput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler(WithVersion("dev"))
-			compiler.SetActionMode(ActionModeDev)
+			compiler := newJobBuilderCompiler(WithVersion("dev"))
+			compiler.actionMode = ActionModeDev
 
 			data := &WorkflowData{
-				Name:           "test-workflow",
-				On:             tt.onSection,
-				InlinedImports: tt.inlinedImports,
-				AI:             "copilot",
+				DisplayName: "test-workflow",
+				Triggers:    TriggerSummary{YAML: tt.onSection},
+				Prompt:      PromptConfig{InlinedImports: tt.inlinedImports},
+				Engine:      &EngineConfig{ID: "copilot"},
 			}
 
-			job, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
+			job, _, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
 			require.NoError(t, err, "buildActivationJob should succeed")
 			require.NotNil(t, job, "activation job should not be nil")
 
@@ -816,17 +917,17 @@ func TestActivationJobTargetCheckoutRefOutput(t *testing.T) {
 // dispatch-compatible step output (not target_checkout_ref/SHA), and that the activation
 // checkout uses target_checkout_ref for exact-revision pinning.
 func TestActivationJobTargetRefIsDispatchCompatible(t *testing.T) {
-	compiler := NewCompiler(WithVersion("dev"))
-	compiler.SetActionMode(ActionModeDev)
+	compiler := newJobBuilderCompiler(WithVersion("dev"))
+	compiler.actionMode = ActionModeDev
 
 	data := &WorkflowData{
-		Name: "test-workflow",
-		On: `"on":
-  workflow_call:`,
-		AI: "copilot",
+		DisplayName: "test-workflow",
+		Triggers: TriggerSummary{YAML: `"on":
+  workflow_call:`},
+		Engine: &EngineConfig{ID: "copilot"},
 	}
 
-	job, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
 	require.NoError(t, err, "buildActivationJob should succeed")
 	require.NotNil(t, job, "activation job should not be nil")
 
@@ -843,7 +944,7 @@ func TestActivationJobTargetRefIsDispatchCompatible(t *testing.T) {
 		"target_checkout_ref should be the immutable SHA for checkout pinning")
 
 	// The checkout step itself must use target_checkout_ref (SHA), not target_ref
-	checkoutSteps := compiler.generateCheckoutGitHubFolderForActivation(data)
+	checkoutSteps := compiler.generateCheckoutGitHubFolderForActivation(compiler.engineRegistry, data, false)
 	combined := strings.Join(checkoutSteps, "")
 	assert.Contains(t, combined, "ref: ${{ steps.resolve-host-repo.outputs.target_checkout_ref }}",
 		"activation checkout must use target_checkout_ref (SHA) for exact-revision pinning")
@@ -894,17 +995,17 @@ func TestActivationJobTargetRepoNameOutput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler(WithVersion("dev"))
-			compiler.SetActionMode(ActionModeDev)
+			compiler := newJobBuilderCompiler(WithVersion("dev"))
+			compiler.actionMode = ActionModeDev
 
 			data := &WorkflowData{
-				Name:           "test-workflow",
-				On:             tt.onSection,
-				InlinedImports: tt.inlinedImports,
-				AI:             "copilot",
+				DisplayName: "test-workflow",
+				Triggers:    TriggerSummary{YAML: tt.onSection},
+				Prompt:      PromptConfig{InlinedImports: tt.inlinedImports},
+				Engine:      &EngineConfig{ID: "copilot"},
 			}
 
-			job, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
+			job, _, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
 			require.NoError(t, err, "buildActivationJob should succeed")
 			require.NotNil(t, job, "activation job should not be nil")
 
@@ -966,14 +1067,14 @@ func TestCheckoutGitHubFolderIncludesRef(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewCompiler(WithVersion("dev"))
-			c.SetActionMode(ActionModeDev)
+			c.actionMode = ActionModeDev
 
 			data := &WorkflowData{
-				On:             tt.onSection,
-				InlinedImports: tt.inlinedImports,
+				Triggers: TriggerSummary{YAML: tt.onSection},
+				Prompt:   PromptConfig{InlinedImports: tt.inlinedImports},
 			}
 
-			result := c.generateCheckoutGitHubFolderForActivation(data)
+			result := c.generateCheckoutGitHubFolderForActivation(c.engineRegistry, data, false)
 			combined := strings.Join(result, "")
 
 			if tt.wantRef {
@@ -1022,15 +1123,15 @@ func TestGenerateCheckoutGitHubFolderForActivation_ActionsModeSetupPath(t *testi
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewCompiler(WithVersion("dev"))
-			c.SetActionMode(tt.mode)
+			c.actionMode = tt.mode
 
 			data := &WorkflowData{
-				On: `"on":
+				Triggers: TriggerSummary{YAML: `"on":
   issues:
-    types: [opened]`,
+    types: [opened]`},
 			}
 
-			result := c.generateCheckoutGitHubFolderForActivation(data)
+			result := c.generateCheckoutGitHubFolderForActivation(c.engineRegistry, data, false)
 			require.NotNil(t, result, "should return checkout steps")
 			combined := strings.Join(result, "")
 
@@ -1047,20 +1148,18 @@ func TestGenerateCheckoutGitHubFolderForActivation_ActionsModeSetupPath(t *testi
 
 func TestGenerateCheckoutGitHubFolderForActivation_LocalSkillSparseCheckout(t *testing.T) {
 	c := NewCompiler(WithVersion("dev"))
-	c.SetActionMode(ActionModeRelease)
+	c.actionMode = ActionModeRelease
 	data := &WorkflowData{
-		On: `"on":
+		Triggers: TriggerSummary{YAML: `"on":
   issues:
-    types: [opened]`,
-		SkillReferences: []SkillReference{
-			{Skill: "skills/rig"},
-			{Skill: "./skills/another"},
-			{Skill: ".github/skills/infra"},
-			{Skill: "githubnext/skills@1f181b37d3fe5862ab590648f25a292e345b5de6"},
-		},
+    types: [opened]`},
+		Skills: testSkills(
+			"skills/rig", "./skills/another", ".github/skills/infra",
+			"githubnext/skills@1f181b37d3fe5862ab590648f25a292e345b5de6",
+		),
 	}
 
-	steps := c.generateCheckoutGitHubFolderForActivation(data)
+	steps := c.generateCheckoutGitHubFolderForActivation(c.engineRegistry, data, false)
 	combined := strings.Join(steps, "")
 
 	assert.Contains(t, combined, "\n            skills\n", "local skill dirs outside .github/.agents should be included in sparse checkout")
@@ -1070,15 +1169,11 @@ func TestGenerateCheckoutGitHubFolderForActivation_LocalSkillSparseCheckout(t *t
 
 func TestLocalSkillSparseCheckoutTopLevelDirs(t *testing.T) {
 	data := &WorkflowData{
-		SkillReferences: []SkillReference{
-			{Skill: "skills/rig"},
-			{Skill: "./skills/another"},
-			{Skill: ".github/skills/infra"},
-			{Skill: "team-skills"},
-			{Skill: "skills/../bad"},
-			{Skill: "../outside"},
-			{Skill: "githubnext/skills@1f181b37d3fe5862ab590648f25a292e345b5de6"},
-		},
+		Skills: testSkills(
+			"skills/rig", "./skills/another", ".github/skills/infra",
+			"team-skills", "skills/../bad", "../outside",
+			"githubnext/skills@1f181b37d3fe5862ab590648f25a292e345b5de6",
+		),
 	}
 
 	assert.Equal(t, []string{"skills", ".github", "team-skills"}, localSkillSparseCheckoutTopLevelDirs(data))
@@ -1087,12 +1182,13 @@ func TestLocalSkillSparseCheckoutTopLevelDirs(t *testing.T) {
 // TestGenerateGitHubFolderCheckoutStep_ExtraPaths verifies that extraPaths are
 // correctly appended to the sparse-checkout list.
 func TestGenerateGitHubFolderCheckoutStep_ExtraPaths(t *testing.T) {
-	result := NewCheckoutManager(nil).GenerateGitHubFolderCheckoutStep("", "", "", getActionPin, "actions/setup", "custom/path")
+	result := NewCheckoutManager(nil).GenerateGitHubFolderCheckoutStep("", "", "", getActionPin, "actions/setup", "actions/setup/js", "custom/path")
 	combined := strings.Join(result, "")
 
 	assert.Contains(t, combined, ".github", "should include .github")
 	assert.Contains(t, combined, ".agents", "should include .agents")
 	assert.Contains(t, combined, "actions/setup", "should include extra path actions/setup")
+	assert.NotContains(t, combined, "\n            actions/setup/js\n", "a nested path is covered by its parent in cone mode")
 	assert.Contains(t, combined, "custom/path", "should include extra path custom/path")
 }
 
@@ -1184,14 +1280,16 @@ func TestCheckoutTokenPropagatedToActivation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewCompiler(WithVersion("dev"))
-			c.SetActionMode(ActionModeDev)
+			c.actionMode = ActionModeDev
 
 			data := &WorkflowData{
-				On:                    tt.onSection,
-				ActivationGitHubToken: tt.activationToken,
+				Triggers: TriggerSummary{
+					YAML:                  tt.onSection,
+					ActivationCredentials: activationcredentials.Config{GitHubToken: tt.activationToken},
+				},
 			}
 
-			result := c.generateCheckoutGitHubFolderForActivation(data)
+			result := c.generateCheckoutGitHubFolderForActivation(c.engineRegistry, data, false)
 			combined := strings.Join(result, "")
 
 			if tt.wantTokenInStep {
@@ -1272,15 +1370,19 @@ func TestCheckoutSameRepoGuardWithCustomToken(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewCompiler(WithVersion("dev"))
-			c.SetActionMode(ActionModeDev)
+			c.actionMode = ActionModeDev
 
 			data := &WorkflowData{
-				On:                    tt.onSection,
-				ActivationGitHubToken: tt.activationToken,
-				ActivationGitHubApp:   tt.activationApp,
+				Triggers: TriggerSummary{
+					YAML: tt.onSection,
+					ActivationCredentials: activationcredentials.Config{
+						GitHubToken: tt.activationToken,
+						GitHubApp:   tt.activationApp,
+					},
+				},
 			}
 
-			result := c.generateCheckoutGitHubFolderForActivation(data)
+			result := c.generateCheckoutGitHubFolderForActivation(c.engineRegistry, data, false)
 			combined := strings.Join(result, "")
 
 			if tt.wantSameRepoCondition {
@@ -1318,23 +1420,25 @@ func TestHashCheckTokenPropagation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler(WithVersion("dev"))
-			compiler.SetActionMode(ActionModeDev)
+			compiler := newJobBuilderCompiler(WithVersion("dev"))
+			compiler.actionMode = ActionModeDev
 
 			data := &WorkflowData{
-				Name: "test-workflow",
-				On: `"on":
+				DisplayName: "test-workflow",
+				Triggers: TriggerSummary{
+					YAML: `"on":
   workflow_call:`,
-				ActivationGitHubToken: tt.activationToken,
-				AI:                    "copilot",
+					ActivationCredentials: activationcredentials.Config{GitHubToken: tt.activationToken},
+				},
+				Engine: &EngineConfig{ID: "copilot"},
 			}
 
-			job, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
+			job, _, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
 			require.NoError(t, err, "buildActivationJob should succeed")
 			require.NotNil(t, job, "activation job should not be nil")
 
 			// Find the check-lock-file step in the job steps
-			combined := strings.Join(job.Steps, "")
+			combined := strings.Join(job.stepFragments(), "")
 			// Extract the check-lock-file step region
 			lockFileIdx := strings.Index(combined, "id: check-lock-file")
 			require.NotEqual(t, -1, lockFileIdx, "check-lock-file step should be present")
@@ -1357,29 +1461,26 @@ func TestHashCheckTokenPropagation(t *testing.T) {
 	}
 }
 
-// TestInjectIfConditionAfterName verifies the robust line-oriented implementation of
-// injectIfConditionAfterName: it finds "- name:", derives indentation from context,
-// is idempotent, and logs a warning when no name line is found.
 // TestBuildActivationJobWrapsRepositoryStepErrors verifies that errors from
 // addActivationRepositoryAndOutputSteps are wrapped with the expected context prefix,
 // making it easier to attribute compilation failures to that specific sub-step.
 func TestBuildActivationJobWrapsRepositoryStepErrors(t *testing.T) {
-	compiler := NewCompiler(WithVersion("dev"))
-	compiler.SetActionMode(ActionModeDev)
+	compiler := newJobBuilderCompiler(WithVersion("dev"))
+	compiler.actionMode = ActionModeDev
 
 	// Using the Pi engine with a malformed model (leading slash → empty provider prefix)
 	// causes computeActivationSanitizationDomains to return an error. NeedsTextOutput must
 	// be true so that addActivationTextOutputStep is reached and the error is triggered.
 	data := &WorkflowData{
-		Name:            "test-workflow",
+		DisplayName:     "test-workflow",
 		NeedsTextOutput: true,
 		Model:           "/bad-provider",
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ID: "pi",
 		},
 	}
 
-	_, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
+	_, _, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
 
 	require.Error(t, err, "buildActivationJob should return an error for a malformed model")
 	require.ErrorContains(t, err, "failed to add activation repository and output steps:",
@@ -1390,13 +1491,13 @@ func TestBuildActivationJobWrapsRepositoryStepErrors(t *testing.T) {
 // buildActivationPermissions are wrapped with the expected context prefix,
 // making it easier to attribute compilation failures to the permissions sub-step.
 func TestBuildActivationJobWrapsPermissionsErrors(t *testing.T) {
-	compiler := NewCompiler(WithVersion("dev"))
-	compiler.SetActionMode(ActionModeDev)
+	compiler := newJobBuilderCompiler(WithVersion("dev"))
+	compiler.actionMode = ActionModeDev
 
 	// Activation pre-steps that call a write gh command cause addActivationScriptPermissions
 	// to reject the workflow, producing an error from buildActivationPermissions.
 	data := &WorkflowData{
-		Name: "test-workflow",
+		DisplayName: "test-workflow",
 		Jobs: map[string]any{
 			"activation": map[string]any{
 				"pre-steps": []any{
@@ -1409,43 +1510,72 @@ func TestBuildActivationJobWrapsPermissionsErrors(t *testing.T) {
 		},
 	}
 
-	_, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
+	_, _, err := compiler.buildActivationJob(data, false, "", "test.lock.yml")
 
 	require.Error(t, err, "buildActivationJob should return an error for write gh commands in activation pre-steps")
 	require.ErrorContains(t, err, "failed to build activation permissions:",
 		"error should be wrapped with the permissions context prefix")
 }
 
-func TestInjectIfConditionAfterName(t *testing.T) {
-	const cond = "some.condition == true"
-
-	t.Run("injects after - name: line with inferred indent", func(t *testing.T) {
-		step := "      - name: My step\n        uses: actions/checkout@abc\n"
-		got := injectIfConditionAfterName(step, cond)
-		assert.Contains(t, got, "        if: "+cond+"\n",
-			"if: field should appear with the same 8-space indent as other fields")
-		assert.Less(t, strings.Index(got, "if: "+cond), strings.Index(got, "uses:"),
-			"if: field should appear before uses:")
-	})
-
-	t.Run("idempotent — does not double-inject", func(t *testing.T) {
-		step := "      - name: My step\n        if: " + cond + "\n        uses: actions/checkout@abc\n"
-		got := injectIfConditionAfterName(step, cond)
-		assert.Equal(t, step, got, "step should be unchanged when if: is already present")
-		assert.Equal(t, 1, strings.Count(got, "if: "+cond),
-			"if: condition should appear exactly once")
-	})
-
-	t.Run("returns step unchanged when no - name: line found", func(t *testing.T) {
-		step := "        uses: actions/checkout@abc\n        with:\n          fetch-depth: 1\n"
-		got := injectIfConditionAfterName(step, cond)
-		assert.Equal(t, step, got, "step without - name: should be returned unchanged")
-	})
+func TestActivationCheckoutCondition(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		steps := NewCheckoutManager(nil).generateActivationCheckoutStep("", "", "", getActionPin, full, "same_repo", "extra")
+		require.Len(t, steps, 1)
+		assert.Contains(t, steps[0], "\n        if: same_repo\n        uses: ")
+	}
 }
 
 // TestResolveSymlinkExtraPaths verifies that symlinks under .github/ are resolved and
 // their targets appended to the extraPaths list, while non-symlinks and escape paths are ignored.
 func TestResolveSymlinkExtraPaths(t *testing.T) {
+	t.Run("ignored local dependencies do not affect sparse checkout", func(t *testing.T) {
+		dir := t.TempDir()
+		cmd := exec.Command("git", "init", "-q", dir)
+		require.NoError(t, cmd.Run())
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("node_modules/\n"), 0o644))
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".agents", "skills"), 0o755))
+		require.NoError(t, os.Symlink("../../skills/example", filepath.Join(dir, ".agents", "skills", "example")))
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "actions", "setup", "node_modules", ".bin"), 0o755))
+		require.NoError(t, os.Symlink("../tool/bin", filepath.Join(dir, "actions", "setup", "node_modules", ".bin", "tool")))
+		result := resolveSymlinkExtraPaths(dir, []string{"actions/setup"})
+		assert.Contains(t, result, "skills/example")
+		assert.NotContains(t, result, "actions/setup/node_modules/tool/bin")
+	})
+
+	t.Run("nested symlinks in sparse folders", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".agents", "skills"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "skills", "example"), 0o755))
+		require.NoError(t, os.Symlink("../../skills/example", filepath.Join(dir, ".agents", "skills", "example")))
+		assert.Contains(t, resolveSymlinkExtraPaths(dir, nil), "skills/example")
+	})
+
+	t.Run("dangling target is included but newline paths are rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".agents", "skills"), 0o755))
+		require.NoError(t, os.Symlink("../../skills/missing", filepath.Join(dir, ".agents", "skills", "missing")))
+		require.NoError(t, os.Symlink("../../skills/line\nbreak", filepath.Join(dir, ".agents", "skills", "unsafe")))
+		result := resolveSymlinkExtraPaths(dir, nil)
+		assert.Contains(t, result, "skills/missing")
+		assert.NotContains(t, result, "skills/line\nbreak")
+	})
+
+	t.Run("nested symlink chains stay inside the repository", func(t *testing.T) {
+		dir := t.TempDir()
+		external := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".agents", "skills"), 0o755))
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "skills", "example"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "skills", "example", "SKILL.md"), []byte("skill"), 0o644))
+		require.NoError(t, os.Symlink("../../skills/example", filepath.Join(dir, ".agents", "skills", "example")))
+		require.NoError(t, os.Symlink("example/SKILL.md", filepath.Join(dir, "skills", "linked.md")))
+		require.NoError(t, os.Symlink(external, filepath.Join(dir, "skills", "outside")))
+		require.NoError(t, os.Symlink("../../skills/outside", filepath.Join(dir, ".agents", "skills", "outside")))
+		result := resolveSymlinkExtraPaths(dir, []string{"skills"})
+		assert.Contains(t, result, "skills/example")
+		assert.NotContains(t, result, filepath.ToSlash(external))
+		assert.NotContains(t, result, "skills/outside")
+	})
+
 	t.Run("symlink .github/agents resolved to inner path", func(t *testing.T) {
 		dir := t.TempDir()
 		// Create the symlink target directory so Lstat sees the symlink, not a dangling one.
@@ -1533,6 +1663,19 @@ func TestResolveSymlinkExtraPaths(t *testing.T) {
 			}
 		}
 		assert.Equal(t, 1, count, "already-present path should not be duplicated")
+	})
+
+	t.Run("records missing generated lock symlink targets as workflow reads", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, ".github", "prompts"), 0o755))
+		if err := os.Symlink(filepath.Join("..", "..", "ci", "a.lock.yml"), filepath.Join(dir, ".github", "prompts", "ref")); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		var reads workflowReadRecorder
+		result := resolveSymlinkExtraPathsWithReads(&reads, dir, nil)
+		assert.Contains(t, result, "ci/a.lock.yml")
+		assert.Contains(t, reads.paths, filepath.Join(dir, "ci", "a.lock.yml"), "record the lock even before it exists")
 	})
 }
 

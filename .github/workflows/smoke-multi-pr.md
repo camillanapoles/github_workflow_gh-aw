@@ -60,7 +60,7 @@ imports:
   - shared/otlp.md
   - shared/reporting.md
 features:
-  gh-aw-detection: false
+  system-prompt: lazy
 sandbox:
   agent:
     id: awf

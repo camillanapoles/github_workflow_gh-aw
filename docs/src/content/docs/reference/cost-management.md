@@ -72,10 +72,11 @@ gh aw logs --start-date -30d --json | \
 # AIC spend grouped by workflow over the past 30 days
 gh aw logs --start-date -30d --json | \
   jq '[.runs[]] | group_by(.workflow_name) |
-  map({workflow: .[0].workflow_name, runs: length, total_aic: (map(.aic // 0) | add)})'
+  map({workflow: .[0].workflow_name, runs: length,
+       total_aic: (if any(.[]; .aic == null) then null else (map(.aic) | add) end)})'
 ```
 
-Each run under `.runs[]` includes `duration`, `token_usage`, `aic`, `workflow_name`, and `agent`. For orchestrated workflows, the same JSON includes deterministic lineage under `.episodes[]` and `.edges[]` — see the next section.
+Each run under `.runs[]` includes `duration`, `token_usage`, `aic`, `workflow_name`, and `agent`. Unknown run costs are `null`; the grouped total above is also `null` if any run in the group has unknown cost. For orchestrated workflows, the same JSON includes deterministic lineage under `.episodes[]` and `.edges[]` — see the next section.
 
 ### Interpret Episode-Level Usage
 
@@ -246,21 +247,21 @@ As the budget is approached, AWF sends the agent budget notices before the run r
 > for `safe-outputs.threat-detection.max-ai-credits` (defaults to
 > `400`, overridable via `GH_AW_DEFAULT_DETECTION_MAX_AI_CREDITS`).
 
-### AI Credits with Dynamic Model Selectors
+### AI Credits with Routed and Dynamic Model Selectors
 
-Some engines accept a dynamic model selector instead of a concrete model name — for example `model: auto`, which lets the Copilot service pick the model server-side. AI Credits accounting for those selectors is handled natively by the firewall API proxy (gh-aw-firewall `v0.28.4` and newer), so `max-ai-credits` works with zero extra configuration:
+When a workflow uses `model: router` (or an alias or dynamic selector instead of a concrete model name), AI Credits accounting is handled natively by the firewall API proxy, so `max-ai-credits` works with zero extra configuration:
 
 ```aw wrap
 engine: copilot
-model: auto
+model: router
 max-ai-credits: 500
 ```
 
-Here `auto` is the engine or provider's own selector (Copilot's server-side selector in this example), not gh-aw's per-task router; to route each task with gh-aw, use `model: router` instead (see [Model Routing](/gh-aw/reference/model-routing/)).
+`model: auto` and `model: copilot/auto` are deprecated for main-agent workflows: on eligible workflows using AWF `v0.29.21` or newer, they route as `model: router`, including falling back to the best eligible model in your account when none is in the router tables (for example picking `gpt-5.3-codex` over `gpt-5-nano` with zero classifier overhead when only those two are available). Run `gh aw fix --write` to rewrite eligible workflows to `model: router` (see [Model Routing](/gh-aw/reference/model-routing/)).
 
-gh-aw does not compile a synthetic price for the selector itself. Requests are accounted against the concrete model reported by the response, so each model is charged at its own catalog rate. When a response omits model metadata, the proxy falls back to its conservative rate rather than undercounting.
+gh-aw does not compile a synthetic price for the selector itself. Requests are accounted against the concrete model reported by the response, so each model (whether router-picked, router-fallback, or alias-resolved) is charged at its own catalog rate. When a response omits model metadata, the proxy falls back to its conservative rate rather than undercounting.
 
-The same rule applies to `apiProxy.maxModelMultiplierCap`: the cap is evaluated against the multiplier of the *resolved* concrete model, not against the dynamic selector. A selector such as `auto` therefore never bypasses the cap — a request routed to a model whose multiplier exceeds the cap is rejected with HTTP 400 (`model_multiplier_cap_exceeded`). Models without an explicit multiplier use `defaultModelMultiplier` when configured, otherwise the highest configured multiplier.
+The same rule applies to `apiProxy.maxModelMultiplierCap`: the cap is evaluated against the multiplier of the *resolved* concrete model, not against the selector name. A selector therefore never bypasses the cap: a request routed to a model whose multiplier exceeds the cap is rejected with HTTP 400 (`model_multiplier_cap_exceeded`). Models without an explicit multiplier use `defaultModelMultiplier` when configured, otherwise the highest configured multiplier.
 
 For task-level model routing, see the [Model Routing guide](/gh-aw/reference/model-routing/) for configuration, and the [Audit](/gh-aw/reference/audit/) page for interpreting classifier overhead, selected-route costs, and deviations in `gh aw audit` and `gh aw logs`.
 
@@ -305,11 +306,11 @@ When the total from the past 24 hours exceeds this threshold, activation reports
 When omitted, the guardrail inherits the default daily limit (5000 AI Credits unless overridden). Positive values accept plain integers or `K`/`M` suffixes such as `100M`.
 
 > [!CAUTION]
-> Every activation requiring daily fallback lists the current 24-hour window (up to 10 pages of 100 completed runs). A cold scan also reads usage artifacts. Activation publishes all resolved observations, including nonzero usage, so later scans can reuse them without reading each historical artifact again.
+> Every activation requiring daily fallback lists the current 24-hour window (up to 10 pages of 100 completed runs). A cold scan also reads usage artifacts. Except on `pull_request` runs, activation publishes resolved observations, including nonzero usage, so later scans can reuse them without reading each historical artifact again.
 
-Scan snapshots are optional accelerators, not authoritative daily totals. Each record must match the repository, workflow, run attempt, and completed-run timestamps. Missing, expired, and incomplete snapshots require resolving the missing records. The artifact fallback accepts the same workflow's `pull_request_target` runs and default-branch `push`, `schedule`, or `workflow_dispatch` runs; contributor-controlled `pull_request` snapshots are not trusted. This storage path does not require writable Actions cache scopes.
+Scan snapshots are optional accelerators, not authoritative daily totals. Each record must match the repository, workflow, run attempt, and completed-run timestamps. Missing, expired, and incomplete snapshots require resolving the missing records. The artifact fallback accepts the same workflow's `pull_request_target` runs and same-repository default-branch runs from `push`, `schedule`, `workflow_dispatch`, `workflow_run`, `issues`, and `issue_comment`. Discovery skips known skipped first attempts but can inspect skipped reruns, which may retain artifacts from earlier attempts. Contributor-controlled `pull_request` snapshots are not trusted, so workflows triggered only by `pull_request` still scan without a trusted snapshot. This storage path does not require writable Actions cache scopes.
 
-An incomplete history, permanent API failure, or quota restriction stops activation rather than reporting an under-budget result from partial data. Transient reads receive bounded retries; unresolved accounting uses the per-run maximum when available. Respect any logged reset or `Retry-After` deadline before retrying. A missing usage artifact is not zero usage unless complete job metadata confirms that all generated AI-powered jobs were skipped or never assigned a runner, with no executed jobs carried forward from earlier attempts.
+An incomplete history, permanent API failure, or quota restriction stops activation rather than reporting an under-budget result from partial data. Transient reads receive bounded retries; unresolved accounting uses the per-run maximum when available. Respect any logged reset or `Retry-After` deadline before retrying. A completed first attempt with conclusion `skipped` counts as zero without looking up jobs. Otherwise, a missing usage artifact is not zero usage unless complete job metadata confirms that all generated AI-powered jobs were skipped or never assigned a runner, with no executed jobs carried forward from earlier attempts.
 
 Activation logs identify artifact discovery and accounting failures with the underlying error and guidance to check Actions read permissions, artifact retention, and accounting coverage. The activation summary separates recorded usage, confirmed-zero runs, and conservative estimates. The exceeded-guardrail log also reports measured and assumed AIC separately. These totals are guardrail accounting, not provider billing; reconcile charges with the provider.
 

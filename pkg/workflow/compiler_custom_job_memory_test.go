@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -557,18 +558,20 @@ jobs:
 // TestExtractRestoreMemoryConfig unit-tests the config extraction logic.
 func TestExtractRestoreMemoryConfig(t *testing.T) {
 	cacheData := &WorkflowData{
-		CacheMemoryConfig: &CacheMemoryConfig{
-			Caches: []CacheMemoryEntry{{ID: "default"}},
+		Tools: &ToolsConfig{
+			Memory: memory.Config{Cache: &CacheMemoryConfig{
+				Caches: []CacheMemoryEntry{{ID: "default"}},
+			}},
 		},
 	}
 	allData := &WorkflowData{
-		CacheMemoryConfig: &CacheMemoryConfig{
-			Caches: []CacheMemoryEntry{{ID: "default"}},
+		Tools: &ToolsConfig{
+			Memory: memory.Config{Cache: &CacheMemoryConfig{
+				Caches: []CacheMemoryEntry{{ID: "default"}},
+			}, Repo: &RepoMemoryConfig{
+				Memories: []RepoMemoryEntry{{ID: "default"}},
+			}, Comment: &CommentMemoryConfig{}},
 		},
-		RepoMemoryConfig: &RepoMemoryConfig{
-			Memories: []RepoMemoryEntry{{ID: "default"}},
-		},
-		CommentMemoryConfig: &CommentMemoryConfig{},
 	}
 	emptyData := &WorkflowData{}
 
@@ -639,18 +642,20 @@ func TestExtractRestoreMemoryConfig(t *testing.T) {
 // TestGenerateCacheMemoryRestoreLines unit-tests the cache restore line generation.
 func TestGenerateCacheMemoryRestoreLines(t *testing.T) {
 	data := &WorkflowData{
-		CacheMemoryConfig: &CacheMemoryConfig{
-			Caches: []CacheMemoryEntry{
-				{
-					ID:    "default",
-					Key:   "memory-${{ env.GH_AW_WORKFLOW_ID_SANITIZED }}-${{ github.run_id }}",
-					Scope: "workflow",
+		Tools: &ToolsConfig{
+			Memory: memory.Config{Cache: &CacheMemoryConfig{
+				Caches: []CacheMemoryEntry{
+					{
+						ID:    "default",
+						Key:   "memory-${{ env.GH_AW_WORKFLOW_ID_SANITIZED }}-${{ github.run_id }}",
+						Scope: "workflow",
+					},
 				},
-			},
+			}},
 		},
 	}
 
-	lines := generateCacheMemoryRestoreLines(data)
+	lines := newJobBuilderCompiler().generateCacheMemoryRestoreLines(data)
 	combined := strings.Join(lines, "")
 
 	assert.Contains(t, combined, "mkdir -p", "should have inline mkdir")
@@ -662,7 +667,7 @@ func TestGenerateCacheMemoryRestoreLines(t *testing.T) {
 
 // TestGenerateCacheMemoryRestoreLinesNilData verifies graceful handling of nil config.
 func TestGenerateCacheMemoryRestoreLinesNilData(t *testing.T) {
-	assert.Nil(t, generateCacheMemoryRestoreLines(&WorkflowData{}))
+	assert.Nil(t, newJobBuilderCompiler().generateCacheMemoryRestoreLines(&WorkflowData{}))
 }
 
 // TestBuildCacheRestoreKeysEmptyForSinglePartKey verifies that buildCacheRestoreKeys
@@ -677,16 +682,38 @@ func TestBuildCacheRestoreKeysEmptyForSinglePartKey(t *testing.T) {
 
 // TestGenerateRepoMemoryRestoreLinesNilData verifies nil/empty RepoMemoryConfig returns nil.
 func TestGenerateRepoMemoryRestoreLinesNilData(t *testing.T) {
-	assert.Nil(t, NewCompiler().generateRepoMemoryRestoreLines(&WorkflowData{}, "custom"))
-	assert.Nil(t, NewCompiler().generateRepoMemoryRestoreLines(&WorkflowData{
-		RepoMemoryConfig: &RepoMemoryConfig{},
+	assert.Nil(t, newJobBuilderCompiler().generateRepoMemoryRestoreLines(&WorkflowData{}, "custom"))
+	assert.Nil(t, newJobBuilderCompiler().generateRepoMemoryRestoreLines(&WorkflowData{
+		Tools: &ToolsConfig{Memory: memory.Config{Repo: &RepoMemoryConfig{}}},
 	}, "custom"))
 }
 
 // TestGenerateCommentMemoryRestoreLinesNilData verifies nil/empty SafeOutputs returns nil.
 func TestGenerateCommentMemoryRestoreLinesNilData(t *testing.T) {
-	assert.Nil(t, generateCommentMemoryRestoreLines(&WorkflowData{}))
-	assert.Nil(t, generateCommentMemoryRestoreLines(&WorkflowData{
+	compiler := newJobBuilderCompiler()
+	assert.Nil(t, compiler.generateCommentMemoryRestoreLines(&WorkflowData{}, "custom"))
+	assert.Nil(t, compiler.generateCommentMemoryRestoreLines(&WorkflowData{
 		SafeOutputs: &SafeOutputsConfig{},
-	}))
+	}, "custom"))
+}
+
+func TestCommentMemoryRestoreUsesJobLocalAppToken(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{Tools: &ToolsConfig{Memory: memory.Config{
+		Comment: &memory.CommentConfig{
+			TargetRepoSlug: "octo/private",
+			GitHubApp: &GitHubAppConfig{
+				AppID:              "${{ vars.MEMORY_CLIENT_ID }}",
+				WorkloadFederation: true,
+			},
+		},
+	}}}
+
+	lines := strings.Join(compiler.generateCommentMemoryRestoreLines(data, "custom_job"), "")
+	require.Contains(t, lines, "id: comment-memory-restore-app-token")
+	require.Contains(t, lines, "client-id: ${{ vars.MEMORY_CLIENT_ID }}")
+	require.Contains(t, lines, "owner: octo")
+	require.Contains(t, lines, "repositories: private")
+	require.Contains(t, lines, "github-token: ${{ steps.comment-memory-restore-app-token.outputs.token }}")
+	require.Contains(t, lines, "uses: "+getActionPin(appTokenAction))
 }

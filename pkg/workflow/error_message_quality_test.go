@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/rungating"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,13 +26,9 @@ func TestErrorMessageQuality(t *testing.T) {
 		{
 			name: "manual-approval type error includes example",
 			testFunc: func() error {
-				c := NewCompiler()
-				frontmatter := map[string]any{
-					"on": map[string]any{
-						"manual-approval": 123, // Wrong type
-					},
-				}
-				_, err := c.extractManualApprovalFromOn(frontmatter)
+				_, err := rungating.Decode(map[string]any{
+					"manual-approval": 123, // Wrong type
+				})
 				return err
 			},
 			shouldContain: []string{
@@ -43,11 +41,7 @@ func TestErrorMessageQuality(t *testing.T) {
 		{
 			name: "invalid on section format includes example",
 			testFunc: func() error {
-				c := NewCompiler()
-				frontmatter := map[string]any{
-					"on": []string{"invalid"}, // Wrong type
-				}
-				_, err := c.extractManualApprovalFromOn(frontmatter)
+				_, err := rungating.Decode(123) // Wrong type
 				return err
 			},
 			shouldContain: []string{
@@ -129,11 +123,10 @@ func TestErrorMessageQuality(t *testing.T) {
 		{
 			name: "tracker-id type error shows actual type and example",
 			testFunc: func() error {
-				c := NewCompiler()
 				frontmatter := map[string]any{
 					"tracker-id": 12345678, // Wrong type: integer instead of string
 				}
-				_, err := c.extractTrackerID(frontmatter)
+				_, err := ParseFrontmatterConfig(frontmatter)
 				return err
 			},
 			shouldContain: []string{
@@ -147,13 +140,9 @@ func TestErrorMessageQuality(t *testing.T) {
 		{
 			name: "stop-after type error shows actual type and example",
 			testFunc: func() error {
-				c := NewCompiler()
-				frontmatter := map[string]any{
-					"on": map[string]any{
-						"stop-after": 123, // Wrong type: integer instead of string
-					},
-				}
-				_, err := c.extractStopAfterFromOn(frontmatter)
+				_, err := rungating.Decode(map[string]any{
+					"stop-after": 123, // Wrong type: integer instead of string
+				})
 				return err
 			},
 			shouldContain: []string{
@@ -180,12 +169,11 @@ func TestErrorMessageQuality(t *testing.T) {
 		{
 			name: "safe-outputs data schema error includes example",
 			testFunc: func() error {
-				_, err := simplifyDataSchemaNode(map[string]any{
+				return safeoutputs.ValidateDataSchema(&SafeOutputsConfig{Data: map[string]any{
 					"type":                 "object",
 					"properties":           map[string]any{"verdict": "string"},
 					"additionalProperties": "no",
-				}, "safe-outputs.data", true)
-				return err
+				}})
 			},
 			shouldContain: []string{
 				"safe-outputs.data.additionalProperties: must be boolean",
@@ -218,8 +206,7 @@ func TestErrorMessageQuality(t *testing.T) {
 						},
 					},
 				}
-				_, err := c.extractSkipIfMatchFromOn(frontmatter)
-				return err
+				return c.resolveSkipConditions(frontmatter, &WorkflowData{}, nil)
 			},
 			shouldContain: []string{
 				"skip-if-match 'query' field must be a string",
@@ -233,7 +220,7 @@ func TestErrorMessageQuality(t *testing.T) {
 			testFunc: func() error {
 				c := NewCompiler()
 				return c.validateEngineDriver(&WorkflowData{
-					EngineConfig: &EngineConfig{ID: "copilot", Driver: "driver.exe"},
+					Engine: &EngineConfig{ID: "copilot", Driver: "driver.exe"},
 				})
 			},
 			shouldContain: []string{

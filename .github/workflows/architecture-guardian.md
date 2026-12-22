@@ -11,8 +11,8 @@ permissions:
   actions: read
   copilot-requests: write
 engine:
-  id: copilot
-  copilot-sdk: true
+  id: pi
+  model-provider: github
 skip-if-decision:
   - >-
     Does @/tmp/gh-aw/agent/arch-metrics.json conclusively establish that there
@@ -29,8 +29,7 @@ imports:
     with:
       title-prefix: "[architecture-guardian] "
       expires: "2d"
-      labels: [architecture, automated-analysis, cookie]
-      assignees: [copilot]
+      labels: [architecture, automated-analysis, scooby-snack]
   - shared/otlp.md
   - shared/graders.md
 tools:
@@ -43,7 +42,7 @@ safe-outputs:
     footer-workflow-recompile: "> 🛠️ *Workflow maintenance by [{workflow_name}]({run_url}) for {repository}*"
     run-started: "🏛️ Architecture Guardian scanning code structure on `{event_type}`. [{workflow_name}]({run_url})"
     run-success: "✅ Architecture scan complete. [{workflow_name}]({run_url}) reviewed code structure and delivered a report."
-    run-failure: "❌ Architecture scan failed. [{workflow_name}]({run_url}) {status}. Scan did not complete."
+    run-failure: "❌ [{workflow_name}]({run_url}) {status}. The architecture scan did not complete; no report was produced."
 timeout-minutes: 20
 steps:
   - name: Collect architecture metrics
@@ -100,13 +99,13 @@ steps:
           # Pattern matches both regular functions (^func Name) and receiver methods (^func (r *T) Name)
           FUNC_DATA=$(awk '/^func /{if(start>0 && name!="") printf "%s\t%d\n", name, NR-start; name=$0; start=NR} END{if(start>0 && name!="") printf "%s\t%d\n", name, NR-start+1}' "$FILE" 2>/dev/null | head -50 || true)
           # Export count and names (top-level exported identifiers start with uppercase)
-          EXPORT_COUNT=$(grep -cE "^func [A-Z]|^type [A-Z]|^var [A-Z]|^const [A-Z]" "$FILE" 2>/dev/null || echo 0)
+          EXPORT_COUNT=$(grep -cE "^func [A-Z]|^type [A-Z]|^var [A-Z]|^const [A-Z]" "$FILE" 2>/dev/null || true)
           EXPORT_NAMES=$(grep -nE "^func [A-Z]|^type [A-Z]|^var [A-Z]|^const [A-Z]" "$FILE" 2>/dev/null | head -20 || true)
         else
           # JS/CJS/MJS: capture named functions, arrow functions, and class methods
           FUNC_DATA=$(grep -nE "^function |^const [a-zA-Z_$][a-zA-Z0-9_$]* = (function|\(|async \(|async function)|^(export (default )?function|export const [a-zA-Z_$][a-zA-Z0-9_$]* =)|^[a-zA-Z_$][a-zA-Z0-9_$]*\s*\([^)]*\)\s*\{" "$FILE" 2>/dev/null | head -50 || true)
-          CJS_COUNT=$(grep -cE "^module\.exports|^exports\." "$FILE" 2>/dev/null || echo 0)
-          ESM_COUNT=$(grep -cE "^export " "$FILE" 2>/dev/null || echo 0)
+          CJS_COUNT=$(grep -cE "^module\.exports|^exports\." "$FILE" 2>/dev/null || true)
+          ESM_COUNT=$(grep -cE "^export " "$FILE" 2>/dev/null || true)
           EXPORT_COUNT=$((CJS_COUNT + ESM_COUNT))
           EXPORT_NAMES=$(grep -nE "^export |^module\.exports|^exports\." "$FILE" 2>/dev/null | head -20 || true)
         fi
@@ -137,8 +136,6 @@ steps:
 
       FILE_COUNT=$(echo "$CHANGED_FILES" | wc -l | tr -d ' ')
       echo "✅ Pre-computed metrics for $FILE_COUNT file(s) → /tmp/gh-aw/agent/arch-metrics.json"
-features:
-  gh-aw-detection: true
 evals:
   - id: violations-analyzed
     question: Did the workflow analyze changed Go or JavaScript files from the last 24 hours for architecture violations, or correctly conclude there were none? Return UNKNOWN when the output records a skip-if-decision no-op before agent execution.
@@ -207,7 +204,7 @@ Call the `noop` safe-output tool:
 
 ### If violations are found
 
-Create an issue with a structured report. Only create ONE issue (the `max: 1` limit applies and an existing open issue skips the run via `skip-if-match`).
+Create an issue with a structured report. Only create ONE issue (the `max: 1` limit applies and an existing open issue skips the run via the `shared/skip-if-issue-open.md` import).
 
 Use the `blockers`, `warnings`, and `infos` arrays built in Step 2 to populate the violation rows in each section. Replace all `[PLACEHOLDER]` values with actual data, and replace `N` with actual counts.
 

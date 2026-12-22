@@ -59,7 +59,7 @@ tools:
   github:
     mode: local
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: copilot_usage_analyzed
     question: Did the agent analyze GitHub Copilot coding agent usage patterns in pull requests?

@@ -126,3 +126,33 @@ func TestValidationError_ErrorsAsWorksAcrossConcreteTypes(t *testing.T) {
 	var unmatched validationerror.ValidationError
 	assert.NotErrorAs(t, errors.New("plain error"), &unmatched, "plain error must not match ValidationError")
 }
+
+func TestNewPayloadAndFormatFieldError(t *testing.T) {
+	p := validationerror.NewPayload("engine", "bad", "unsupported", "use copilot")
+	assert.Equal(t, validationerror.Payload{Field: "engine", Value: "bad", Reason: "unsupported", Suggestion: "use copilot"}, p, "NewPayload should populate all fields")
+
+	want := validationerror.Format("Validation failed for field 'engine'", p, true)
+	assert.Equal(t, want, validationerror.FormatFieldError(p, true), "FormatFieldError should use the standard header")
+
+	long := validationerror.NewPayload("f", strings.Repeat("x", validationerror.MaxValueLength+50), "r", "")
+	assert.Less(t, len(validationerror.FormatFieldError(long, true)), len(validationerror.FormatFieldError(long, false)), "truncation should shorten the message")
+}
+
+type embeddedFieldError struct {
+	validationerror.FieldError
+}
+
+func TestFieldError_EmbeddedInConcreteType(t *testing.T) {
+	value := strings.Repeat("x", validationerror.MaxValueLength+1)
+	err := &embeddedFieldError{FieldError: validationerror.NewFieldError("engine", value, "unsupported engine", "Use a supported engine.")}
+
+	want := validationerror.FormatFieldError(validationerror.NewPayload("engine", value, "unsupported engine", "Use a supported engine."), true)
+	assert.Equal(t, want, err.Error(), "Error() should format with value truncation")
+
+	var target validationerror.ValidationError
+	require.ErrorAs(t, fmt.Errorf("wrapped: %w", err), &target)
+	assert.Equal(t, "engine", target.ValidationField())
+	assert.Equal(t, value, target.ValidationValue())
+	assert.Equal(t, "unsupported engine", target.ValidationReason())
+	assert.Equal(t, "Use a supported engine.", target.ValidationSuggestion())
+}

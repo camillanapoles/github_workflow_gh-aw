@@ -1,11 +1,16 @@
 import type {
   AgentExecutionData,
   AssistantRefusalData,
+  ContextCoverageData,
+  ContextInferenceData,
   DetectionResultData,
   EventMetadata,
+  HistoryRetrievalData,
   JsonValue,
   MessageData,
   SessionCount,
+  SessionCompactionEndData,
+  SessionCompactionStartData,
   SessionEvent,
   SessionEventDataMap,
   SessionFileFormatData,
@@ -189,6 +194,8 @@ export interface ModelRoutingData {
   schema?: JsonValue;
   stage?: JsonValue;
   purpose?: JsonValue;
+  /** Host-staged sub-agent role name on protected `subagent_selection` records. */
+  role?: string;
   attempt?: JsonValue;
   classifier_model?: JsonValue;
   classifier_attempts?: JsonValue;
@@ -208,6 +215,8 @@ export interface ModelRoutingData {
   selected_effort?: JsonValue;
   selectedModel?: JsonValue;
   selectedEffort?: JsonValue;
+  /** Selected reasoning effort on protected `subagent_selection` records, or null when omitted. */
+  effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
   wireModel?: JsonValue;
   endpoint?: JsonValue;
   router?: JsonValue;
@@ -238,6 +247,85 @@ export interface ModelRoutingData {
   errorType?: string;
   /** Whether a failed request was rejected by the upstream provider or by AWF; absent means unknown. */
   errorSource?: "upstream" | "awf";
+  /** Whether AWF selected the model via the router or fallback (`router`/`fallback` for main-agent selection; `router`/`tier_fallback` for `subagent_selection`); absent on older AWF releases. */
+  selectionSource?: "router" | "fallback" | "tier_fallback";
+  /** Routing failure code that triggered fallback, or null on a router pick; absent on older AWF releases. */
+  fallbackReason?: string | null;
+  /** Coding tier chosen by the fallback walk, or null on a router pick; absent on older AWF releases. */
+  fallbackTier?: "standard" | "premium" | "unclassified" | "lightweight" | "none" | null;
+  /** Per-request model recovery metadata recorded by AWF when fallback switched the request away from the requested model. */
+  modelFallback?: RequestModelFallback;
+}
+
+/** Per-request model recovery metadata recorded by AWF on firewall.model_routing and firewall.token_usage events. */
+export interface RequestModelFallback {
+  /** @pattern ^[A-Za-z0-9*][A-Za-z0-9._:/*@+-]{0,127}$ */
+  model?: string;
+  /** @pattern ^[A-Za-z0-9*][A-Za-z0-9._:/*@+-]{0,127}$ */
+  fromModel?: string;
+  /** @pattern ^[A-Za-z0-9*][A-Za-z0-9._:/*@+-]{0,127}$ */
+  requestedModel?: string;
+  /** @pattern ^[A-Za-z0-9_.:-]{1,64}$ */
+  provider?: string;
+  /** @pattern ^[A-Za-z0-9_.:-]{1,64}$ */
+  reason?: string;
+}
+
+/** Measured or estimated per-pair credits recorded in an adaptive routing selection receipt. */
+export interface FirewallAdaptiveRoutingCost {
+  credits: number;
+  basis: "measured" | "estimated";
+}
+
+/** Incumbent transition recorded in an adaptive routing selection receipt. */
+export interface FirewallAdaptiveRoutingIncumbent {
+  before: string | null;
+  after: string | null;
+}
+
+/** Concurrency turn, in-flight count, and challenger capacity recorded in an adaptive routing receipt. */
+export interface FirewallAdaptiveRoutingConcurrency {
+  turn: boolean;
+  /** @asType integer */
+  in_flight: number;
+  capacity: number | null;
+}
+
+/** Adaptive routing selection receipt written by the AWF host before the primary starts. */
+export interface FirewallAdaptiveRoutingData {
+  /** @asType integer */
+  v?: number;
+  workflow?: string;
+  run?: {
+    id: string;
+    /** @asType integer */
+    attempt: number;
+  };
+  generation?: string | null;
+  mode?: "observe" | "live" | null;
+  scope?: string | null;
+  role?: "observe" | "serve" | "test" | "probe" | "ordinary";
+  exploreAllowed?: boolean;
+  selected?: string;
+  ordinary?: string;
+  would?: string | null;
+  incumbent?: FirewallAdaptiveRoutingIncumbent | null;
+  costs?: Record<string, FirewallAdaptiveRoutingCost>;
+  concurrency?: FirewallAdaptiveRoutingConcurrency | null;
+  reason?: string;
+}
+
+/** Host-owned AWF agent runtime termination outcome from protected `api-proxy-logs/agent-runtime/host-outcome.json`. */
+export interface FirewallAgentRuntimeOutcomeData {
+  schemaVersion: 1;
+  /** @pattern ^[A-Za-z0-9._:-]{1,128}$ */
+  invocationId: string;
+  outcome: "exited" | "timed_out" | "cancelled";
+  /** @asType integer @minimum 0 @maximum 255 */
+  exitCode: number;
+  /** @exclusiveMinimum 0 */
+  agentTimeoutMinutes?: number;
+  recordedAt: string;
 }
 
 /** Proxy-written upstream error response, projected without bodies, headers or messages. */
@@ -284,7 +372,7 @@ export interface ModelConfigData {
   baselineModel?: string;
 }
 
-/** Collector-written repricing of main-agent requests at the baseline model; routed runs only. */
+/** Sum of AWF's baseline estimates for main-agent requests; routed runs only. */
 export interface ModelBaselineEstimateData {
   estimated: true;
   baselineModel?: string;
@@ -301,6 +389,23 @@ export interface ModelBaselineEstimateData {
   /** True only when every agent-phase request was attributed and every main request was priced. */
   complete: boolean;
 }
+
+/** Why a routed run's result does not count as evidence about the selected pair. */
+export type RoutingSkipReason = "cancelled" | "infrastructure" | "rate_limited" | "pair_mismatch" | "unknown_evidence";
+
+/** A routed run whose result counts: the selected pair succeeded or failed on its own. */
+export interface RoutingCountedObservationData {
+  outcome: "success" | "failure";
+}
+
+/** A routed run whose result does not count, and why. */
+export interface RoutingSkippedObservationData {
+  outcome: "skip";
+  reason: RoutingSkipReason;
+}
+
+/** Collector-written verdict on a routed run (T-UAS-094). */
+export type RoutingObservationData = RoutingCountedObservationData | RoutingSkippedObservationData;
 
 export interface ModelRoutingRankedChoice {
   rank: number;
@@ -323,15 +428,40 @@ export interface ModelEndpointMismatchData {
   endpoint?: string;
 }
 
-export interface ModelResolutionData {
+export interface ModelResolutionSuccessData {
   engine: string;
   role: string;
   configured_model: string;
-  resolved_model: string | null;
+  /** @minLength 1 */
+  resolved_model: string;
   provider: string | null;
-  status: "resolved" | "exact" | "failed";
-  cause: "model_unavailable" | "catalog_unavailable" | "unsupported_endpoint" | null;
+  status: "resolved" | "exact";
+  cause: null;
+  /** Selected reasoning effort for automatic model selection (null when omitted-effort is selected); absent on legacy records. */
+  effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+  /** Coding tier chosen by automatic model selection; absent on legacy records. */
+  tier?: "standard" | "premium" | "unclassified" | "lightweight" | "none" | null;
+  /** Automatic model selection source (`tier_fallback` or `router`); absent on legacy records. */
+  selection_source?: "tier_fallback" | "router" | null;
 }
+
+export interface ModelResolutionFailureData {
+  engine: string;
+  role: string;
+  configured_model: string;
+  resolved_model: null;
+  provider: string | null;
+  status: "failed";
+  cause: "model_unavailable" | "catalog_unavailable" | "unsupported_endpoint" | "no_eligible_candidate";
+  /** Omitted or null on failed resolution records. */
+  effort?: null;
+  /** Omitted or null on failed resolution records. */
+  tier?: null;
+  /** Automatic model selection source (`tier_fallback` or `router`); absent on legacy records. */
+  selection_source?: "tier_fallback" | "router" | null;
+}
+
+export type ModelResolutionData = ModelResolutionSuccessData | ModelResolutionFailureData;
 
 export interface UnifiedModelRoutingData {
   status?: JsonValue;
@@ -346,6 +476,12 @@ export interface UnifiedModelRoutingData {
   mode?: JsonValue;
   selectedId?: JsonValue;
   routerVersion?: JsonValue;
+  /** Whether AWF selected the model via the router or the fallback walk; absent on older AWF releases. */
+  selectionSource?: "router" | "fallback";
+  /** Routing failure code that triggered fallback, or null on a router pick; absent on older AWF releases. */
+  fallbackReason?: string | null;
+  /** Coding tier chosen by the fallback walk, or null on a router pick; absent on older AWF releases. */
+  fallbackTier?: "standard" | "premium" | "unclassified" | "lightweight" | "none" | null;
   failureCode?: JsonValue;
 }
 
@@ -398,6 +534,7 @@ export interface McpObservationData {
   status?: JsonValue;
   httpStatus?: number;
   retryHint?: string;
+  integrityBelowMinimum?: true;
   reason?: JsonValue;
   error?: JsonValue;
 }
@@ -439,7 +576,47 @@ export interface UsageReportData extends UnifiedSessionContextData {
   durationMs?: JsonValue;
   steering?: SteeringNotice;
   steeringDelivery?: SteeringDelivery;
+  /** Per-request model recovery metadata recorded by AWF when fallback switched the request away from the requested model. */
+  modelFallback?: RequestModelFallback;
   usage?: UnifiedSessionUsage | null;
+}
+
+/**
+ * @minimum 1
+ * @maximum 9007199254740991
+ * @multipleOf 1
+ */
+type ArtifactResourceNumber = number;
+
+/** Execution evidence only; never the artifact body, input file or attachments. */
+export interface PullRequestArtifactEvidence {
+  identifier?: ArtifactResourceNumber;
+  name?: string;
+  artifact_type?: "generic" | "embedded_html";
+  repository?: string;
+  pull_request_number?: ArtifactResourceNumber;
+  commit_oid?: string;
+  size_bytes?: SessionCount;
+  sha256?: string;
+  outcome?: "created" | "versioned" | "staged" | "failed" | "indeterminate";
+  error_class?: string;
+}
+
+export interface PullRequestArtifactResultEvidence {
+  name?: string;
+  success: boolean;
+  url?: string;
+  number?: ArtifactResourceNumber;
+  error?: string;
+}
+
+export interface PricedBaselineUsageData extends UsageReportData {
+  /** Concrete comparison model registered with AWF. */
+  baselineModel: string;
+  /** Estimated credits for this response only, never charged.
+   * @minimum 0
+   */
+  baselineAic: number;
 }
 
 export interface SafeOutputData {
@@ -454,6 +631,24 @@ export interface SafeOutputData {
   output_id?: string;
   messageIndex?: number;
   staged?: boolean;
+  /**
+   * Repository containing the published commits and branch head, as owner/repo.
+   * @pattern ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$
+   * @maxLength 200
+   */
+  headRepo?: string;
+  /**
+   * Confirmed code commit produced by this safe output, when available.
+   * @pattern ^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$
+   */
+  commitSha?: string;
+  /**
+   * Final remote branch head after all safe-output pushes, when confirmed.
+   * @pattern ^(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$
+   */
+  headSha?: string;
+  /** Whether the final remote branch head was confirmed for this result. */
+  revisionStatus?: "confirmed" | "unavailable";
   /** The operation may have applied even though processing failed to confirm it. */
   operation_outcome?: "indeterminate";
   /**
@@ -463,6 +658,16 @@ export interface SafeOutputData {
    * @maxLength 1024
    */
   execution_trace?: string;
+}
+
+export interface SafeOutputExecutionData extends SafeOutputData {
+  artifact?: PullRequestArtifactEvidence;
+  artifacts?: PullRequestArtifactResultEvidence[];
+}
+
+export interface SafeOutputResultData extends SafeOutputExecutionData {
+  /** Explicit create-pull-request fallback evidence; arbitrary metadata is omitted. */
+  metadata?: { fallback_used: true };
 }
 
 export interface SafeOutputErrorData extends SafeOutputData {
@@ -527,11 +732,18 @@ export interface GraderData {
 
 export interface GraderManifestData {
   version?: JsonValue;
-  graders?: GraderData[];
+  graders?: (GraderData & { research?: { reference: string; section: string; relationship: string } })[];
   customGraders?: string[];
 }
 
+export interface GraderEvidence {
+  mode: "observed";
+  interpretation: "lower-bound" | "sample-statistic";
+  sampleSize: SessionCount;
+}
+
 export interface GraderMeasurementData extends GraderData {
+  evidence?: GraderEvidence;
   implementation?: {
     id?: JsonValue;
     version?: JsonValue;
@@ -553,9 +765,13 @@ export interface GraderResultData extends GraderMeasurementData {
   results?: GraderMeasurementData[];
 }
 
+export type RoutingObservationName = "access" | "prereq" | "policy" | "delivery" | "recovered" | "gap" | "progress" | "limit" | "noop";
+export type RoutingObservationAnswer = "YES" | "NO" | "UNKNOWN" | "UNAVAILABLE";
+
 export interface EvalResultData {
   id?: JsonValue;
   answer?: JsonValue;
+  observations?: Record<RoutingObservationName, RoutingObservationAnswer>;
   model?: JsonValue;
   error?: JsonValue;
   runId?: JsonValue;
@@ -593,6 +809,7 @@ export type HarnessFailureClass =
   | "null_type_tool_call"
   | "no_auth_info"
   | "authentication_failed"
+  | "transient_error"
   | "sdk_session_idle_timeout"
   | "mcp_gateway_shutdown"
   | "permission_denied"
@@ -615,7 +832,8 @@ export type HarnessFailureClass =
   | "server_error"
   | "unsupported_model_tools"
   | "invalid_request"
-  | "startup_error";
+  | "startup_error"
+  | "agent_time_limit_exceeded";
 
 /** @asType integer */
 export type HarnessRetryExitCode = number;
@@ -749,14 +967,19 @@ export interface ModelSelectionData {
 
 export interface WorkflowInfoData {
   engineId?: JsonValue;
+  systemPromptMode?: "eager" | "lazy";
   /** Compiled Copilot harness; absent means unknown, never inferred from engineId. */
   engineHarness?: "copilot-cli" | "copilot-sdk";
+  /** Configured engine version from aw_info.agent_version, not an observed installed version. */
   agentVersion?: JsonValue;
   cliVersion?: JsonValue;
   awfVersion?: JsonValue;
   mcpgVersion?: JsonValue;
+  cacheMemory?: true;
+  subagentModels?: { name: string; model?: string }[];
   model?: JsonValue;
   requestedModel?: JsonValue;
+  fallbackModel?: JsonValue;
   modelRouting?: UnifiedModelRoutingData;
   modelSelection?: ModelSelectionData;
   triggerType?: JsonValue;
@@ -766,10 +989,31 @@ export interface WorkflowInfoData {
   workflowId?: JsonValue;
   /** Executing workflow reference (job.workflow_ref); same value as workflowId. */
   workflowRef?: JsonValue;
+  /**
+   * Executing workflow commit from job.workflow_sha, never the caller's GITHUB_WORKFLOW_SHA.
+   * @pattern ^(?:[0-9a-f]{40}|[0-9a-f]{64})$
+   */
+  workflowSha?: string;
+  /** Allowlisted activation runner metadata; absence means unknown, not an engine-host attestation. */
+  executionEnvironment?: {
+    os?: string;
+    architecture?: string;
+    imageOS?: string;
+    imageVersion?: string;
+  };
   /** Current workflow invocation ID from aw_info, separate from the caller's ID. */
   workflowCallId?: JsonValue;
   /** GITHUB_WORKFLOW_REF; identifies the top-level caller in reusable workflows. */
   callerWorkflowRef?: JsonValue;
+  /**
+   * Split contract signature recorded by the executing reusable workflow.
+   * @pattern ^sha256:[0-9a-f]{64}$
+   */
+  splitSignature?: string;
+  /** @minimum 1 */
+  splitFormatVersion?: number;
+  /** Compiler version of the executing callee, not the caller or local CLI. */
+  splitCalleeVersion?: string;
   repository?: JsonValue;
   runId?: JsonValue;
   runAttempt?: JsonValue;
@@ -780,11 +1024,107 @@ export interface WorkflowInfoData {
   actor?: JsonValue;
   targetRepo?: JsonValue;
   awContext?: Record<string, JsonValue>;
+  /** Allowlisted identifiers from the triggering GitHub event; never the raw payload, titles, bodies, or inputs. */
+  githubEvent?: GithubEventInfo;
   episode?: EpisodeLineageData | null;
+}
+
+export interface GithubEventItem {
+  number?: number;
+  url?: string;
+}
+
+export interface GithubEventInfo {
+  /** GitHub Actions event name, such as issues or pull_request. */
+  name?: string;
+  action?: string;
+  /** Login of the webhook sender. */
+  sender?: string;
+  /** Cron expression for schedule events. */
+  schedule?: string;
+  issue?: GithubEventItem;
+  pullRequest?: GithubEventItem & { headSha?: string; headRef?: string; baseRef?: string };
+  discussion?: GithubEventItem;
+  comment?: { id?: number; url?: string };
+  review?: { id?: number; url?: string };
+  workflowRun?: { id?: number; conclusion?: string; event?: string; headSha?: string };
+  release?: { tagName?: string };
+  /** Push range start commit. */
+  before?: string;
+  /** Push range end commit. */
+  after?: string;
+  /** workflow_dispatch, workflow_call, or repository_dispatch invocation shape; values are never retained. */
+  dispatch?: {
+    /** repository_dispatch event_type. */
+    eventType?: string;
+    /** Sorted input or client_payload key names, excluding aw_context. */
+    inputs?: string[];
+    /** True when the invocation relayed an aw_context value. */
+    awContext?: boolean;
+  };
+  /** Untrusted caller-supplied claims from shape-validated aw_context; not verified identity. */
+  callerMetadata?: {
+    eventType?: string;
+    originEvent?: string;
+    repo?: string;
+    runId?: string;
+    workflowId?: string;
+    itemType?: string;
+    itemNumber?: string;
+    commentId?: string;
+    actor?: string;
+  };
+  /** Validated webhook-gateway batch; delivery payloads are never retained. */
+  webhook?: {
+    event?: string;
+    deliveryIds?: string[];
+    items?: { itemType?: string; itemNumber?: string; repo?: string; source?: string; url?: string }[];
+  };
+}
+
+/** @pattern ^[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}(?![\s\S]) */
+type RuntimeRepoDigest = string;
+
+/** Runner-reported container telemetry, never an authenticated or cryptographic attestation. */
+export interface RuntimeContainerData {
+  component?: "mcp-gateway";
+  /**
+   * Observed Docker image configuration digest, not a registry manifest digest.
+   * @pattern ^sha256:[0-9a-f]{64}(?![\s\S])
+   */
+  imageId?: string;
+  /** Observed registry repository manifest digest references; empty when unavailable. */
+  repoDigests?: RuntimeRepoDigest[];
+  /** @pattern ^[1-9][0-9]*(?![\s\S]) */
+  runId?: string;
+  /** @pattern ^[1-9][0-9]*(?![\s\S]) */
+  runAttempt?: string;
+  evidenceIntegrity?: "unverified";
+}
+
+export interface McpInventoryData {
+  runId: string;
+  runAttempt: string;
+  servers: {
+    name: string;
+    availability: "available" | "unavailable";
+    version?: string;
+    endpoint?: string;
+    toolListComplete?: boolean;
+    tools?: string[];
+  }[];
 }
 
 export interface SkillInventoryData {
   skills: { name: string; source: string; scope: string; digest: string; purpose?: string }[];
+}
+
+export interface RuntimeSkillData {
+  skill: string;
+  enabled: boolean;
+  names: string[];
+  loaded: string[];
+  loadStatus: "disabled" | "loaded" | "not_loaded" | "unknown";
 }
 
 export interface SkillConflictData {
@@ -837,8 +1177,106 @@ export interface CollectionData {
   absentComponents: string[];
 }
 
+/** @pattern ^p1:[a-f0-9]{64}(?![\s\S]) */
+export type StructuralDiffPathId = string;
+/** @pattern ^s1:[a-f0-9]{64}(?![\s\S]) */
+export type StructuralDiffFingerprint = string;
+export type StructuralDiffOperation = "added" | "deleted" | "modified";
+export type StructuralDiffFeature = "symbols" | "semanticTokens" | "selectionRanges" | "references";
+
+/** @pattern ^[a-f0-9]{64}(?![\s\S]) */
+export type StructuralDiffSHA256 = string;
+
+export interface StructuralDiffCrossRunFingerprint {
+  version: 1;
+  sha256: StructuralDiffSHA256;
+}
+
+export interface StructuralDiffEdit {
+  op: StructuralDiffOperation;
+  fp: StructuralDiffFingerprint;
+  /** @maxItems 4 @uniqueItems true */
+  ev: StructuralDiffFeature[];
+  xfp?: StructuralDiffCrossRunFingerprint;
+}
+
+export interface StructuralDiffObservationData {
+  pathId: StructuralDiffPathId;
+  op: StructuralDiffOperation;
+  mode: "structural" | "mixed" | "textual" | "unavailable";
+  fp: StructuralDiffFingerprint | null;
+  /** @maxItems 16 */
+  edits: StructuralDiffEdit[];
+  omitted: SessionCount;
+}
+
+export interface StructuralDiffGroupData {
+  fp: StructuralDiffFingerprint;
+  op: StructuralDiffOperation;
+  /** @minimum 2 @maximum 384 @multipleOf 1 */
+  n: number;
+  /** @minItems 2 @maxItems 64 @uniqueItems true */
+  pathIds: StructuralDiffPathId[];
+}
+
+export interface StructuralDiffFeatureCounts {
+  available: SessionCount;
+  partial: SessionCount;
+  unsupported: SessionCount;
+  missing: SessionCount;
+}
+
+export interface StructuralDiffSummary {
+  inputFiles: SessionCount;
+  structuralFiles: SessionCount;
+  mixedFiles: SessionCount;
+  textualFiles: SessionCount;
+  unavailableFiles: SessionCount;
+  unchangedFiles: SessionCount;
+  skippedFiles: SessionCount;
+  groups: SessionCount;
+  omittedGroups: SessionCount;
+}
+
+export type StructuralDiffCoverageData =
+  | {
+      version: 1;
+      status: "complete" | "partial" | "unavailable";
+      /** Describes the evidence sources, not an attestation of agent edits. */
+      provenance: { source: "agent-worktree-snapshots"; analysis: "isolated-lsp"; attested: false };
+      summary: StructuralDiffSummary;
+      coverage: Record<StructuralDiffFeature, StructuralDiffFeatureCounts>;
+      capture?: { skippedFiles: SessionCount };
+    }
+  | {
+      version: 1;
+      status: "unavailable";
+      reason: "download_unavailable" | "missing_artifact" | "invalid_artifact" | "redacted";
+    };
+
 /** Known essential payloads. Unknown native extensions remain open. */
+export interface SessionCheckpointData {
+  algorithm: "sha256";
+  /** @pattern ^[0-9a-f]{64}$(?![\s\S]) */
+  digest: string;
+  eventCount: SessionCount;
+  version: 1;
+}
+
+/** Opaque native checkpoint observation retained from the Agy transcript. */
+export type AgyCheckpointData = Record<string, JsonValue>;
+
 export interface UnifiedSessionEventDataMap {
+  "session.checkpoint": SessionCheckpointData;
+  "agy.checkpoint": AgyCheckpointData;
+  "sdiff.observation": StructuralDiffObservationData;
+  "sdiff.group": StructuralDiffGroupData;
+  "sdiff.coverage": StructuralDiffCoverageData;
+  "context.coverage": ContextCoverageData;
+  "context.inference": ContextInferenceData;
+  "history.retrieval": HistoryRetrievalData;
+  "session.compaction_start": SessionCompactionStartData;
+  "session.compaction_end": SessionCompactionEndData;
   "durable.restore": DurableRestoreData;
   "durable.session": DurableStartupData;
   "workflow.job_result": WorkflowJobResultData;
@@ -846,14 +1284,16 @@ export interface UnifiedSessionEventDataMap {
   "model.inventory": ModelInventoryData;
   "model.config": ModelConfigData;
   "model.baseline_estimate": ModelBaselineEstimateData;
+  "routing.observation": RoutingObservationData;
   "skill.inventory": SkillInventoryData;
+  "agbom.skills": { skills: RuntimeSkillData[] };
   "skill.conflict": SkillConflictData;
   "skill.invoked": SkillInvokedData;
   "skill.context_delivered_ref": { interactionId?: JsonValue; source?: JsonValue; contentId?: JsonValue };
   "session.format": SessionFileFormatData;
   "agent.execution": AgentExecutionData;
-  "session.init": Pick<SessionInitData, "sourceEngine" | "agentVersion" | "provider" | "model" | "sessionId" | "cwd" | "reasoningEffort"> & UnifiedSessionContextData;
-  "session.start": Pick<SessionInitData, "sourceEngine" | "agentVersion" | "provider" | "model" | "sessionId" | "cwd" | "reasoningEffort"> & UnifiedSessionContextData;
+  "session.init": Pick<SessionInitData, "sourceEngine" | "agentVersion" | "provider" | "model" | "sessionId" | "cwd" | "reasoningEffort"> & UnifiedSessionContextData & { availableTools?: string[] };
+  "session.start": Pick<SessionInitData, "sourceEngine" | "agentVersion" | "provider" | "model" | "sessionId" | "cwd" | "reasoningEffort"> & UnifiedSessionContextData & { availableTools?: string[] };
   "session.error": {
     error?: JsonValue;
     message?: JsonValue;
@@ -913,7 +1353,9 @@ export interface UnifiedSessionEventDataMap {
     /** Observed native usage, not an additive accounting contribution. */
     usageSnapshot?: JsonValue;
   };
-  "tool.execution_start": Pick<ToolExecutionStartData, "toolCallId" | "stepIndex" | "toolName" | "input" | "inputTruncated" | "command" | "mcpServerName"> & Pick<UnifiedMessageData, "messageId" | "model"> & UnifiedSessionContextData;
+  "tool.execution_start": Pick<ToolExecutionStartData, "toolCallId" | "stepIndex" | "toolName" | "input" | "inputTruncated" | "command" | "mcpServerName" | "contextActionKind" | "conversationId"> &
+    Pick<UnifiedMessageData, "messageId" | "model"> &
+    UnifiedSessionContextData;
   "tool.execution_update": Pick<ToolExecutionStartData, "toolCallId" | "stepIndex" | "toolName" | "input" | "mcpServerName"> &
     Pick<UnifiedMessageData, "messageId" | "model"> & {
       output?: JsonValue;
@@ -951,6 +1393,8 @@ export interface UnifiedSessionEventDataMap {
     | "taskType"
     | "workflowName"
     | "workflowRunId"
+    | "contextActionKind"
+    | "conversationId"
   > &
     Pick<UnifiedMessageData, "messageId" | "model"> &
     UnifiedSessionContextData;
@@ -968,9 +1412,14 @@ export interface UnifiedSessionEventDataMap {
   "mcp.tool_call": McpObservationData;
   "mcp.event": RuntimeObservationData & { serverName?: JsonValue };
   "mcp.configuration": McpConfigurationData;
+  "mcp.inventory": McpInventoryData;
+  "runtime.container": RuntimeContainerData;
   "firewall.http_access": FirewallAccessData;
-  "firewall.token_usage": UsageReportData;
+  "firewall.token_usage": UsageReportData | PricedBaselineUsageData;
   "firewall.model_routing": ModelRoutingData;
+  "firewall.adaptive_routing": FirewallAdaptiveRoutingData;
+  "firewall.routing_learning": FirewallAdaptiveRoutingData;
+  "firewall.agent_runtime_outcome": FirewallAgentRuntimeOutcomeData;
   "firewall.upstream_error": FirewallUpstreamErrorData;
   "model_routing.outcome": ModelRoutingOutcomeData;
   "model_endpoint.mismatch": ModelEndpointMismatchData;
@@ -978,8 +1427,8 @@ export interface UnifiedSessionEventDataMap {
   "firewall.steering": FirewallSteeringData;
   "firewall.event": RuntimeObservationData;
   "safe_output.request": SafeOutputData;
-  "safe_output.result": SafeOutputData;
-  "safe_output.execution": SafeOutputData;
+  "safe_output.result": SafeOutputResultData;
+  "safe_output.execution": SafeOutputExecutionData;
   "safe_output.error": SafeOutputErrorData;
   "lifecycle.adoption": LifecycleAdoptionData;
   "experiment.state": ExperimentStateData;

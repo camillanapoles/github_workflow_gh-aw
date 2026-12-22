@@ -92,6 +92,8 @@ post-steps:
       if-no-files-found: ignore
 
 safe-outputs:
+  request-continuation:
+    max: 1
   create-pull-request:
     exclude-lock-yml: true
     title-prefix: "[formal-spec] "
@@ -101,8 +103,6 @@ safe-outputs:
   mentions: false
   allowed-github-references: []
   max-bot-mentions: 1
-features:
-  gh-aw-detection: true
 ---
 
 {{#runtime-import? .github/shared-instructions.md}}

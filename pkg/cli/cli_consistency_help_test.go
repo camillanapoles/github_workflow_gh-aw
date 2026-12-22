@@ -23,6 +23,65 @@ func TestAuditCommandDescriptionsAreConsistent(t *testing.T) {
 	assert.Contains(t, cmd.Long, "remaining runs are compared against it", "audit help should document multi-run analysis mode")
 }
 
+func TestCLIHelpClarifiesToolsAndFilters(t *testing.T) {
+	t.Parallel()
+
+	assert.Contains(t, NewMCPServerCommand().Long, "  - audit-diff  - Compare workflow runs")
+	assert.Contains(t, NewCompletionCommand().Long, "Engine name completion for --engine flag ("+engineFlagHelpList+")")
+	logsCmd := NewLogsCommand()
+	assert.Contains(t, logsCmd.Flags().Lookup("only-dry-run").Usage, "does not preview log collection")
+	assert.Equal(t, "use --only-dry-run to filter workflow runs", logsCmd.Flags().Lookup("dry-run").Deprecated)
+	assert.Contains(t, NewDeployCommand(validateEngineStub).Long, "hidden --pr alias")
+	assert.Contains(t, NewEditCommand().Long, "typed bindings")
+	assert.Contains(t, NewEditCommand().Long, `positional "path: value"`)
+	assert.Contains(t, NewEditCommand().Long, `"path=value"`)
+
+	for _, cmd := range []*cobra.Command{NewLogsCommand(), NewForecastCommand(), NewTrialCommand(validateEngineStub)} {
+		assert.Contains(t, cmd.UsageString(), "--timeout minutes|duration")
+	}
+}
+
+func TestRestrictedRepositoryFlagHelp(t *testing.T) {
+	t.Parallel()
+
+	env := NewEnvCommand()
+	for _, name := range []string{"get", "update", "otel"} {
+		cmd, _, err := env.Find([]string{name})
+		require.NoError(t, err)
+		flag := cmd.Flags().Lookup("repo")
+		require.NotNil(t, flag)
+		assert.Contains(t, flag.Usage, repoNoHostUsage)
+	}
+	assert.Contains(t, newEnvOTELCommand().Flags().Lookup("repo").Usage, "repeatable")
+	assert.Contains(t, repoNoHostUsage, "owner/repo format only")
+	assert.Contains(t, repoNoHostUsage, "select the host separately with GH_HOST")
+}
+
+func TestCLIValueAndExperimentsDocsOptions(t *testing.T) {
+	t.Parallel()
+	_, currentFile, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	content, err := os.ReadFile(filepath.Join(filepath.Dir(currentFile), "..", "..", "docs", "src", "content", "docs", "setup", "cli.md"))
+	require.NoError(t, err)
+	text := string(content)
+	for _, section := range []struct {
+		start string
+		end   string
+		flags []string
+	}{
+		{"#### `value`", "#### `graders`", []string{"--start-date", "--end-date", "--start", "--end", "--daily", "--ref", "--timeout", "--recipe", "--evidence", "--value-function", "--logs-dir", "--repo/-r", "--json/-j"}},
+		{"#### `experiments`", "#### `routing`", []string{"--adoption", "--repo/-r", "--json/-j"}},
+	} {
+		start := strings.Index(text, section.start)
+		require.NotEqual(t, -1, start)
+		end := strings.Index(text[start:], section.end)
+		require.NotEqual(t, -1, end)
+		for _, flag := range section.flags {
+			assert.Contains(t, text[start:start+end], "`"+flag+"`", section.start)
+		}
+	}
+}
+
 func TestCLICommandPathUsesExtensionPrefixWhenAttached(t *testing.T) {
 	root := &cobra.Command{Use: "gh aw"}
 	cmd := &cobra.Command{Use: "work-queue"}
@@ -122,13 +181,37 @@ func TestCLIDocsDocumentTimeoutFlagFormats(t *testing.T) {
 	require.NoError(t, err, "should read CLI setup docs")
 
 	text := string(content)
-	assert.Contains(t, text, "| `audit` | Go duration | `0` | `--timeout 5m` | No additional deadline |")
-	assert.Contains(t, text, "| `health` | Go duration | `2m` | `--timeout 5m` | Disables its collection deadline |")
-	assert.Contains(t, text, "| `connector test` | Go duration greater than zero and at most `20s` | `20s` | `--timeout 10s` | Rejected |")
-	assert.Contains(t, text, "| `logs episode` | Go duration | `5m` | `--timeout 10m` | Rejected |")
-	assert.Contains(t, text, "| `logs`, `forecast` | Integer minutes | `0` | `--timeout 5` | No timeout |")
-	assert.Contains(t, text, "| `trial` | Integer minutes | `30` | `--timeout 10` | No timeout |")
+	assert.Contains(t, text, "| `audit` | Integer minutes or Go duration | `0` | `--timeout 5m` | No additional deadline |")
+	assert.Contains(t, text, "| `health` | Integer minutes or Go duration | `2m` | `--timeout 5m` | Disables its collection deadline |")
+	assert.Contains(t, text, "| `connector test` | Integer minutes or Go duration greater than zero and at most `20s` | `20s` | `--timeout 10s` | Rejected |")
+	assert.Contains(t, text, "| `logs episode` | Integer minutes or Go duration | `5m` | `--timeout 10` or `--timeout 10m` | Rejected |")
+	assert.Contains(t, text, "| `logs`, `forecast` | Integer minutes or whole-minute duration | `0` | `--timeout 5` or `--timeout 5m` | No timeout |")
+	assert.Contains(t, text, "| `trial` | Integer minutes or whole-minute duration | `30` | `--timeout 10` or `--timeout 10m` | No timeout |")
 	assert.Equal(t, 2, strings.Count(text, "`--repos`, `--interactive/-i`, `--dry-run`"))
+}
+
+func TestEditAndUpgradeHelpScope(t *testing.T) {
+	t.Parallel()
+	assert.Contains(t, NewEditCommand().Long, "gh aw update --no-merge to replace them with the upstream version")
+	assert.Contains(t, NewUpgradeCommand(validateEngineStub).Long, "all Markdown files in the workflow directory (default .github/workflows)")
+}
+
+func TestCLIDocsDocumentLogsEpisodeDeliveryOptions(t *testing.T) {
+	t.Parallel()
+	_, currentFile, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	content, err := os.ReadFile(filepath.Join(filepath.Dir(currentFile), "..", "..", "docs", "src", "content", "docs", "setup", "cli.md"))
+	require.NoError(t, err)
+	text := string(content)
+	start := strings.Index(text, "##### `logs episode <run-id-or-url>`")
+	require.NotEqual(t, -1, start)
+	end := strings.Index(text[start:], "\n#### ")
+	require.NotEqual(t, -1, end)
+	section := text[start : start+end]
+	assert.Contains(t, section, "| `--delivery` |")
+	assert.Contains(t, section, "| `--adoption` |")
+	assert.Contains(t, section, "| `--adoption-dir` |")
+	assert.Contains(t, section, "Requires `--adoption`")
 }
 
 func TestCLIDocsDocumentCommandSideEffectsAndDefaults(t *testing.T) {
@@ -164,11 +247,11 @@ func TestCLIDocsDocumentCommandSideEffectsAndDefaults(t *testing.T) {
 		".github/aw/upgrade-agentic-workflow.md",
 		".github/skills/agentic-workflows/SKILL.md",
 		".github/agents/agentic-workflows.md",
+		".github/agents/agentic-workflows.agent.md",
 	} {
 		assert.Contains(t, fixDocs, path, "fix docs should describe --write changes to %s", path)
 	}
 	assert.Contains(t, fixDocs, "Without `--write`, no files are modified.")
-	assert.Contains(t, fixDocs, "including `.agent.md` and `.md` files")
 	assert.Contains(t, fixDocs, "skipped when instruction-file updates are disabled")
 
 	trialDocs := section("trial", "run")
@@ -211,6 +294,8 @@ func TestCLIDocsDocumentCommandSideEffectsAndDefaults(t *testing.T) {
 	assert.Contains(t, logsDocs, "`--artifacts agent`")
 	assert.Contains(t, logsDocs, "`--artifacts firewall`")
 	assert.Contains(t, logsDocs, "`--artifacts usage,agent`")
+	assert.Contains(t, logsDocs, "`--only-dry-run`")
+	assert.Contains(t, logsDocs, "deprecated alias for `--only-dry-run`")
 	assert.Contains(t, logsDocs, "downloads only agent data")
 }
 
@@ -263,6 +348,59 @@ func TestHelpTextUsesStandardEgPunctuation(t *testing.T) {
 	assert.Contains(t, NewChecksCommand().Long, "(e.g., Vercel,", "checks help should use e.g., punctuation")
 	assert.Contains(t, NewViewCommand().Long, "(e.g., issues,", "view help should use e.g., punctuation")
 	assert.Contains(t, NewExperimentsAnalyzeSubcommand().Long, "e.g., \"my-workflow\"", "experiments analyze help should use e.g., punctuation")
+}
+
+func TestHelpTextUsesConsistentFlagDescriptions(t *testing.T) {
+	t.Parallel()
+	add := NewAddCommand(func(string) error { return nil })
+	assert.Contains(t, add.Long, "default: $GH_AW_WORKFLOWS_DIR or .github/workflows")
+
+	assert.NotContains(t, NewValueCommand().Long, "slides")
+
+	value := NewValueCommand()
+	assert.Contains(t, value.Long, "Imported evidence never substitutes for native adoption or survival proof.\n\nOne shared pipeline")
+	jsonFlag := value.Flags().Lookup("json")
+	require.NotNil(t, jsonFlag)
+	assert.Equal(t, "Output results in JSON format", jsonFlag.Usage)
+}
+
+func TestValueDateFlagAliases(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{
+		{"--start-date", "2026-01-01", "--end-date", "2026-02-01"},
+		{"--start", "2026-01-01", "--end", "2026-02-01"},
+		{"--start", "2026-01-01", "--end-date", "2026-02-01"},
+	} {
+		cmd := NewValueCommand()
+		require.NoError(t, cmd.ParseFlags(args))
+		start, err := cmd.Flags().GetString("start-date")
+		require.NoError(t, err)
+		end, err := cmd.Flags().GetString("end-date")
+		require.NoError(t, err)
+		assert.Equal(t, "2026-01-01", start)
+		assert.Equal(t, "2026-02-01", end)
+		assert.True(t, cmd.Flags().Lookup("start").Hidden)
+		assert.True(t, cmd.Flags().Lookup("end").Hidden)
+	}
+
+	for _, args := range [][]string{
+		{"workflow", "--start-date", "2026-01-01", "--start", "2026-02-01"},
+		{"workflow", "--end-date", "2026-02-01", "--end", "2026-03-01"},
+	} {
+		cmd := NewValueCommand()
+		cmd.SetArgs(args)
+		require.Error(t, cmd.Execute())
+	}
+}
+
+func TestConsistencyHelpExamples(t *testing.T) {
+	t.Parallel()
+	assert.Contains(t, NewFixCommand().Example, "fix --dir custom/workflows # Check")
+	assert.Contains(t, NewLogsCommand().Example, "Cross-run security audit report (styled console)")
+	assert.Contains(t, NewMCPInspectSubcommand().Long, "tool exposed by `gh aw mcp-server`")
+	assert.Contains(t, NewFormatCommand().Long, "written in place")
+	assert.Contains(t, NewFixCommand().Short, "dry-run by default")
+	assert.Contains(t, NewFormatCommand().Short, "writes by default")
 }
 
 func TestCommandExamplesDoNotEndWithTrailingNewline(t *testing.T) {

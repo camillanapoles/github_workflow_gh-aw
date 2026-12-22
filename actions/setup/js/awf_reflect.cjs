@@ -25,6 +25,8 @@ const { withRetry, sleep } = require("./error_recovery.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { AWF_REFLECT_OUTPUT_PATH } = require("./awf_reflect_paths.cjs");
 const { qualifyModelForMultiProvider, isCopilotProviderName } = require("./copilot_sdk_multi_provider.cjs");
+const { REFLECT_PROVIDER_ALIASES, canonicalProviderName, normalizeReflectProviderName, reflectProviderAliases } = require("./provider_names.cjs");
+const { isModelCatalogDisabled } = require("./resolve_model_alias.cjs");
 
 function parseReflectTimeoutMs(value) {
   const rawValue = String(value || "").trim();
@@ -66,9 +68,6 @@ const AWF_MODELS_URL_OIDC_INITIAL_DELAY_MS_DEFAULT = 5000;
 // Gemini model name prefix stripped from model IDs in the Gemini models API response.
 // Example: { name: "models/gemini-1.5-pro" } → "gemini-1.5-pro"
 const GEMINI_MODEL_NAME_PREFIX = "models/";
-const REFLECT_PROVIDER_GITHUB = "github";
-const REFLECT_PROVIDER_OPENAI = "openai";
-const REFLECT_PROVIDER_ANTHROPIC = "anthropic";
 
 /**
  * @typedef {{
@@ -92,13 +91,6 @@ const REFLECT_PROVIDER_ANTHROPIC = "anthropic";
  *   },
  * }} ReflectData
  */
-
-const REFLECT_PROVIDER_ALIASES = {
-  // Only GitHub has multiple externally-visible aliases in reflect payloads.
-  github: new Set(["github", "copilot", "github-copilot", "github_models"]),
-  openai: new Set(["openai"]),
-  anthropic: new Set(["anthropic"]),
-};
 
 const DEFAULT_API_PROXY_HOST_BRIDGE = "host.docker.internal";
 
@@ -146,20 +138,6 @@ function rewriteAPIProxyURLForHostBridge(url, env = process.env, readFileSync = 
 // All lines are prefixed with "[awf-reflect]" for easy grepping in combined logs.
 // prettier-ignore
 const DEFAULT_REFLECT_LOGGER = /** @type {(msg: string) => void} */ (msg => process.stderr.write(`[awf-reflect] ${new Date().toISOString()} ${msg}\n`));
-
-/**
- * Normalize provider IDs used in reflect/provider resolution.
- *
- * @param {unknown} provider
- * @param {string} [fallback]
- * @returns {string}
- */
-function normalizeReflectProviderName(provider, fallback = "") {
-  const normalized = String(provider || "")
-    .toLowerCase()
-    .trim();
-  return normalized || fallback;
-}
 
 /**
  * Extract model IDs from a provider API response body.
@@ -365,7 +343,8 @@ async function enrichReflectModels(reflectData, timeoutMs, logger) {
  *
  * When the api-proxy's startup model-fetch produced null models for a configured provider
  * (e.g. due to a transient upstream error), the function makes a best-effort fallback fetch
- * directly to each endpoint's models_url. The api-proxy injects the correct auth headers
+ * directly to each endpoint's models_url unless model-catalog is disabled.
+ * The api-proxy injects the correct auth headers
  * when forwarding these requests, giving us a second chance at getting model data.
  *
  * The function is best-effort: any network or parse error is logged but does not abort
@@ -431,7 +410,9 @@ async function fetchAWFReflect(options) {
     // Attempt to fill in null models for configured providers by fetching directly
     // from each endpoint's models_url. The api-proxy injects auth headers when
     // forwarding these requests, so this succeeds without needing the raw API keys.
-    await enrichReflectModels(reflectData, modelsTimeoutMs, logger);
+    if (!isModelCatalogDisabled(process.env)) {
+      await enrichReflectModels(reflectData, modelsTimeoutMs, logger);
+    }
     const enrichedBody = JSON.stringify(reflectData);
     let bytesWritten;
     try {
@@ -610,9 +591,10 @@ function isOpenAIModelName(model) {
  * @param {any} modelsJson
  * @param {string} modelName
  * @param {string | null | undefined} [providerName]
+ * @param {boolean} [exactOnly]
  * @returns {any | null}
  */
-function getCatalogModelEntry(modelsJson, modelName, providerName) {
+function getCatalogModelEntry(modelsJson, modelName, providerName, exactOnly = false) {
   const model = String(modelName || "")
     .split("?")[0]
     .toLowerCase()
@@ -649,7 +631,7 @@ function getCatalogModelEntry(modelsJson, modelName, providerName) {
     modelEntriesByProvider.push(modelEntriesByName);
   }
   const lookupModelNames = [model];
-  if (model.endsWith("-utility")) lookupModelNames.push(model.slice(0, -"-utility".length));
+  if (!exactOnly && model.endsWith("-utility")) lookupModelNames.push(model.slice(0, -"-utility".length));
   for (const lookupModelName of lookupModelNames) {
     for (const modelEntriesByName of modelEntriesByProvider) {
       if (!modelEntriesByName.has(lookupModelName)) continue;
@@ -658,6 +640,41 @@ function getCatalogModelEntry(modelsJson, modelName, providerName) {
     }
   }
   return null;
+}
+
+/**
+ * @param {string} providerName
+ * @param {...any} sources
+ * @returns {{capabilities?: {supports: {vision: boolean}}}}
+ */
+function copilotModelCapabilities(providerName, ...sources) {
+  if (!isCopilotProviderName(providerName)) return {};
+  for (const source of sources) {
+    const vision = source?.capabilities?.supports?.vision;
+    if (typeof vision === "boolean") return vision ? { capabilities: { supports: { vision: true } } } : {};
+  }
+  return {};
+}
+
+/**
+ * @param {any} endpoint
+ * @param {string} modelId
+ * @returns {any}
+ */
+function findModelMetadata(endpoint, modelId) {
+  return Array.isArray(endpoint?.model_metadata) ? endpoint.model_metadata.find(model => typeof model?.id === "string" && model.id.toLowerCase() === modelId.toLowerCase()) : null;
+}
+
+/**
+ * @param {any} reflectData
+ * @param {string | undefined} baseUrl
+ * @param {string} modelId
+ * @returns {any}
+ */
+function findCopilotModelMetadata(reflectData, baseUrl, modelId) {
+  if (!baseUrl || !Array.isArray(reflectData?.endpoints)) return null;
+  const endpoints = reflectData.endpoints.filter(endpoint => endpoint?.configured === true && isCopilotProviderName(endpoint.provider) && endpointBaseUrl(endpoint) === baseUrl);
+  return endpoints.length === 1 ? findModelMetadata(endpoints[0], modelId) : null;
 }
 
 /**
@@ -682,14 +699,11 @@ function getCatalogModelEntry(modelsJson, modelName, providerName) {
  */
 function inferProviderTypeForModel(endpointProvider, modelName, catalogEntryOrModelsJson) {
   // 1. Endpoint provider name mapping.
-  const ep = String(endpointProvider || "")
-    .toLowerCase()
-    .trim();
+  const ep = canonicalProviderName(endpointProvider);
   if (ep === "anthropic") return "anthropic";
   if (ep === "azure" || ep === "azure-openai" || ep === "azure_openai") return "azure";
-  if (ep === "openai") return "openai";
   // GitHub Copilot provider is a multi-model proxy that always uses OpenAI wire protocol.
-  if (ep === "copilot" || ep === "github-copilot") return "openai";
+  if (ep === "openai" || ep === "copilot") return "openai";
   // For unknown providers, fall through to model-based lookup.
 
   const model = String(modelName || "")
@@ -826,22 +840,11 @@ function resolveProviderEndpointFromReflect(options) {
     return null;
   }
 
+  const canonicalProvider = canonicalProviderName(provider);
   /** @param {string} endpointProvider */
   const endpointProviderMatches = endpointProvider => {
-    // Keep aliases aligned with pkg/workflow/llm_provider.go (llmProviderAliases).
-    // If alias handling changes, update both places in the same PR.
-    const normalized = normalizeReflectProviderName(endpointProvider);
-    if (!normalized) return false;
-    if (provider === REFLECT_PROVIDER_GITHUB) {
-      return REFLECT_PROVIDER_ALIASES.github.has(normalized);
-    }
-    if (provider === REFLECT_PROVIDER_OPENAI) {
-      return REFLECT_PROVIDER_ALIASES.openai.has(normalized);
-    }
-    if (provider === REFLECT_PROVIDER_ANTHROPIC) {
-      return REFLECT_PROVIDER_ALIASES.anthropic.has(normalized);
-    }
-    return normalized === provider;
+    const canonicalEndpoint = canonicalProviderName(endpointProvider);
+    return Boolean(canonicalEndpoint) && canonicalEndpoint === canonicalProvider;
   };
 
   const matched = endpoints.find(ep => typeof ep?.provider === "string" && endpointProviderMatches(ep.provider)) || endpoints[0];
@@ -867,9 +870,9 @@ function resolveProviderEndpointFromReflect(options) {
 function hasOIDCProviderEndpoint(reflectData, provider, authProvider) {
   const endpoints = Array.isArray(reflectData?.endpoints) ? reflectData.endpoints : [];
   const resolved = resolveProviderEndpointFromReflect({ provider, reflectData, logger: () => {} });
-  const aliases = REFLECT_PROVIDER_ALIASES[normalizeReflectProviderName(provider)] || new Set([normalizeReflectProviderName(provider)]);
+  const canonicalProvider = canonicalProviderName(provider);
   const endpoint = endpoints.find(
-    candidate => candidate?.configured === true && aliases.has(normalizeReflectProviderName(candidate.provider)) && normalizeReflectProviderName(candidate.provider) === normalizeReflectProviderName(resolved?.endpointProvider)
+    candidate => candidate?.configured === true && canonicalProviderName(candidate.provider) === canonicalProvider && normalizeReflectProviderName(candidate.provider) === normalizeReflectProviderName(resolved?.endpointProvider)
   );
   return Boolean(endpoint && endpoint.auth_type === `github-oidc/${authProvider}`);
 }
@@ -903,10 +906,10 @@ function resolveOpenAICompatibleEndpointFromReflect(options) {
   }
 
   const endpointCandidates = Array.isArray(options?.reflectData?.endpoints) ? options.reflectData.endpoints : [];
-  const aliases = REFLECT_PROVIDER_ALIASES[provider] || new Set([provider]);
+  const canonicalProvider = canonicalProviderName(provider);
   const endpoint = endpointCandidates.find(ep => {
     if (!ep || ep.configured !== true || typeof ep.provider !== "string") return false;
-    return aliases.has(normalizeReflectProviderName(ep.provider));
+    return canonicalProviderName(ep.provider) === canonicalProvider;
   });
   if (!endpoint) {
     logger(`awf-reflect: no configured endpoint found for provider=${provider}`);
@@ -959,12 +962,13 @@ function resolveOpenAICompatibleEndpointFromReflect(options) {
  *   wireApi?: string,
  *   reflectData: ReflectData | null | undefined,
  *   modelsJson?: object | null,
+ *   allowEmptyModels?: boolean,
  *   logger?: (msg: string) => void,
  * }} [options]
  * @returns {{
  *   model: string,
  *   providers: Array<{ name: string, type: "openai" | "azure" | "anthropic", baseUrl: string, wireApi?: "completions" | "responses" }>,
- *   models: Array<{ id: string, provider: string }>,
+ *   models: Array<{ id: string, provider: string, capabilities?: { supports: { vision: boolean } } }>,
  *   configuredModelNotFound?: boolean,
  * } | null}
  */
@@ -989,7 +993,7 @@ function resolveMultiProviderFromReflect(options) {
 
   /** @type {Array<{ name: string, type: "openai" | "azure" | "anthropic", baseUrl: string, wireApi?: "completions" | "responses" }>} */
   const providers = [];
-  /** @type {Array<{ id: string, provider: string }>} */
+  /** @type {Array<{ id: string, provider: string, capabilities?: { supports: { vision: boolean } } }>} */
   const models = [];
 
   // Track used provider names to avoid duplicates when multiple endpoints share the same
@@ -1063,7 +1067,10 @@ function resolveMultiProviderFromReflect(options) {
           }
           mappedConfiguredModel = `copilot-${wireApi}${suffix}/${modelId}`;
         }
-        models.push({ id: modelId, provider: `copilot-${wireApi}${suffix}` });
+        const provider = `copilot-${wireApi}${suffix}`;
+        const modelMetadata = findModelMetadata(endpoint, modelId);
+        const capabilityCatalogEntry = getCatalogModelEntry(options?.modelsJson ?? null, modelId, "github-copilot", true);
+        models.push({ id: modelId, provider, ...copilotModelCapabilities(provider, modelMetadata, capabilityCatalogEntry) });
       }
       logger(`sdk-mode(multi): split provider="${providerName}" into responses/completions modelCount=${endpointModels.length} baseUrl="${baseUrl}"`);
       continue;
@@ -1114,6 +1121,10 @@ function resolveMultiProviderFromReflect(options) {
   }
 
   if (!primaryModel) {
+    if (options?.allowEmptyModels) {
+      logger(`sdk-mode(multi): resolved ${providers.length} providers with empty model inventory (allowEmptyModels=true)`);
+      return { model: "", providers, models, ...(configuredModel ? { configuredModelNotFound: true } : {}) };
+    }
     logger("sdk-mode(multi): no models found in awf-reflect endpoints; cannot build multi-provider config");
     return null;
   }
@@ -1154,11 +1165,15 @@ if (typeof module !== "undefined" && module.exports) {
     fetchModelsFromUrl,
     waitForProviderListenerReady,
     getCatalogModelEntry,
+    copilotModelCapabilities,
+    findCopilotModelMetadata,
     hasAPIProxyLocalhostAlias,
     inferProviderTypeForModel,
     inferWireApiForModel,
     deriveBaseUrlFromModelsURL,
+    canonicalProviderName,
     normalizeReflectProviderName,
+    reflectProviderAliases,
     REFLECT_PROVIDER_ALIASES,
     resolveOpenAICompatibleEndpointFromReflect,
     resolveProviderEndpointFromReflect,

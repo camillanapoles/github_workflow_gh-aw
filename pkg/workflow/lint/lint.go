@@ -54,7 +54,19 @@ type Input struct {
 	// AuthoredJobs contains resolved custom job declarations, including imports,
 	// when linting a compiled workflow.
 	AuthoredJobs map[string]any
-	JavaScript   *taint.JavaScriptOptions
+	// ResolvedTools supplies compiler-resolved tool declarations, including imports.
+	// Standalone AW lint uses authored tools instead.
+	ResolvedTools map[string]any
+	// ResolvedAgentSandbox supplies the compiler's effective agent sandbox state.
+	// Nil means standalone lint must use authored configuration.
+	ResolvedAgentSandbox *bool
+	// ResolvedMCPScripts contains shell scripts after imports are merged.
+	// A nil map means that authored declarations should be used instead.
+	ResolvedMCPScripts map[string]string
+	// ResolvedRoles supplies the compiler's effective actor-admission roles.
+	// Standalone AW lint uses on.roles and its trusted defaults instead.
+	ResolvedRoles []string
+	JavaScript    *taint.JavaScriptOptions
 	// AllowActionRefs permits well-formed mutable references as warnings.
 	// Malformed references remain errors regardless of this compiler allowance.
 	AllowActionRefs bool
@@ -63,6 +75,17 @@ type Input struct {
 	GeneratedActionRefs map[string]struct{}
 	// SafeOutputJobs includes imported integration jobs resolved by the compiler.
 	SafeOutputJobs []string
+	// ActionAdvisories maps exact uses references (owner/repo[/path]@ref) to
+	// GitHub Security Advisories affecting their resolved versions. Nil disables
+	// known-vulnerable-actions, keeping lint offline by default.
+	ActionAdvisories map[string][]ActionAdvisory
+	// CompiledWorkflow marks Workflow as a gh-aw lock file. Its uses sites that
+	// Document does not author and that match gh-aw's built-in pins are
+	// attributed to gh-aw by known-vulnerable-actions.
+	CompiledWorkflow bool
+	// CommitVerifier optionally checks that SHA-pinned remote references are
+	// reachable from the referenced repository. Nil disables impostor-commit.
+	CommitVerifier CommitVerifier `json:"-"`
 }
 
 type Diagnostic struct {
@@ -187,8 +210,20 @@ func (r *Runner) Select(ids ...string) (*Runner, error) {
 // Run returns diagnostics even when another rule fails. Tooling failures are
 // errors, not successful empty reports. Rule IDs/severities are registry-owned.
 func (r *Runner) Run(ctx context.Context, input Input) ([]Diagnostic, error) {
+	return r.prepare(ctx, input, false)()
+}
+
+// PrepareWorkerLint runs local checks now and returns the ordered completion
+// step. Only accepted workflows may advance the reachability circuit breaker.
+func (r *Runner) PrepareWorkerLint(ctx context.Context, input Input) func() ([]Diagnostic, error) {
+	return r.prepare(ctx, input, true)
+}
+
+func (r *Runner) prepare(ctx context.Context, input Input, worker bool) func() ([]Diagnostic, error) {
 	if input.Workflow == nil && input.Document == nil {
-		return nil, errors.New("workflow lint requires an Actions or AW AST")
+		return func() ([]Diagnostic, error) {
+			return nil, errors.New("workflow lint requires an Actions or AW AST")
+		}
 	}
 	var diagnostics []Diagnostic
 	suppressions, suppressionErr := r.commentSuppressions(input)
@@ -196,16 +231,20 @@ func (r *Runner) Run(ctx context.Context, input Input) ([]Diagnostic, error) {
 	region := trace.StartRegion(ctx, "workflow:lint")
 	defer region.End()
 	checked := 0
+	var started time.Time
 	if performanceLog.Enabled() {
-		started := time.Now()
-		defer func() {
-			performanceLog.Printf("run_complete duration_ns=%d rules=%d diagnostics=%d failed=%t",
-				time.Since(started).Nanoseconds(), checked, len(diagnostics), len(failures) != 0 || ctx.Err() != nil)
-		}()
+		started = time.Now()
 	}
+	var verifier CommitVerifier
+	if worker {
+		verifier, input.CommitVerifier = input.CommitVerifier, nil
+	}
+	var reachability func()
 	for _, rule := range r.rules {
 		if err := ctx.Err(); err != nil {
-			return diagnostics, errors.Join(append(failures, err)...)
+			failures = append(failures, err)
+			reachability = nil
+			break
 		}
 		targets := rule.Targets
 		if targets == 0 {
@@ -215,32 +254,72 @@ func (r *Runner) Run(ctx context.Context, input Input) ([]Diagnostic, error) {
 			continue
 		}
 		checked++
-		findings, err := checkRulePerformance(ctx, rule, input)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("lint rule %s: %w", rule.ID, err))
-		}
-		for _, diagnostic := range findings {
-			if diagnostic.Source == 0 {
-				diagnostic.Source = AWAST
-				if input.Workflow != nil && targets&ActionsAST != 0 {
-					diagnostic.Source = ActionsAST
+		if verifier != nil && rule.ID == ImpostorCommitRule().ID {
+			// Keep analysis errors in registry order even if later rules fail.
+			slot := len(failures)
+			failures = append(failures, nil)
+			ordered := Input{Workflow: input.Workflow, Document: input.Document, SourcePath: input.SourcePath, CommitVerifier: verifier}
+			reachability = func() {
+				if err := ctx.Err(); err != nil {
+					failures[slot] = err
+					return
 				}
+				diagnostics, failures[slot] = rule.appendDiagnostics(ctx, ordered, suppressions, diagnostics)
 			}
-			if suppressions.contains(rule.ID, diagnostic) {
-				continue
-			}
-			diagnostic.RuleID = rule.ID
-			if !slices.Contains(rule.FindingThreatRuleIDs, diagnostic.ThreatRuleID) {
-				diagnostic.ThreatRuleID = rule.ThreatRuleID
-			}
-			if diagnostic.Severity == "" {
-				diagnostic.Severity = rule.Severity
-			}
-			diagnostics = append(diagnostics, diagnostic)
+			continue
+		}
+		var err error
+		diagnostics, err = rule.appendDiagnostics(ctx, input, suppressions, diagnostics)
+		if err != nil {
+			failures = append(failures, err)
 		}
 	}
-	diagnostics = normalizeDiagnosticsPerformance(ctx, diagnostics)
-	return diagnostics, errors.Join(failures...)
+	var elapsed time.Duration
+	if !started.IsZero() {
+		elapsed = time.Since(started)
+	}
+	return func() ([]Diagnostic, error) {
+		if !started.IsZero() {
+			started = time.Now()
+		}
+		if reachability != nil {
+			reachability()
+		}
+		normalized := normalizeDiagnosticsPerformance(ctx, diagnostics)
+		err := errors.Join(failures...)
+		if !started.IsZero() {
+			performanceLog.Printf("run_complete duration_ns=%d rules=%d diagnostics=%d failed=%t",
+				(elapsed + time.Since(started)).Nanoseconds(), checked, len(normalized), err != nil || ctx.Err() != nil)
+		}
+		return normalized, err
+	}
+}
+
+func (rule Rule) appendDiagnostics(ctx context.Context, input Input, suppressions lintSuppressions, diagnostics []Diagnostic) ([]Diagnostic, error) {
+	findings, err := checkRulePerformance(ctx, rule, input)
+	if err != nil {
+		err = fmt.Errorf("lint rule %s: %w", rule.ID, err)
+	}
+	for _, diagnostic := range findings {
+		if diagnostic.Source == 0 {
+			diagnostic.Source = AWAST
+			if input.Workflow != nil && (rule.Targets == 0 || rule.Targets&ActionsAST != 0) {
+				diagnostic.Source = ActionsAST
+			}
+		}
+		if suppressions.contains(rule.ID, diagnostic) {
+			continue
+		}
+		diagnostic.RuleID = rule.ID
+		if !slices.Contains(rule.FindingThreatRuleIDs, diagnostic.ThreatRuleID) {
+			diagnostic.ThreatRuleID = rule.ThreatRuleID
+		}
+		if diagnostic.Severity == "" {
+			diagnostic.Severity = rule.Severity
+		}
+		diagnostics = append(diagnostics, diagnostic)
+	}
+	return diagnostics, err
 }
 
 func sortDiagnostics(diagnostics []Diagnostic) {
@@ -264,11 +343,13 @@ func Default() *Runner {
 	return &Runner{rules: []Rule{
 		SecretLeakRule(),
 		OTLPSecretLeakRule(),
+		OverprovisionedSecretsRule(),
 		ActionPinRule(),
 		JobTimeoutRule(),
 		NeedsConsistencyRule(),
 		StepReferenceRule(),
 		TemplateInjectionRule(),
+		DangerousTriggersRule(),
 		WorkflowRunScopeRule(),
 		PermissionScopeRule(),
 		VersionCheckRule(),
@@ -282,6 +363,7 @@ func Default() *Runner {
 		SandboxConfigRule(),
 		ImageArgumentRule(),
 		UnpinnedImagesRule(),
+		HardcodedContainerCredentialsRule(),
 		EnvironmentFileInjectionRule(),
 		CheckoutModeRule(),
 		ForkAssociationRule(),
@@ -294,13 +376,23 @@ func Default() *Runner {
 		GraderFileIORule(),
 		PullRequestTargetCheckoutRule(),
 		PromptExpressionRule(),
+		PromptConditionSyntaxRule(),
+		FileAccessRule(),
 		GatewayDispatchLiteralsRule(),
 		ArtipackedRule(),
 		CachePoisoningRule(),
 		ExcessivePermissionsRule(),
 		ObfuscationRule(),
 		BashCasePatternRule(),
+		UnquotedCommandAssignmentRule(),
 		PrivilegedCheckoutRule(),
 		ArtifactExecutionRule(),
+		BotConditionsRule(),
+		UnsoundContainsRule(),
+		InsecureCommandsRule(),
+		RemoteScriptExecutionRule(),
+		KnownVulnerableActionsRule(),
+		ImpostorCommitRule(),
+		UnpinnedPackageExecRule(),
 	}}
 }

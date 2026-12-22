@@ -91,6 +91,10 @@ A service that implements the Model Context Protocol to provide specific capabil
 
 The only supported mode for the built-in `tools.playwright` tool. The compiler installs `@playwright/cli` as a global npm package on the runner, and the agent drives browser automation by invoking `playwright-cli <command>` (for example `goto`, `snapshot`, `screenshot`, `eval`, `run-code`) from bash instead of loading MCP tool schemas into context. Built-in Playwright MCP support was removed; `mode: mcp` is now a compile-time error, and workflows that still require an MCP-backed Playwright must configure it explicitly as a custom `mcp-servers` entry. When the workflow runs inside the [AWF](#awf-agent-workflow-firewall) sandbox, the compiler injects an additional policy prompt that reinforces binding local servers to `127.0.0.1`, waiting for loopback readiness before navigating, and never installing packages or browsers at runtime. See [Playwright Reference](/gh-aw/reference/playwright/).
 
+### Required Author (`required-author`)
+
+A safe-output gate on `push-to-pull-request-branch` and `update-pull-request` that restricts changes to pull requests opened by a specific GitHub login. Use `app/<slug>` to match a GitHub App bot (login `<slug>[bot]`). Comparison is case-insensitive; a missing or different author rejects or skips the operation before any write. Complements `required-title-prefix` and `required-labels`, which other PRs can share. See [Safe Outputs (Pull Requests)](/gh-aw/reference/safe-outputs-pull-requests/).
+
 ### Required Field (`required`)
 
 An MCP server field that controls startup criticality. By default every configured MCP server is startup-critical: the agent job fails if the server cannot be reached during the pre-flight connectivity check. Setting `required: false` marks a server as best-effort, so an unreachable server logs a warning and the workflow continues without it, rather than aborting the run. At least one server must still connect successfully for startup to proceed. See [MCPs Guide](/gh-aw/guides/mcps/).
@@ -323,6 +327,10 @@ A feature flag that enables GitHub reactions (👍, ❤️, 👎, 😕) to promo
 ### Soft-Skip
 
 A safe output processing behavior where a handler skips an operation with a warning message instead of failing the workflow step. A soft-skip occurs when a condition prevents execution but is not considered a hard error — for example, when `target: triggering` is configured but no triggering PR context exists, or when `resolveReviewThread` is rejected by the GitHub API due to token scope limitations. Soft-skips allow the workflow to continue processing other safe outputs rather than aborting entirely. See [Safe Outputs (Pull Requests)](/gh-aw/reference/safe-outputs-pull-requests/).
+
+### Planning Status (`planning-status`)
+
+A native GitHub issue status (for example `Todo`) that `safe-outputs.create-issue` can set when it creates an issue, selected by name or numeric ID. The `set-issue-status` safe output changes the status of existing issues with explicit state-transition authorization. See [Safe Outputs](/gh-aw/reference/safe-outputs/#initial-planning-status).
 
 ### Status Comment
 
@@ -609,7 +617,7 @@ A safety check in `push-to-pull-request-branch` that detects when a shallow clon
 
 ### Recreate Ref (`recreate-ref:`)
 
-An option on `create-pull-request` safe outputs that force-deletes and recreates the remote branch when the agent-supplied branch name already exists on the remote. Requires `preserve-branch-name: true`. The handler force-pushes the agent's local HEAD to the stale remote ref, enabling reuse of long-lived reusable branches whose previous PR was merged. Without `recreate-ref: true`, the default behavior is to fall back (for example, open an issue when `fallback-as-issue: true`) rather than overwrite the remote. Defaults to `false`. See [Safe Outputs (Pull Requests)](/gh-aw/reference/safe-outputs-pull-requests/).
+An option on `create-pull-request` safe outputs that replaces an existing remote branch in place, without deleting it. Requires `preserve-branch-name: true`. If the push is refused, the existing branch is unchanged. Defaults to `false`, which falls back rather than replacing the remote branch. See [Safe Outputs (Pull Requests)](/gh-aw/reference/safe-outputs-pull-requests/).
 
 ### Create Pull Request Review Comment (`create-pull-request-review-comment:`)
 
@@ -629,7 +637,7 @@ A safe output capability for dismissing existing pull request reviews authored b
 
 ### Report Incomplete (`report_incomplete`)
 
-A mandatory safe output signal that agents emit when a task cannot be completed due to an infrastructure or tool failure — for example, an MCP server crash, missing authentication, or an inaccessible repository. Unlike `noop` (which signals no action was needed), `report_incomplete` indicates an active failure that prevented the task from running. The safe-outputs handler activates failure handling regardless of agent exit code. Accepts a required `reason` field (max 1024 characters) and an optional `details` field for extended diagnostic context.
+A mandatory safe output signal that agents emit when a task cannot be completed due to an infrastructure or tool failure — for example, an MCP server crash, missing authentication, or an inaccessible repository. Unlike `noop` (which signals no action was needed), `report_incomplete` indicates an active failure that prevented the task from running. Completeness refers to the agent's own task, not the subject it examined: a published review requesting changes, a triage that finds bugs, or findings left for humans to act on are completed outcomes and must not be reported as incomplete when reporting them is the task. If the task is to fix or resolve something, merely identifying the problem is not completion. The safe-outputs handler activates failure handling regardless of agent exit code. Accepts a required `reason` field (max 1024 characters) and an optional `details` field for extended diagnostic context.
 
 ### Review Attribution Pinning (`GH_AW_HEAD_SHA`)
 
@@ -712,7 +720,7 @@ jobs:
 
 ### BYOK (Bring Your Own Key)
 
-A Copilot engine mode that routes AI requests to an external LLM provider (such as OpenAI, Anthropic, or a self-hosted Ollama/vLLM instance) instead of the default GitHub Copilot backend. Activated by setting `COPILOT_PROVIDER_BASE_URL` in `engine.env`. The three BYOK credential variables (`COPILOT_PROVIDER_BASE_URL`, `COPILOT_PROVIDER_API_KEY`, `COPILOT_PROVIDER_BEARER_TOKEN`) accept `${{ secrets.* }}` references under strict mode and are never exposed to the agent container. gh-aw automatically adds the provider hostname to the AWF allow-list when it can resolve a literal BYOK URL, and otherwise reuses the concrete provider hostname from `network.allowed` for the threat-detection Copilot step. Use `COPILOT_MODEL` to specify the target model. See [AI Engines Reference](/gh-aw/reference/engines/copilot/#copilot-bring-your-own-key-byok-mode).
+A Copilot engine mode that routes AI requests to an external LLM provider (such as OpenAI, Anthropic, or a self-hosted Ollama/vLLM instance) instead of the default GitHub Copilot backend. Activated by setting `COPILOT_PROVIDER_BASE_URL` in `engine.env`. The three BYOK credential variables (`COPILOT_PROVIDER_BASE_URL`, `COPILOT_PROVIDER_API_KEY`, `COPILOT_PROVIDER_BEARER_TOKEN`) accept `${{ secrets.* }}` references under strict mode and are never exposed to the agent container. The provider hostname is allowed automatically: gh-aw adds literal BYOK URLs at compile time, and AWF v0.25.41+ resolves `${{ secrets.* }}`/`${{ vars.* }}` values at runtime and allows exactly that host. Use `COPILOT_MODEL` to specify the target model. See [AI Engines Reference](/gh-aw/reference/engines/copilot/#copilot-bring-your-own-key-byok-mode).
 
 ### Cron Schedule
 
@@ -880,7 +888,7 @@ An experimental top-level frontmatter field that installs [Agent Plugins](https:
 
 ### Custom Provider (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`)
 
-A deployment pattern where the `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` environment variable routes an engine's API calls to a non-default, OpenAI- or Anthropic-compatible endpoint. When set, gh-aw passes the configured model through verbatim and automatically emits `apiProxy.modelFallback.enabled: false` so the API proxy does not rewrite provider-specific model slugs (for example `anthropic/claude-sonnet-5` on OpenRouter) that are absent from the built-in model catalog, which would otherwise cause an HTTP 404 `model_not_found` error. See [`sandbox.agent.model-fallback`](#sandboxagentruntime) and [AI Engines Reference](/gh-aw/reference/engines/).
+A deployment pattern where the `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` environment variable routes an engine's API calls to a non-default, OpenAI- or Anthropic-compatible endpoint. When set, gh-aw passes the configured model through verbatim and automatically emits `apiProxy.modelFallback.enabled: false` to prevent automatic substitution of provider-specific model IDs or deployment names. See [`sandbox.agent.model-fallback`](#sandboxagentruntime) and [AI Engines Reference](/gh-aw/reference/engines/).
 
 ### Driver Crash (`driver_crash`)
 
@@ -994,23 +1002,11 @@ An optional frontmatter field that attaches an emoji to represent the workflow v
 
 A compact syntax for label-based triggers: `on: issue labeled bug` or `on: pull_request labeled needs-review`.
 
-### LSP (`lsp:`)
+### LSP (`tools.lsp`)
 
-An experimental frontmatter field that declares Language Server Protocol (LSP) servers for Copilot-engine workflows. At compile time, the compiler generates `~/.copilot/settings.json` with an `lspServers` block and injects install steps for known server ecosystems. When configured, Copilot gets semantic code-intelligence tools: symbol lookup, go-to-definition, find references, hover/type info, diagnostics, and rename/refactor — enabling symbol-aware navigation of large codebases.
+Shared Language Server Protocol (LSP) configuration for native Copilot tools, symbol and refactoring MCP, and post-agent structural diff evidence. MCP and structural diffs do not require Copilot. `gh aw fix` migrates the legacy top-level `lsp` map to `tools.lsp.servers` for native use.
 
-Only supported with `engine: copilot`; any other engine causes a compile-time error. Emits an experimental feature warning at compile time.
-
-```aw wrap
-engine:
-  id: copilot
-lsp:
-  go:
-    command: gopls
-    fileExtensions:
-      ".go": go
-```
-
-See [AI Engines Reference](/gh-aw/reference/engines/). The compiler expands the shorthand to standard GitHub Actions trigger syntax and automatically includes a `workflow_dispatch` trigger with an `inputs.item_number` parameter, enabling manual dispatch for a specific issue or pull request. Supported for `issue`, `pull_request`, and `discussion` events. See [LabelOps patterns](/gh-aw/patterns/label-ops/).
+See [Language Server Protocol](/gh-aw/reference/tools/#language-server-protocol-lsp) and [Structural diff evidence](/gh-aw/explanation/structural-diffs/).
 
 ### Labels
 
@@ -1034,7 +1030,11 @@ models:
 
 ### Model Routing
 
-An experimental feature that chooses a model and reasoning effort for the main agent on each run. Set `model: router` to let the task determine the level. Choose `router/economy`, `router/balanced`, or `router/robust` for a fixed level, or use `model-routing: false` to disable implicit routing without pinning a model. See [Model Routing](/gh-aw/reference/model-routing/).
+A feature that chooses a model and reasoning effort for the main agent on each run. Set `model: router` to let the task determine the level. Choose `router/economy`, `router/balanced`, or `router/robust` for a fixed level, or use `model-routing: false` to disable implicit routing without pinning a model. See [Model Routing](/gh-aw/reference/model-routing/).
+
+### Adaptive Routing (`model-routing.adaptive`)
+
+Set `adaptive: true` under `model-routing` to record each eligible run's model, reasoning effort, outcome, and cost on `memory/adaptive-routing/<workflow>`. The router uses that history to keep a reliable model, test alternatives, and switch when supported by the evidence. A run that did not route or whose agent made no request is recorded as `no_agent` and does not count as a success or failure. Inspect results with `gh aw routing status`. See [Adaptive Routing](/gh-aw/reference/adaptive-routing/).
 
 ### Default AI Credits Pricing (`models.default-ai-credits-pricing`)
 
@@ -1321,9 +1321,9 @@ A failure category reported when one or more frontmatter skills could not be ins
 
 A GitHub Personal Access Token with granular permission control, specifying exactly which repositories the token can access and what permissions it has. Created at github.com/settings/personal-access-tokens.
 
-### Copilot-Only Artifacts (`--no-mcp`, `--no-agent`)
+### Copilot-Only Artifacts (`--no-mcp`)
 
-Configuration files that `gh aw init` creates only when the Copilot engine is selected (`--engine copilot`): the Agentic Workflows custom agent (`.github/agents/agentic-workflows.md`) and MCP server integration. Both are enabled by default with the Copilot engine; pass `--no-mcp` to skip MCP server integration or `--no-agent` to skip custom agent creation. Non-Copilot engines skip these artifacts automatically. See [CLI Reference](/gh-aw/setup/cli/#init).
+MCP server configuration files that `gh aw init` creates when `--engine copilot` is selected. Pass `--no-mcp` to skip them. The dispatcher skill is engine-independent, and the retired Agentic Workflows custom agent is removed during initialization. See [CLI Reference](/gh-aw/setup/cli/#init).
 
 ### `RUNNER_TEMP` / `${{ runner.temp }}`
 
@@ -1458,7 +1458,7 @@ An `aw.json` mapping of action repository prefixes to mirror prefixes, such as `
 
 ### actionlint
 
-A static analysis tool for GitHub Actions workflow files that detects syntax errors, type mismatches, and other issues. Integrated into `gh aw compile` via the `--actionlint` flag. Uses a local binary on `PATH` when its version is at least 1.7.12, otherwise falls back to Docker. Local shellcheck/pyflakes integrations use tools available on `PATH`. Reports lint findings separately from tooling/integration errors (such as Docker failures or timeouts) that prevent the linter from running. See `--actionlint --zizmor --poutine` in the [Compilation Reference](/gh-aw/reference/compilation-process/).
+A static analysis tool for GitHub Actions workflow files that detects syntax errors, type mismatches, and other issues. Integrated into `gh aw compile` via the `--actionlint` flag. Uses a pinned Docker image by default; set `GH_AW_TRUST_LOCAL_SCANNERS=true` to explicitly trust a compatible local binary on `PATH`. Local shellcheck/pyflakes integrations use tools available on `PATH`. Reports lint findings separately from tooling/integration errors (such as Docker failures or timeouts) that prevent the linter from running. See `--actionlint --zizmor --poutine` in the [Compilation Reference](/gh-aw/reference/compilation-process/).
 
 ### grant
 
@@ -1491,6 +1491,10 @@ A custom Go static-analysis linter (`pkg/linters/blankassigncomma`) that reports
 ### Validation
 
 Checking workflow files for errors, security issues, and best practices. Occurs during compilation and can be enhanced with strict mode and security scanners.
+
+### `file-access` Lint Rule
+
+A built-in AW lint rule that warns when prompt instructions would be blocked by the simulated file-access model, such as writing files when neither the edit tool nor a write-capable `bash` command is available, writing under read-only system paths, or using unconfigured cache-memory or repo-memory directories. See [Workflow Linters](/gh-aw/reference/workflow-linters/).
 
 ### `gh aw lint`
 
@@ -1578,7 +1582,7 @@ An auto-generated slash command available when [centralized routing](#centralize
 
 ### `aw_context`
 
-A structured context payload passed by the centralized slash-command router (`agentic_commands.yml`) when dispatching target workflows via `workflow_dispatch`. Contains the original GitHub event context (issue number, repository, actor, etc.) so the dispatched workflow can act on the correct resource even though it is triggered as a `workflow_dispatch`. See [Command Triggers](/gh-aw/reference/command-triggers/).
+A structured context payload passed by the centralized slash-command router (`agentic_commands.yml`) when dispatching target workflows via `workflow_dispatch`. Contains the original GitHub event context (issue number, repository, actor, etc.) so the dispatched workflow can act on the correct resource even though it is triggered as a `workflow_dispatch`. See [Command Triggers](/gh-aw/reference/command-triggers/). Its caller fields (`run_id`, `parent_run_id`) record lineage only; the dedicated `continuation_run_id` field names the run whose [durable session](/gh-aw/reference/engines/) to resume and is never relayed to further dispatches.
 
 `on.gateway-dispatch` and its nested GitHub notification, Projects, security, [external issue](/gh-aw/reference/provider-issue-triggers/), and command triggers are experimental. Custom webhooks are unsupported. Optional shared `repos` selects repository-aware sources; `orgs` selects GitHub organizations with case-insensitive names or `*` patterns. Neither grants access. No other trigger can coexist with this mapping. They use `aw_context.webhook.deliveries` for same-kind minimal notifications containing only canonical resource URLs, event types, and declared matching filter literals, and `aw_context.items` for URL-derived affected references, without selecting a single implicit item. Additional resource data requires provider-authenticated workflow reads. See [Webhook Triggers](/gh-aw/reference/webhook-triggers/).
 
@@ -1752,7 +1756,8 @@ A `sandbox.agent` field that selects the container runtime used to execute the A
 
 - `docker` — Runs the agent under Docker with rootless AWF and network isolation.
 - `docker-sudo-iptables` — Runs the agent under Docker with privileged AWF, legacy iptables networking, and host/service access.
-- `cloud-hypervisor` — Runs the agent inside AWF's preview Cloud Hypervisor microVM runtime (GitHub-hosted Ubuntu x86_64 with `/dev/kvm` only).
+- `cloud-hypervisor` — Runs the agent in a preview Cloud Hypervisor microVM.
+- `nvx` — Runs the agent in a one-shot NVX microVM with a workload-specific guest layer.
 
 When omitted, the default Docker runtime is used. See [Sandbox Configuration](/gh-aw/reference/sandbox/).
 
@@ -1764,7 +1769,7 @@ sandbox:
 
 ### cloud-hypervisor
 
-A preview KVM-hardware-virtualized microVM runtime in AWF. When `sandbox.agent.runtime: cloud-hypervisor` is set, gh-aw grants the runner scoped KVM access and emits host eligibility checks plus digest-pinned release-asset provisioning for the Cloud Hypervisor binary, `virtiofsd`, kernel, rootfs, and supervisor bundle. AWF uses the host privileges needed to create the VM while retaining strict topology isolation. Support is intentionally limited to GitHub-hosted Ubuntu x86_64 runners with `/dev/kvm`. See [Sandbox Configuration](/gh-aw/reference/sandbox/).
+A preview KVM-backed microVM runtime in AWF. Generated setup provisions verified release assets for the Cloud Hypervisor binary, `virtiofsd`, kernel, rootfs, and supervisor. Primary agents can use eligible GitHub-hosted or dedicated self-hosted runners; Cloud Hypervisor enclaves remain GitHub-hosted only. See [Agent Runtime Selection](/gh-aw/reference/agent-runtimes/).
 
 ### Strict Mode
 
@@ -1796,7 +1801,7 @@ An optional field under top-level `metadata:` frontmatter holding an absolute HT
 
 ### Graders (`graders:`)
 
-Non-LLM metrics over the redacted unified session. Ten fast built-ins run as pure computation in conclusion, even when `graders:` is omitted. Frontmatter can override thresholds, disable defaults, or opt into other built-ins. Custom JavaScript, including reserved operational-value JavaScript, runs only in the separate graders job. Built-ins use the `usage` artifact; combined custom results use `graders`. See [Graders Reference](/gh-aw/experimental/trace-graders/).
+Non-LLM metrics over the redacted unified session. Default built-ins run as pure computation in conclusion, even when `graders:` is omitted. Frontmatter can override thresholds, disable defaults, or opt into other built-ins. Custom JavaScript, including reserved operational-value JavaScript, runs only in the separate graders job. Built-ins use the `usage` artifact; combined custom results use `graders`. See [Graders Reference](/gh-aw/experimental/trace-graders/).
 
 ### Operational Value Grader (`graders.operational-value`)
 
@@ -1828,15 +1833,15 @@ A catalog of built-in configuration fragments under `.github/workflows/shared/gr
 
 ### Work Queue (`tools.work-queue`)
 
-A native, Git-backed queue for fair scheduling of [Work](#claim-work-queue) with immutable task dependency graphs. Its only source of authority is the `work-queue.jsonl` transaction log. The first accepted producer or dispatcher submission initializes the queue with a Policy and Work; Issues and pull requests can be dependency nodes but cannot store the queue. Distinct from the lightweight issue-checklist approach in [WorkQueueOps](#workqueueops). See [Work Queues](/gh-aw/reference/work-queue/) and the [specification](/gh-aw/specs/work-queue-specification/).
+A native, Git-backed queue for priority-FIFO scheduling of [Work](#claim-work-queue) with immutable task dependency graphs. Its only source of authority is the append-only `work-queue.jsonl` log on the `work-queue` branch; each line is one commit published by compare-and-swap. Scheduling settings come from the `work_queue` section of `aw.json`, not from the ledger. Issues and pull requests can be dependency nodes but cannot store the queue. Distinct from the lightweight issue-checklist approach in [WorkQueueOps](#workqueueops). See [Work Queues](/gh-aw/reference/work-queue/) and the [specification](/gh-aw/specs/work-queue-specification/).
 
 ### Claim (Work Queue)
 
-Authorization for one attempt at a Work item in a native [work queue](#work-queue-toolswork-queue), identified by its original `claim_handle`. Worker effects are scoped to the Claim, and a Result is recorded only after independently verified delivery of those effects. See [Work Queues](/gh-aw/reference/work-queue/).
+Ownership of one attempt at a Work item in a native [work queue](#work-queue-toolswork-queue), granted by a dispatcher together with a Dispatch and addressed by the worker through its `claim_handle`. Worker effects are authorized only while the Claim is open and its Dispatch is bound to the worker's run. A completed Claim records the applied effects; a cancelled Claim returns its Work to the pool until `max_attempts` is reached. See [Work Queues](/gh-aw/reference/work-queue/).
 
-### Delivery Evidence (Work Queue)
+### Dispatch (Work Queue)
 
-A ledger record of delivery observations for a [Claim](#claim-work-queue)'s effects, persisted in the `work-queue.jsonl` transaction log so verification survives restarts and checkpoints. Delivery Evidence alone does not establish a Result: maintenance must perform fresh, independent native readback, and changed or unavailable resources remain unverified. Pending Delivery Evidence keeps the delivery barrier in place until bounded verification records a Result or a `DeliveryFailure`; uncertain delivery is never retried by rerunning effects. See [Work Queues](/gh-aw/reference/work-queue/).
+One worker launch reserved by a dispatcher for a [Claim](#claim-work-queue). A Dispatch moves from `reserved` to `started` after `workflow_dispatch` succeeds, to `bound` when the worker run binds to it, and to `closed` once its Claims are terminal or it is released. See [Work Queues](/gh-aw/reference/work-queue/).
 
 ## Operational Patterns
 

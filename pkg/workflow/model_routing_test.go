@@ -9,17 +9,22 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/engineconfig"
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/github/gh-aw/pkg/workflow/aw"
+	"github.com/github/gh-aw/pkg/workflow/feature/modelpolicy"
+	"github.com/github/gh-aw/pkg/workflow/feature/runner"
 	"github.com/stretchr/testify/require"
 	yamlv3 "go.yaml.in/yaml/v3"
 )
 
 func TestBuildAWFConfigJSON_ModelRouting(t *testing.T) {
 	data := &WorkflowData{
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ID: "copilot",
 			ModelRouting: &CopilotModelRoutingConfig{
 				Goal:          "cost",
@@ -27,7 +32,7 @@ func TestBuildAWFConfigJSON_ModelRouting(t *testing.T) {
 				AllowedModels: []string{"claude-haiku-4.5", "gpt-5.4-mini"},
 			},
 		},
-		NetworkPermissions: &NetworkPermissions{
+		Network: NetworkPermissions{
 			Firewall: &FirewallConfig{Enabled: true},
 		},
 	}
@@ -35,7 +40,7 @@ func TestBuildAWFConfigJSON_ModelRouting(t *testing.T) {
 	configJSON, err := BuildAWFConfigJSON(AWFCommandConfig{
 		EngineName:     "copilot",
 		AllowedDomains: "github.com",
-		WorkflowData:   data,
+		Run:            NewMainEngineRun(data),
 	})
 	require.NoError(t, err)
 	require.NoError(t, validateAWFConfigJSON(configJSON))
@@ -80,9 +85,8 @@ func TestThreatDetectionDoesNotUseModelRouting(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			data := &WorkflowData{
-				AI:           "copilot",
-				EngineConfig: &EngineConfig{ID: "copilot", ModelRouting: routing},
-				NetworkPermissions: &NetworkPermissions{
+				Engine: &EngineConfig{ID: "copilot", ModelRouting: routing},
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{Enabled: true},
 				},
 				SafeOutputs: &SafeOutputsConfig{
@@ -95,15 +99,15 @@ func TestThreatDetectionDoesNotUseModelRouting(t *testing.T) {
 				}
 			}
 
-			detectionData := buildExternalDetectorWorkflowData(data, "copilot")
-			require.Nil(t, detectionData.EngineConfig.ModelRouting)
-			require.Same(t, routing, data.EngineConfig.ModelRouting)
+			detectionData := bundledDetectorSetup(data, "copilot")
+			require.Nil(t, detectionData.EngineConfig().ModelRouting)
+			require.Same(t, routing, data.Engine.ModelRouting)
 			if override {
 				require.Same(t, routing, data.SafeOutputs.ThreatDetection.EngineConfig.ModelRouting)
 			}
 
 			configJSON, err := BuildAWFConfigJSON(AWFCommandConfig{
-				EngineName: "copilot", WorkflowData: detectionData,
+				EngineName: "copilot", Run: detectionData,
 			})
 			require.NoError(t, err)
 			var config map[string]any
@@ -112,10 +116,9 @@ func TestThreatDetectionDoesNotUseModelRouting(t *testing.T) {
 			require.NotContains(t, config["apiProxy"].(map[string]any), "routing")
 			require.NotContains(t, config["container"].(map[string]any)["images"].(map[string]any), awfImageRoleRouter)
 
-			compiler := NewCompiler()
+			compiler := newJobBuilderCompiler()
 			for path, build := range map[string]func(*WorkflowData) []string{
 				"external": compiler.buildExternalDetectorExecutionStep,
-				"inline":   compiler.buildDetectionEngineExecutionStep,
 			} {
 				t.Run(path, func(t *testing.T) {
 					steps := strings.Join(build(data), "")
@@ -251,11 +254,22 @@ func TestCompiledRoutedWorkflowsKeepThreatDetectionJob(t *testing.T) {
 
 	for _, tt := range tests {
 		for _, external := range []bool{false, true} {
-			path := "inline"
+			path := "flag=false"
 			if external {
-				path = "external"
+				path = "flag=true"
 			}
 			t.Run(tt.name+"/"+path, func(t *testing.T) {
+				tt := tt
+				if !tt.override {
+					tt.detectionEngine = tt.engine
+					if tt.engine == "claude" {
+						tt.detectionModelEnv = "ANTHROPIC_MODEL"
+					}
+					if tt.engine == "pi" {
+						tt.detectionModelEnv = "GH_AW_PI_MODEL"
+						tt.detectionModelValue = tt.detectionModel
+					}
+				}
 				routed := compileRoutedDetectionTestWorkflow(t, tt, external, true)
 				unrouted := compileRoutedDetectionTestWorkflow(t, tt, external, false)
 
@@ -286,11 +300,7 @@ func TestCompiledRoutedWorkflowsKeepThreatDetectionJob(t *testing.T) {
 				}
 				require.NotNil(t, executionStep, "expected %s execution step using fixed model %q", tt.detectionEngine, tt.detectionModel)
 				require.Equal(t, tt.detectionModelValue, findCompiledEnvValue(t, executionStep, tt.detectionModelEnv), "engine execution step: %v", executionStep)
-				if external {
-					require.Contains(t, fmt.Sprint(executionStep["run"]), "--engine "+tt.detectionEngine)
-				} else {
-					require.Contains(t, fmt.Sprint(executionStep["name"]), "Copilot CLI")
-				}
+				require.Contains(t, fmt.Sprint(executionStep["run"]), `stage_threat_detection_runtime.cjs" `+tt.detectionEngine)
 				if stepCondition, ok := executionStep["if"]; ok {
 					for _, forbidden := range []string{"model_routing", "GH_AW_MODEL_ROUTING", "modelRouting", "needs.agent.outputs"} {
 						require.NotContains(t, fmt.Sprint(stepCondition), forbidden)
@@ -393,12 +403,12 @@ func findCompiledEnvValue(t *testing.T, value any, key string) any {
 
 func TestBuildAWFConfigJSON_ModelRoutingUsesEffectiveAWFVersion(t *testing.T) {
 	data := &WorkflowData{
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ID:           "copilot",
 			ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "balanced", AllowedModels: []string{"gpt-5.4-mini"}},
 		},
-		NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
-		SandboxConfig: &SandboxConfig{
+		Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		Sandbox: SandboxConfig{
 			Agent: &AgentSandboxConfig{Type: SandboxTypeAWF, Version: "v0.28.31"},
 		},
 	}
@@ -406,7 +416,7 @@ func TestBuildAWFConfigJSON_ModelRoutingUsesEffectiveAWFVersion(t *testing.T) {
 	configJSON, err := BuildAWFConfigJSON(AWFCommandConfig{
 		EngineName:     "copilot",
 		AllowedDomains: "github.com",
-		WorkflowData:   data,
+		Run:            NewMainEngineRun(data),
 	})
 	require.NoError(t, err)
 
@@ -431,23 +441,23 @@ func TestBuildAWFConfigJSON_ModelRoutingUsesEffectiveAWFVersion(t *testing.T) {
 func assertModelRoutingImagesInManifest(t *testing.T, data *WorkflowData, images map[string]any) {
 	t.Helper()
 
-	manifestImages := collectDockerImages(map[string]any{}, data, ActionModeRelease)
+	manifestImages, manifestPins := collectDockerImagesWithInventory(map[string]any{}, data, ActionModeRelease, actionPinServices{})
 	for _, role := range []string{awfImageRoleAgent, awfImageRoleAPIProxy, awfImageRoleSquid, awfImageRoleRouter} {
 		image := images[role].(string)
 		require.Contains(t, manifestImages, image, role)
-		require.Contains(t, data.DockerImagePins, GHAWManifestContainer{Image: image}, role)
+		require.Contains(t, manifestPins, lockmanifest.Container{Image: image}, role)
 	}
 }
 
 func TestBuildAWFConfigJSON_ModelRoutingRouterImageOverride(t *testing.T) {
 	const routerOverride = "registry.example.com/approved/router:v0.1.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	data := &WorkflowData{
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ID:           "copilot",
 			ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "balanced", AllowedModels: []string{"gpt-5.4-mini"}},
 		},
-		NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
-		SandboxConfig: &SandboxConfig{
+		Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		Sandbox: SandboxConfig{
 			Agent: &AgentSandboxConfig{Type: SandboxTypeAWF, Images: map[string]string{awfImageRoleRouter: routerOverride}},
 		},
 	}
@@ -456,7 +466,7 @@ func TestBuildAWFConfigJSON_ModelRoutingRouterImageOverride(t *testing.T) {
 	configJSON, err := BuildAWFConfigJSON(AWFCommandConfig{
 		EngineName:     "copilot",
 		AllowedDomains: "github.com",
-		WorkflowData:   data,
+		Run:            NewMainEngineRun(data),
 	})
 	require.NoError(t, err)
 
@@ -468,12 +478,12 @@ func TestBuildAWFConfigJSON_ModelRoutingRouterImageOverride(t *testing.T) {
 
 func TestValidateSandboxAgentImagesRejectsUnpinnedModelRoutingVersion(t *testing.T) {
 	data := &WorkflowData{
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ID:           "copilot",
 			ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "balanced", AllowedModels: []string{"gpt-5.4-mini"}},
 		},
-		NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
-		SandboxConfig: &SandboxConfig{
+		Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		Sandbox: SandboxConfig{
 			Agent: &AgentSandboxConfig{Type: SandboxTypeAWF, Version: "v0.28.32"},
 		},
 	}
@@ -484,11 +494,11 @@ func TestValidateSandboxAgentImagesRejectsUnpinnedModelRoutingVersion(t *testing
 
 func TestValidateModelRoutingRequiresMinimumAWFVersion(t *testing.T) {
 	data := &WorkflowData{
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ID:           "copilot",
 			ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "balanced", AllowedModels: []string{"gpt-5.4-mini"}},
 		},
-		NetworkPermissions: &NetworkPermissions{
+		Network: NetworkPermissions{
 			Firewall: &FirewallConfig{Enabled: true, Version: "v0.28.28"},
 		},
 	}
@@ -496,49 +506,20 @@ func TestValidateModelRoutingRequiresMinimumAWFVersion(t *testing.T) {
 	require.ErrorContains(t, err, "requires AWF v0.28.29 or newer")
 }
 
-func TestValidateModelRoutingCostOnlyVersion(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		goal            string
-		firewallVersion string
-		agentVersion    string
-		wantError       bool
-	}{
-		{name: "default rejects cost-speed", goal: "cost-speed", wantError: true},
-		{name: "previous release accepts cost-speed", goal: "cost-speed", firewallVersion: "v0.29.16"},
-		{name: "boundary rejects cost-speed", goal: "cost-speed", firewallVersion: "v0.29.17", wantError: true},
-		{name: "unprefixed boundary rejects cost-speed", goal: "cost-speed", firewallVersion: "0.29.17", wantError: true},
-		{name: "newer release rejects cost-speed", goal: "cost-speed", firewallVersion: "v0.30.0", wantError: true},
-		{name: "latest rejects cost-speed", goal: "cost-speed", firewallVersion: "latest", wantError: true},
-		{name: "older agent override accepts cost-speed", goal: "cost-speed", firewallVersion: "v0.29.17", agentVersion: "v0.29.16"},
-		{name: "newer agent override rejects cost-speed", goal: "cost-speed", firewallVersion: "v0.29.16", agentVersion: "v0.29.17", wantError: true},
-		{name: "default accepts cost", goal: "cost"},
-		{name: "previous release accepts cost", goal: "cost", firewallVersion: "v0.29.16"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			data := &WorkflowData{
-				EngineConfig: &EngineConfig{
-					ID: "copilot",
-					ModelRouting: &CopilotModelRoutingConfig{
-						Goal: tc.goal, Mode: "balanced", AllowedModels: []string{"gpt-5.4-mini"},
-					},
-				},
-				NetworkPermissions: &NetworkPermissions{
-					Firewall: &FirewallConfig{Enabled: true, Version: tc.firewallVersion},
-				},
-				SandboxConfig: &SandboxConfig{
-					Agent: &AgentSandboxConfig{Type: SandboxTypeAWF, Version: tc.agentVersion},
-				},
-			}
+func TestValidateModelRoutingRejectsCostSpeed(t *testing.T) {
+	for _, version := range []string{"", "v0.29.16"} {
+		t.Run("rejects cost-speed/"+version, func(t *testing.T) {
+			data := routedPolicyWorkflowData("copilot", version, nil, nil, []string{"gpt-5.4-mini"})
+			data.Engine.ModelRouting.Goal = "cost-speed"
 			err := validateModelRouting(data, "copilot")
-			if tc.wantError {
-				require.ErrorContains(t, err, "engine.model-routing.goal")
-				require.ErrorContains(t, err, "AWF v0.29.17 and newer support only cost routing")
-				require.ErrorContains(t, err, "Set engine.model-routing.goal to cost")
-				require.ErrorContains(t, err, "not an alias")
-				return
-			}
-			require.NoError(t, err)
+			require.ErrorContains(t, err, "engine.model-routing.goal")
+			require.ErrorContains(t, err, "cost-speed model routing is no longer supported")
+			require.ErrorContains(t, err, "model: router")
+			require.ErrorContains(t, err, "not an alias")
+		})
+		t.Run("accepts cost/"+version, func(t *testing.T) {
+			data := routedPolicyWorkflowData("copilot", version, nil, nil, []string{"gpt-5.4-mini"})
+			require.NoError(t, validateModelRouting(data, "copilot"))
 		})
 	}
 }
@@ -567,12 +548,12 @@ func TestValidateModelRoutingEngineCompatibility(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := &WorkflowData{
-				EngineConfig: &EngineConfig{
+				Engine: &EngineConfig{
 					ID:           tc.engine,
 					LLMProvider:  tc.provider,
 					ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "balanced", AllowedModels: []string{tc.model}},
 				},
-				NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true, Version: "v0.28.37"}},
+				Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true, Version: "v0.28.37"}},
 			}
 			err := validateModelRouting(data, tc.engine)
 			if tc.wantError != "" {
@@ -642,18 +623,18 @@ func TestCompileModelRoutingProviderSupport(t *testing.T) {
 func TestGenerateModelRoutingConversationStep(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		topology RunnerTopology
+		topology runner.Topology
 		prompt   string
 		fallback string
 	}{
 		{"hosted", "", constants.AwPromptsUserFile, constants.AwPromptsFile},
-		{"arc-dind", RunnerTopologyArcDind, constants.AwPromptsUserFile, constants.AwPromptsFile},
+		{"arc-dind", runner.TopologyArcDind, constants.AwPromptsUserFile, constants.AwPromptsFile},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var output strings.Builder
 			generateModelRoutingConversationStep(&output, &WorkflowData{
-				EngineConfig: &EngineConfig{ModelRouting: &CopilotModelRoutingConfig{}},
-				RunnerConfig: &RunnerConfig{Topology: tc.topology},
+				Engine: &EngineConfig{ModelRouting: &CopilotModelRoutingConfig{}},
+				Runner: runner.Config{Topology: tc.topology},
 			})
 
 			require.Contains(t, output.String(), "Prepare model-routing conversation")
@@ -684,7 +665,7 @@ network:
 			dir := t.TempDir()
 			workflowPath := filepath.Join(dir, "routed.md")
 			require.NoError(t, os.WriteFile(workflowPath, []byte(source), 0o600))
-			if tc.topology == RunnerTopologyArcDind {
+			if tc.topology == runner.TopologyArcDind {
 				// AWF refuses primary-agent routing with Docker-in-Docker.
 				err := NewCompiler().CompileWorkflow(workflowPath)
 				require.ErrorContains(t, err, "Validation failed for field 'runner.topology'")
@@ -701,7 +682,7 @@ network:
 func TestModelRoutingConversationPromptFallback(t *testing.T) {
 	var yaml strings.Builder
 	generateModelRoutingConversationStep(&yaml, &WorkflowData{
-		EngineConfig: &EngineConfig{ModelRouting: &CopilotModelRoutingConfig{}},
+		Engine: &EngineConfig{ModelRouting: &CopilotModelRoutingConfig{}},
 	})
 
 	var steps []struct {
@@ -771,9 +752,8 @@ func TestModelRoutingModelAttributionOutputs(t *testing.T) {
 	for _, engineID := range []string{"copilot", "claude", "codex", "pi"} {
 		t.Run(engineID, func(t *testing.T) {
 			data := &WorkflowData{
-				AI:           engineID,
-				Model:        "must-not-be-baked-in",
-				EngineConfig: &EngineConfig{ID: engineID, ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "balanced"}},
+				Model:  "must-not-be-baked-in",
+				Engine: &EngineConfig{ID: engineID, ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "balanced"}},
 			}
 			outputs := buildMainJobCoreOutputs(data)
 			require.Contains(t, outputs["model"], "steps.parse-token-usage.outputs.model")
@@ -786,12 +766,12 @@ func TestModelRoutingModelAttributionOutputs(t *testing.T) {
 			require.Equal(t, "${{ needs.agent.outputs.model }}", jobEnv["GH_AW_ENGINE_MODEL"])
 			require.Equal(t, "${{ needs.agent.outputs.model_effort }}", jobEnv["GH_AW_ENGINE_MODEL_EFFORT"])
 			require.Equal(t, "${{ needs.agent.outputs.model_routing_status }}", jobEnv["GH_AW_MODEL_ROUTING_STATUS"])
-			env := buildEngineMetadataEnvVars(data.EngineConfig, data.Model, "agent")
+			env := buildEngineMetadataEnvVars(data.Engine, data.Model, "agent")
 			require.NotContains(t, strings.Join(env, ""), "must-not-be-baked-in")
 			require.Contains(t, strings.Join(env, ""), "GH_AW_ENGINE_MODEL: ${{ needs.agent.outputs.model }}")
 			require.Contains(t, strings.Join(env, ""), "GH_AW_ENGINE_MODEL_EFFORT: ${{ needs.agent.outputs.model_effort }}")
 			require.Contains(t, strings.Join(env, ""), "GH_AW_MODEL_ROUTING_STATUS: ${{ needs.agent.outputs.model_routing_status }}")
-			require.Len(t, buildModelRoutingOutputEnvVars(data.EngineConfig, "agent"), 3)
+			require.Len(t, buildModelRoutingOutputEnvVars(data.Engine, "agent"), 3)
 		})
 	}
 }
@@ -801,7 +781,7 @@ func TestExtractEngineConfig_ModelRouting(t *testing.T) {
 		"engine": map[string]any{
 			"id": "copilot",
 			"model-routing": map[string]any{
-				"goal":           "cost-speed",
+				"goal":           "cost",
 				"mode":           "auto",
 				"allowed-models": []any{"gpt-5.4-mini"},
 			},
@@ -810,7 +790,7 @@ func TestExtractEngineConfig_ModelRouting(t *testing.T) {
 
 	require.NotNil(t, config)
 	require.Equal(t, &CopilotModelRoutingConfig{
-		Goal:          "cost-speed",
+		Goal:          "cost",
 		Mode:          "auto",
 		AllowedModels: []string{"gpt-5.4-mini"},
 	}, config.ModelRouting)
@@ -818,12 +798,12 @@ func TestExtractEngineConfig_ModelRouting(t *testing.T) {
 
 func TestCopilotModelRoutingDoesNotEmitCompileTimeModel(t *testing.T) {
 	env := make(map[string]string)
-	(&CopilotEngine{}).addCopilotModelEnv(env, &WorkflowData{
+	(&CopilotEngine{}).addCopilotModelEnv(env, NewMainEngineRun(&WorkflowData{
 		Model: "small",
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "balanced"},
 		},
-	}, true, "GH_AW_MODEL")
+	}), true, "GH_AW_MODEL")
 
 	require.NotContains(t, env, "COPILOT_MODEL")
 }
@@ -842,7 +822,7 @@ func TestInheritedDetectionModelStaysUnsetForRoutedEnginesWithoutAModel(t *testi
 	for _, tc := range tests {
 		t.Run(tc.engineID, func(t *testing.T) {
 			data := &WorkflowData{
-				EngineConfig: &EngineConfig{
+				Engine: &EngineConfig{
 					ID:          tc.engineID,
 					LLMProvider: LLMProviderGitHub,
 					ModelRouting: &CopilotModelRoutingConfig{
@@ -853,9 +833,9 @@ func TestInheritedDetectionModelStaysUnsetForRoutedEnginesWithoutAModel(t *testi
 
 			require.Empty(t, data.Model)
 			require.Empty(t, inheritedDetectionModel(data, tc.detectionEngineID))
-			detectionData := buildExternalDetectorWorkflowData(data, tc.detectionEngineID)
-			require.Empty(t, detectionData.Model)
-			require.Nil(t, detectionData.EngineConfig.ModelRouting)
+			detectionData := bundledDetectorSetup(data, tc.detectionEngineID)
+			require.Empty(t, detectionData.Model())
+			require.Nil(t, detectionData.EngineConfig().ModelRouting)
 		})
 	}
 }
@@ -882,23 +862,22 @@ func TestRoutedEnginesDoNotRouteThreatDetection(t *testing.T) {
 			name += " implicit default"
 		}
 		t.Run(name, func(t *testing.T) {
-			routing := &CopilotModelRoutingConfig{Goal: "cost", Mode: "balanced", implicit: tc.implicit}
+			routing := &CopilotModelRoutingConfig{Goal: "cost", Mode: "balanced", Implicit: tc.implicit}
 			if tc.model != "" {
 				routing.AllowedModels = []string{tc.model}
 			}
 			data := &WorkflowData{
-				AI: tc.engineID,
-				EngineConfig: &EngineConfig{
+				Engine: &EngineConfig{
 					ID:           tc.engineID,
 					LLMProvider:  LLMProviderGitHub,
 					ModelRouting: routing,
 				},
-				NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
-				SafeOutputs:        &SafeOutputsConfig{ThreatDetection: &ThreatDetectionConfig{}},
+				Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+				SafeOutputs: &SafeOutputsConfig{ThreatDetection: &ThreatDetectionConfig{}},
 			}
-			detectionData := buildExternalDetectorWorkflowData(data, tc.detectionEngineID)
+			detectionData := bundledDetectorSetup(data, tc.detectionEngineID)
 			configJSON, err := BuildAWFConfigJSON(AWFCommandConfig{
-				EngineName: tc.detectionEngineID, WorkflowData: detectionData,
+				EngineName: tc.detectionEngineID, Run: detectionData,
 			})
 			require.NoError(t, err)
 			var config map[string]any
@@ -906,10 +885,9 @@ func TestRoutedEnginesDoNotRouteThreatDetection(t *testing.T) {
 			require.NotContains(t, config["apiProxy"].(map[string]any), "routing")
 			require.NotContains(t, config["container"].(map[string]any)["images"].(map[string]any), awfImageRoleRouter)
 
-			compiler := NewCompiler()
+			compiler := newJobBuilderCompiler()
 			for name, build := range map[string]func(*WorkflowData) []string{
 				"external": compiler.buildExternalDetectorExecutionStep,
-				"inline":   compiler.buildDetectionEngineExecutionStep,
 			} {
 				t.Run(name, func(t *testing.T) {
 					steps := strings.Join(build(data), "")
@@ -946,7 +924,7 @@ func compileDefaultRoutingFiles(t *testing.T, files map[string]string) defaultRo
 	compiler := NewCompiler()
 	var compileErr error
 	stderr := testutil.CaptureStderr(t, func() { compileErr = compiler.CompileWorkflow(workflowPath) })
-	result := defaultRoutingCompilation{err: compileErr, stderr: stderr, warnings: compiler.GetWarningCount()}
+	result := defaultRoutingCompilation{err: compileErr, stderr: stderr, warnings: compiler.BatchReport().WarningCount}
 	if compileErr != nil {
 		return result
 	}
@@ -1001,8 +979,8 @@ func requireNoDefaultRouting(t *testing.T, c defaultRoutingCompilation) {
 		require.NotContains(t, line, "model routing", "no routing diagnostics except legacy migration warnings")
 		require.NotContains(t, line, "model-routing", "no routing diagnostics except legacy migration warnings")
 	}
-	if c.data != nil && c.data.EngineConfig != nil {
-		require.Nil(t, c.data.EngineConfig.ModelRouting)
+	if c.data != nil && c.data.Engine != nil {
+		require.Nil(t, c.data.Engine.ModelRouting)
 	}
 }
 
@@ -1024,9 +1002,9 @@ Report a finding.
 	require.Contains(t, compiled.stderr, "vars.GH_AW_DEFAULT_MODEL_COPILOT")
 
 	require.True(t, isModelRoutingImplicit(compiled.data))
-	require.Equal(t, "cost", compiled.data.EngineConfig.ModelRouting.Goal)
-	require.Equal(t, "auto", compiled.data.EngineConfig.ModelRouting.Mode)
-	require.Empty(t, compiled.data.EngineConfig.ModelRouting.AllowedModels)
+	require.Equal(t, "cost", compiled.data.Engine.ModelRouting.Goal)
+	require.Equal(t, "auto", compiled.data.Engine.ModelRouting.Mode)
+	require.Empty(t, compiled.data.Engine.ModelRouting.AllowedModels)
 
 	configs := compiled.awfConfigs(t)
 	require.Len(t, configs, 2, "runtime-guarded routing writes a routed and a non-routed AWF config")
@@ -1047,11 +1025,11 @@ Report a finding.
 func TestCompileDefaultModelRouting_ExplicitModelUnchanged(t *testing.T) {
 	base := "---\non: workflow_dispatch\npermissions:\n  contents: read\n"
 	for name, files := range map[string]map[string]string{
-		"top-level model":  {"main.md": base + "model: claude-sonnet-5.5\nengine: copilot\n---\nReport.\n"},
-		"engine.model":     {"main.md": base + "engine:\n  id: copilot\n  model: gpt-5.6-luna\n---\nReport.\n"},
-		"alias":            {"main.md": base + "engine:\n  id: copilot\n  model: small\n---\nReport.\n"},
-		"auto":             {"main.md": base + "model: auto\nengine: copilot\n---\nReport.\n"},
-		"engine env model": {"main.md": base + "engine:\n  id: copilot\n  env:\n    COPILOT_MODEL: gpt-5.6-luna\n---\nReport.\n"},
+		"top-level model":    {"main.md": base + "model: claude-sonnet-5.5\nengine: copilot\n---\nReport.\n"},
+		"engine.model":       {"main.md": base + "engine:\n  id: copilot\n  model: gpt-5.6-luna\n---\nReport.\n"},
+		"alias":              {"main.md": base + "engine:\n  id: copilot\n  model: mini\n---\nReport.\n"},
+		"parameterized auto": {"main.md": base + "model: auto?effort=high\nengine: copilot\n---\nReport.\n"},
+		"engine env model":   {"main.md": base + "engine:\n  id: copilot\n  env:\n    COPILOT_MODEL: gpt-5.6-luna\n---\nReport.\n"},
 		"imported model": {
 			"main.md":         base + "imports:\n  - shared/model.md\n---\nReport.\n",
 			"shared/model.md": "---\nengine:\n  id: copilot\n  model: gpt-5.6-luna\n---\n",
@@ -1075,7 +1053,7 @@ func TestCompileDefaultModelRouting_ExplicitFalse(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			compiled := compileDefaultRoutingFiles(t, files)
 			requireNoDefaultRouting(t, compiled)
-			require.True(t, compiled.data.EngineConfig.ModelRoutingDisabled)
+			require.True(t, compiled.data.Engine.ModelRoutingDisabled)
 			require.Empty(t, compiled.data.Model, "opting out must not pin a model")
 			require.Contains(t, compiled.lock, "COPILOT_MODEL: ${{ vars.GH_AW_MODEL_AGENT_COPILOT || vars.GH_AW_DEFAULT_MODEL_COPILOT || 'auto' }}")
 		})
@@ -1276,8 +1254,8 @@ func TestCompileDefaultModelRouting_IneligibleUnchanged(t *testing.T) {
 
 	t.Run("fallback models", func(t *testing.T) {
 		data := &WorkflowData{
-			EngineConfig:       &EngineConfig{ID: "copilot", LLMProvider: LLMProviderGitHub, FallbackModels: []string{"gpt-5.6-luna"}},
-			NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+			Engine:  &EngineConfig{ID: "copilot", LLMProvider: LLMProviderGitHub, FallbackModels: []string{"gpt-5.6-luna"}},
+			Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
 		}
 		require.NotEmpty(t, defaultModelRoutingIneligibility(data))
 	})
@@ -1308,7 +1286,12 @@ func TestRecompileDefaultModelRouting_EligibleLocksOnly(t *testing.T) {
 		}
 		lock := string(lockContent)
 		name := filepath.Base(sourcePath)
-		explicitChoice := declaresModelOrRoutingChoice(result.Frontmatter, "", nil, "", false)
+		mainPolicy := modelpolicy.Decode(modelPolicySection(result.Frontmatter))
+		require.NoError(t, mainPolicy.Validate())
+		resolvedPolicy, _, err := modelpolicy.Resolve(mainPolicy, nil, modelpolicy.ResolveOptions{})
+		require.NoError(t, err)
+		mainEngine := NewCompiler().decodeMainEngine(result.Frontmatter, mainPolicy.Model)
+		explicitChoice := declaresModelOrRoutingChoice(mainEngine.DeclaresModelChoice, "", nil, "", false, resolvedPolicy)
 		guarded := strings.Contains(lock, "id: "+modelRoutingDecisionStepID)
 		// The dynamic decision step resolves a model expression the workflow declares.
 		if guarded && strings.Contains(lock, "GH_AW_MODEL_SELECTOR:") {
@@ -1394,7 +1377,7 @@ func TestCompileDefaultModelRouting_EntryPointParity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			lock, data := compileString(t, parse)
 			require.True(t, isModelRoutingImplicit(data))
-			require.Equal(t, fileCompiled.data.EngineConfig.ModelRouting, data.EngineConfig.ModelRouting)
+			require.Equal(t, fileCompiled.data.Engine.ModelRouting, data.Engine.ModelRouting)
 			stringCompiled := defaultRoutingCompilation{lock: lock}
 			require.Equal(t, fileCompiled.awfConfigs(t), stringCompiled.awfConfigs(t))
 			require.Equal(t, agentExecutionEnv(t, fileCompiled.lock), agentExecutionEnv(t, lock))
@@ -1426,8 +1409,8 @@ func TestCompileDefaultModelRouting_PiOptOutBeatsImportedRouting(t *testing.T) {
 		"shared/routing.md": "---\nengine:\n  id: pi\n  model-routing:\n    goal: cost\n    mode: economy\n---\n",
 	})
 	requireNoDefaultRouting(t, compiled)
-	require.True(t, compiled.data.EngineConfig.ModelRoutingDisabled)
-	require.True(t, mainEngineDisablesModelRouting(map[string]any{"engine": map[string]any{"pi": map[string]any{"model-routing": false}}}))
+	require.True(t, compiled.data.Engine.ModelRoutingDisabled)
+	require.True(t, engineconfig.DecodeMain(map[string]any{"engine": map[string]any{"pi": map[string]any{"model-routing": false}}}, "").DisablesModelRouting)
 }
 
 // TestCompileDefaultModelRouting_NoticeOncePerCompiledWorkflow emits the notice
@@ -1438,8 +1421,7 @@ func TestCompileDefaultModelRouting_NoticeOncePerCompiledWorkflow(t *testing.T) 
 	workflowPath := filepath.Join(dir, "main.md")
 	require.NoError(t, os.WriteFile(workflowPath, []byte("---\non: workflow_dispatch\npermissions:\n  contents: read\nengine: copilot\n---\nReport.\n"), 0o600))
 
-	compiler := NewCompiler()
-	compiler.SetNoEmit(true)
+	compiler := NewFileCompiler(CompilerOptions{NoEmit: true})
 	var data *WorkflowData
 	parseStderr := testutil.CaptureStderr(t, func() {
 		var err error
@@ -1451,16 +1433,14 @@ func TestCompileDefaultModelRouting_NoticeOncePerCompiledWorkflow(t *testing.T) 
 	compileStderr := testutil.CaptureStderr(t, func() { require.NoError(t, compiler.CompileWorkflow(workflowPath)) })
 	require.Equal(t, 1, strings.Count(parseStderr+compileStderr, defaultRoutingNoticeMarker))
 
-	batch := NewCompiler()
-	batch.SetNoEmit(true)
-	batch.SetBatchMode(true)
+	batch := NewFileCompiler(CompilerOptions{NoEmit: true, BatchMode: true})
 	batchStderr := testutil.CaptureStderr(t, func() {
 		_, err := batch.ParseWorkflowFile(workflowPath)
 		require.NoError(t, err)
 		require.NoError(t, batch.CompileWorkflow(workflowPath))
 	})
 	require.NotContains(t, batchStderr, defaultRoutingNoticeMarker)
-	require.Equal(t, 1, batch.DefaultModelRoutingWorkflowCount())
+	require.Equal(t, 1, batch.BatchReport().DefaultRoutingCount)
 }
 
 // TestCompileDefaultModelRouting_ReviewIneligibleUnchanged covers configurations
@@ -1600,8 +1580,8 @@ func TestCompileModelRoutingRuntimeCompatibility(t *testing.T) {
 func TestModelRoutingRuntimeCompatibilityVersionPrecedence(t *testing.T) {
 	data := func(agentVersion, firewallVersion string) *WorkflowData {
 		return &WorkflowData{
-			SandboxConfig:      &SandboxConfig{Agent: &AgentSandboxConfig{Runtime: AgentRuntimeCloudHypervisor, Version: agentVersion}},
-			NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true, Version: firewallVersion}},
+			Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true, Version: firewallVersion}},
+			Sandbox: SandboxConfig{Agent: &AgentSandboxConfig{Runtime: AgentRuntimeCloudHypervisor, Version: agentVersion}},
 		}
 	}
 	require.Nil(t, modelRoutingRuntimeCompatibility(data("", "")), "the compiler default supports cloud-hypervisor routing")

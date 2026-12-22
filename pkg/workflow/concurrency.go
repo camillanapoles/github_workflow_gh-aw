@@ -7,6 +7,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/typeutil"
+	"github.com/github/gh-aw/pkg/workflow/triggers"
 )
 
 var concurrencyLog = logger.New("workflow:concurrency")
@@ -17,7 +18,7 @@ var concurrencyLog = logger.New("workflow:concurrency")
 // Actions concurrency does not coordinate writers hosted in other repositories.
 func generateSafeOutputsConcurrencyConfig(data *WorkflowData) (string, error) {
 	group := data.SafeOutputs.ConcurrencyGroup
-	if data.CommentMemoryConfig != nil {
+	if data.EffectiveTools().Memory.Comment != nil {
 		const commentMemoryGroup = "gh-aw-comment-memory"
 		if group != "" && group != commentMemoryGroup {
 			return "", errors.New("safe-outputs.concurrency-group cannot be combined with tools.comment-memory: remove concurrency-group to use the shared comment-memory writer group")
@@ -39,7 +40,7 @@ func generateSafeOutputsConcurrencyConfig(data *WorkflowData) (string, error) {
 // based on its trigger types and characteristics.
 func GenerateConcurrencyConfig(workflowData *WorkflowData, isCommandTrigger bool) string {
 	concurrencyLog.Printf("Generating concurrency config: isCommandTrigger=%v", isCommandTrigger)
-	if workflowData.EngineConfig != nil && workflowData.EngineConfig.Durable != nil {
+	if workflowData.Engine != nil && workflowData.Engine.Durable != nil {
 		concurrencyConfig := fmt.Sprintf("concurrency:\n  group: \"gh-aw-durable-%s\"\n  cancel-in-progress: false", durableWorkflowID(workflowData))
 		if isGroupConcurrencyQueueEnabled(workflowData) {
 			concurrencyConfig += "\n  queue: max"
@@ -51,6 +52,10 @@ func GenerateConcurrencyConfig(workflowData *WorkflowData, isCommandTrigger bool
 	if workflowData.Concurrency != "" {
 		concurrencyLog.Print("Using existing concurrency configuration from workflow data")
 		return workflowData.Concurrency
+	}
+
+	if isWorkQueueWorker(workflowData) {
+		return fmt.Sprintf("concurrency:\n  group: \"gh-aw-%s-${{ github.run_id }}\"", workflowCallBaseKey(workflowData))
 	}
 
 	// Build concurrency group keys using the original workflow-specific logic
@@ -94,9 +99,13 @@ func GenerateJobConcurrencyConfig(workflowData *WorkflowData) string {
 	concurrencyLog.Print("Generating job-level concurrency config")
 
 	// If concurrency is explicitly configured in engine, use it
-	if workflowData.EngineConfig != nil && workflowData.EngineConfig.Concurrency != "" {
+	if workflowData.Engine != nil && workflowData.Engine.Concurrency != "" {
 		concurrencyLog.Print("Using engine-configured concurrency")
-		return workflowData.EngineConfig.Concurrency
+		return workflowData.Engine.Concurrency
+	}
+
+	if isWorkQueueWorker(workflowData) {
+		return ""
 	}
 
 	// Check if this workflow has special trigger handling (issues, PRs, discussions, push, command,
@@ -109,8 +118,8 @@ func GenerateJobConcurrencyConfig(workflowData *WorkflowData) string {
 	// For remaining generic triggers like schedule, apply default concurrency
 	// Pattern: gh-aw-{engine-id}-${{ github.workflow }}
 	engineID := ""
-	if workflowData.EngineConfig != nil && workflowData.EngineConfig.ID != "" {
-		engineID = workflowData.EngineConfig.ID
+	if workflowData.Engine != nil && workflowData.Engine.ID != "" {
+		engineID = workflowData.Engine.ID
 	}
 
 	if engineID == "" {
@@ -122,7 +131,7 @@ func GenerateJobConcurrencyConfig(workflowData *WorkflowData) string {
 	// For workflow_call workers, github.workflow resolves to the caller workflow
 	// name, so use the compile-time workflow ID to avoid cross-worker collisions.
 	groupValue := fmt.Sprintf("gh-aw-%s-${{ github.workflow }}", engineID)
-	if hasWorkflowCallTrigger(workflowData.On) {
+	if hasWorkflowCallTrigger(workflowData.Triggers.YAML) {
 		groupValue = fmt.Sprintf("gh-aw-%s-%s", engineID, workflowCallBaseKey(workflowData))
 	}
 	// If the user specified a job-discriminator, append it so that concurrent
@@ -143,8 +152,11 @@ func GenerateJobConcurrencyConfig(workflowData *WorkflowData) string {
 // workflow-level concurrency handling (issues, PRs, discussions, push, command,
 // slash_command, or workflow_dispatch-only)
 func hasSpecialTriggers(workflowData *WorkflowData) bool {
-	on := workflowData.On
-	return isIssueWorkflow(on) ||
+	on := workflowData.Triggers.YAML
+	// Slash commands take precedence over label commands during trigger lowering.
+	commands := workflowData.Triggers.Commands
+	return (commands.Label.Enabled() && !commands.Slash.Enabled()) ||
+		isIssueWorkflow(on) ||
 		isPullRequestWorkflow(on) ||
 		isDiscussionWorkflow(on) ||
 		isPushWorkflow(on) ||
@@ -155,17 +167,17 @@ func hasSpecialTriggers(workflowData *WorkflowData) bool {
 
 // isPullRequestWorkflow checks if a workflow's "on" section contains pull_request triggers
 func isPullRequestWorkflow(on string) bool {
-	return strings.Contains(on, "pull_request")
+	return triggers.SectionHasAny(on, "pull_request", "pull_request_target", "pull_request_review", "pull_request_review_comment")
 }
 
 // isIssueWorkflow checks if a workflow's "on" section contains issue-related triggers
 func isIssueWorkflow(on string) bool {
-	return strings.Contains(on, "issues") || strings.Contains(on, "issue_comment")
+	return triggers.SectionHasAny(on, "issues", "issue_comment")
 }
 
 // isDiscussionWorkflow checks if a workflow's "on" section contains discussion-related triggers
 func isDiscussionWorkflow(on string) bool {
-	return strings.Contains(on, "discussion")
+	return triggers.SectionHasAny(on, "discussion", "discussion_comment")
 }
 
 // isWorkflowDispatchOnly returns true when workflow_dispatch is the only trigger in the
@@ -173,41 +185,24 @@ func isDiscussionWorkflow(on string) bool {
 // It handles both rendered YAML (standard GitHub Actions events) and input YAML
 // (which may contain synthetic events like slash_command before they are expanded).
 func isWorkflowDispatchOnly(on string) bool {
-	if !strings.Contains(on, "workflow_dispatch") {
+	if !triggers.SectionHasAny(on, "workflow_dispatch") {
 		return false
 	}
-	// If any other common trigger is present as a YAML key, this is not a
-	// workflow_dispatch-only workflow. We check for the trigger name followed by
-	// ':' (YAML key in object form) or as the sole inline value to avoid false
-	// matches from input parameter names (e.g., "push_branch" ≠ "push" trigger).
-	// slash_command is included here because it is a synthetic event that expands
-	// to issue_comment + workflow_dispatch at compile time; its presence means the
-	// workflow is not triggered solely by explicit user dispatch.
-	otherTriggers := []string{
+	// Preserve the concurrency policy's event set, excluding gh-aw options.
+	return !triggers.SectionHasAny(on,
 		"push", "pull_request", "pull_request_review", "pull_request_review_comment",
 		"pull_request_target", "issues", "issue_comment", "discussion",
 		"discussion_comment", "schedule", "repository_dispatch", "workflow_run",
-		"create", "delete", "release", "deployment", "fork", "gollum",
+		"create", "delete", "release", "deployment", "deployment_status", "fork", "gollum",
 		"label", "milestone", "page_build", "public", "registry_package",
 		"status", "watch", "merge_group", "check_run", "check_suite",
 		"slash_command",
-	}
-	for _, trigger := range otherTriggers {
-		// Trigger in object format: "push:" / "  push:"
-		if strings.Contains(on, trigger+":") {
-			return false
-		}
-		// Trigger in inline format: "on: push" (no colon, trigger is the last token)
-		if strings.HasSuffix(strings.TrimSpace(on), " "+trigger) {
-			return false
-		}
-	}
-	return true
+	)
 }
 
 // isPushWorkflow checks if a workflow's "on" section contains push triggers
 func isPushWorkflow(on string) bool {
-	return strings.Contains(on, "push")
+	return triggers.SectionHasAny(on, "push")
 }
 
 // isSlashCommandWorkflow checks if a workflow's "on" section contains the slash_command
@@ -216,7 +211,7 @@ func isPushWorkflow(on string) bool {
 // the concurrency helpers to produce correct results even when they are called
 // with the pre-rendered "on" YAML (before the event expansion has taken place).
 func isSlashCommandWorkflow(on string) bool {
-	return strings.Contains(on, "slash_command")
+	return triggers.SectionHasAny(on, "slash_command")
 }
 
 // entityConcurrencyKey builds a ${{ ... }} concurrency-group expression for entity-number
@@ -258,10 +253,9 @@ func botIsolatedConcurrencyKey(primaryParts []string, tailParts []string, hasIte
 // re-enter the same workflow and match the primary run's workflow-level concurrency
 // group, creating the self-cancellation risk described in the issue.
 func hasIssueCommentTrigger(workflowData *WorkflowData) bool {
-	on := workflowData.On
-	return strings.Contains(on, "issue_comment") ||
-		strings.Contains(on, "slash_command") ||
-		len(workflowData.Command) > 0
+	on := workflowData.Triggers.YAML
+	return triggers.SectionHasAny(on, "issue_comment", "slash_command") ||
+		workflowData.Triggers.Commands.Slash.Enabled()
 }
 
 // hasBotSelfCancelRisk returns true when the workflow's auto-generated concurrency
@@ -295,7 +289,7 @@ func buildConcurrencyGroupKeys(workflowData *WorkflowData, isCommandTrigger bool
 	// workflow ID (filename without extension) when available and append github.run_id
 	// so parallel caller fan-out runs don't contend for a single static queue slot.
 	workflowKey := "${{ github.workflow }}"
-	if hasWorkflowCallTrigger(workflowData.On) {
+	if hasWorkflowCallTrigger(workflowData.Triggers.YAML) {
 		workflowKey = workflowCallBaseKey(workflowData) + "-${{ github.run_id }}"
 	}
 	keys := []string{"gh-aw", workflowKey}
@@ -303,7 +297,7 @@ func buildConcurrencyGroupKeys(workflowData *WorkflowData, isCommandTrigger bool
 	// Whether this workflow exposes inputs.item_number via workflow_dispatch (label trigger shorthand).
 	// When true, include it in the concurrency key so that manual dispatches for different items
 	// use distinct groups and don't cancel each other.
-	hasItemNumber := workflowData.HasDispatchItemNumber
+	hasItemNumber := workflowData.Triggers.HasDispatchItemNumber
 
 	// Detect whether the workflow is at risk of bot-self-cancellation.
 	// When safe-outputs uses a GitHub App token AND the workflow has issue_comment triggers,
@@ -325,7 +319,7 @@ func buildConcurrencyGroupKeys(workflowData *WorkflowData, isCommandTrigger bool
 		return entityConcurrencyKey(primaryParts, tailParts, hasItemNumber)
 	}
 
-	if isCommandTrigger || isSlashCommandWorkflow(workflowData.On) {
+	if isCommandTrigger || isSlashCommandWorkflow(workflowData.Triggers.YAML) {
 		keys = append(keys, commandConcurrencyKey(botRisk))
 	} else {
 		keys = appendEntityConcurrencyGroupKey(keys, workflowData, entityKey)
@@ -349,28 +343,28 @@ func commandConcurrencyKey(botRisk bool) string {
 }
 
 func appendEntityConcurrencyGroupKey(keys []string, workflowData *WorkflowData, entityKey func([]string, []string) string) []string {
-	hasItemNumber := workflowData.HasDispatchItemNumber
-	if isPullRequestWorkflow(workflowData.On) && isIssueWorkflow(workflowData.On) {
+	hasItemNumber := workflowData.Triggers.HasDispatchItemNumber
+	if isPullRequestWorkflow(workflowData.Triggers.YAML) && isIssueWorkflow(workflowData.Triggers.YAML) {
 		// Mixed workflows with both issue and PR triggers
 		concurrencyLog.Print("Building concurrency key for mixed PR+issue workflow")
 		keys = append(keys, entityKey(
 			[]string{"github.event.issue.number", "github.event.pull_request.number"},
 			[]string{"github.run_id"},
 		))
-	} else if isPullRequestWorkflow(workflowData.On) && isDiscussionWorkflow(workflowData.On) {
+	} else if isPullRequestWorkflow(workflowData.Triggers.YAML) && isDiscussionWorkflow(workflowData.Triggers.YAML) {
 		// Mixed workflows with PR and discussion triggers
 		keys = append(keys, entityConcurrencyKey(
 			[]string{"github.event.pull_request.number", "github.event.discussion.number"},
 			[]string{"github.run_id"},
 			hasItemNumber,
 		))
-	} else if isIssueWorkflow(workflowData.On) && isDiscussionWorkflow(workflowData.On) {
+	} else if isIssueWorkflow(workflowData.Triggers.YAML) && isDiscussionWorkflow(workflowData.Triggers.YAML) {
 		// Mixed workflows with issue and discussion triggers
 		keys = append(keys, entityKey(
 			[]string{"github.event.issue.number", "github.event.discussion.number"},
 			[]string{"github.run_id"},
 		))
-	} else if isPullRequestWorkflow(workflowData.On) {
+	} else if isPullRequestWorkflow(workflowData.Triggers.YAML) {
 		// PR workflows: use PR number, fall back to ref then run_id
 		concurrencyLog.Print("Building concurrency key for PR workflow")
 		keys = append(keys, entityConcurrencyKey(
@@ -378,7 +372,7 @@ func appendEntityConcurrencyGroupKey(keys []string, workflowData *WorkflowData, 
 			[]string{"github.ref", "github.run_id"},
 			hasItemNumber,
 		))
-	} else if isIssueWorkflow(workflowData.On) {
+	} else if isIssueWorkflow(workflowData.Triggers.YAML) {
 		// Issue workflows: run_id is the fallback when no issue context is available
 		// (e.g. when a mixed-trigger workflow is started via workflow_dispatch).
 		concurrencyLog.Print("Building concurrency key for issue workflow")
@@ -386,14 +380,14 @@ func appendEntityConcurrencyGroupKey(keys []string, workflowData *WorkflowData, 
 			[]string{"github.event.issue.number"},
 			[]string{"github.run_id"},
 		))
-	} else if isDiscussionWorkflow(workflowData.On) {
+	} else if isDiscussionWorkflow(workflowData.Triggers.YAML) {
 		// Discussion workflows: run_id is the fallback when no discussion context is available.
 		keys = append(keys, entityConcurrencyKey(
 			[]string{"github.event.discussion.number"},
 			[]string{"github.run_id"},
 			hasItemNumber,
 		))
-	} else if isPushWorkflow(workflowData.On) {
+	} else if isPushWorkflow(workflowData.Triggers.YAML) {
 		// Push workflows: use ref to differentiate between branches
 		concurrencyLog.Print("Building concurrency key for push workflow")
 		keys = append(keys, "${{ github.ref || github.run_id }}")
@@ -406,18 +400,18 @@ func appendEntityConcurrencyGroupKey(keys []string, workflowData *WorkflowData, 
 func shouldEnableCancelInProgress(workflowData *WorkflowData, isCommandTrigger bool) bool {
 	// A cancelled writer can still have an in-flight API update. Do not have a
 	// newer trigger cancel a workflow while it holds the comment-memory group.
-	if workflowData.CommentMemoryConfig != nil {
+	if workflowData.EffectiveTools().Memory.Comment != nil {
 		return false
 	}
 	if isCommandTrigger {
 		// Expanded command events include PR comments, not necessarily a PR trigger.
-		_, commandPR := workflowData.CommandOtherEvents["pull_request"]
-		_, labelCommandPR := workflowData.LabelCommandOtherEvents["pull_request"]
+		_, commandPR := workflowData.Triggers.Commands.Slash.OtherEvents["pull_request"]
+		_, labelCommandPR := workflowData.Triggers.Commands.Label.OtherEvents["pull_request"]
 		return commandPR || labelCommandPR
 	}
 
 	// Enable cancellation for pull request workflows (including mixed workflows)
-	result := isPullRequestWorkflow(workflowData.On)
-	concurrencyLog.Printf("cancel-in-progress=%v for workflow on=%s", result, workflowData.On)
+	result := isPullRequestWorkflow(workflowData.Triggers.YAML)
+	concurrencyLog.Printf("cancel-in-progress=%v for workflow on=%s", result, workflowData.Triggers.YAML)
 	return result
 }

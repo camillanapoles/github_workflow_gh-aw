@@ -487,9 +487,9 @@ func TestValidateStrictMode(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler()
-			compiler.SetStrictMode(tt.strictMode)
-			err := compiler.validateStrictMode(tt.frontmatter, tt.networkPermissions)
+			compiler := NewFileCompiler(CompilerOptions{StrictMode: tt.strictMode})
+			features, _ := tt.frontmatter["features"].(map[string]any)
+			err := compiler.validateStrictMode(tt.frontmatter, tt.networkPermissions, features)
 
 			if tt.expectError && err == nil {
 				t.Error("Expected validation to fail but it succeeded")
@@ -555,9 +555,9 @@ func TestValidateStrictModeEdgeCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler()
-			compiler.SetStrictMode(true)
-			err := compiler.validateStrictMode(tt.frontmatter, tt.networkPermissions)
+			compiler := NewFileCompiler(CompilerOptions{StrictMode: true})
+			features, _ := tt.frontmatter["features"].(map[string]any)
+			err := compiler.validateStrictMode(tt.frontmatter, tt.networkPermissions, features)
 
 			if tt.expectError && err == nil {
 				t.Error("Expected validation to fail but it succeeded")
@@ -686,10 +686,11 @@ func TestValidateStrictCacheMemoryScope(t *testing.T) {
 // TestValidateStrictMinIntegrityNoneBash tests that min-integrity: none requires explicit bash in strict mode
 func TestValidateStrictMinIntegrityNoneBash(t *testing.T) {
 	tests := []struct {
-		name        string
-		frontmatter map[string]any
-		expectError bool
-		errorMsg    string
+		name          string
+		frontmatter   map[string]any
+		expectError   bool
+		errorMsg      string
+		errorContains []string
 	}{
 		{
 			name: "min-integrity none without bash - rejected",
@@ -703,6 +704,12 @@ func TestValidateStrictMinIntegrityNoneBash(t *testing.T) {
 			},
 			expectError: true,
 			errorMsg:    "tools.bash",
+			errorContains: []string{
+				"gh aw fix --write",
+				"bash: false",
+				"cli-proxy: false",
+				"allowlist",
+			},
 		},
 		{
 			name: "min-integrity none with bash: true - allowed",
@@ -769,6 +776,13 @@ func TestValidateStrictMinIntegrityNoneBash(t *testing.T) {
 			} else if tt.expectError && err != nil && tt.errorMsg != "" {
 				if !strings.Contains(err.Error(), tt.errorMsg) {
 					t.Errorf("Expected error containing '%s', got '%s'", tt.errorMsg, err.Error())
+				}
+			}
+			if err != nil {
+				for _, expected := range tt.errorContains {
+					if !strings.Contains(err.Error(), expected) {
+						t.Errorf("Expected error containing %q, got %q", expected, err.Error())
+					}
 				}
 			}
 		})
@@ -870,7 +884,8 @@ func TestValidateStrictDisableXPIA(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			compiler := NewCompiler()
-			err := compiler.validateStrictDisableXPIA(tt.frontmatter)
+			features, _ := tt.frontmatter["features"].(map[string]any)
+			err := compiler.validateStrictDisableXPIA(features)
 
 			if tt.expectError && err == nil {
 				t.Error("Expected validation to fail but it succeeded")

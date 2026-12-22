@@ -43,7 +43,11 @@ func performanceInput(tb testing.TB, contract ruleContract, target ASTTargets, p
 			job.ID = actions.JobID(fmt.Sprintf("check_%d", i))
 			workflow.Jobs = append(workflow.Jobs, &job)
 		}
-		return Input{Workflow: workflow}
+		input := Input{Workflow: workflow, ActionAdvisories: contract.actionAdvisories}
+		if contract.commitVerifier {
+			input.CommitVerifier = contractCommitVerifier{}
+		}
+		return input
 	}
 	document, err := aw.Parse("---\n" + source + "---\nPublic performance-test prompt.\n")
 	require.NoError(tb, err)
@@ -74,7 +78,7 @@ func performanceInput(tb testing.TB, contract ruleContract, target ASTTargets, p
 	if contract.javaScript {
 		return graderJavaScriptPerformanceInput(tb, document, jobs)
 	}
-	return Input{Document: document}
+	return Input{Document: document, ActionAdvisories: contract.actionAdvisories}
 }
 
 func graderJavaScriptPerformanceInput(tb testing.TB, document *aw.Document, count int) Input {
@@ -144,18 +148,20 @@ func TestLintPerformanceBudget(t *testing.T) {
 				} else {
 					require.Zero(t, findings, "the safe fixture must not introduce findings")
 				}
-				// Time only rule execution, not AllocsPerRun's GC/accounting.
-				var samples [4]time.Duration
-				sample := 0
-				allocations[index] = testing.AllocsPerRun(3, func() {
+				allocations[index] = testing.AllocsPerRun(3, run)
+				// Average short batches so scheduler pauses do not dominate the
+				// timing comparison between differently sized inputs.
+				const runsPerSample = 5
+				var samples [3]time.Duration
+				for sample := range samples {
 					started := time.Now()
-					run()
-					samples[sample] = time.Since(started)
-					sample++
-				})
-				measured := samples[1:] // Discard the allocation warm-up.
-				slices.Sort(measured)
-				durations[index] = measured[len(measured)/2]
+					for range runsPerSample {
+						run()
+					}
+					samples[sample] = time.Since(started) / runsPerSample
+				}
+				slices.Sort(samples[:])
+				durations[index] = samples[len(samples)/2]
 				require.NoError(t, runErr)
 				t.Logf("jobs=%d duration=%s allocs/op=%.0f", jobs, durations[index], allocations[index])
 				require.Less(t, durations[index], 250*time.Millisecond, "AST-only checks must stay below the generous loaded-CI budget; profile with BenchmarkLintRules")

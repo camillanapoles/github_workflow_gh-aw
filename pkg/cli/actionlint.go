@@ -83,10 +83,7 @@ func getActionlintDocsURL(kind string) string {
 	return "https://github.com/rhysd/actionlint/blob/main/docs/checks.md#" + anchor
 }
 
-// actionlintStats tracks aggregate statistics across all actionlint validations
-var actionlintStats *ActionlintStats
-
-// ActionlintStats tracks actionlint validation statistics across all files
+// ActionlintStats tracks actionlint validation statistics for one operation.
 type ActionlintStats struct {
 	TotalWorkflows    int
 	TotalErrors       int
@@ -106,28 +103,27 @@ type actionlintError struct {
 	EndColumn int    `json:"end_column"`
 }
 
-// initActionlintStats initializes the global actionlint statistics tracker
-func initActionlintStats() {
-	actionlintStats = &ActionlintStats{
+func newActionlintStats() *ActionlintStats {
+	return &ActionlintStats{
 		ErrorsByKind: make(map[string]int),
 	}
 }
 
-// displayActionlintSummary displays aggregate statistics for all actionlint validations
-func displayActionlintSummary() {
+// displayActionlintSummary displays aggregate statistics for one operation.
+func displayActionlintSummary(actionlintStats *ActionlintStats) {
 	if actionlintStats == nil || actionlintStats.TotalWorkflows == 0 {
 		return
 	}
 
 	// Create visual separator
-	separator := strings.Repeat("━", 60)
+	separator := console.FormatRule(60)
 
 	fmt.Fprintf(os.Stderr, "\n%s\n", separator)
-	fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Actionlint Summary"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Actionlint Summary"))
 	fmt.Fprintf(os.Stderr, "%s\n\n", separator)
 
 	// Show total workflows checked
-	fmt.Fprintf(os.Stderr, "%s\n",
+	fmt.Fprintln(os.Stderr,
 		console.FormatSuccessMessage(fmt.Sprintf("Checked %d workflow(s)", actionlintStats.TotalWorkflows)))
 
 	// Show total issues found
@@ -141,13 +137,13 @@ func displayActionlintSummary() {
 		} else if actionlintStats.TotalWarnings > 0 {
 			issueText += fmt.Sprintf(" (%d warning(s))", actionlintStats.TotalWarnings)
 		}
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage(issueText))
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(issueText))
 
 		// Break down by error kind if we have multiple kinds
 		if len(actionlintStats.ErrorsByKind) > 0 {
-			fmt.Fprintf(os.Stderr, "\n%s\n", console.FormatInfoMessage("Issues by type:"))
+			fmt.Fprintf(os.Stderr, "\n%s\n", console.FormatSectionHeader("Issues by type:"))
 			for kind, count := range actionlintStats.ErrorsByKind {
-				fmt.Fprintf(os.Stderr, "  • %s: %d\n", kind, count)
+				fmt.Fprintln(os.Stderr, console.FormatListItem(fmt.Sprintf("%s: %d", kind, count)))
 			}
 		}
 	} else if actionlintStats.IntegrationErrors > 0 {
@@ -156,9 +152,9 @@ func displayActionlintSummary() {
 		msg := fmt.Sprintf("No lint issues found, but %d actionlint invocation(s) failed. "+
 			"This likely indicates a tooling or integration error, not a workflow problem.",
 			actionlintStats.IntegrationErrors)
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatWarningMessage(msg))
+		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(msg))
 	} else {
-		fmt.Fprintf(os.Stderr, "%s\n",
+		fmt.Fprintln(os.Stderr,
 			console.FormatSuccessMessage("No issues found"))
 	}
 
@@ -214,8 +210,8 @@ func getActionlintVersion(ctx context.Context) (string, error) {
 
 // runActionlintOnFiles runs actionlint locally when compatible, otherwise using Docker.
 // The provided context allows caller-driven cancellation.
-func runActionlintOnFiles(ctx context.Context, lockFiles []string, verbose bool, strict bool) error {
-	return runActionlintOnFilesWithOptions(ctx, lockFiles, verbose, strict, actionlintRunOptions{
+func runActionlintOnFiles(ctx context.Context, lockFiles []string, verbose bool, strict bool, actionlintStats *ActionlintStats) error {
+	return runActionlintOnFilesWithOptions(ctx, lockFiles, verbose, strict, actionlintStats, actionlintRunOptions{
 		IncludeShellcheck: true,
 		IncludePyflakes:   true,
 		IgnorePatterns:    defaultGhAwActionlintIgnorePatterns,
@@ -230,12 +226,12 @@ type actionlintCommandResult struct {
 	ctxErr          error
 }
 
-func runActionlintOnFilesWithOptions(ctx context.Context, lockFiles []string, verbose bool, strict bool, options actionlintRunOptions) error {
+func runActionlintOnFilesWithOptions(ctx context.Context, lockFiles []string, verbose bool, strict bool, actionlintStats *ActionlintStats, options actionlintRunOptions) error {
 	if len(lockFiles) == 0 {
 		return nil
 	}
 	actionlintLog.Printf("Running actionlint on %d file(s): %v (verbose=%t, strict=%t)", len(lockFiles), lockFiles, verbose, strict)
-	fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage(fmt.Sprintf("Running actionlint on %d file(s)", len(lockFiles))))
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Running actionlint on %d file(s)", len(lockFiles))))
 	maybePrintActionlintVersion(ctx)
 
 	gitRoot, relPaths, err := resolveActionlintPaths(lockFiles)
@@ -244,7 +240,7 @@ func runActionlintOnFilesWithOptions(ctx context.Context, lockFiles []string, ve
 	}
 
 	runResult := runActionlintCommand(ctx, gitRoot, lockFiles, relPaths, verbose, options)
-	if err := actionlintContextError(runResult, lockFiles); err != nil {
+	if err := actionlintContextError(runResult, lockFiles, actionlintStats); err != nil {
 		return err
 	}
 
@@ -284,7 +280,7 @@ func runActionlintOnFilesWithOptions(ctx context.Context, lockFiles []string, ve
 	if shouldParseOutput && actionlintStats != nil {
 		actionlintStats.TotalWorkflows += len(lockFiles)
 	}
-	err = handleActionlintExecutionError(runResult.err, strict, lockFiles, totalErrors, parseErr, runResult.stdout)
+	err = handleActionlintExecutionError(runResult.err, strict, lockFiles, totalErrors, parseErr, runResult.stdout, actionlintStats)
 	if strict && err == nil && parseErr != nil {
 		err = fmt.Errorf("strict mode: actionlint output could not be parsed: %w", parseErr)
 	}
@@ -352,7 +348,7 @@ func maybePrintActionlintVersion(ctx context.Context) {
 		actionlintLog.Printf("Could not fetch actionlint version: %v", err)
 		return
 	}
-	fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Using actionlint "+version))
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Using actionlint "+version))
 }
 
 func resolveActionlintPaths(lockFiles []string) (string, []string, error) {
@@ -450,14 +446,14 @@ func actionlintShellQuoteArg(arg string) string {
 func printActionlintRunMessage(lockFiles, relPaths []string, verboseHint string, options actionlintRunOptions) {
 	integrationStatus := buildActionlintIntegrationStatus(options.IncludeShellcheck, options.IncludePyflakes)
 	if len(lockFiles) == 1 {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Running actionlint ("+integrationStatus+") on "+relPaths[0]))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Running actionlint ("+integrationStatus+") on "+relPaths[0]))
 	} else {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage(fmt.Sprintf("Running actionlint (%s) on %d files", integrationStatus, len(lockFiles))))
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Running actionlint (%s) on %d files", integrationStatus, len(lockFiles))))
 	}
 	if verboseHint == "" {
 		return
 	}
-	fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Run actionlint directly: "+verboseHint))
+	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Run actionlint directly: "+verboseHint))
 }
 
 func actionlintShouldParseOutput(err error) bool {
@@ -468,7 +464,7 @@ func actionlintShouldParseOutput(err error) bool {
 	return errors.As(err, &exitErr) && exitErr.ExitCode() == 1
 }
 
-func actionlintContextError(result actionlintCommandResult, lockFiles []string) error {
+func actionlintContextError(result actionlintCommandResult, lockFiles []string, actionlintStats *ActionlintStats) error {
 	if errors.Is(result.ctxErr, context.DeadlineExceeded) {
 		if actionlintStats != nil {
 			actionlintStats.IntegrationErrors++
@@ -484,7 +480,7 @@ func actionlintContextError(result actionlintCommandResult, lockFiles []string) 
 	return nil
 }
 
-func handleActionlintExecutionError(err error, strict bool, lockFiles []string, totalErrors int, parseErr error, stdout string) error {
+func handleActionlintExecutionError(err error, strict bool, lockFiles []string, totalErrors int, parseErr error, stdout string, actionlintStats *ActionlintStats) error {
 	if strict && parseErr != nil {
 		return fmt.Errorf("strict mode: actionlint output could not be parsed: %w", parseErr)
 	}

@@ -217,6 +217,13 @@ func TestSharedExtractSecretsFromValue(t *testing.T) {
 	}
 }
 
+func TestExtractDynamicSecretReferencesFromValue(t *testing.T) {
+	value := "${{ vars.MODE == 'pat' && secrets[fromJSON(vars.SECRET_MAP || '{}')[github.repository]] || '' }}"
+	assert.Equal(t, []string{
+		"${{ secrets[fromJSON(vars.SECRET_MAP || '{}')[github.repository]] }}",
+	}, ExtractDynamicSecretReferencesFromValue(value))
+}
+
 // TestSharedExtractSecretsFromMap tests the shared ExtractSecretsFromMap utility function
 func TestSharedExtractSecretsFromMap(t *testing.T) {
 	tests := []struct {
@@ -579,6 +586,21 @@ func TestContainsJobOutputExpr(t *testing.T) {
 		{
 			name:  "needs.result (no .outputs.) is not a job output",
 			value: "${{ needs.some_job.result }}",
+			want:  false,
+		},
+		{
+			name:  "aggregate needs",
+			value: "${{ toJSON(needs) }}",
+			want:  true,
+		},
+		{
+			name:  "aggregate job",
+			value: "${{ toJSON(needs['some_job']) }}",
+			want:  true,
+		},
+		{
+			name:  "bracket result only",
+			value: "${{ needs['some_job']['result'] }}",
 			want:  false,
 		},
 		{

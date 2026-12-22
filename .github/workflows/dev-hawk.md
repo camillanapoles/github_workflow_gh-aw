@@ -23,8 +23,8 @@ permissions:
 
 
 engine:
-  id: copilot
-  copilot-sdk: true
+  id: pi
+  model-provider: github
 max-tool-denials: 3
 tools:
   github:
@@ -53,8 +53,6 @@ evals:
     question: Did the agent post a comment with PR or CI analysis?
   - id: insights-provided
     question: Does the agent output include specific insights about pull request status or CI results?
-features:
-  gh-aw-detection: true
 ---
 
 # Dev Hawk - Development Workflow Monitor

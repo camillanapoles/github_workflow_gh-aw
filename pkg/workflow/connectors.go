@@ -9,6 +9,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/connectors"
 	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/workflow/model"
 )
 
 var connectorNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
@@ -23,6 +24,8 @@ type ConnectorRegistration struct {
 	Resources         map[string][]string                  `json:"resources,omitempty"`
 	GitHubApps        map[string]*ConnectorGitHubApp       `json:"github-apps,omitempty"`
 	OIDCTokens        map[string]*ConnectorGitHubOIDC      `json:"oidc-tokens,omitempty"`
+	AzureOIDC         map[string]*ConnectorAzureOIDC       `json:"azure-oidc,omitempty"`
+	Inference         *ConnectorInferenceSelection         `json:"selected-inference,omitempty"`
 	On                []string                             `json:"on,omitempty"`
 	Tools             []string                             `json:"tools,omitempty"`
 	Context           map[string]map[string]any            `json:"context,omitempty"`
@@ -30,22 +33,9 @@ type ConnectorRegistration struct {
 	SafeOutputOptions map[string]ConnectorOperationOptions `json:"safe-output-options,omitempty"`
 }
 
-// WorkflowConnector is the compiler-resolved service, not an all-or-nothing
-// integration. Each runtime receives only its selected phase snapshot.
-type WorkflowConnector struct {
-	Experimental      bool
-	Docs              []string
-	Plan              *connectors.Plan
-	Agent             *connectors.Plan
-	Context           *connectors.Plan
-	SafeOutputs       *connectors.Plan
-	SafeOutputPlan    string
-	SafeOutputOptions map[string]ConnectorOperationOptions
-	ContextArgs       map[string]map[string]any
-	Alias             string
-	GitHubApps        map[string]*ConnectorGitHubApp
-	OIDCTokens        map[string]*ConnectorGitHubOIDC
-}
+type ConnectorState = model.ConnectorState
+
+type WorkflowConnector = model.WorkflowConnector
 
 func validateConnectorNames(names []string) error {
 	seen := map[string]struct{}{}
@@ -81,6 +71,14 @@ func resolveConnectorSelection(registration ConnectorRegistration, service *conn
 		}
 	}
 	return selection, nil
+}
+
+func validateAzureFoundryIQSelection(selection connectors.Selection) error {
+	if slices.Contains(selection.HTTPMCP, "knowledge-base") &&
+		slices.Contains(selection.HTTPMCP, "knowledge-base-federated") {
+		return errors.New("select either knowledge-base or knowledge-base-federated, not both")
+	}
+	return nil
 }
 
 func resolveWorkflowConnector(service *connectors.Service, selection connectors.Selection, args map[string]map[string]any) (*WorkflowConnector, error) {
@@ -140,16 +138,12 @@ func (c *Compiler) resolveWorkflowConnectors(frontmatter map[string]any) (map[st
 		if err := connectors.Decode(data, &registration); err != nil {
 			return nil, fmt.Errorf("connectors.%s: %w", alias, err)
 		}
-		if len(registration.GitHubApps)+len(registration.OIDCTokens) != 0 {
-			if registration.Spec == nil {
-				return nil, errors.New("connector github-app requires an inline declaration")
-			}
-			if err := validateConnectorGitHubApps(alias, registration); err != nil {
-				return nil, fmt.Errorf("connectors.%s: %w", alias, err)
-			}
-			if err := validateConnectorOIDC(alias, registration); err != nil {
-				return nil, fmt.Errorf("connectors.%s: %w", alias, err)
-			}
+		inference, err := resolveConnectorInference(alias, registration)
+		if err != nil {
+			return nil, fmt.Errorf("connectors.%s: %w", alias, err)
+		}
+		if err := validateConnectorIdentityRoutes(alias, registration); err != nil {
+			return nil, fmt.Errorf("connectors.%s: %w", alias, err)
 		}
 		service, err := loadWorkflowConnectorService(c.gitRoot, registration)
 		if err != nil {
@@ -159,18 +153,26 @@ func (c *Compiler) resolveWorkflowConnectors(frontmatter map[string]any) (map[st
 		if err != nil {
 			return nil, fmt.Errorf("connectors.%s: %w", alias, err)
 		}
-		if len(selection.Triggers)+len(selection.MCP)+len(selection.HTTPMCP)+len(selection.Context)+len(selection.SafeOutputs) == 0 {
+		if err := validateAzureFoundryIQSelection(selection); err != nil {
+			return nil, fmt.Errorf("connectors.%s.tools: %w", alias, err)
+		}
+		hasRuntimeSelection := len(selection.Triggers)+len(selection.MCP)+len(selection.HTTPMCP)+len(selection.Context)+len(selection.SafeOutputs) != 0
+		if !hasRuntimeSelection && inference == nil {
 			continue
 		}
-		config, err := resolveWorkflowConnector(service, selection, registration.Context)
-		if err != nil {
-			return nil, fmt.Errorf("connectors.%s: %w", alias, err)
+		config := &WorkflowConnector{Inference: inference}
+		if hasRuntimeSelection {
+			config, err = resolveWorkflowConnector(service, selection, registration.Context)
+			if err != nil {
+				return nil, fmt.Errorf("connectors.%s: %w", alias, err)
+			}
+			config.Inference = inference
 		}
 		resolved[alias] = config
 		config.Alias, config.GitHubApps = alias, registration.GitHubApps
 		config.OIDCTokens = registration.OIDCTokens
-		config.Experimental = registration.Experimental
-		config.Docs = registration.Docs
+		config.AzureOIDC = registration.AzureOIDC
+		config.Experimental, config.Docs = registration.Experimental, registration.Docs
 		config.SafeOutputOptions = registration.SafeOutputOptions
 		for operation, options := range config.SafeOutputOptions {
 			if !slices.Contains(registration.SafeOutputs, operation) || options.Max < 1 || options.Max > connectorMaximumMax {
@@ -179,6 +181,19 @@ func (c *Compiler) resolveWorkflowConnectors(frontmatter map[string]any) (map[st
 		}
 	}
 	return resolved, nil
+}
+
+func validateConnectorIdentityRoutes(alias string, registration ConnectorRegistration) error {
+	if len(registration.GitHubApps)+len(registration.OIDCTokens)+len(registration.AzureOIDC) == 0 {
+		return nil
+	}
+	if registration.Spec == nil {
+		return errors.New("connector github-app requires an inline declaration")
+	}
+	if err := validateConnectorGitHubApps(alias, registration); err != nil {
+		return err
+	}
+	return validateConnectorOIDC(alias, registration)
 }
 
 func loadWorkflowConnectorService(root string, registration ConnectorRegistration) (*connectors.Service, error) {
@@ -191,9 +206,24 @@ func loadWorkflowConnectorService(root string, registration ConnectorRegistratio
 				APIVersion: connectors.APIVersion, Kind: "ConnectorConnection",
 				Connector: registration.Spec.ID, Credentials: registration.Credentials, Resources: registration.Resources,
 			}
+			if hasCompilerTriggerConfig(*registration.Spec) {
+				return connectors.NewServiceFromCompiled(*registration.Spec, connection)
+			}
 			return connectors.NewService(*registration.Spec, connection)
+		}
+		if hasCompilerTriggerConfig(*registration.Spec) {
+			return connectors.LoadServiceSpecFromCompiled(root, *registration.Spec, registration.Connection)
 		}
 		return connectors.LoadServiceSpec(root, *registration.Spec, registration.Connection)
 	}
 	return connectors.LoadService(root, registration.Definition, registration.Connection)
+}
+
+func hasCompilerTriggerConfig(spec connectors.ConnectorSpec) bool {
+	for _, trigger := range spec.Triggers {
+		if trigger.Config != nil {
+			return true
+		}
+	}
+	return false
 }

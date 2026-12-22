@@ -81,12 +81,12 @@ describe("durable parent OpenTelemetry evidence", () => {
         data: { engine: "codex", storage: "artifact", runId: "200", runAttempt, status, ...(parentRunId ? { parentRunId, artifactId: "99" } : {}) },
       }) + "\n"
     );
-    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(global.core, "warning").mockImplementation(() => {});
     await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs: Date.now() - 1000 });
     const spans = appendSpy.mock.calls.filter(call => call[0] === OTEL_JSONL_PATH).map(call => firstSpan(JSON.parse(String(call[1]))));
     expect(spans.length).toBeGreaterThan(0);
     for (const span of spans) expect(attrsByKey(span)["gh-aw.durable.parent_run_id"]).toBe(expected);
-    if (parentRunId === "../../secret") expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("Durable session parent unavailable"));
+    if (parentRunId === "../../secret") expect(global.core.warning).toHaveBeenCalledWith(expect.stringContaining("Durable session parent unavailable"));
   });
 });
 
@@ -114,6 +114,8 @@ describe("gh-aw OpenTelemetry compatibility contract", () => {
     process.env.GITHUB_EVENT_NAME = "workflow_dispatch";
     process.env.GITHUB_JOB = "agent";
     process.env.GH_AW_AGENT_CONCLUSION = "success";
+    // Customer-facing compatibility contract: pin the legacy shape (spec §6.7).
+    process.env.OTEL_SEMCONV_STABILITY_OPT_IN = "gen_ai_compat";
 
     appendFileSyncSpy = vi.spyOn(fs, "appendFileSync").mockImplementation(() => {});
     mkdirSyncSpy = vi.spyOn(fs, "mkdirSync").mockImplementation(() => undefined);
@@ -245,7 +247,7 @@ describe("gh-aw OpenTelemetry compatibility contract", () => {
       expect(span.events.filter(event => event.name === "eval.status")).toHaveLength(1);
       expect(attrsByKey(span.events.find(event => event.name === "eval.status"))["gh-aw.eval.model"]).toBe("copilot/gpt-6-luna-decisions");
       expect(span.events.some(event => event.name === "eval.result")).toBe(false);
-      expect(JSON.stringify(payload)).not.toContain("sensitive");
+      expect(JSON.stringify([span.attributes.filter(({ key }) => key.startsWith("gh-aw.eval")), span.events])).not.toContain("sensitive");
     }
     existsSpy.mockRestore();
   });

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"github.com/github/gh-aw/actions/setup"
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/nodejs"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/workflow"
 )
@@ -31,6 +31,15 @@ const (
 
 //go:embed graders_run.cjs
 var gradersRunScript []byte
+
+//go:embed graders_native.go
+var nativeGraderSource []byte
+
+//go:embed graders_native_firewall.go
+var nativeFirewallGraderSource []byte
+
+//go:embed graders_native_revision_json.go
+var nativeJSONGraderSource []byte
 
 type graderRunConfig struct {
 	Workflow string
@@ -77,10 +86,7 @@ func loadGraderRunDefinitionMode(workflowArg, graderID string, collection bool) 
 	if err != nil {
 		return graderRunDefinition{}, err
 	}
-	compiler := workflow.NewCompiler(workflow.WithWorkflowIdentifier(workflowPath))
-	if collection {
-		compiler.SetReadOnly(true)
-	}
+	compiler := workflow.NewFileCompiler(workflow.CompilerOptions{WorkflowIdentifier: workflowPath, ReadOnly: collection})
 	data, err := compiler.ParseWorkflowFile(workflowPath)
 	if err != nil {
 		return graderRunDefinition{}, fmt.Errorf("cannot parse graders in %s: %w", workflowPath, err)
@@ -163,6 +169,13 @@ func readGraderPayload(reader io.Reader, source string) (json.RawMessage, error)
 	if len(data) > maxGraderPayloadBytes {
 		return nil, fmt.Errorf("unified session from %s exceeds the %d-byte limit", source, maxGraderPayloadBytes)
 	}
+	hasCheckpoint, err := verifyUnifiedSessionCheckpoint(data)
+	if err != nil {
+		return nil, fmt.Errorf("unified session from %s has an invalid checkpoint: %w", source, err)
+	}
+	if hasCheckpoint {
+		data, _ = sessionCheckpointPrefix(data)
+	}
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 {
 		return nil, fmt.Errorf("unified session from %s is empty", source)
@@ -199,12 +212,7 @@ func readGraderPayload(reader io.Reader, source string) (json.RawMessage, error)
 }
 
 func runSessionGrader(ctx context.Context, grader graderRunDefinition, payload json.RawMessage, output io.Writer) error {
-	nodePath, err := exec.LookPath("node")
-	if err != nil {
-		return errors.New("node is required to run graders")
-	}
-	permissionFlag, err := graderNodePermissionFlag(ctx, nodePath)
-	if err != nil {
+	if handled, err := runNativeBuiltinGrader(grader, payload, output); handled || err != nil {
 		return err
 	}
 	directory, err := os.MkdirTemp("", "gh-aw-grader-runtime-*")
@@ -227,8 +235,22 @@ func runSessionGrader(ctx context.Context, grader graderRunDefinition, payload j
 	gradersRunLog.Printf("Executing grader %q via node: source=%s, timeout=%s, payloadBytes=%d", grader.ID, grader.Source, timeout, len(payload))
 	commandCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	args := graderRuntimeArgs(directory, permissionFlag, grader)
-	cmd := exec.CommandContext(commandCtx, nodePath, args...)
+	cmd, err := nodejs.Program{
+		File: filepath.Join(directory, "graders_run.cjs"),
+		Permissions: &nodejs.Permissions{
+			FSRead:       []string{directory},
+			ChildProcess: grader.Source == "inline" || grader.Source == "operational-value" && grader.Script != "",
+		},
+	}.Command(commandCtx)
+	if err != nil {
+		if errors.Is(err, nodejs.ErrUnavailable) {
+			return errors.New("node is required to run graders")
+		}
+		if errors.Is(err, nodejs.ErrPermissionsUnsupported) {
+			return errors.New("node permission support is required to run graders; install Node.js 20 or newer")
+		}
+		return err
+	}
 	cmd.Env = []string{}
 	cmd.Stdin = bytes.NewReader(input)
 	cmd.Stdout = output
@@ -243,17 +265,17 @@ func runSessionGrader(ctx context.Context, grader graderRunDefinition, payload j
 	return nil
 }
 
-func graderRuntimeArgs(directory, permissionFlag string, grader graderRunDefinition) []string {
-	runner := filepath.Join(directory, "graders_run.cjs")
-	args := []string{permissionFlag, "--allow-fs-read=" + directory}
-	if grader.Source == "inline" || grader.Source == "operational-value" && grader.Script != "" {
-		args = append(args, "--allow-child-process")
-	}
-	return append(args, runner)
+// Offline staging and the replay implementation digest must cover identical sources.
+var graderRuntimeSources = []string{
+	"default_graders.json", "input_token_accounting.cjs",
+	"trace_graders.cjs", "grader_session.cjs", "session_checkpoint.cjs", "error_codes.cjs", "trajectory_graders.cjs", "builtin_graders.json", "working_set_metrics_core.cjs", "custom_graders_runtime.cjs", "custom_grader_worker.cjs",
+	"request_evidence_graders.cjs", "retry_evidence_graders.cjs", "invocation_evidence_graders.cjs", "revision_evidence_graders.cjs", "enforcement_evidence_graders.cjs",
+	"context_evidence_graders.cjs", "context_memory_evidence_graders.cjs",
+	"agent_session.cjs", "provider_refusal.cjs", "harness_retry_record.cjs", "mask_value_matcher.cjs", "tool_exit_code.cjs",
 }
 
 func stageGraderRuntime(directory string) (string, error) {
-	for _, name := range []string{"trace_graders.cjs", "grader_session.cjs", "error_codes.cjs", "trajectory_graders.cjs", "builtin_graders.json", "working_set_metrics.cjs", "custom_graders.cjs", "custom_grader_worker.cjs"} {
+	for _, name := range graderRuntimeSources {
 		content, err := setup.SessionParserSources.ReadFile("js/" + name)
 		if err != nil {
 			return "", fmt.Errorf("cannot load grader runtime %s: %w", name, err)
@@ -270,23 +292,6 @@ func stageGraderRuntime(directory string) (string, error) {
 		return "", fmt.Errorf("failed to resolve grader runtime path: %w", err)
 	}
 	return resolved, nil
-}
-
-func graderNodePermissionFlag(ctx context.Context, nodePath string) (string, error) {
-	probeCtx, cancel := context.WithTimeout(ctx, graderJSTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(probeCtx, nodePath, "--print",
-		`process.allowedNodeEnvironmentFlags.has("--permission") ? "--permission" : process.allowedNodeEnvironmentFlags.has("--experimental-permission") ? "--experimental-permission" : ""`)
-	cmd.Env = []string{}
-	output, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("failed to detect Node.js permission support: %w", err)
-	}
-	flag := strings.TrimSpace(string(output))
-	if flag != "--permission" && flag != "--experimental-permission" {
-		return "", errors.New("node permission support is required to run graders; install Node.js 20 or newer")
-	}
-	return flag, nil
 }
 
 func parseGraderRunID(value string) (int64, error) {

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/feature/workflowpolicy"
 )
 
 func TestBuildRenderedJobEnv_AddsRuntimeFeaturesForBuiltInJobs(t *testing.T) {
@@ -65,16 +66,16 @@ func TestBuildRenderedJobEnv_DoesNotAddRuntimeFeaturesForUsesJobs(t *testing.T) 
 }
 
 func TestActivationJobIncludesRuntimeFeatureSummaryStep(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	compiler.repoConfigLoaded = true
 	compiler.repoConfig = &RepoConfig{}
 
-	job, err := compiler.buildActivationJob(&WorkflowData{}, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(&WorkflowData{}, false, "", "test.lock.yml")
 	if err != nil {
 		t.Fatalf("buildActivationJob() error = %v", err)
 	}
 
-	steps := strings.Join(job.Steps, "\n")
+	steps := strings.Join(job.stepFragments(), "\n")
 	if !strings.Contains(steps, "name: Log runtime features") {
 		t.Fatal("expected activation job to include runtime feature summary step")
 	}
@@ -103,20 +104,18 @@ func TestActivationJobIncludesRuntimeFeatureSummaryStep(t *testing.T) {
 }
 
 func TestActivationJobIncludesPolicyStrictEnforcementStepForNonStrictWorkflows(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	compiler.repoConfigLoaded = true
 	compiler.repoConfig = &RepoConfig{}
 
-	job, err := compiler.buildActivationJob(&WorkflowData{
-		RawFrontmatter: map[string]any{
-			"strict": false,
-		},
+	job, _, err := compiler.buildActivationJob(&WorkflowData{
+		WorkflowPolicy: workflowpolicy.Resolved{StrictDisabled: true},
 	}, false, "", "test.lock.yml")
 	if err != nil {
 		t.Fatalf("buildActivationJob() error = %v", err)
 	}
 
-	steps := strings.Join(job.Steps, "\n")
+	steps := strings.Join(job.stepFragments(), "\n")
 	if !strings.Contains(steps, "name: Enforce strict mode policy") {
 		t.Fatal("expected activation job to include strict mode policy enforcement step for non-strict workflows")
 	}
@@ -129,59 +128,61 @@ func TestActivationJobIncludesPolicyStrictEnforcementStepForNonStrictWorkflows(t
 }
 
 func TestActivationJobDoesNotIncludePolicyStrictEnforcementStepForStrictWorkflows(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	compiler.repoConfigLoaded = true
 	compiler.repoConfig = &RepoConfig{}
 
-	job, err := compiler.buildActivationJob(&WorkflowData{
-		RawFrontmatter: map[string]any{
-			"strict": true,
-		},
+	policy, err := resolveWorkflowPolicy(map[string]any{"strict": true}, nil)
+	if err != nil {
+		t.Fatalf("resolveWorkflowPolicy() error = %v", err)
+	}
+	job, _, err := compiler.buildActivationJob(&WorkflowData{
+		WorkflowPolicy: policy,
 	}, false, "", "test.lock.yml")
 	if err != nil {
 		t.Fatalf("buildActivationJob() error = %v", err)
 	}
 
-	steps := strings.Join(job.Steps, "\n")
+	steps := strings.Join(job.stepFragments(), "\n")
 	if strings.Contains(steps, "name: Enforce strict mode policy") {
 		t.Fatal("expected activation job to skip strict mode policy enforcement step for strict workflows")
 	}
 }
 
 func TestActivationJobDoesNotIncludePolicyStrictEnforcementStepForDefaultStrictness(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	compiler.repoConfigLoaded = true
 	compiler.repoConfig = &RepoConfig{}
 
-	job, err := compiler.buildActivationJob(&WorkflowData{
-		RawFrontmatter: map[string]any{},
-	}, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(&WorkflowData{}, false, "", "test.lock.yml")
 	if err != nil {
 		t.Fatalf("buildActivationJob() error = %v", err)
 	}
 
-	steps := strings.Join(job.Steps, "\n")
+	steps := strings.Join(job.stepFragments(), "\n")
 	if strings.Contains(steps, "name: Enforce strict mode policy") {
 		t.Fatal("expected activation job to skip strict mode policy enforcement step when strict is not set (defaults to strict mode)")
 	}
 }
 
 func TestActivationJobDoesNotIncludePolicyStrictEnforcementStepWhenCLIStrictFlagSet(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	compiler.repoConfigLoaded = true
 	compiler.repoConfig = &RepoConfig{}
 	compiler.strictMode = true
 
-	job, err := compiler.buildActivationJob(&WorkflowData{
-		RawFrontmatter: map[string]any{
-			"strict": false,
-		},
+	policy, err := resolveWorkflowPolicy(map[string]any{"strict": false}, nil)
+	if err != nil {
+		t.Fatalf("resolveWorkflowPolicy() error = %v", err)
+	}
+	job, _, err := compiler.buildActivationJob(&WorkflowData{
+		WorkflowPolicy: policy,
 	}, false, "", "test.lock.yml")
 	if err != nil {
 		t.Fatalf("buildActivationJob() error = %v", err)
 	}
 
-	steps := strings.Join(job.Steps, "\n")
+	steps := strings.Join(job.stepFragments(), "\n")
 	if strings.Contains(steps, "name: Enforce strict mode policy") {
 		t.Fatal("expected enforcement step to be absent when CLI --strict flag is set")
 	}

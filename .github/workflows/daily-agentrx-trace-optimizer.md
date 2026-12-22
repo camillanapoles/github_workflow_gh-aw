@@ -74,7 +74,9 @@ safe-outputs:
   allowed-github-references: []
   create-issue:
     title-prefix: "[agentrx-optimizer] "
-    labels: [automation, observability, optimization, traces]
+    labels: [automation, observability, optimization, traces, "backlog:reports"]
+    planning-status: Backlog
+    allowed-statuses: [Backlog]
     close-older-issues: true
     expires: 7d
     max: 1
@@ -86,7 +88,7 @@ imports:
       title-prefix: "[agentrx-optimizer] "
       expires: 7d
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: sub_agent_strategy_goal_met
     question: Does the agent output show that the objective for experiment sub_agent_strategy was successfully completed?

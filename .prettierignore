@@ -11,11 +11,22 @@ build/
 *.min.js
 
 # Generated files
+.cracktro/
+.github/skills/brand-guidelines-research/registry.js
+docs/public/cracktro/runtime.js
+docs/public/cracktro/runtime.d.ts
+docs/public/cracktro/sim.js
+docs/public/cracktro/pdf.js
 *.lock.yml
 schemas/audit.schema.json
 schemas/logs.schema.json
 schemas/logs-jsonl.schema.json
 schemas/outcomes-episodes.schema.json
+actions/setup/js/model_routing_engines.json
+pkg/workflow/data/model_routing_engines.json
+actions/setup/js/wire_shapes.schema.json
+actions/setup/js/work_queue_schema_generated.json
+actions/setup/js/work_queue_runtime_schema_generated.json
 
 # DevContainer configuration (should not be reformatted)
 .devcontainer/devcontainer.json
@@ -33,5 +44,11 @@ pkg/workflow/actionslanguageservice/testdata/conformance.json
 # Verbatim routing-analytics run artifacts (github/gh-aw#70668)
 actions/setup/js/fixtures/routing-analytics/**/*.json
 
+# Adaptive routing oracle vectors, generated from the reference bandit and compared numerically
+actions/setup/js/fixtures/routing-history/*.json
+
 # Pinned upstream Harbor golden fixtures (Git blob checksum verified)
 pkg/cli/testdata/harbor/*.json
+
+# Byte-exact upstream ACS AgBOM schemas and reference fixture
+pkg/bom/acs/**/*.json

@@ -15,7 +15,7 @@ import (
 )
 
 func TestDetectionModelOverridePrecedence(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	for _, engineID := range []string{"claude", "codex", "copilot"} {
 		t.Run(engineID, func(t *testing.T) {
 			suffix := strings.ToUpper(engineID)
@@ -62,15 +62,14 @@ func TestDetectionModelOverridePrecedence(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Setenv(compilerenv.DefaultDetectionModel, tc.compilerModel)
 					data := &WorkflowData{
-						AI:           engineID,
-						Model:        tc.mainModel,
-						EngineConfig: &EngineConfig{ID: engineID},
+						Model:  tc.mainModel,
+						Engine: &EngineConfig{ID: engineID},
 						SafeOutputs: &SafeOutputsConfig{
 							ThreatDetection: &ThreatDetectionConfig{Model: tc.detectionModel},
 						},
 					}
 					for name, build := range map[string]func(*WorkflowData) []string{
-						"inline":   compiler.buildDetectionEngineExecutionStep,
+
 						"external": compiler.buildExternalDetectorExecutionStep,
 					} {
 						t.Run(name, func(t *testing.T) {
@@ -101,6 +100,108 @@ func TestCompiledDetectionModelOverrides(t *testing.T) {
 				suffix := strings.ToUpper(engineID)
 				require.Contains(t, detection, fmt.Sprintf("${{ vars.GH_AW_MODEL_DETECTION_%s || vars.GH_AW_DEFAULT_MODEL_%s || 'detection' }}", suffix, suffix))
 				require.Contains(t, detection, "continue-on-error: true", "the intentional default failure policy must not change")
+			})
+		}
+	}
+}
+
+func TestCompiledDetectionAutoAndCatalogDisabledEnv(t *testing.T) {
+	cases := []struct {
+		name                string
+		frontmatter         string
+		compilerModel       string
+		wantContains        []string
+		wantBundledContains []string
+		wantNotContain      []string
+	}{
+		{
+			name:           "explicit-auto",
+			frontmatter:    "engine: copilot\nsafe-outputs:\n  create-issue:\n  threat-detection:\n    model: auto",
+			wantContains:   []string{"AWF_REFLECT_ENABLED: 1", "GH_AW_PHASE: detection", "COPILOT_MODEL: auto\n"},
+			wantNotContain: []string{"GH_AW_MODEL_CATALOG: false"},
+		},
+		{
+			name:           "inherited-auto",
+			frontmatter:    "model-routing: false\nengine:\n  id: copilot\n  model: auto\nsafe-outputs:\n  create-issue:",
+			wantContains:   []string{"AWF_REFLECT_ENABLED: 1", "GH_AW_PHASE: detection", "COPILOT_MODEL: auto\n"},
+			wantNotContain: []string{"GH_AW_MODEL_CATALOG: false"},
+		},
+		{
+			name:         "model-catalog-false",
+			frontmatter:  "engine:\n  id: copilot\n  model-catalog: false\nsafe-outputs:\n  create-issue:",
+			wantContains: []string{"GH_AW_MODEL_CATALOG: false"},
+		},
+		{
+			name:         "explicit-detector-catalog-opt-out",
+			frontmatter:  "engine: copilot\nsafe-outputs:\n  create-issue:\n  threat-detection:\n    engine:\n      id: copilot\n      model-catalog: false\n    model: auto",
+			wantContains: []string{"GH_AW_MODEL_CATALOG: false", "COPILOT_MODEL: auto\n"},
+		},
+		{
+			name:           "explicit-detector-catalog-opt-in",
+			frontmatter:    "engine:\n  id: copilot\n  model-catalog: false\nsafe-outputs:\n  create-issue:\n  threat-detection:\n    engine:\n      id: copilot\n      model-catalog: true\n    model: auto",
+			wantContains:   []string{"COPILOT_MODEL: auto\n"},
+			wantNotContain: []string{"GH_AW_MODEL_CATALOG: false"},
+		},
+		{
+			name:           "codex-copilot-auto-keeps-github-provider",
+			frontmatter:    "model-routing: false\nengine:\n  id: codex\n  model: copilot/auto\nsafe-outputs:\n  create-issue:\n  threat-detection:\n    engine: codex\n    model: copilot/auto",
+			wantContains:   []string{"AWF_REFLECT_ENABLED: 1", "GH_AW_PHASE: detection", "GH_AW_LLM_PROVIDER: github\n", "GH_AW_MODEL_DETECTION_CODEX: auto\n"},
+			wantNotContain: []string{"GH_AW_LLM_PROVIDER: openai"},
+		},
+		{
+			name: "codex-explicit-github-provider-wins-over-azure-oidc-inference",
+			frontmatter: `engine: codex
+safe-outputs:
+  create-issue:
+  threat-detection:
+    model: copilot/auto
+    engine:
+      id: codex
+      model-provider: github
+      auth:
+        type: github-oidc
+        provider: azure
+        azure-tenant-id: tenant
+        azure-client-id: client`,
+			wantContains:   []string{"GH_AW_LLM_PROVIDER: github\n", "GH_AW_MODEL_DETECTION_CODEX: auto\n"},
+			wantNotContain: []string{"GH_AW_LLM_PROVIDER: openai", "GH_AW_CODEX_OIDC_AUTH: azure"},
+		},
+		{
+			name:                "implicit-detector-keeps-catalog-opt-out",
+			frontmatter:         "engine:\n  id: claude\n  model-provider: github\n  model-catalog: false\nsafe-outputs:\n  create-issue:\n  threat-detection:\n    model: auto",
+			wantContains:        []string{"GH_AW_MODEL_CATALOG: false", "COPILOT_MODEL: auto\n"},
+			wantBundledContains: []string{"GH_AW_MODEL_CATALOG: false", "ANTHROPIC_MODEL: auto\n"},
+		},
+		{
+			name:           "empty-detector-expression-uses-lightweight-fallback",
+			frontmatter:    "engine: copilot\nsafe-outputs:\n  create-issue:\n  threat-detection:\n    model: ${{ inputs.detector_model }}",
+			wantContains:   []string{"GH_AW_MODEL_FALLBACK: ${{ vars.GH_AW_MODEL_DETECTION_COPILOT || vars.GH_AW_DEFAULT_MODEL_COPILOT || 'detection' }}"},
+			wantNotContain: []string{"GH_AW_MODEL_FALLBACK: ${{ vars.GH_AW_MODEL_DETECTION_COPILOT || vars.GH_AW_DEFAULT_MODEL_COPILOT || 'auto' }}"},
+		},
+		{
+			name:          "empty-detector-expression-keeps-runtime-overrides",
+			frontmatter:   "engine: copilot\nsafe-outputs:\n  create-issue:\n  threat-detection:\n    model: ${{ inputs.detector_model }}",
+			compilerModel: "compile-model",
+			wantContains:  []string{"GH_AW_MODEL_FALLBACK: ${{ vars.GH_AW_MODEL_DETECTION_COPILOT || vars.GH_AW_DEFAULT_MODEL_COPILOT || 'compile-model' }}"},
+		},
+	}
+	for _, tc := range cases {
+		for _, external := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/external=%t", tc.name, external), func(t *testing.T) {
+				t.Setenv(compilerenv.DefaultDetectionModel, tc.compilerModel)
+				source := fmt.Sprintf("---\non: workflow_dispatch\n%s\nfeatures:\n  gh-aw-detection: %t\n---\nReport a finding.\n", tc.frontmatter, external)
+				lock := compileWorkflowAndReadLock(t, source)
+				detection := extractJobSection(lock, "detection")
+				wants := tc.wantContains
+				if tc.wantBundledContains != nil {
+					wants = tc.wantBundledContains
+				}
+				for _, want := range wants {
+					require.Contains(t, detection, want)
+				}
+				for _, forbidden := range tc.wantNotContain {
+					require.NotContains(t, detection, forbidden)
+				}
 			})
 		}
 	}

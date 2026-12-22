@@ -175,6 +175,19 @@ safe-outputs:
     expect(mockGithub.rest.search.issuesAndPullRequests).not.toHaveBeenCalled();
   });
 
+  it("creates the no-op tracker marker as hidden issue metadata", async () => {
+    mockGithub.rest.issues.create.mockResolvedValue({
+      data: { number: 42, node_id: "MDU6SXNzdWU0Mg==" },
+    });
+
+    const { createAgentRunsIssue } = await import("./handle_noop_message.cjs?t=" + Date.now());
+    await createAgentRunsIssue();
+
+    const body = mockGithub.rest.issues.create.mock.calls[0][0].body;
+    expect(body).toContain("<!-- gh-aw-noop-runs -->");
+    expect(body).not.toContain("&lt;\\!-- gh-aw-noop-runs --&gt;");
+  });
+
   it("should skip if report-as-issue is set to false", async () => {
     process.env.GH_AW_WORKFLOW_NAME = "Test Workflow";
     process.env.GH_AW_RUN_URL = "https://github.com/test-owner/test-repo/actions/runs/123";
@@ -360,6 +373,30 @@ safe-outputs:
     const body = mockCore.setOutput.mock.calls.find(call => call[0] === "noop_comment_body")[1];
     expect(body).toContain("**Outcome:** `reported_action`");
     expect(body).not.toContain("reported_no_action");
+    expect(mockGithub.rest.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it("treats a continuation request like noop for issue classification", async () => {
+    process.env.GH_AW_AGENT_CONCLUSION = "success";
+    process.env.GH_AW_NOOP_REPORT_AS_ISSUE = "false";
+    const outputFile = path.join(tempDir, "agent_output.json");
+    fs.writeFileSync(
+      outputFile,
+      JSON.stringify({
+        items: [
+          { type: "noop", message: "No action needed" },
+          { type: "request_continuation", message: "Follow-up work remains" },
+        ],
+      })
+    );
+    process.env.GH_AW_AGENT_OUTPUT = outputFile;
+
+    const { main } = await import("./handle_noop_message.cjs?t=" + Date.now());
+    await main();
+
+    const body = mockCore.setOutput.mock.calls.find(call => call[0] === "noop_comment_body")[1];
+    expect(body).toContain("**Outcome:** `reported_no_action`");
+    expect(body).not.toContain("incomplete");
     expect(mockGithub.rest.issues.createComment).not.toHaveBeenCalled();
   });
 
@@ -1019,7 +1056,7 @@ safe-outputs:
     await main();
 
     const commentCall = mockGithub.rest.issues.createComment.mock.calls[0][0];
-    expect(commentCall.body).toContain("sonnet46 · \\~1 AIC · ⌖ \\~1 AIC");
+    expect(commentCall.body).toContain("claude-sonnet-4.6 · \\~1 AIC · ⌖ \\~1 AIC");
   });
 
   it("should include evals AIC in the footer breakdown when GH_AW_EVALS_AIC is set", async () => {
@@ -1043,7 +1080,7 @@ safe-outputs:
     await main();
 
     const commentCall = mockGithub.rest.issues.createComment.mock.calls[0][0];
-    expect(commentCall.body).toContain("sonnet46 · \\~1 AIC · ◇ \\~1 AIC");
+    expect(commentCall.body).toContain("claude-sonnet-4.6 · \\~1 AIC · ◇ \\~1 AIC");
   });
 
   it("should place evals AIC after detection AIC in the footer breakdown", async () => {
@@ -1068,7 +1105,7 @@ safe-outputs:
     await main();
 
     const commentCall = mockGithub.rest.issues.createComment.mock.calls[0][0];
-    expect(commentCall.body).toContain("sonnet46 · \\~1 AIC · ⌖ \\~1 AIC · ◇ \\~1 AIC");
+    expect(commentCall.body).toContain("claude-sonnet-4.6 · \\~1 AIC · ⌖ \\~1 AIC · ◇ \\~1 AIC");
   });
 
   it("should not include AIC suffix in comment footer when GH_AW_AIC is not set", async () => {
@@ -1091,6 +1128,32 @@ safe-outputs:
     await main();
 
     const commentCall = mockGithub.rest.issues.createComment.mock.calls[0][0];
+    expect(commentCall.body).not.toContain(" AIC");
+  });
+
+  it("shows a full Copilot model identifier in no-op comments without AI Credits", async () => {
+    process.env.GH_AW_ENGINE_ID = "copilot";
+    process.env.GH_AW_ENGINE_MODEL = "auto";
+    process.env.GH_AW_TMP_DIR = tempDir;
+    process.env.GH_AW_AGENT_CONCLUSION = "success";
+    delete process.env.GH_AW_AIC;
+    delete process.env.GH_AW_AGENT_AIC;
+    const tokenUsagePath = path.join(tempDir, "sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl");
+    fs.mkdirSync(path.dirname(tokenUsagePath), { recursive: true });
+    fs.writeFileSync(tokenUsagePath, JSON.stringify({ _schema: "token-usage/v0.29.6", model: "gemini-3.8-flash-lite", status: 200 }));
+    const outputFile = path.join(tempDir, "agent_output.json");
+    fs.writeFileSync(outputFile, JSON.stringify({ items: [{ type: "noop", message: "No action needed" }] }));
+    process.env.GH_AW_AGENT_OUTPUT = outputFile;
+    mockGithub.rest.search.issuesAndPullRequests.mockResolvedValue({
+      data: { total_count: 1, items: [{ number: 1, node_id: "ID", html_url: "url" }] },
+    });
+    mockGithub.rest.issues.createComment.mockResolvedValue({ data: {} });
+
+    const { main } = await import("./handle_noop_message.cjs?t=" + Date.now());
+    await main();
+
+    const commentCall = mockGithub.rest.issues.createComment.mock.calls[0][0];
+    expect(commentCall.body).toContain("copilot · auto (gemini-3.8-flash-lite)");
     expect(commentCall.body).not.toContain(" AIC");
   });
 
@@ -1136,7 +1199,7 @@ safe-outputs:
     await main();
 
     const commentCall = mockGithub.rest.issues.createComment.mock.calls[0][0];
-    expect(commentCall.body).toContain("◷");
+    expect(commentCall.body).toContain("[history](");
     expect(commentCall.body).toContain("history-link-workflow");
   });
 
@@ -1159,6 +1222,6 @@ safe-outputs:
     await main();
 
     const commentCall = mockGithub.rest.issues.createComment.mock.calls[0][0];
-    expect(commentCall.body).not.toContain("◷");
+    expect(commentCall.body).not.toContain("[history](");
   });
 });

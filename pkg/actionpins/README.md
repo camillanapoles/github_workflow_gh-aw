@@ -36,6 +36,7 @@ Resolution supports two modes:
 | `EnforcePinned` | `bool` | Requires unresolved refs to fail unless `AllowActionRefs` is enabled |
 | `AllowActionRefs` | `bool` | Downgrades unresolved pinning failures to warnings |
 | `Warnings` | `map[string]bool` | Shared warning dedupe map keyed by `repo@version` |
+| `EmitWarning` | `func(string, string)` | Optional receiver for each deduplicated key and formatted message; defaults to stderr |
 | `RecordResolutionFailure` | `func(ResolutionFailure)` | Optional callback for unresolved pinning events |
 | `SkipHardcodedFallback` | `bool` | Skips version→SHA hardcoded fallback after dynamic resolver failure while preserving SHA→version labeling |
 | `Mappings` | `map[string]string` | Optional `owner/repo@ref` remapping before pin resolution |
@@ -57,18 +58,24 @@ Resolution supports two modes:
 | `ApplyContainerPinMapping` | `func(image string, ctx *PinContext) string` | Applies `PinContext.ContainerMappings` to a container image reference; rejects replacements without a valid SHA-256 digest |
 | `ApplyResolvedActionPinPrefix` | `func(repo, pinnedRef string, ctx *PinContext) string` | Applies an action repository mapping to an already-resolved reference while retaining its pinned SHA and version label. |
 | `ResolveGHESActionPin` | `func(repo string) (string, bool)` | Returns a GHES-compatible pin for a repository when one is required. |
+| `ResetContainerMappingNotices` | `func(warnings map[string]bool)` | Clears container mapping notices from the supplied warning map. |
+| `PinContext.WarnOnce` | `func(key, msg string)` | Emits a warning once per key through the pin context. |
 
 ## Usage Examples
 
 ```go
 ctx := &actionpins.PinContext{StrictMode: true}
 
-reference, err := actionpins.ResolveActionPin("actions/checkout", "v5", ctx)
+pin, ok := actionpins.GetLatestActionPinByRepo("actions/checkout")
+if !ok {
+	panic("checkout pin not found")
+}
+reference, err := actionpins.ResolveActionPin(pin.Repo, pin.Version, ctx)
 if err != nil {
 	panic(err)
 }
 
-fmt.Println(reference) // actions/checkout@<sha> # v5
+fmt.Println(reference) // actions/checkout@<sha> # <version>
 ```
 
 ### Auditing Resolution Failures

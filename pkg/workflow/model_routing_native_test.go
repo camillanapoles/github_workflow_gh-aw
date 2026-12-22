@@ -132,7 +132,7 @@ func TestModelRoutingNativeAllowedModelsAndAliases(t *testing.T) {
 
 	t.Run("exact native id wins over alias of the same name", func(t *testing.T) {
 		groups, err := resolveModelRoutingCandidateGroups(&WorkflowData{
-			EngineConfig: &EngineConfig{
+			Engine: &EngineConfig{
 				ID:           "codex",
 				ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "economy", AllowedModels: []string{"openai/gpt-5.4"}},
 			},
@@ -168,26 +168,26 @@ func TestModelRoutingNativeLegacyAllowlistKeepsProviderPrefix(t *testing.T) {
 			setup func(data *WorkflowData)
 		}{
 			{name: "older AWF version", setup: func(data *WorkflowData) {
-				data.NetworkPermissions.Firewall.Version = "v0.28.32"
+				data.Network.Firewall.Version = "v0.28.32"
 			}},
 			{name: "digest-only api-proxy image", setup: func(data *WorkflowData) {
-				data.SandboxConfig = &SandboxConfig{Agent: &AgentSandboxConfig{Images: map[string]string{
+				data.Sandbox = SandboxConfig{Agent: &AgentSandboxConfig{Images: map[string]string{
 					awfImageRoleAPIProxy: "ghcr.io/github/gh-aw-firewall/api-proxy@sha256:" + strings.Repeat("a", 64),
 				}}}
 			}},
 		} {
 			t.Run(engine.name+"/"+legacy.name, func(t *testing.T) {
 				data := &WorkflowData{
-					EngineConfig: &EngineConfig{
+					Engine: &EngineConfig{
 						ID:           engine.name,
 						LLMProvider:  engine.provider,
 						ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "economy", AllowedModels: engine.models},
 					},
-					NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true, Version: "v0.29.0"}},
+					Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true, Version: "v0.29.0"}},
 				}
 				legacy.setup(data)
 				require.False(t, apiProxySupportsRoutingCandidateModels(data))
-				configJSON, err := BuildAWFConfigJSON(AWFCommandConfig{EngineName: engine.name, AllowedDomains: "github.com", WorkflowData: data})
+				configJSON, err := BuildAWFConfigJSON(AWFCommandConfig{EngineName: engine.name, AllowedDomains: "github.com", Run: NewMainEngineRun(data)})
 				require.NoError(t, err)
 				var config map[string]any
 				require.NoError(t, json.Unmarshal([]byte(configJSON), &config))
@@ -234,12 +234,12 @@ func TestModelRoutingRejectsUnsupportedProviderTargets(t *testing.T) {
 
 	t.Run("Azure OpenAI", func(t *testing.T) {
 		data := &WorkflowData{
-			EngineConfig: &EngineConfig{
+			Engine: &EngineConfig{
 				ID:           "codex",
 				Auth:         &EngineAuthConfig{Type: "github-oidc", Provider: "azure"},
 				ModelRouting: &CopilotModelRoutingConfig{Goal: "cost", Mode: "economy", AllowedModels: []string{"gpt-5.4"}},
 			},
-			NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true, Version: "v0.29.0"}},
+			Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true, Version: "v0.29.0"}},
 		}
 		err := validateModelRouting(data, "codex")
 		require.ErrorContains(t, err, "Azure OpenAI")
@@ -336,7 +336,7 @@ func TestNativeRoutingSmokeEvidence(t *testing.T) {
 		credential string
 	}{
 		{name: "smoke-claude-routed-anthropic", provider: "anthropic", candidates: []any{"claude-sonnet-5"}, endpoint: `mainEndpoint: "/v1/messages"`, credential: "ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}"},
-		{name: "smoke-codex-routed-openai", provider: "openai", candidates: []any{"gpt-5.4*"}, endpoint: `mainEndpoint: "/responses"`, credential: "CODEX_API_KEY: ${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}"},
+		{name: "smoke-codex-routed-openai", provider: "openai", candidates: []any{"gpt-5.6-luna"}, endpoint: `mainEndpoint: "/responses"`, credential: "CODEX_API_KEY: ${{ secrets.CODEX_API_KEY || secrets.OPENAI_API_KEY }}"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join("..", "..", ".github", "workflows")
@@ -361,6 +361,93 @@ func TestNativeRoutingSmokeEvidence(t *testing.T) {
 			}
 			for _, forbidden := range []string{"model-provider:", "copilotInventory", "expectSelectedEffort"} {
 				require.NotContains(t, text, forbidden)
+			}
+		})
+	}
+}
+
+func TestCompiledModelRoutingEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		frontmatter string
+		wantPresent bool
+	}{
+		{
+			name: "implicit default routing on default v0.29.21",
+			frontmatter: `---
+on: workflow_dispatch
+permissions:
+  contents: read
+  copilot-requests: write
+engine: copilot
+---
+Inspect the repository.`,
+			wantPresent: true,
+		},
+		{
+			name: "explicit router on older v0.29.20",
+			frontmatter: `---
+on: workflow_dispatch
+permissions:
+  contents: read
+  copilot-requests: write
+engine: copilot
+model: router
+sandbox:
+  agent:
+    version: v0.29.20
+---
+Inspect the repository.`,
+			wantPresent: false,
+		},
+		{
+			name: "dynamic expression routing on default v0.29.21",
+			frontmatter: `---
+on:
+  workflow_dispatch:
+    inputs:
+      level:
+        type: string
+        default: router/balanced
+permissions:
+  contents: read
+  copilot-requests: write
+engine: copilot
+model: ${{ inputs.level }}
+---
+Inspect the repository.`,
+			wantPresent: true,
+		},
+		{
+			name: "dynamic expression routing on older v0.29.20",
+			frontmatter: `---
+on:
+  workflow_dispatch:
+    inputs:
+      level:
+        type: string
+        default: router/balanced
+permissions:
+  contents: read
+  copilot-requests: write
+engine: copilot
+model: ${{ inputs.level }}
+sandbox:
+  agent:
+    version: v0.29.20
+---
+Inspect the repository.`,
+			wantPresent: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compiled := compileRoutedWorkflowSource(t, tc.frontmatter)
+			require.NoError(t, compiled.err)
+			routing := compiled.routing(t)
+			if tc.wantPresent {
+				require.Equal(t, []any{"/responses", "/chat/completions"}, routing["endpoints"])
+			} else {
+				require.NotContains(t, routing, "endpoints")
 			}
 		})
 	}

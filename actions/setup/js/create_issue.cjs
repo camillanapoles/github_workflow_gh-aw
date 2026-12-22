@@ -2,6 +2,7 @@
 /// <reference types="@actions/github-script" />
 
 const { createReportIssue, renderIssueParameters } = require("./issue_report.cjs");
+const { PLANNING_STATUS_HEADERS, isDraftIssueStatusName, resolvePlanningStatus, verifyPlanningStatus, planningStatusSnapshot } = require("./planning_status.cjs");
 const { normalizeReportText, normalizeReportTitle } = require("./report_ast.cjs");
 const { parseReportMarkdown } = require("./report_markdown.cjs");
 const { renderSizedReport } = require("./report_size.cjs");
@@ -17,7 +18,7 @@ const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_help
 const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
 const { removeDuplicateTitleFromDescription } = require("./remove_duplicate_title.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
-const { ERR_API, ERR_VALIDATION } = require("./error_codes.cjs");
+const { ERR_API, ERR_PERMISSION, ERR_VALIDATION } = require("./error_codes.cjs");
 const { withRetry, RATE_LIMIT_RETRY_CONFIG } = require("./error_recovery.cjs");
 const { renderTemplateFromFile } = require("./messages_core.cjs");
 const { MAX_SUB_ISSUES, getSubIssueCount, linkSubIssue } = require("./sub_issue_helpers.cjs");
@@ -233,10 +234,11 @@ async function searchForExistingParent(githubClient, owner, repo, markerComment)
  * @param {string[]} params.labels - Labels to apply to parent issue
  * @param {string} params.workflowName - Workflow name
  * @param {string} params.workflowSourceURL - URL to the workflow source
+ * @param {{id: number, name: string, category: string}} [params.planningStatus] - Enforced initial status
  * @param {number} [params.expiresHours=0] - Hours until expiration (0 means no expiration)
  * @returns {Promise<number|null>} - Parent issue number or null if creation failed
  */
-async function findOrCreateParentIssue({ githubClient, groupId, owner, repo, titlePrefix, labels, workflowName, workflowSourceURL, expiresHours = 0 }) {
+async function findOrCreateParentIssue({ githubClient, groupId, owner, repo, titlePrefix, labels, workflowName, workflowSourceURL, planningStatus, expiresHours = 0 }) {
   const markerComment = `<!-- gh-aw-group: ${groupId} -->`;
 
   // Search for existing parent issue with the group marker
@@ -248,10 +250,11 @@ async function findOrCreateParentIssue({ githubClient, groupId, owner, repo, tit
 
   // No suitable parent issue found, create a new one
   core.info(`Creating new parent issue for group: ${groupId}`);
+  let parentIssue;
   try {
     const template = createParentIssueTemplate(groupId, titlePrefix, workflowName, workflowSourceURL, expiresHours);
     template.children.push(...parseReportMarkdown(appendExecutionProvenance("", workflowName, ""), { allowMetadata: true, agentTainted: false }));
-    const { data: parentIssue } = await withRetry(
+    ({ data: parentIssue } = await withRetry(
       () =>
         createReportIssue(
           githubClient,
@@ -260,19 +263,26 @@ async function findOrCreateParentIssue({ githubClient, groupId, owner, repo, tit
             repo,
             title: template.title,
             labels: labels,
+            ...(planningStatus ? { status: planningStatus.name, headers: PLANNING_STATUS_HEADERS } : {}),
           },
           template
         ),
       { initialDelayMs: 15000, maxDelayMs: 45000, jitterMs: 10000 },
       `create_parent_issue for group ${groupId}`
-    );
-
-    core.info(`Created new parent issue #${parentIssue.number}: ${parentIssue.html_url}`);
-    return parentIssue.number;
+    ));
   } catch (error) {
     core.error(`Failed to create parent issue: ${getErrorMessage(error)}`);
     return null;
   }
+  if (planningStatus) {
+    try {
+      verifyPlanningStatus(parentIssue, planningStatus);
+    } catch (error) {
+      throw new Error(`${ERR_API}: Parent issue ${owner}/${repo}#${parentIssue.number} was created, but its planning status was not applied: ${getErrorMessage(error)}`, { cause: error });
+    }
+  }
+  core.info(`Created new parent issue #${parentIssue.number}: ${parentIssue.html_url}`);
+  return parentIssue.number;
 }
 
 /**
@@ -644,7 +654,7 @@ async function submitIssueFieldMutation({ githubClient, owner, repo, issueNumber
   );
 }
 
-async function searchTitleDedupIssues(githubClient, query) {
+async function searchTitleDedupIssues(githubClient, query, repo) {
   const candidates = [];
   let fetchedItems = 0;
   let totalCount = 0;
@@ -674,7 +684,7 @@ async function searchTitleDedupIssues(githubClient, query) {
 
     for (const item of items) {
       if (!item.pull_request && typeof item.title === "string") {
-        candidates.push({ title: item.title });
+        candidates.push({ title: item.title, repo, number: item.number, url: item.html_url });
       }
     }
 
@@ -703,7 +713,7 @@ async function searchTitleDedupIssues(githubClient, query) {
  * @param {string} owner
  * @param {string} repo
  * @param {string[]} labels
- * @returns {Promise<Array<{title: string}>>}
+ * @returns {Promise<Array<import("./issue_title_dedup.cjs").TitleCandidate>>}
  */
 async function getRepoTitleDedupCandidates(githubClient, owner, repo, labels) {
   const sinceDate = new Date(Date.now() - RECENTLY_CLOSED_DEDUP_DAYS * MS_PER_DAY).toISOString().slice(0, 10);
@@ -717,8 +727,8 @@ async function getRepoTitleDedupCandidates(githubClient, owner, repo, labels) {
     )
     .join("");
   const [openIssues, recentlyClosedIssues] = await Promise.all([
-    searchTitleDedupIssues(githubClient, `repo:${owner}/${repo} is:issue is:open${labelQualifiers}`),
-    searchTitleDedupIssues(githubClient, `repo:${owner}/${repo} is:issue is:closed closed:>=${sinceDate}${labelQualifiers}`),
+    searchTitleDedupIssues(githubClient, `repo:${owner}/${repo} is:issue is:open${labelQualifiers}`, `${owner}/${repo}`),
+    searchTitleDedupIssues(githubClient, `repo:${owner}/${repo} is:issue is:closed closed:>=${sinceDate}${labelQualifiers}`, `${owner}/${repo}`),
   ]);
 
   if (openIssues.truncated) {
@@ -794,7 +804,8 @@ async function main(config = {}) {
   // Create an authenticated GitHub client. Uses config["github-token"] when set
   // (for cross-repository operations), otherwise falls back to the step-level github.
   const githubClient = await createAuthenticatedGitHubClient(config);
-  const maxMentions = parseIntTemplatable(config.mentions?.max, 50);
+  const configuredMaxMentions = config.mentions?.max;
+  const maxMentions = configuredMaxMentions === undefined || configuredMaxMentions === null ? 50 : parseIntTemplatable(configuredMaxMentions, 0);
   let defaultMentionAliases = [];
   if (Array.isArray(config.allowedMentionAliases)) {
     defaultMentionAliases = config.allowedMentionAliases;
@@ -861,9 +872,9 @@ async function main(config = {}) {
   const createdIssues = [];
 
   // Track seen issue titles by repo for within-run deduplication
-  /** @type {Map<string, Array<{title: string, normalizedTitle: string}>>} */
+  /** @type {Map<string, Array<import("./issue_title_dedup.cjs").TitleCandidate>>} */
   const createdTitlesByRepo = new Map();
-  /** @type {Map<string, Promise<Array<{title: string}>>>} */
+  /** @type {Map<string, Promise<Array<import("./issue_title_dedup.cjs").TitleCandidate>>>} */
   const repoTitleDedupCandidatesCache = new Map();
   let skipRepoLevelSearch = false;
 
@@ -871,11 +882,12 @@ async function main(config = {}) {
    * @param {string} repo
    * @param {string} seenTitle
    * @param {string} seenNormalizedTitle
+   * @param {{repo?: string, number?: number, url?: string, temporaryId?: string}} [identity]
    * @returns {void}
    */
-  function recordSeenTitle(repo, seenTitle, seenNormalizedTitle) {
+  function recordSeenTitle(repo, seenTitle, seenNormalizedTitle, identity = {}) {
     const titles = createdTitlesByRepo.get(repo) || [];
-    titles.push({ title: seenTitle, normalizedTitle: seenNormalizedTitle });
+    titles.push({ ...identity, title: seenTitle, normalizedTitle: seenNormalizedTitle });
     createdTitlesByRepo.set(repo, titles);
   }
 
@@ -894,12 +906,14 @@ async function main(config = {}) {
    * @param {Object} resolvedTemporaryIds - Map of temporary IDs to {repo, number}
    * @returns {Promise<Object>} Result with success/error status and issue details
    */
-  return async function handleCreateIssue(message, resolvedTemporaryIds) {
+  const handleCreateIssue = async function (message, resolvedTemporaryIds, _temporaryIdMap, forcePreview = false) {
+    const stagedForInvocation = isStaged || forcePreview;
     // Merge external resolved temp IDs with our local map
     if (resolvedTemporaryIds) {
       // The current invocation's resolutions replace cached entries from earlier invocations.
       for (const [tempId, resolved] of Object.entries(resolvedTemporaryIds)) {
-        temporaryIdMap.set(tempId, resolved);
+        const cached = temporaryIdMap.get(tempId);
+        temporaryIdMap.set(tempId, { ...(cached?.repo === resolved.repo && cached?.number === resolved.number ? cached : {}), ...resolved });
       }
     }
 
@@ -907,16 +921,25 @@ async function main(config = {}) {
     const repoResult = resolveAndValidateRepo(message, defaultTargetRepo, allowedRepos, "issue");
     if (!repoResult.success) {
       core.warning(`Skipping issue: ${repoResult.error}`);
-      return {
-        success: false,
-        error: repoResult.error,
-      };
+      return repoResult;
     }
     const { repo: qualifiedItemRepo, repoParts } = repoResult;
+    let planningStatus;
+    const planningStatusSelector = config.draft === true ? "Draft" : message.planning_status !== undefined ? message.planning_status : config.planning_status;
+    if (planningStatusSelector !== undefined) {
+      try {
+        planningStatus = await resolvePlanningStatus(githubClient, repoParts.owner, repoParts.repo, planningStatusSelector, config.allowed_statuses || [], { initial: true, allowDraft: config.allow_draft === true });
+      } catch (error) {
+        return { success: false, error: getErrorMessage(error) };
+      }
+      if (config.draft === false && isDraftIssueStatusName(planningStatus.name)) {
+        return { success: false, error: `${ERR_PERMISSION}: Draft is not allowed with safe-outputs.create-issue.draft: false` };
+      }
+    }
 
     // In staged mode no issues are created, so temporary IDs never resolve; validate the
     // references without deferring so dependent issues still get a staged preview.
-    const blockedBy = resolveBlockedByReferences(message.blocked_by, temporaryIdMap, qualifiedItemRepo, isStaged);
+    const blockedBy = resolveBlockedByReferences(message.blocked_by, temporaryIdMap, qualifiedItemRepo, stagedForInvocation);
     if (blockedBy.deferred) {
       core.info(`Deferring create_issue: ${blockedBy.error}`);
       return { success: false, deferred: true, error: blockedBy.error };
@@ -944,7 +967,7 @@ async function main(config = {}) {
       };
     }
     // At this point, temporaryId is guaranteed to be a string (not null)
-    const temporaryId = /** @type {string} */ tempIdResult.temporaryId;
+    const temporaryId = String(tempIdResult.temporaryId);
     core.info(`Processing create_issue: title=${message.title}, bodyLength=${message.body?.length ?? 0}, temporaryId=${temporaryId}, repo=${qualifiedItemRepo}`);
 
     // Resolve parent: check if it's a temporary ID reference
@@ -1077,18 +1100,35 @@ async function main(config = {}) {
 
     const normalizedTitle = normalizeTitleForDedup(title);
 
-    if (message._dropped_duplicate_by_title === true) {
-      const existingTitle = typeof message._duplicate_title === "string" ? message._duplicate_title : title;
-      const distance = typeof message._duplicate_distance === "number" ? message._duplicate_distance : 0;
-      core.warning(`Dropping duplicate create_issue from MCP pre-check in ${qualifiedItemRepo}: "${title}" (matched "${existingTitle}", distance=${distance})`);
+    function duplicateResult(source, duplicate) {
+      const identity = !stagedForInvocation && duplicate.repo && duplicate.number ? { repo: duplicate.repo, number: duplicate.number, ...(duplicate.url ? { url: duplicate.url } : {}) } : {};
+      if (identity.number) {
+        temporaryIdMap.set(normalizeTemporaryId(temporaryId), identity);
+      }
       return {
         success: true,
         dropped_duplicate: true,
-        dedup_source: "mcp-precheck",
+        dedup_source: source,
         title,
-        duplicate_of_title: existingTitle,
-        duplicate_distance: distance,
+        duplicate_of_title: duplicate.title,
+        duplicate_distance: duplicate.distance,
+        temporaryId,
+        ...identity,
       };
+    }
+
+    if (message._dropped_duplicate_by_title === true) {
+      const existingTitle = typeof message._duplicate_title === "string" ? message._duplicate_title : title;
+      const distance = typeof message._duplicate_distance === "number" ? message._duplicate_distance : 0;
+      const canonical =
+        typeof message._duplicate_temporary_id === "string"
+          ? temporaryIdMap.get(normalizeTemporaryId(message._duplicate_temporary_id))
+          : findDuplicateIssue(normalizeTitleForDedup(existingTitle), createdTitlesByRepo.get(qualifiedItemRepo) || [], deduplicateByTitle);
+      if (!stagedForInvocation && !canonical?.number) {
+        return { success: false, deferred: true, error: `Canonical issue for duplicate "${existingTitle}" has not resolved yet` };
+      }
+      core.warning(`Dropping duplicate create_issue from MCP pre-check in ${qualifiedItemRepo}: "${title}" (matched "${existingTitle}", distance=${distance})`);
+      return duplicateResult("mcp-precheck", { ...canonical, title: existingTitle, distance });
     }
 
     if (deduplicationEnabled) {
@@ -1096,14 +1136,7 @@ async function main(config = {}) {
       const withinRunDuplicate = findDuplicateIssue(normalizedTitle, withinRunCandidates, deduplicateByTitle);
       if (withinRunDuplicate) {
         core.warning(`Dropping duplicate create_issue (within-run) in ${qualifiedItemRepo}: "${title}" (matched "${withinRunDuplicate.title}", distance=${withinRunDuplicate.distance})`);
-        return {
-          success: true,
-          dropped_duplicate: true,
-          dedup_source: "within-run",
-          title,
-          duplicate_of_title: withinRunDuplicate.title,
-          duplicate_distance: withinRunDuplicate.distance,
-        };
+        return duplicateResult("within-run", withinRunDuplicate);
       }
 
       try {
@@ -1127,17 +1160,10 @@ async function main(config = {}) {
           const repoDuplicate = findDuplicateIssue(normalizedTitle, repoCandidates, deduplicateByTitle);
           if (repoDuplicate) {
             if (hasDeduplicationLabels(labels, deduplicateByLabels)) {
-              recordSeenTitle(qualifiedItemRepo, title, normalizedTitle);
+              recordSeenTitle(qualifiedItemRepo, title, normalizedTitle, repoDuplicate);
             }
             core.warning(`Dropping duplicate create_issue (repo-level) in ${qualifiedItemRepo}: "${title}" (matched "${repoDuplicate.title}", distance=${repoDuplicate.distance})`);
-            return {
-              success: true,
-              dropped_duplicate: true,
-              dedup_source: "repo-level",
-              title,
-              duplicate_of_title: repoDuplicate.title,
-              duplicate_distance: repoDuplicate.distance,
-            };
+            return duplicateResult("repo-level", repoDuplicate);
           }
         }
       } catch (error) {
@@ -1179,7 +1205,7 @@ async function main(config = {}) {
       closeOlderKey,
       allowedMentions: expandAllowedAliases(allowedMentionAliases),
     });
-    const request = renderIssueParameters({ owner: repoParts.owner, repo: repoParts.repo, title, labels, assignees }, report);
+    const request = renderIssueParameters({ owner: repoParts.owner, repo: repoParts.repo, title, labels, assignees, ...(planningStatus ? { status: planningStatus.name, headers: PLANNING_STATUS_HEADERS } : {}) }, report);
     const { body } = request;
 
     // Reserve a max-count slot synchronously before any async pre-creation work.
@@ -1198,7 +1224,7 @@ async function main(config = {}) {
     // When found, post the new content as a comment on the existing issue instead of
     // creating a duplicate. This groups multiple same-day runs into a single issue.
     // The reserved max-count slot is released when posting as a comment.
-    if (!isStaged && artifacts.length === 0 && groupByDayEnabled && (closeOlderKey || workflowId)) {
+    if (!stagedForInvocation && artifacts.length === 0 && groupByDayEnabled && (closeOlderKey || workflowId)) {
       const today = new Date().toISOString().split("T")[0]; // YYYY-MM-DD (UTC)
       try {
         const existingIssues = await searchOlderIssues(
@@ -1226,9 +1252,15 @@ async function main(config = {}) {
           // No issue was created (content was grouped into a comment), so free
           // the reserved slot for subsequent create_issue calls.
           processedCount--;
+          const groupedIssue = { repo: qualifiedItemRepo, number: todayIssue.number, url: todayIssue.html_url };
+          const normalizedTempId = normalizeTemporaryId(temporaryId);
+          temporaryIdMap.set(normalizedTempId, groupedIssue);
+          _temporaryIdMap?.set(normalizedTempId, groupedIssue);
           return {
             success: true,
             grouped: true,
+            temporaryId,
+            ...groupedIssue,
             existingIssueNumber: todayIssue.number,
             existingIssueUrl: todayIssue.html_url,
             commentUrl: comment.html_url,
@@ -1251,7 +1283,7 @@ async function main(config = {}) {
     core.info(`Body length: ${body.length}`);
 
     // If in staged mode, preview the issue without creating it
-    if (isStaged) {
+    if (stagedForInvocation) {
       logStagedPreviewInfo(`Would create issue in ${qualifiedItemRepo} with title: ${title}`);
       const stagedBlockedBy = blockedBy.references;
       if (stagedBlockedBy.length > 0) {
@@ -1270,6 +1302,7 @@ async function main(config = {}) {
           labels,
           assignees,
           fields: issueFields,
+          ...(planningStatus ? { planning_status: planningStatus } : {}),
           ...(artifacts.length > 0 ? { artifacts } : {}),
           bodyLength: body.length,
           temporaryId,
@@ -1281,11 +1314,30 @@ async function main(config = {}) {
     let artifactFailure;
     try {
       const { data: issue } = await withRetry(() => createReportIssue(githubClient, request), RATE_LIMIT_RETRY_CONFIG, `create_issue in ${qualifiedItemRepo}`);
-
       core.info(`Created issue ${qualifiedItemRepo}#${issue.number}: ${issue.html_url}`);
       createdIssues.push({ ...issue, _repo: qualifiedItemRepo });
       if (deduplicationEnabled && hasDeduplicationLabels(labels, deduplicateByLabels)) {
-        recordSeenTitle(qualifiedItemRepo, title, normalizedTitle);
+        recordSeenTitle(qualifiedItemRepo, title, normalizedTitle, { repo: qualifiedItemRepo, number: issue.number, url: issue.html_url, temporaryId });
+      }
+      const normalizedTempId = normalizeTemporaryId(String(temporaryId));
+      const issueHandle = { repo: qualifiedItemRepo, number: issue.number, url: issue.html_url };
+      temporaryIdMap.set(normalizedTempId, issueHandle);
+      _temporaryIdMap?.set(normalizedTempId, issueHandle);
+      core.info(`Stored temporary ID mapping: ${temporaryId} -> ${qualifiedItemRepo}#${issue.number}`);
+
+      if (planningStatus) {
+        try {
+          verifyPlanningStatus(issue, planningStatus);
+        } catch (error) {
+          return {
+            success: false,
+            error: `Issue ${qualifiedItemRepo}#${issue.number} was created, but its planning status was not applied: ${getErrorMessage(error)}`,
+            repo: qualifiedItemRepo,
+            number: issue.number,
+            url: issue.html_url,
+            id: issue.id,
+          };
+        }
       }
 
       if (issueFields.length > 0) {
@@ -1336,12 +1388,6 @@ async function main(config = {}) {
           core.warning(`Issue ${qualifiedItemRepo}#${issue.number} was created, but blocked-by dependency ${blockedIssue.repo}#${blockedIssue.number} could not be added: ${dependencyError}`);
         }
       }
-
-      // Store the mapping of temporary_id -> {repo, number}
-      // temporaryId is guaranteed to be non-null because we checked tempIdResult.error above
-      const normalizedTempId = normalizeTemporaryId(String(temporaryId));
-      temporaryIdMap.set(normalizedTempId, { repo: qualifiedItemRepo, number: issue.number });
-      core.info(`Stored temporary ID mapping: ${temporaryId} -> ${qualifiedItemRepo}#${issue.number}`);
 
       /** @type {CreatedIssueArtifact[]} */
       let createdArtifacts = [];
@@ -1398,7 +1444,18 @@ async function main(config = {}) {
             // Build the set of all issue numbers created in this run (including the current
             // one) so that previously-created issues are not incorrectly closed.
             const currentRunIssueNumbers = new Set(createdIssues.filter(i => i._repo === qualifiedItemRepo).map(i => i.number));
-            const closedIssues = await closeOlderIssues(github, repoParts.owner, repoParts.repo, workflowId, { number: issue.number, html_url: issue.html_url }, workflowName, runUrl, callerWorkflowId, closeOlderKey, currentRunIssueNumbers);
+            const closedIssues = await closeOlderIssues(
+              githubClient,
+              repoParts.owner,
+              repoParts.repo,
+              workflowId,
+              { number: issue.number, html_url: issue.html_url },
+              workflowName,
+              runUrl,
+              callerWorkflowId,
+              closeOlderKey,
+              currentRunIssueNumbers
+            );
             if (closedIssues.length > 0) {
               core.info(`Closed ${closedIssues.length} older issue(s)`);
             }
@@ -1422,17 +1479,23 @@ async function main(config = {}) {
           // Not in cache, find or create parent
           // Parent issue expires 1 day (24 hours) after sub-issues
           const parentExpiresHours = expiresHours > 0 ? expiresHours + 24 : 0;
-          groupParentNumber = await findOrCreateParentIssue({
-            githubClient: githubClient,
-            groupId,
-            owner: repoParts.owner,
-            repo: repoParts.repo,
-            titlePrefix,
-            labels,
-            workflowName,
-            workflowSourceURL,
-            expiresHours: parentExpiresHours,
-          });
+          try {
+            groupParentNumber = await findOrCreateParentIssue({
+              githubClient: githubClient,
+              groupId,
+              owner: repoParts.owner,
+              repo: repoParts.repo,
+              titlePrefix,
+              labels,
+              workflowName,
+              workflowSourceURL,
+              planningStatus: config.draft === true ? planningStatus : undefined,
+              expiresHours: parentExpiresHours,
+            });
+          } catch (error) {
+            const parentError = getErrorMessage(error);
+            return { success: false, error: artifactFailure ? `${artifactFailure.error}; ${parentError}` : parentError, repo: qualifiedItemRepo, number: issue.number, url: issue.html_url, id: issue.id };
+          }
 
           if (groupParentNumber) {
             // Cache the parent issue number for this group
@@ -1513,7 +1576,8 @@ async function main(config = {}) {
         url: issue.html_url,
         body,
         id: issue.id,
-        metadata: { node_id: issue.node_id },
+        metadata: { node_id: issue.node_id, ...(planningStatus ? { planning_status: planningStatus } : {}) },
+        ...(planningStatus ? { after_state: planningStatusSnapshot(issue) } : {}),
         temporaryId: temporaryId,
         ...(createdArtifacts.length > 0 ? { artifacts: createdArtifacts } : {}),
         ...(blockedByFailures.length > 0 ? { blocked_by_errors: blockedByFailures } : {}),
@@ -1540,6 +1604,8 @@ async function main(config = {}) {
       };
     }
   };
+  handleCreateIssue.validatePreview = (message, resolvedTemporaryIds, temporaryIdMap) => handleCreateIssue(message, resolvedTemporaryIds, temporaryIdMap, true);
+  return handleCreateIssue;
 }
 
 module.exports = { main, createIssue, createParentIssueTemplate, searchForExistingParent, getSubIssueCount, ISSUE_FIELDS_QUERY };

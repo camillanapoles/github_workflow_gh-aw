@@ -9,12 +9,13 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	workflowlint "github.com/github/gh-aw/pkg/workflow/lint"
+	"github.com/github/gh-aw/pkg/workflow/model"
+	"github.com/github/gh-aw/pkg/workflow/triggers"
 )
 
 var webhookLog = logger.New("workflow:webhook")
@@ -55,71 +56,18 @@ type WebhookEvent struct {
 	Filters      map[string]WebhookFilter `json:"filters"`
 }
 
-// WebhookCondition uses strict typed equality: AND between conditions, OR between
-// values and array elements. Missing and null payload values never match.
-type WebhookCondition struct {
-	Filter    string   `json:"filter"`
-	Path      []string `json:"path"`
-	Operator  string   `json:"operator"`
-	ValueType string   `json:"value_type"`
-	Values    []any    `json:"values"`
-}
-
-// WebhookContext maps the inline envelope into the standard GitHub context.
-type WebhookContext struct {
-	Envelope   string `json:"envelope"`
-	AWContext  string `json:"aw_context"`
-	Event      string `json:"event"`
-	Deliveries string `json:"deliveries"`
-	Items      string `json:"items"`
-}
-
-// WebhookBatch declares receiver-side homogeneous batching and delivery identity.
-type WebhookBatch struct {
-	Mode          string `json:"mode"`
-	DeduplicateBy string `json:"deduplicate_by"`
-}
-
-// WebhookDispatch is the routing contract for a subscription.
-// Repository is resolved against the repository containing the compiled workflow,
-// not the repository in the incoming webhook payload.
-type WebhookDispatch struct {
-	Repository        string                    `json:"repository"`
-	Method            string                    `json:"method"`
-	EventType         string                    `json:"event_type"`
-	Workflow          string                    `json:"workflow"`
-	PayloadProjection *WebhookPayloadProjection `json:"payload_projection,omitempty"`
-	Context           WebhookContext            `json:"context"`
-	Batch             WebhookBatch              `json:"batch"`
-	MaxPayloadBytes   int                       `json:"max_payload_bytes"`
-	MaxRequestBytes   int                       `json:"max_request_bytes"`
-}
-
-// WebhookPayloadProjection limits the source payload fields forwarded by CAO.
-type WebhookPayloadProjection struct {
-	Policy string `json:"policy"`
-}
+type (
+	WebhookCondition         = model.WebhookCondition
+	WebhookContext           = model.WebhookContext
+	WebhookBatch             = model.WebhookBatch
+	WebhookDispatch          = model.WebhookDispatch
+	WebhookPayloadProjection = model.WebhookPayloadProjection
+)
 
 // WebhookPayloadProjectionPolicy versions the closed per-delivery notification.
 const WebhookPayloadProjectionPolicy = "resource-url-types-filters/v2"
 
-// WebhookSubscription is the compiler's versioned filter and routing declaration.
-type WebhookSubscription struct {
-	Connector             *ConnectorWebhookSource       `json:"connector,omitempty"`
-	Provider              string                        `json:"provider,omitempty"`
-	NativeEvents          []string                      `json:"native_events,omitempty"`
-	ActivityNormalization *WebhookActivityNormalization `json:"activity_normalization,omitempty"`
-	CommandFilter         *WebhookCommandFilter         `json:"command_filter,omitempty"`
-	SchemaVersion         int                           `json:"schema_version"`
-	Event                 string                        `json:"event"`
-	Types                 []string                      `json:"types"`
-	Repos                 []string                      `json:"repos,omitempty"`
-	Orgs                  []string                      `json:"orgs,omitempty"`
-	Conditions            []WebhookCondition            `json:"conditions"`
-	// AnyOf requires a complete group to match, in addition to Conditions.
-	AnyOf    [][]WebhookCondition `json:"any_of,omitempty"`
-	Dispatch WebhookDispatch      `json:"dispatch"`
-}
+type WebhookSubscription = model.WebhookSubscription
 
 // WebhookCatalog returns an independent copy of the embedded event catalog.
 func WebhookCatalog() (map[string]WebhookEvent, error) {
@@ -242,14 +190,14 @@ func parseWebhookSubscription(raw any, path, event, workflowID string, definitio
 }
 
 func webhookOnConfig(on any) (map[string]any, error) {
-	for _, name := range rawOnSectionTriggerNames(on) {
+	for _, name := range triggers.RawNames(on) {
 		if (isWebhookTrigger(name) && name != "discussion") || name == "repos" || name == "orgs" {
 			return nil, fmt.Errorf("on.%s is not supported; define %s under on.gateway-dispatch", name, name)
 		}
 	}
 	onMap, ok := on.(map[string]any)
 	if !ok {
-		if slices.Contains(rawOnSectionTriggerNames(on), "gateway-dispatch") {
+		if slices.Contains(triggers.RawNames(on), "gateway-dispatch") {
 			return nil, errors.New("on.gateway-dispatch requires mapping syntax with at least one nested gateway trigger")
 		}
 		return nil, nil
@@ -348,7 +296,7 @@ func webhookStringValues(raw any, path string) ([]string, error) {
 	if err != nil || len(values) == 0 || slices.ContainsFunc(values, func(value string) bool { return strings.TrimSpace(value) == "" }) {
 		return nil, fmt.Errorf("%s must be a non-empty string or a non-empty list of non-empty strings", path)
 	}
-	sort.Strings(values)
+	slices.Sort(values)
 	return slices.Compact(values), nil
 }
 
@@ -376,7 +324,7 @@ func parseWebhookTypes(config map[string]any, path string, supported []string) (
 	value, exists := config["types"]
 	if !exists {
 		result := slices.Clone(supported)
-		sort.Strings(result)
+		slices.Sort(result)
 		if result == nil {
 			result = []string{}
 		}
@@ -391,7 +339,7 @@ func parseWebhookTypes(config map[string]any, path string, supported []string) (
 			return nil, fmt.Errorf("unsupported activity type %q for %s; supported types: %s", activity, path, strings.Join(supported, ", "))
 		}
 	}
-	sort.Strings(types)
+	slices.Sort(types)
 	return slices.Compact(types), nil
 }
 
@@ -530,6 +478,6 @@ func sortedWebhookKeys[V any](values map[string]V) []string {
 	for key := range values {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return keys
 }

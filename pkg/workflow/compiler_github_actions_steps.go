@@ -9,6 +9,8 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/workflowyaml"
 )
 
 var compilerGitHubActionsStepsLog = logger.New("workflow:compiler_github_actions_steps")
@@ -26,38 +28,42 @@ func generateGitHubScriptWithRequire(scriptPath string) string {
 
 func generateGitHubScriptWithCredentialSource(scriptPath string, withCredentialSource bool) string {
 	compilerGitHubActionsStepsLog.Printf("Generating GitHub script step with require: %s", scriptPath)
-	var script strings.Builder
+	return generateGitHubScriptSetup(withCredentialSource) +
+		"            const { main } = require('" + path.Join(SetupActionDestination, scriptPath) + "');\n" +
+		"            await main();\n"
+}
 
-	// Use the setup_globals helper to store GitHub Actions objects in global scope
-	script.WriteString("            const { setupGlobals } = require('" + SetupActionDestination + "/setup_globals.cjs');\n")
-	setupCall := "            setupGlobals(core, github, context, exec, io, getOctokit"
-	if withCredentialSource {
-		setupCall += ", process.env.GH_AW_GITHUB_TOKEN_SOURCE"
-	}
-	script.WriteString(setupCall + ");\n")
-	script.WriteString("            const { main } = require('" + path.Join(SetupActionDestination, scriptPath) + "');\n")
-	script.WriteString("            await main();\n")
+func generateCommandFailureStatusScript() string {
+	return generateGitHubScriptSetup(false) +
+		"            const { postFailureStatusComment } = require('" + SetupActionDestination + "/add_workflow_run_comment.cjs');\n" +
+		"            await postFailureStatusComment();\n"
+}
 
-	return script.String()
+func generateGitHubScriptSetup(withCredentialSource bool) string {
+	return workflowyaml.GitHubScriptSetup(withCredentialSource)
 }
 
 // generatePlaceholderSubstitutionStep generates a JavaScript-based step that performs
 // safe placeholder substitution using the substitute_placeholders script.
 // This replaces the multiple sed commands with a single JavaScript step.
-func generatePlaceholderSubstitutionStep(yaml *strings.Builder, expressionMappings []*ExpressionMapping, indent string, data *WorkflowData) {
-	generatePlaceholderSubstitutionStepForFile(yaml, expressionMappings, indent, data, "Substitute placeholders", constants.AwPromptsFileExpr)
+func generatePlaceholderSubstitutionStep(yaml *strings.Builder, expressionMappings []*ExpressionMapping, indent string, data *WorkflowData, pins ...actionPinServices) {
+	generatePlaceholderSubstitutionStepForFile(yaml, expressionMappings, indent, data, "Substitute placeholders", constants.AwPromptsFileExpr, pins...)
 }
 
-func generatePlaceholderSubstitutionStepForFile(yaml *strings.Builder, expressionMappings []*ExpressionMapping, indent string, data *WorkflowData, name, promptFile string) {
+func generatePlaceholderSubstitutionStepForFile(yaml *strings.Builder, expressionMappings []*ExpressionMapping, indent string, data *WorkflowData, name, promptFile string, pins ...actionPinServices) {
 	if len(expressionMappings) == 0 {
 		return
+	}
+	var activePins actionPinServices
+	if len(pins) > 0 {
+		activePins = pins[0]
 	}
 
 	compilerGitHubActionsStepsLog.Printf("Generating placeholder substitution step with %d mappings", len(expressionMappings))
 
 	// Use actions/github-script to perform the substitutions
 	yaml.WriteString(indent + "- name: " + name + "\n")
-	fmt.Fprintf(yaml, indent+"  uses: %s\n", getCachedActionPin("actions/github-script", data)) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
+	fmt.Fprintf(yaml, indent+"  uses: %s\n", getCachedActionPinWithPins("actions/github-script", data, activePins)) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 	yaml.WriteString(indent + "  env:\n")
 	fmt.Fprintf(yaml, indent+"    GH_AW_PROMPT: %s\n", promptFile) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 	generatePlaceholderEnvironment(yaml, expressionMappings, indent)
@@ -79,7 +85,7 @@ func promptAuthorExpressions(mappings []*ExpressionMapping) map[string]string {
 		if mapping.IsLiteral {
 			binding = "__" + binding + "__"
 		}
-		bindings[stripExpressionWrapper(mapping.Original)] = binding
+		bindings[conditions.StripExpressionWrapper(mapping.Original)] = binding
 	}
 	return bindings
 }
@@ -108,24 +114,24 @@ func promptDeferredBindingsJSON(mappings []*ExpressionMapping) string {
 	return "{" + strings.Join(bindings, ",") + "}"
 }
 
-func (c *Compiler) generateDeferredPromptSubstitutionStep(yaml *strings.Builder, data *WorkflowData) {
-	if len(data.DeferredPromptExpressions) == 0 {
+func (c *compilation) generateDeferredPromptSubstitutionStep(engines engineBinding, yaml *strings.Builder, data *WorkflowData, bindings []*ExpressionMapping) {
+	if len(bindings) == 0 {
 		return
 	}
 	yaml.WriteString("      - name: " + constants.DeferredPromptStepName + "\n")
 	yaml.WriteString("        id: " + constants.DeferredPromptStepID.String() + "\n")
-	fmt.Fprintf(yaml, "        uses: %s\n", getCachedActionPin("actions/github-script", data)) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
+	fmt.Fprintf(yaml, "        uses: %s\n", c.getCachedActionPin("actions/github-script")) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
 	yaml.WriteString("        env:\n")
 	fmt.Fprintf(yaml, "          GH_AW_PROMPT: %s\n", constants.AwPromptsFile) //nolint:fprintferrorunchecked // strings.Builder writes cannot fail.
-	generatePlaceholderEnvironment(yaml, data.DeferredPromptExpressions, "      ")
+	generatePlaceholderEnvironment(yaml, bindings, "      ")
 	engineID := ""
-	if data.EngineConfig != nil {
-		engineID = data.EngineConfig.ID
+	if data.Engine != nil {
+		engineID = data.Engine.ID
 	}
-	baseDir := engineConfigBaseDirForRegistry(c.engineRegistry, engineID)
-	generatePlaceholderSubstitutionScript(yaml, data.DeferredPromptExpressions, "      ",
-		inlineArtifactSubstitutionTarget{Directory: path.Join(baseDir, "agents"), Extension: parser.GetEngineSubAgentExt(engineID)},
-		inlineArtifactSubstitutionTarget{Directory: path.Join(baseDir, "skills"), Extension: engineInlineSkillExt(engineID)},
+	baseDir := engines.engineConfigBaseDir(engineID)
+	generatePlaceholderSubstitutionScript(yaml, bindings, "      ",
+		inlineArtifactSubstitutionTarget{Directory: path.Join(baseDir, "agents"), Extension: parser.GetEngineSubAgentExt(engines.engineRuntimeID(engineID))},
+		inlineArtifactSubstitutionTarget{Directory: path.Join(baseDir, "skills"), Extension: engineInlineSkillExt(engines.engineRuntimeID(engineID))},
 	)
 }
 

@@ -37,7 +37,7 @@ describe("failure report structure", () => {
     expect(body).toContain("`PR #123`");
   });
 
-  it("has a fixed overview, next step, and details order with one debugging prompt", () => {
+  it("has a fixed overview, next step, and details order with one audit and fix prompt", () => {
     const ast = buildFailureReport(
       template,
       "[aw] Smoke Codex: is missing required tools",
@@ -65,7 +65,12 @@ describe("failure report structure", () => {
     expect(body).toContain("**Branch:** `copilot/bump-mcp-gateway-v0435`");
     expect(body).toContain("[#69581](https://github.com/github/gh-aw/pull/69581)");
     expect(body).toContain("**report\\_progress**");
-    expect(body.match(/<summary>Copy a debugging prompt<\/summary>/g)).toHaveLength(1);
+    expect(body).toContain("**assign this issue to a coding agent** to investigate");
+    expect(body).toContain("If an agentic threat is detected, complete manual review before assigning or using any follow-up automation");
+    expect(body).toContain("After any required manual threat review");
+    expect(body.match(/<summary>Copy an audit and fix prompt<\/summary>/g)).toHaveLength(1);
+    expect(body).toContain('Audit and fix if possible the agentic workflow "smoke-codex" failure.');
+    expect(body).toContain("Failed run: https://github.com/github/gh-aw/actions/runs/39046125927");
     expect(body).not.toContain("Manually invoke the agent");
     expect(body).not.toContain("<summary>Runtime evidence");
     expect(body).not.toMatch(/\{\w+\}/);
@@ -88,10 +93,33 @@ describe("failure report structure", () => {
     const evidencePosition = body.indexOf("<summary>Runtime evidence</summary>");
     expect(body.indexOf("Model has no AI credits pricing")).toBeLessThan(evidencePosition);
     expect(body.indexOf("retrying will not help")).toBeLessThan(evidencePosition);
-    expect(body.indexOf("Task completion could not be confirmed")).toBeGreaterThan(evidencePosition);
+    expect(body.indexOf("Task completion could not be confirmed")).toBeLessThan(evidencePosition);
     expect(body.indexOf("Driver exit code: 1")).toBeGreaterThan(evidencePosition);
     expect(body).toContain("#### Failure Diagnostics");
     expect(body).not.toContain("did not record a specific cause");
+  });
+
+  it("preserves legacy runtime evidence and keeps runtime alerts visible only once in the default template", () => {
+    const context = values({
+      report_incomplete_context: "> [!WARNING]\n> Task completion could not be confirmed.",
+      agent_report_context: "Approved agent reason.",
+      completion_evidence_context: "Completion metadata.",
+      failure_diagnostics_context: "> [!IMPORTANT]\n> Engine stopped unexpectedly.\n\nDriver metadata.",
+    });
+    const legacy = buildFailureReport("{runtime_evidence_context}", "Failure", context);
+    expect(legacy.children).toMatchObject([
+      { type: "details", summary: "Runtime evidence", children: [{ type: "alert", kind: "WARNING" }, { type: "paragraph" }, { type: "paragraph" }, { type: "alert", kind: "IMPORTANT" }, { type: "paragraph" }] },
+    ]);
+    const legacyBody = renderReport(legacy).body;
+    for (const message of ["Task completion could not be confirmed.", "Approved agent reason.", "Completion metadata.", "Engine stopped unexpectedly.", "Driver metadata."]) {
+      expect(legacyBody).toContain(message);
+    }
+
+    const { body } = renderReport(buildFailureReport(template, "Failure", context));
+    expect(body).toMatch(/> \[!IMPORTANT\]\n> Engine stopped unexpectedly\.[\s\S]*<summary>Runtime evidence<\/summary>[\s\S]*Driver metadata\./);
+    for (const message of ["Task completion could not be confirmed.", "Approved agent reason.", "Engine stopped unexpectedly."]) {
+      expect(body.split(message)).toHaveLength(2);
+    }
   });
 
   it("retains uncertainty and never promotes diagnostic headings into report sections", () => {
@@ -124,9 +152,9 @@ describe("failure report structure", () => {
     expect(body.match(/^### /gm)).toHaveLength(3);
     expect(body).toContain("&lt;img src=x&gt;");
     expect(body).toContain("``feature/` </details><img src=x>``");
-    expect(body).toContain("````text\nDebug");
+    expect(body).toContain("````text\nAudit and fix if possible");
     expect(body).not.toMatch(/^\{|\{\w+\}/m);
-    expect(body).toContain('````text\nDebug the agentic workflow "smoke\n```\n</details>\n# Injected" failure.');
+    expect(body).toContain('````text\nAudit and fix if possible the agentic workflow "smoke\n```\n</details>\n# Injected" failure.');
     expect(body.match(/^<details>$/gm)).toHaveLength(2);
   });
 

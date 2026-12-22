@@ -3,12 +3,14 @@ package workflow
 import (
 	"maps"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/semverutil"
 	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/goccy/go-yaml/token"
 )
 
 var runtimeSetupLog = logger.New("workflow:runtime_setup")
@@ -20,45 +22,48 @@ func cloneRuntimeRequirements(requirements []RuntimeRequirement) []RuntimeRequir
 	cloned := make([]RuntimeRequirement, len(requirements))
 	copy(cloned, requirements)
 	for i, req := range cloned {
-		if req.ExtraFields == nil {
-			continue
-		}
-		extraFields := make(map[string]any, len(req.ExtraFields))
-		maps.Copy(extraFields, req.ExtraFields)
-		cloned[i].ExtraFields = extraFields
+		cloned[i].Runtime = cloneRuntime(req.Runtime)
+		cloned[i].ExtraFields = maps.Clone(req.ExtraFields)
 	}
 	return cloned
 }
 
-func detectRuntimeRequirementsCached(workflowData *WorkflowData) []RuntimeRequirement {
+func (c *compilation) detectRuntimeRequirementsCached(workflowData *WorkflowData) []RuntimeRequirement {
 	if workflowData == nil {
 		return nil
 	}
-	if workflowData.CachedRuntimeRequirementsSet {
-		return cloneRuntimeRequirements(workflowData.CachedRuntimeRequirements)
+	if c == nil {
+		return DetectRuntimeRequirements(workflowData)
 	}
-	requirements := DetectRuntimeRequirements(workflowData)
-	workflowData.CachedRuntimeRequirements = cloneRuntimeRequirements(requirements)
-	workflowData.CachedRuntimeRequirementsSet = true
-	return cloneRuntimeRequirements(workflowData.CachedRuntimeRequirements)
+	cache := c.compileState.cache
+	if cache == nil {
+		return detectRuntimeRequirements(workflowData, c.version)
+	}
+	if !cache.runtimesReady {
+		cache.runtimeRequirements = detectRuntimeRequirements(workflowData, c.version)
+		cache.runtimesReady = true
+	}
+	return cloneRuntimeRequirements(cache.runtimeRequirements)
 }
 
 // DetectRuntimeRequirements analyzes workflow data to detect required runtimes
 func DetectRuntimeRequirements(workflowData *WorkflowData) []RuntimeRequirement {
+	return detectRuntimeRequirements(workflowData, GetVersion())
+}
+
+func detectRuntimeRequirements(workflowData *WorkflowData, version string) []RuntimeRequirement {
 	runtimeSetupLog.Print("Detecting runtime requirements from workflow data")
 	requirements := make(map[string]*RuntimeRequirement) // map of runtime ID -> requirement
 
 	// Detect from custom steps
-	if workflowData.CustomSteps != "" {
-		detectFromCustomSteps(workflowData.CustomSteps, requirements)
-	}
+	detectFromCustomSteps(workflowData.Steps, requirements, version)
 
 	// Detect from MCP server configurations
-	if workflowData.ParsedTools != nil {
-		detectFromMCPConfigs(workflowData.ParsedTools, requirements)
+	if workflowData.Tools != nil {
+		detectFromMCPConfigs(workflowData.Tools, requirements)
 	}
-	if workflowData.MCPScripts != nil {
-		detectFromMCPScripts(workflowData.MCPScripts, requirements)
+	if workflowData.MCPScripts.Enabled() {
+		detectFromMCPScripts(&workflowData.MCPScripts, requirements)
 	}
 	detectFromInlineEngineDriver(workflowData, requirements)
 
@@ -96,19 +101,29 @@ func DetectRuntimeRequirements(workflowData *WorkflowData) []RuntimeRequirement 
 		}
 	}
 
-	// Detect runtimes required by LSP server configurations.
+	// Detect runtimes required by the agent's LSP servers, not the isolated analysis job.
 	// Each known LSP server declares the runtime it needs (e.g. "go" for gopls,
-	// "ruby" for solargraph). Feeding these through the runtime manager ensures
+	// "node" for npm-based servers). Feeding these through the runtime manager ensures
 	// the runtime is set up via a properly SHA-pinned setup action rather than
 	// relying on whatever version happens to be pre-installed on the runner.
-	if len(workflowData.LSP) > 0 {
-		detectFromLSPServers(workflowData.LSP, requirements)
+	settings := &workflowData.EffectiveTools().LSP
+	detectFromLSPServers(settings.AgentServers, requirements)
+	if settings.MCPEnabled() {
+		if nodeRuntime := findRuntimeByID("node"); nodeRuntime != nil {
+			updateRequiredRuntime(nodeRuntime, string(constants.DefaultNodeVersion), requirements)
+		}
+		for _, name := range settings.MCPBackends {
+			backend := lspMCPBackends[name]
+			if backend.RuntimeID == "" {
+				continue
+			}
+			if runtime := findRuntimeByID(backend.RuntimeID); runtime != nil {
+				updateRequiredRuntime(runtime, "", requirements)
+			}
+		}
 	}
 
-	// Apply runtime overrides from frontmatter
-	if workflowData.Runtimes != nil {
-		applyRuntimeOverrides(workflowData.Runtimes, requirements)
-	}
+	applyRuntimeOverrides(workflowData.Runtimes.Merged, requirements)
 
 	// Add Python as dependency when uv is detected (uv requires Python)
 	if _, hasUV := requirements["uv"]; hasUV {
@@ -143,14 +158,11 @@ func DetectRuntimeRequirements(workflowData *WorkflowData) []RuntimeRequirement 
 // requiresNodeForEngineHarness returns true when workflow runtime setup must ensure Node.js
 // for engine.harness execution based on current engine wrapper support.
 func requiresNodeForEngineHarness(workflowData *WorkflowData) bool {
-	if workflowData == nil || workflowData.EngineConfig == nil || workflowData.EngineConfig.HarnessScript == "" {
+	if workflowData == nil || workflowData.Engine == nil || workflowData.Engine.HarnessScript == "" {
 		return false
 	}
 
-	engineID := workflowData.EngineConfig.ID
-	if engineID == "" {
-		engineID = workflowData.AI
-	}
+	engineID := workflowData.Engine.ID
 	if engineID == "" {
 		engineID = string(constants.DefaultEngine)
 	}
@@ -169,50 +181,33 @@ func requiresNodeForEngineHarness(workflowData *WorkflowData) bool {
 // This does not apply when engine.command is set (e.g., "ts-node driver.ts"), since those
 // configurations manage their own TypeScript toolchain independently.
 func requiresNode24ForTypeScriptSDKDriver(workflowData *WorkflowData) bool {
-	if workflowData == nil || workflowData.EngineConfig == nil {
+	if workflowData == nil || workflowData.Engine == nil {
 		return false
 	}
-	if !workflowData.EngineConfig.CopilotSDK {
+	if !workflowData.Engine.CopilotSDK {
 		return false
 	}
 	// engine.command takes precedence; the user manages the toolchain explicitly.
-	if workflowData.EngineConfig.Command != "" {
+	if workflowData.Engine.Command != "" {
 		return false
 	}
-	ext := filepath.Ext(workflowData.EngineConfig.Driver)
+	ext := filepath.Ext(workflowData.Engine.Driver)
 	return strings.EqualFold(ext, ".ts") || strings.EqualFold(ext, ".mts")
 }
 
 func detectFromInlineEngineDriver(workflowData *WorkflowData, requirements map[string]*RuntimeRequirement) {
-	if workflowData == nil || workflowData.EngineConfig == nil || workflowData.EngineConfig.InlineDriver == nil {
+	if workflowData == nil || workflowData.Engine == nil || workflowData.Engine.InlineDriver == nil {
 		return
 	}
 
-	runtime := findRuntimeByID(workflowData.EngineConfig.InlineDriver.Runtime)
+	runtime := findRuntimeByID(workflowData.Engine.InlineDriver.Runtime)
 	if runtime != nil {
 		updateRequiredRuntime(runtime, "", requirements)
 	}
 }
 
-// detectFromCustomSteps scans custom steps YAML for runtime commands
-func detectFromCustomSteps(customSteps string, requirements map[string]*RuntimeRequirement) {
-	workflowLog.Print("Scanning custom steps for runtime commands")
-	lines := strings.SplitSeq(customSteps, "\n")
-	for line := range lines {
-		// Look for run: commands
-		if strings.Contains(line, "run:") {
-			// Extract the command part
-			parts := strings.SplitN(line, "run:", 2)
-			if len(parts) == 2 {
-				cmdLine := strings.TrimSpace(parts[1])
-				detectRuntimeFromCommand(cmdLine, requirements)
-			}
-		}
-	}
-}
-
 // detectRuntimeFromCommand scans a command string for runtime indicators
-func detectRuntimeFromCommand(cmdLine string, requirements map[string]*RuntimeRequirement) {
+func detectRuntimeFromCommand(cmdLine string, requirements map[string]*RuntimeRequirement, version string) {
 	// Split by common shell delimiters and operators
 	words := strings.FieldsFunc(cmdLine, func(r rune) bool {
 		return r == ' ' || r == '|' || r == '&' || r == ';' || r == '\n' || r == '\t'
@@ -222,7 +217,7 @@ func detectRuntimeFromCommand(cmdLine string, requirements map[string]*RuntimeRe
 	for i := range len(words) - 1 {
 		if strings.EqualFold(words[i], "gh") && strings.EqualFold(words[i+1], "aw") {
 			if runtime := findRuntimeByID("gh-aw"); runtime != nil {
-				updateRequiredRuntime(runtime, getDefaultGhAWRuntimeVersion(), requirements)
+				updateRequiredRuntime(runtime, getDefaultGhAWRuntimeVersion(version), requirements)
 			}
 			break
 		}
@@ -258,8 +253,7 @@ func detectRuntimeFromCommand(cmdLine string, requirements map[string]*RuntimeRe
 
 // getDefaultGhAWRuntimeVersion returns the default gh-aw runtime version to inject.
 // Release builds use the released compiler version; dev builds use the current build version.
-func getDefaultGhAWRuntimeVersion() string {
-	version := GetVersion()
+func getDefaultGhAWRuntimeVersion(version string) string {
 	if version == "" {
 		return "dev"
 	}
@@ -272,8 +266,7 @@ func detectFromMCPConfigs(tools *ToolsConfig, requirements map[string]*RuntimeRe
 		return
 	}
 
-	allTools := tools.ToMap()
-	workflowLog.Printf("Scanning %d MCP configurations for runtime commands", len(allTools))
+	workflowLog.Printf("Scanning %d MCP configurations for runtime commands", len(tools.Custom))
 
 	// Scan custom MCP tools for runtime commands
 	// Skip containerized MCP servers as they don't need host runtime setup
@@ -320,9 +313,9 @@ func detectFromMCPScripts(mcpScripts *MCPScriptsConfig, requirements map[string]
 
 // detectFromLSPServers adds runtime requirements for the runtimes needed by configured
 // LSP servers. Each entry in lspInstallSpecs declares the runtime ID it needs (e.g.
-// "go" for gopls, "ruby" for solargraph, "node" for npm-based servers). Feeding these
+// "go" for gopls, "node" for npm-based servers). Feeding these
 // through the runtime manager ensures that the runtime is set up via a properly
-// SHA-pinned setup action (e.g. actions/setup-go, ruby/setup-ruby) and with a pinned
+// SHA-pinned setup action (e.g. actions/setup-go, actions/setup-node) and with a pinned
 // version, rather than relying on whatever happens to be pre-installed on the runner.
 func detectFromLSPServers(lsp map[string]LSPServerConfig, requirements map[string]*RuntimeRequirement) {
 	if len(lsp) == 0 {
@@ -428,4 +421,21 @@ func isCustomImageRunner(runsOn string) bool {
 
 	// Multi-line value (array or object form) — always treat as custom image runner.
 	return true
+}
+
+func detectFromCustomSteps(steps stepList, requirements map[string]*RuntimeRequirement, version string) {
+	for _, step := range steps {
+		run, ok := step["run"].(string)
+		if !ok {
+			continue
+		}
+		// Runtime inference historically scanned only the run: line. Quoted
+		// commands stay inline, but literal block payloads did not participate.
+		if token.IsNeedQuoted(run) {
+			run = strconv.Quote(run)
+		} else if strings.ContainsAny(run, "\r\n") {
+			continue
+		}
+		detectRuntimeFromCommand(run, requirements, version)
+	}
 }

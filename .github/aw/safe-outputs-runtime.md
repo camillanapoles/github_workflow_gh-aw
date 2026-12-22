@@ -19,8 +19,12 @@ Decision-model usage remains part of normal proxy accounting.
 
 **Per-handler modifiers** — most handlers accept `max`, `github-token`, `github-app`, and `staged` to override the global equivalents for that one output type. Two extras:
 
-- `issue-intent:` (boolean) on `close-issue`, `set-issue-type`, `set-issue-field`, `assign-to-user`, and `assign-to-agent` — enables issue-intent metadata (rationale/confidence/suggest) fields and their schema requirements on that tool's payload.
+- `issue-intent:` (boolean, experimental, default `false`) on `close-issue`, `add-labels`, `set-issue-type`, `set-issue-field`, `assign-to-user`, and `assign-to-agent` — `true` opts in to issue-intent metadata (rationale/confidence/suggest) fields and their schema requirements on that tool's payload.
 - `normalize-closing-keywords:` (boolean) on body-carrying handlers (`create-issue`, `add-comment`, `create-pull-request`, …) — strips backticks around recognized issue-closing keywords so they stay active.
+
+Before configuring custom jobs, scripts, actions, global options, or reading output variables, read the complete entry below for parameters, permissions, and failure behavior.
+
+<!-- instruction-prefix-end -->
 
 - `jobs:` - Custom safe-output jobs registered as MCP tools for third-party integrations
 
@@ -96,7 +100,7 @@ Decision-model usage remains part of normal proxy accounting.
 
   Resolved at compile time — the compiler fetches `action.yml`, parses inputs, and exposes them as MCP tool parameters. The agent calls the action by its normalized name (dashes → underscores). Each action runs as an injected step in the safe-outputs job. Local actions (`./path/to/action`) are also supported.
 
-- `claim-adapters:` - Work-queue custom claim delivery adapters, each bound to one independently-verified effect (object)
+- `claim-adapters:` - Work-queue custom Claim effect adapters, each bound to one declared effect (object)
 
   ```yaml
   safe-outputs:
@@ -110,7 +114,7 @@ Decision-model usage remains part of normal proxy accounting.
           body: review_body
   ```
 
-  Binds a work-queue worker's Claim output to a trusted, independently verified effect: prepared/script claim handlers never receive write credentials directly, and the safe-outputs handler applies and verifies the effect afterward instead of trusting job success. `effect-type` selects a native builtin (`create_issue` … `replace_label`, restricted to that handler's own fields) or a generic `github_rest`/`git_tree`/`github_graphql` effect, each requiring its matching `request`/`verifier`, `git-tree`, or `graphql` sub-config. `field-map` maps declared effect fields to adapter-supplied source fields; `expected` fixes literal field values instead of mapping them; a field cannot use both. `verifier-id` names the immutable effect-contract verifier (defaults to the normalized adapter name) and must not collide with an enabled native verifier for the same effect. See [work-queue.md](work-queue.md) for the Claim lifecycle this binds into.
+  Binds a work-queue worker's Claim output to one trusted effect: prepared/script claim handlers never receive write credentials directly; the safe-outputs handler applies the effect only while the Claim is open and bound to the run, and records it in the Claim's Completion. `effect-type` selects a native builtin (`create_issue` … `replace_label`, restricted to that handler's own fields) or a generic `github_rest`/`git_tree`/`github_graphql` effect, each requiring its matching `request`, `git-tree`, or `graphql` sub-config. `field-map` maps declared effect fields to adapter-supplied source fields; `expected` fixes literal field values instead of mapping them; a field cannot use both. `verifier` and `verifier-id` are accepted for compatibility and ignored. See [work-queue.md](work-queue.md) for the Claim lifecycle this binds into.
 
 **Global Safe Output Configuration:**
 - `github-token:` - Custom GitHub token for all safe output jobs
@@ -291,6 +295,7 @@ Fields that influence permission computation (`add-comment.discussions`, `hide-c
 - `needs:` - Additional custom workflow jobs the safe-outputs job depends on (array)
   - Example: `needs: [secrets_fetcher]`
   - Use when the safe-outputs job requires outputs from a custom job defined in `jobs:`
+  - A dependency alone is not a publication-success gate: generated status-function conditions such as `!cancelled()` may still run after a dependency fails. Require its successful result and current-attempt decision through additive `jobs.safe_outputs.if`; inspect the compiled graph and condition, including partial-rerun protections.
 - `environment:` - Override the GitHub deployment environment for the safe-outputs job (string)
   - Defaults to the top-level `environment:` field when not specified
   - Use when the main job and safe-outputs job need different deployment environments for protection rules
@@ -326,6 +331,7 @@ Fields that influence permission computation (`add-comment.discussions`, `hide-c
     - `runs-on:` - Runner override for the detection job (defaults to `agent.runs-on`)
     - `continue-on-error:` - When `true` (default), detection failures emit a warning and proceed with a `needs-review` label; when `false`, failures block safe outputs (boolean or expression)
     - `report-as-issue:` - When `true` (default), detection warnings/failures create or update the `[aw] Detection Runs` tracking issue; set `false` to keep detection and its enforcement active while skipping the tracking issue (results stay visible in Actions run diagnostics) (boolean). While enabled with runnable detection, the `conclusion` job requests `issues: write` (as does its token when `safe-outputs.github-app` is configured, so the App needs **Issues: write**); reusable-workflow callers must grant it through the caller chain. `false` drops only this detection-specific grant; other issue-writing outputs can still require it.
+  - `upload-asset` publication requires an accepted detection verdict when threat detection is enabled. Detection warnings or failures skip the upload even with `continue-on-error: true`. If an `enabled:` expression evaluates to `false` at runtime, the skipped detection job does not block the upload.
   - Example to disable AI-based detection (use custom steps only):
 
     ```yaml

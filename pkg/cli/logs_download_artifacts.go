@@ -17,7 +17,7 @@ import (
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/fileutil"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 // buildRepoFlag returns the "-R" flag value for gh commands given the owner,
@@ -94,6 +94,10 @@ func isDockerBuildArtifact(name string) bool {
 // listRunArtifactNames returns the names of all artifacts for the given workflow run
 // by querying the GitHub Actions API. Returns an error if the API call fails.
 func listRunArtifactNames(ctx context.Context, runID int64, owner, repo, hostname string, verbose bool) ([]string, error) {
+	return queryRunArtifactNames(ctx, runID, owner, repo, hostname, verbose, ".artifacts[].name")
+}
+
+func queryRunArtifactNames(ctx context.Context, runID int64, owner, repo, hostname string, verbose bool, selector string) ([]string, error) {
 	var endpoint string
 	if owner != "" && repo != "" {
 		endpoint = fmt.Sprintf("repos/%s/%s/actions/runs/%d/artifacts", owner, repo, runID)
@@ -101,7 +105,7 @@ func listRunArtifactNames(ctx context.Context, runID int64, owner, repo, hostnam
 		endpoint = fmt.Sprintf("repos/{owner}/{repo}/actions/runs/%d/artifacts", runID)
 	}
 
-	args := []string{"api", "--paginate", endpoint, "--jq", ".artifacts[].name"}
+	args := []string{"api", "--paginate", endpoint, "--jq", selector}
 	if hostname != "" {
 		args = append(args, "--hostname", hostname)
 	}
@@ -111,7 +115,7 @@ func listRunArtifactNames(ctx context.Context, runID int64, owner, repo, hostnam
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("Listing artifacts: gh "+strings.Join(args, " ")))
 	}
 
-	cmd := workflow.ExecGHContext(ctx, args...)
+	cmd := ghcli.ExecGHContext(ctx, args...)
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("failed to list artifacts for run %d: %w", runID, err)
@@ -155,7 +159,7 @@ func downloadArtifactsByName(ctx context.Context, opts downloadArtifactsOptions,
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Downloading artifact: "+name))
 		}
 
-		cmd := workflow.ExecGHContext(ctx, args...)
+		cmd := ghcli.ExecGHContext(ctx, args...)
 		cmdOutput, cmdErr := cmd.CombinedOutput()
 		if cmdErr != nil {
 			_ = os.RemoveAll(stagingDir)
@@ -243,7 +247,7 @@ func retryCriticalArtifact(ctx context.Context, opts downloadArtifactsOptions, r
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Retrying download for missing artifact: "+name))
 	}
 
-	retryCmd := workflow.ExecGHContext(ctx, retryArgs...)
+	retryCmd := ghcli.ExecGHContext(ctx, retryArgs...)
 	retryOutput, retryErr := retryCmd.CombinedOutput()
 	if retryErr != nil {
 		_ = os.RemoveAll(stagingDir)
@@ -313,7 +317,7 @@ func logVerboseDownloadSummary(opts downloadArtifactsOptions) {
 	} else {
 		fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("Artifact file count: %d", fileCount)))
 		for _, f := range firstFiles {
-			fmt.Fprintln(os.Stderr, console.FormatVerboseMessage("  • "+f))
+			fmt.Fprintln(os.Stderr, console.FormatListItem(f))
 		}
 		if fileCount > len(firstFiles) {
 			fmt.Fprintln(os.Stderr, console.FormatVerboseMessage(fmt.Sprintf("  … %d more files omitted", fileCount-len(firstFiles))))

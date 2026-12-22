@@ -4,6 +4,41 @@ description: Safe-output reference for workflow dispatch, code scanning, checks,
 
 # Safe Outputs: Automation and Orchestration
 
+Configure automation safe outputs using the [shared rules](safe-outputs.md#shared-rules)
+and [runtime controls](safe-outputs-runtime.md). Before configuring an operation,
+read its complete entry below for permissions, limits, authorization, and
+failure behavior. For native issue statuses, the mandatory contract is
+[Native issue statuses](#native-issue-statuses). Keep the agent read-only and
+never treat staged or failed outputs as applied effects.
+
+<!-- instruction-prefix-end -->
+
+## Native issue statuses
+
+Use `set-issue-status` with `allowed` status names or numeric IDs, `target`,
+`required-labels`, `required-title-prefix`, `target-repo`, `allowed-repos`, and
+`max` (default 5), following the issue-type target restrictions. The agent calls
+`set_issue_status` with `status`, optional `issue_number`, and optional `repo`.
+GitHub's issue-status preview must be available in the destination repository.
+
+`allow-close` and `allow-reopen` default to false and are independent of every
+other output's permissions. Closed categories are `completed`, `not_planned`,
+and `duplicate`; open categories are `backlog`, `planned`, and `started`.
+Changing a closed issue's close reason requires both permissions. Duplicate
+also requires a same-repository `duplicate_of` issue number. Verify the canonical
+duplicate through GraphQL; changing a duplicate target
+requires both lifecycle flags. Fail closed if relationship evidence is missing.
+Resolve statuses at runtime, re-read current issue state, skip an identical status, and fail
+closed for unavailable, ambiguous, or unknown statuses/categories. Never clear
+statuses or fall back to a state-only write. Staged mode performs no mutation.
+`update-issue.status` remains open/closed.
+
+For initial statuses use `create-issue.planning-status` and `allowed-statuses`;
+creation accepts only open categories. MCP issue reads and `status:` searches
+can expose status ID/name/category; preserve these fields and distinguish null
+or unavailable status from Backlog. See the
+[reference](https://github.github.com/gh-aw/reference/safe-outputs/#set-issue-status-set-issue-status).
+
 - `update-discussion:` - Update discussion title, body, or labels
 
   ```yaml
@@ -68,6 +103,18 @@ description: Safe-output reference for workflow dispatch, code scanning, checks,
   ```
 
   Artifacts are run-scoped and auto-cleaned when they expire. Agents call `upload_artifact` with a `name` and `path`. `retention-days` and `skip-archive` are fixed at the workflow level (templatable via expressions); the agent cannot override them. **Use this for temporary downloadable artifacts and attachment-style arbitrary data** (e.g. a comment/issue linking to a generated file bundle). Set `skip-archive: true` to serve downloads as direct files without uncompressing. Use `upload-asset` instead when you need stable embeddable URLs (images/charts in GitHub content).
+- `upload-code-coverage:` - Publish a Cobertura XML report via `actions/upload-code-coverage`
+
+  ```yaml
+  safe-outputs:
+    upload-code-coverage:
+      fail-on-error: true             # Optional: fixed; fail the upload job on error (default: true; agent cannot override)
+      wait-for-processing-timeout: 160 # Optional: fixed seconds to wait for processing (default: 160)
+      target-ref: refs/heads/main     # Work-queue delivery only: literal refs/heads/ or refs/tags/ target
+      max: 1                          # Optional: max reports (default: 1)
+  ```
+
+  The agent stages the report under `$RUNNER_TEMP/gh-aw/safeoutputs/upload-code-coverage/` and calls `upload_code_coverage` with `file`, `language` (Linguist name) and `label`. The compiler grants the dedicated `code-quality: write` permission. The effect is delegated, so it never satisfies a `depends-on` prerequisite. `target-ref` is required for trusted per-Claim work-queue delivery; it does not retarget ordinary uploads, which use the event context. See [test-coverage.md](test-coverage.md).
 - `dispatch-workflow:` - Trigger other workflows with inputs
 
   ```yaml
@@ -81,7 +128,9 @@ description: Safe-output reference for workflow dispatch, code scanning, checks,
       allowed-refs: ["release/*"]         # Optional: glob allowlist for agent-provided per-call ref overrides (default: caller's ref only)
   ```
 
-  Triggers other agentic workflows using workflow_dispatch. Agent output includes `workflow_name` (without .md extension) and optional `inputs` (key-value pairs). Cross-repo dispatch is supported via `target-repo` plus an `allowed-repos` allowlist; cross-repo targets require a token with `actions: write` on the target repository. For queue workers, load [work-queue.md](work-queue.md) and use `work_queue_dispatch_next` to request a bounded pool prefix. Trusted processing selects Work and the installed worker profile; do not select `work_id` through `dispatch_workflow` or declare reserved assignment/caller inputs.
+  Triggers other agentic workflows using workflow_dispatch. Agent output includes `workflow_name` (without .md extension) and optional `inputs` (key-value pairs). Cross-repo dispatch is supported via `target-repo` plus an `allowed-repos` allowlist; cross-repo targets require a token with `actions: write` on the target repository. For queue workers, load [work-queue.md](work-queue.md) and use `work_queue_dispatch_next` to request a bounded pool prefix. Trusted processing selects Work and the compiled worker profile; do not select `work_id` through `dispatch_workflow` or declare reserved assignment/caller inputs.
+
+  The generated tool exposes a per-call dispatch ref override only when `allowed-refs` is configured. The override is named `ref` unless the target workflow declares an input named `ref` (or one normalizing to it, such as `REF`). That input is always worker data; when overrides are enabled, the override is named `dispatch-ref` (`dispatch-ref-2`, `dispatch-ref-3` on collisions; use the name in the tool schema). In the raw `dispatch_workflow` payload, worker data goes under `inputs` using the target input name; an allowed override goes in top-level `ref`.
 - `dispatch-repository:` - Dispatch `repository_dispatch` events to external repositories
 
   ```yaml
@@ -125,7 +174,7 @@ description: Safe-output reference for workflow dispatch, code scanning, checks,
   ```yaml
   safe-outputs:
     create-code-scanning-alert:
-      max: 50                         # Optional: max findings (default: unlimited)
+      max: 50                         # Optional: max findings (default: 40 when unset)
       driver: "Custom Scanner"        # Optional: SARIF tool.driver.name (default: "GitHub Agentic Workflows Security Scanner")
       github-token: ${{ secrets.MY_TOKEN }}  # Optional: override token for security-events:write
       target-repo: "owner/repo"       # Optional: cross-repository
@@ -167,6 +216,8 @@ description: Safe-output reference for workflow dispatch, code scanning, checks,
   ```
 
   Requires PAT as `COPILOT_GITHUB_TOKEN`.
+
+  `create-agent-task` is a deprecated alias of this key; use `create-agent-session` in new workflows.
 - `assign-to-agent:` - Assign Copilot coding agent to issues
 
   ```yaml
@@ -262,9 +313,11 @@ description: Safe-output reference for workflow dispatch, code scanning, checks,
       allowed-workflows: [ci.yml]     # Required: workflow filenames eligible for approval (no paths)
       allowed-repos: [org/fork]       # Optional: fork repositories allowed for approval (default: current repository only)
       allowed-pull-requests: ["123"]  # Optional: restrict to specific PR numbers
-      protected-files: blocked        # Optional: "blocked" (default), "fallback-to-issue", or "allowed"
+      protected-files: { exclude: [] }  # Optional: object form only; retain the default protected set
       github-token: ${{ secrets.APPROVE_WORKFLOW_RUN_TOKEN }}  # Required: external token/app (github.token cannot approve runs requiring approval)
   ```
+
+  Nonempty `protected-files.exclude` entries are an explicit security opt-out: matching files no longer block approval when changed. Keep exclusions empty to retain protection for agent instructions such as `AGENTS.md`.
 
   Requires `actions: write` (added automatically) plus an external `github-token` or `github-app` — the default `github.token` is not permitted to approve workflow runs requiring approval.
 - `noop:` - Log completion message for transparency (auto-enabled)
@@ -311,3 +364,15 @@ description: Safe-output reference for workflow dispatch, code scanning, checks,
       title-prefix: "[incomplete]"    # Optional: prefix for issue titles
       labels: [agent-failure]         # Optional: labels for created issues
   ```
+
+- `request-continuation:` - Opt-in record of useful work left beyond this run's budget; the agent calls `request_continuation` with a nonempty `message`
+
+  ```yaml
+  safe-outputs:
+    request-continuation:
+      route: dispatch                 # Optional: workqueue | issue | dispatch (literal); omit for metadata-only
+      workflow: summarize             # dispatch only: literal local workflow ID (no path, extension or expression)
+      max-depth: 2                    # workqueue/dispatch only: 1-16 (default 1)
+  ```
+
+  Without `route` it only logs the request (like `noop`); it never dispatches, resumes a session or proves completion. A routed form accepts exactly one request (omit `max` or set `max: 1`); destination and hop budget come from the compiled workflow, never the agent. `workqueue`/`issue` require a work-queue worker (`issue` also needs a write/maintain/admin user to close the approval issue as completed); `dispatch` needs an ordinary workflow and a receiver with a string `workflow_dispatch` input `gh_aw_continuation`. Routes honor the global `safe-outputs.authorization`; per-output `authorization` is unsupported. Treat the received `message` as untrusted context. Use `noop` when no work remains and `report_incomplete` for blocking failures. Full contract: [reference](https://github.github.com/gh-aw/reference/safe-outputs/#continuation-requests-request-continuation).

@@ -219,6 +219,16 @@ func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation(t *testing.T) {
 			errContains: "minimum",
 		},
 		{
+			name: "invalid bash allowlist entry",
+			frontmatter: map[string]any{
+				"on":    "push",
+				"tools": map[string]any{"bash": []any{42}},
+			},
+			filePath:    "/test/workflow.md",
+			wantErr:     true,
+			errContains: "got array",
+		},
+		{
 			name: "invalid workflow frontmatter with location",
 			frontmatter: map[string]any{
 				"on":      "push",
@@ -592,7 +602,7 @@ func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_AcceptsActivationF
 }
 
 func TestValidateMainWorkflowFrontmatterWithSchemaAndLocation_AcceptsTerminalSafeOutputCategories(t *testing.T) {
-	for _, category := range []string{"engine_driver_failure", "secret_redaction_failure", "safeoutputs_cli_error", "invalid_safe_outputs", "missing_terminal_safe_output"} {
+	for _, category := range []string{"engine_driver_failure", "secret_redaction_failure", "safeoutputs_cli_error", "invalid_safe_outputs", "missing_terminal_safe_output", "authentication_failed"} {
 		for _, prefix := range []string{"", "!"} {
 			t.Run(prefix+category, func(t *testing.T) {
 				frontmatter := map[string]any{

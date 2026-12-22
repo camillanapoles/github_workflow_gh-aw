@@ -45,6 +45,42 @@ func TestHandleBatchToolErrorPropagatesInStrictMode(t *testing.T) {
 	}
 }
 
+func TestShellcheckCancellationOverridesNonStrictAndEarlierErrors(t *testing.T) {
+	originalShellcheck := runBatchShellcheckOnLockFilesAndResources
+	originalYamllint := runBatchYamllintOnFiles
+	t.Cleanup(func() {
+		runBatchShellcheckOnLockFilesAndResources = originalShellcheck
+		runBatchYamllintOnFiles = originalYamllint
+	})
+	earlier := errors.New("earlier scanner error")
+	runBatchYamllintOnFiles = func([]string, bool, bool) error { return earlier }
+	for _, cancellation := range []error{context.Canceled, context.DeadlineExceeded} {
+		for _, strict := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v/strict=%t", cancellation, strict), func(t *testing.T) {
+				wrapped := fmt.Errorf("scan interrupted: %w", cancellation)
+				require.ErrorIs(t, handleBatchToolError("shellcheck", wrapped, strict, false), cancellation)
+				runBatchShellcheckOnLockFilesAndResources = func(context.Context, []string, []workflow.ShellScriptResource, bool, bool) error {
+					return wrapped
+				}
+				opts := batchToolsOptions{
+					filterResult: func(tool string, err error) error {
+						if tool == "shellcheck" {
+							return nil
+						}
+						return err
+					},
+				}
+				config := CompileConfig{Shellcheck: true, Yamllint: true, Strict: strict}
+				_, err := runBatchExternalTools(context.Background(), config, opts, &CompilationStats{}, &[]ValidationResult{})
+				require.ErrorIs(t, err, cancellation)
+				if strict {
+					require.ErrorIs(t, err, earlier)
+				}
+			})
+		}
+	}
+}
+
 // TestRunBatchExternalToolsExecutesSequentialToolsWithoutEarlyAborting verifies the
 // regression this PR fixes: when an early scanner (actionlint) returns an error, every
 // other enabled scanner still runs to completion, in pipeline order, and the first
@@ -87,7 +123,7 @@ func TestRunBatchExternalToolsExecutesSequentialToolsWithoutEarlyAborting(t *tes
 	// The first scanner in pipeline order (actionlint) reports an error. Every
 	// later scanner records its invocation and returns nil so we can assert
 	// they all still ran, in order, after the failure.
-	runBatchActionlintOnFiles = func(_ context.Context, _ []string, _ bool, _ bool) error {
+	runBatchActionlintOnFiles = func(_ context.Context, _ []string, _ bool, _ bool, _ *ActionlintStats) error {
 		calls = append(calls, "actionlint")
 		if failAll {
 			return errors.Join(fakeActionlintErr, errors.New("second actionlint finding"))
@@ -195,7 +231,7 @@ func TestRunBatchExternalToolsExecutesSequentialToolsWithoutEarlyAborting(t *tes
 	require.ErrorContains(t, strictGrantErr, "fake grant finding")
 	require.ErrorIs(t, batchToolErr, fakeActionlintErr, "regular first-error behavior must remain compatible")
 	assert.Equal(t, wantOrder, calls)
-	err := enforceDevelopmentDiagnostics(config, workflow.NewCompiler(), stats, &validationResults, strictGrantErr, batchToolErr)
+	err := enforceDevelopmentDiagnostics(config, workflow.NewCompiler().BatchReport(), stats, &validationResults, strictGrantErr, batchToolErr)
 	require.Error(t, err)
 	require.Len(t, validationResults, 11, "two workflows and one batch result per scanner")
 	assert.True(t, validationResults[0].Valid)

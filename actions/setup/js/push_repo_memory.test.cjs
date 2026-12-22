@@ -159,7 +159,7 @@ describe("push_repo_memory.cjs - trusted daily AIC ledger persistence", () => {
         name: "JSON-only recursive glob",
         fileGlobFilter: "**/*.json",
         allowedExtensions: '[".json", ".jsonl"]',
-        expectedAgentFiles: [],
+        expectedAgentFiles: ["agent.json"],
         coveragePassesFilters: true,
         usagePassesFilters: false,
       },
@@ -281,6 +281,19 @@ describe("push_repo_memory.cjs - validation failure details", () => {
       } else {
         process.env[environmentVariable] = previousSecret;
       }
+    }
+  });
+
+  it("redacts a full installation token when a configured token overlaps one segment", () => {
+    const segment = "overlapping-segment";
+    const token = `ghs_123456_header.${segment}.${"suffix_".repeat(50)}`;
+    const previousToken = process.env.GH_TOKEN;
+    process.env.GH_TOKEN = segment;
+    try {
+      expect(redactFailureSummary(`Failure includes ${token}`)).toBe("Failure includes [REDACTED]");
+    } finally {
+      if (previousToken === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = previousToken;
     }
   });
 
@@ -1749,6 +1762,22 @@ describe("push_repo_memory.cjs - shell injection security tests", () => {
       await main();
 
       expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("ERR_VALIDATION"));
+      expect(mockExecGitSync).not.toHaveBeenCalled();
+    });
+
+    it("should refuse an adaptive routing history branch, as an expression could resolve to one", async () => {
+      process.env.BRANCH_NAME = "memory/adaptive-routing/triage";
+      process.env.TARGET_REPO = "test-owner/test-repo";
+
+      mockFs.existsSync.mockReturnValue(false);
+
+      vi.doMock("fs", () => mockFs);
+      vi.doMock("./git_helpers.cjs", () => ({ execGitSync: mockExecGitSync }));
+
+      const { main } = await import("./push_repo_memory.cjs");
+      await main();
+
+      expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("reserved for adaptive routing histories"));
       expect(mockExecGitSync).not.toHaveBeenCalled();
     });
 

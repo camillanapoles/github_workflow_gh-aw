@@ -33,6 +33,8 @@ const (
 	//	features:
 	//	  awf-diagnostic-logs: true
 	AwfDiagnosticLogsFeatureFlag FeatureFlag = "awf-diagnostic-logs"
+	// CodexDaybreakBlueFeatureFlag requests Daybreak Blue through AWF's OpenAI proxy.
+	CodexDaybreakBlueFeatureFlag FeatureFlag = "codex-daybreak-blue"
 	// ByokCopilotFeatureFlag is a deprecated legacy feature flag for Copilot BYOK mode.
 	// Deprecated: Copilot now enables BYOK behavior by default, so this flag has no effect.
 	//
@@ -91,10 +93,8 @@ const (
 	//	features:
 	//	  dangerously-allow-pull-request-target-forks-all: true
 	DangerouslyAllowPullRequestTargetForksAllFeatureFlag FeatureFlag = "dangerously-allow-pull-request-target-forks-all"
-	// GHAWDetectionFeatureFlag controls the external threat-detect binary detection path.
-	// The external detector is enabled by default. Set this flag to false to use
-	// the legacy inline engine execution path.
-	// The binary version is resolved at runtime via DefaultThreatDetectVersion in version_constants.go.
+	// GHAWDetectionFeatureFlag is deprecated and ignored. Newly compiled workflows
+	// always use bundled detection, regardless of this flag.
 	//
 	// Workflow frontmatter usage:
 	//

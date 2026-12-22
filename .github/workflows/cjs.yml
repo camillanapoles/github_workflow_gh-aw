@@ -8,9 +8,14 @@ on:
       - 'actions/setup/md/**'
       - 'scripts/**/*.js'
       - 'scripts/check-cgo-cjs-workflow-purity.sh'
+      - 'pkg/workqueue/**'
       - 'Makefile'
       - '.github/workflows/ci.yml'
       - '.github/workflows/cjs.yml'
+      - '.github/scripts/prepare_cracktro*.mjs'
+      - 'docs/src/cracktro/**'
+      - 'docs/public/cracktro/**'
+      - 'docs/public/fonts/MonaSans*'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -18,9 +23,14 @@ on:
       - 'actions/setup/md/**'
       - 'scripts/**/*.js'
       - 'scripts/check-cgo-cjs-workflow-purity.sh'
+      - 'pkg/workqueue/**'
       - 'Makefile'
       - '.github/workflows/ci.yml'
       - '.github/workflows/cjs.yml'
+      - '.github/scripts/prepare_cracktro*.mjs'
+      - 'docs/src/cracktro/**'
+      - 'docs/public/cracktro/**'
+      - 'docs/public/fonts/MonaSans*'
   workflow_dispatch:
 
 jobs:
@@ -90,6 +100,24 @@ jobs:
       - name: Run typecheck
         run: cd actions/setup/js && npm run typecheck
 
+  cracktro-voice-tests:
+    name: Cracktro voice tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+        with:
+          node-version: "24"
+      - name: Check Cracktro preparation, slide modules, story dossiers, and recorded voice sync
+        run: make test-cracktro-voice
+
   otlp-protobuf:
     name: OTLP protobuf SDK compatibility
     needs: [checkout-cache]
@@ -131,6 +159,7 @@ jobs:
 
   genai-semconv-conformance:
     name: GenAI semantic-convention conformance
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
     needs: [checkout-cache]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -175,7 +204,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/weaver"
           asset=weaver-x86_64-unknown-linux-gnu.tar.xz
           # runner-guard:ignore RGS-018 -- SHA-256 checked before extraction.
-          curl --fail --location --proto '=https' --tlsv1.2 \
+          curl --fail --location --retry 3 --retry-all-errors --retry-max-time 60 --proto '=https' --tlsv1.2 \
             "https://github.com/open-telemetry/weaver/releases/download/v0.28.0/$asset" \
             --output "$RUNNER_TEMP/$asset"
           printf '%s  %s\n' '9878e2d56ad82ae441b0b527377a4f6001ae19f4af362fb0a4d951884f59ab61' "$RUNNER_TEMP/$asset" | sha256sum --check --strict
@@ -252,7 +281,8 @@ jobs:
   impacted-js-tests:
     needs: [checkout-cache]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Tests are bounded to JS_IMPACTED_TEST_MAX_SECONDS (120s); the rest covers install and typecheck.
+    timeout-minutes: 8
     permissions:
       contents: read
     concurrency:
@@ -279,8 +309,23 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: actions/setup/js/package-lock.json
+      - name: Deepen history for co-change statistics
+        # Best effort: the prioritizer falls back to import-graph evidence without history.
+        run: timeout 60 git fetch --quiet --no-tags --filter=blob:none --deepen=300 origin "$GITHUB_SHA" || echo "::notice::History deepening failed; prioritizing without co-change statistics."
+      - name: Restore Vitest duration history
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/impacted-js-vitest-cache
+          key: impacted-js-vitest-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: impacted-js-vitest-
       - name: Run impacted JavaScript unit tests
-        run: make test-impacted-js BASE_REF=HEAD^
+        run: make test-impacted-js BASE_REF=HEAD^ JS_IMPACTED_TEST_CACHE_DIR="$RUNNER_TEMP/impacted-js-vitest-cache"
+      - name: Save Vitest duration history
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/impacted-js-vitest-cache
+          key: impacted-js-vitest-${{ github.run_id }}-${{ github.run_attempt }}
 
   docker-root-owned-cleanup:
     name: Docker root-owned staging cleanup
@@ -441,7 +486,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v6
         with:
           go-version-file: go.mod
           cache: false

@@ -16,6 +16,8 @@ sandbox:
     id: awf
 tracker-id: daily-reliability-review
 model: router/economy
+model-routing:
+  adaptive: true
 engine:
   id: copilot
   copilot-sdk: true
@@ -33,12 +35,14 @@ tools:
     mode: gh-proxy
     toolsets: [default, issues]
 safe-outputs:
+  request-continuation:
+    max: 1
   mentions: false
   allowed-github-references: []
   create-issue:
     expires: 2d
     title-prefix: "[reliability] "
-    labels: [observability, automated-analysis]
+    labels: [observability, automated-analysis, "backlog:reports"]
     max: 1
     close-older-issues: true
 timeout-minutes: 30
@@ -52,7 +56,7 @@ imports:
   - shared/mcp/sentry.md
   - shared/reporting.md
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: failures_analyzed
     question: Did the agent analyze agentic workflow failures and regressions using Sentry traces?
@@ -112,7 +116,7 @@ Order findings by:
 - Use the narrowest time window that still captures the last 24 hours.
 - Prefer current-run and current-day evidence over historical anecdotes.
 - Use `get_trace_details` to verify trace continuity before drawing conclusions.
-- If `search_events` is unavailable, fall back to `list_events` and filter client-side.
+- Without an embedded provider, call `search_traces` with direct Sentry query syntax, explicit fields, and sort. If Sentry is unavailable, call `noop` with a short explanation and stop.
 
 ## Output
 

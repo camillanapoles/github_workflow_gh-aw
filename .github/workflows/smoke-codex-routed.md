@@ -39,10 +39,10 @@ safe-outputs:
     group: true
     close-older-issues: true
     close-older-key: "smoke-codex-routed"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
 timeout-minutes: 10
 features:
-  gh-aw-detection: false
+  system-prompt: lazy
 sandbox:
   agent:
     id: awf
@@ -62,6 +62,7 @@ post-steps:
           executionOutcome: process.env.SMOKE_EXECUTION,
           allowedModels: ["gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol"],
           mainEndpoint: "/responses",
+          expectedSelectionSource: "router",
           expectSelectedEffort: "max",
           expectRequestedEffortMatchesSelection: true,
         });

@@ -65,14 +65,18 @@ func TestCompiledDriveMemoryPersistenceModes(t *testing.T) {
 						jobs := compiled["jobs"].(map[string]any)
 						agent := extractJobSection(content, "agent")
 						if dryRun || restoreOnly {
+							assert.Contains(t, agent, "drives: read")
 							assert.Contains(t, agent, "write: false")
 							assert.NotContains(t, content, "actions/gh-drives-preview/commit@")
 							assert.NotContains(t, jobs, updateDriveMemoryJobName)
 						} else if detection == "false" {
+							assert.Contains(t, agent, "drives: write")
 							assert.Contains(t, agent, "write: true")
 							assert.Contains(t, agent, "actions/gh-drives-preview/commit@")
 							assert.NotContains(t, jobs, updateDriveMemoryJobName)
 						} else {
+							assert.Contains(t, agent, "drives: read")
+							assert.Contains(t, extractJobSection(content, updateDriveMemoryJobName), "drives: write")
 							assert.Contains(t, agent, "write: false")
 							assert.NotContains(t, agent, "actions/gh-drives-preview/commit@")
 							publisher := jobs[updateDriveMemoryJobName].(map[string]any)
@@ -110,9 +114,9 @@ Read the saved drive state and persist this admitted run's notes.
 	require.NoError(t, os.WriteFile(path, []byte(source), 0600))
 	compiler := NewCompiler()
 	compiler.gitRoot = dir
-	compiler.SetSkipValidation(true)
-	compiler.SetGHESCompat(ghes)
-	compiler.SetDryRun(dryRun)
+	compiler.skipValidation = true
+	compiler.ghesCompatFromCLI = ghes
+	compiler.dryRun = dryRun
 	require.NoError(t, compiler.CompileWorkflow(path))
 	content, err := os.ReadFile(filepath.Join(dir, "drive.lock.yml"))
 	require.NoError(t, err)

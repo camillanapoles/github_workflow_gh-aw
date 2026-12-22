@@ -3,14 +3,14 @@ package workflow
 import (
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"strings"
-	"sync"
 
+	"github.com/github/gh-aw/actions/setup"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/syncutil"
 	"github.com/github/gh-aw/pkg/workflow/actionslanguageservice"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -21,7 +21,7 @@ var sampleRuntimeExpressionPattern = actionslanguageservice.Pattern{}
 // sampleRuntimeExpressionPlaceholder is the sentinel substituted for any
 // sample value that contains a `${{ ... }}` GitHub Actions expression, used
 // for compile-time schema validation only. It is chosen to satisfy every
-// pattern currently declared in pkg/workflow/js/safe_outputs_tools.json that
+// pattern currently declared in actions/setup/js/safe_outputs_tools.json that
 // accepts an `aw_`-prefixed temporary id (3-12 chars after the prefix).
 const sampleRuntimeExpressionPlaceholder = "aw_sample"
 
@@ -60,9 +60,7 @@ type toolSchemaEntry struct {
 // compiledToolSchemas caches the per-tool jsonschema.Schema parsed from the
 // embedded safe_outputs_tools.json. Compiled lazily on first use.
 var (
-	compiledToolSchemasLoader      syncutil.OnceLoader[map[string]toolSchemaEntry]
-	sortedSafeOutputFieldNamesOnce sync.Once
-	sortedSafeOutputFieldNames     []string
+	compiledToolSchemasLoader syncutil.OnceLoader[map[string]toolSchemaEntry]
 )
 
 func getCompiledToolSchemas() (map[string]toolSchemaEntry, error) {
@@ -71,7 +69,7 @@ func getCompiledToolSchemas() (map[string]toolSchemaEntry, error) {
 			Name        string          `json:"name"`
 			InputSchema json.RawMessage `json:"inputSchema"`
 		}
-		if err := json.Unmarshal([]byte(safeOutputsToolsJSONContent), &tools); err != nil {
+		if err := json.Unmarshal([]byte(setup.SafeOutputsTools), &tools); err != nil {
 			return nil, fmt.Errorf("failed to parse safe_outputs_tools.json for samples validation: %w", err)
 		}
 
@@ -167,13 +165,6 @@ func rewriteSchemaRefPaths(node any) bool {
 	return rewrote
 }
 
-func getSortedSafeOutputFieldNames() []string {
-	sortedSafeOutputFieldNamesOnce.Do(func() {
-		sortedSafeOutputFieldNames = sliceutil.SortedKeys(safeOutputFieldMapping)
-	})
-	return sortedSafeOutputFieldNames
-}
-
 // validateSafeOutputsSamples validates every `samples` entry on every
 // enabled safe-output handler against the corresponding MCP tool's inputSchema.
 // Sample sidecar fields (e.g. `patch`) are stripped before validation. Returns
@@ -184,43 +175,13 @@ func validateSafeOutputsSamples(config *SafeOutputsConfig) error {
 		return nil
 	}
 
-	fieldNames := getSortedSafeOutputFieldNames()
-	samplesValidationLog.Printf("Validating safe-outputs samples across %d candidate fields", len(fieldNames))
-
-	for _, fieldName := range fieldNames {
-		toolName := safeOutputFieldMapping[fieldName]
-		base := extractBaseSafeOutputConfig(config, fieldName)
-		if base == nil || len(base.Samples) == 0 {
-			continue
-		}
-		samplesValidationLog.Printf("Validating %d sample(s) for field %q (tool %q)", len(base.Samples), fieldName, toolName)
-		if err := validateSamplesForTool(toolName, base.Samples); err != nil {
+	for toolName, samples := range safeoutputs.SampleTools(config) {
+		samplesValidationLog.Printf("Validating %d sample(s) for tool %q", len(samples), toolName)
+		if err := validateSamplesForTool(toolName, samples); err != nil {
 			return err
 		}
 	}
 	return validateConnectorSamples(config)
-}
-
-// extractBaseSafeOutputConfig returns the embedded BaseSafeOutputConfig of the
-// non-nil safe-output config at SafeOutputsConfig.<fieldName>, or nil if the
-// field is unset or the struct does not embed BaseSafeOutputConfig.
-func extractBaseSafeOutputConfig(config *SafeOutputsConfig, fieldName string) *BaseSafeOutputConfig {
-	field, ok := safeOutputPointerFieldValue(config, fieldName)
-	if !ok || field.IsNil() {
-		return nil
-	}
-	elem := field.Elem()
-	if elem.Kind() != reflect.Struct {
-		return nil
-	}
-	baseField := elem.FieldByName("BaseSafeOutputConfig")
-	if !baseField.IsValid() || !baseField.CanAddr() {
-		return nil
-	}
-	if base, ok := baseField.Addr().Interface().(*BaseSafeOutputConfig); ok {
-		return base
-	}
-	return nil
 }
 
 // validateSamplesForTool validates each sample against the named MCP tool's
@@ -236,22 +197,23 @@ func validateSamplesForTool(toolName string, samples []map[string]any) error {
 			samplesValidationLog.Printf("Deferring sample validation for dynamic tool %q to runtime", toolName)
 			return nil
 		}
-		return fmt.Errorf("samples: no MCP tool schema found for %q (yaml key %q). Available tools come from pkg/workflow/js/safe_outputs_tools.json", toolName, toolDisplayKey(toolName))
+		return fmt.Errorf("samples: no MCP tool schema found for %q (yaml key %q). Available tools come from actions/setup/js/safe_outputs_tools.json", toolName, safeoutputs.ToolDisplayKey(toolName))
+
 	}
-	displayKey := toolDisplayKey(toolName)
+	displayKey := safeoutputs.ToolDisplayKey(toolName)
 	return validateSamplesAgainstSchema(displayKey, samples, entry, sampleSidecarFields[toolName])
 }
 
 func validateConnectorSamples(config *SafeOutputsConfig) error {
 	for _, name := range sliceutil.SortedKeys(config.Scripts) {
 		script := config.Scripts[name]
-		if script == nil || script.connectorOptions == nil || len(script.connectorOptions.Samples) == 0 {
+		if script == nil || script.ConnectorOptions == nil || len(script.ConnectorOptions.Samples) == 0 {
 			continue
 		}
-		if script.connectorInputSchema == nil {
+		if script.ConnectorInputSchema == nil {
 			return fmt.Errorf("safe-outputs.%s.samples: missing generated connector tool schema", name)
 		}
-		data, err := json.Marshal(script.connectorInputSchema)
+		data, err := json.Marshal(script.ConnectorInputSchema)
 		if err != nil {
 			return fmt.Errorf("safe-outputs.%s.samples: encode tool schema: %w", name, err)
 		}
@@ -264,7 +226,7 @@ func validateConnectorSamples(config *SafeOutputsConfig) error {
 			return fmt.Errorf("safe-outputs.%s.samples: decode tool schema: %w", name, err)
 		}
 		entry := toolSchemaEntry{raw: raw, compiled: schema}
-		if err := validateSamplesAgainstSchema(name, script.connectorOptions.Samples, entry, nil); err != nil {
+		if err := validateSamplesAgainstSchema(name, script.ConnectorOptions.Samples, entry, nil); err != nil {
 			return err
 		}
 	}
@@ -450,10 +412,4 @@ func stripSidecarFields(sample map[string]any, sidecars map[string]struct{}) map
 		out[k] = v
 	}
 	return out
-}
-
-// toolDisplayKey converts a snake_case MCP tool name into the hyphenated YAML
-// frontmatter key (e.g. "create_pull_request" -> "create-pull-request").
-func toolDisplayKey(toolName string) string {
-	return strings.ReplaceAll(toolName, "_", "-")
 }

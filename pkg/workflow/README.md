@@ -4,6 +4,32 @@
 
 ## Overview
 
+For maintenance, add only the fact the generator needs to `maintenanceInput`.
+Derive it in [summarizeMaintenance](./compiler_maintenance.go) and test generation
+with a summary literal. For example, pass issue expiration hours, not the entire
+safe-output configuration. The compiler adapter also updates lock-file expiry
+markers when generation reports that maintenance is disabled or unnecessary.
+
+**Package decision ([#90846](https://github.com/github/gh-aw/issues/90846)).** The main workflow and imported JSON readers use [engineconfig](./engineconfig) to decode one engine value into `model.EngineConfig` without loading or registering an engine. An explicit engine model wins over the supplied top-level model, then the inline provider supplies the fallback.
+
+For standalone frontmatter, use `engineconfig.Read` for local settings or `engineconfig.Names` for sorted, unique forecast names including fallbacks. Neither follows imports or selects a default. Use `ResolveEffectiveEngineConfig` when a file's inherited engine matters.
+
+[Declaration tests](./engineconfig/declaration_test.go) check authored arguments, options, versions, commands, API targets and concurrency directly. Compiler tests cover inherited settings, public cooldown errors and the commands each engine generates.
+
+`engineconfig.DecodeMain` also captures main-only `engine.models`, authored environment values and explicit choices. A nonempty object containing only `model` or `mcp` (or both) supplies preferences without selecting an engine. For example, a local model can override the model of an imported Claude engine without replacing its authentication. An absent engine, an empty object and an explicit ID are distinct. This declaration is not the effective engine: the compiler resolves ordered imports, connectors, overrides and defaults, and reports field errors at the original validation stage.
+
+**Package decision ([#90579](https://github.com/github/gh-aw/issues/90579), [#90660](https://github.com/github/gh-aw/issues/90660)).** Register each built-in once in the [private catalog](./safeoutputs/safe_output_handlers.go). Keep decoding, selection, merging, validation, permissions, constraints and handler settings beside it. Run `go test ./pkg/workflow/safeoutputs` without building the compiler. The compiler supplies resolved targets and protected files, emits diagnostics and constructs jobs. Custom and per-target tools are not static registrations.
+
+Decide access before supplying credentials. The catalog computes each selected handler's staged or live permissions. `safeoutputs` resolves inherited authorization and decides which grants apply to the job, shared App or handler App. An explicit token can fall back to the job token but must not expand the shared App's grant. Keep credential references, token minting and job-specific adjustments in the compiler.
+
+Build agent and trusted settings independently from the catalog. The agent receives tool limits, schema adjustments and the continuation route, but not credential references, trusted review settings, private destinations or hop policy. Only its copy neutralizes references to unavailable jobs. The publishing job keeps those references, per-tool credentials and the publishing footer. The compiler resolves engine files, checkout paths, queue scope and dynamic targets, recording missing workflow lookups as well as successful ones.
+
+Register built-in parsers as methods of `safeOutputDecoder`. Use `ParseBase` for shared options. To report a configuration notice, append a `Notice` with the unformatted message to the decoder's `notices`. Set `VerboseWarning` only for warnings shown in verbose mode. The compiler emits notices in order and adds the source path to informational messages.
+
+Import discovery ends when the compiler or doctor supplies ordered settings to `MergeSafeOutputs`. Capture authored keys after normalizing aliases but before applying defaults. An explicit main choice (including `false`) wins; an explicit import can replace an implicit default, but two unshadowed imports cannot supply the same handler.
+
+Preserve authorization even when discarding an imported implementation. For `create-pull-request`, `push-to-pull-request-branch` and `merge-pull-request`, also combine protected-file exclusions across overrides. Register implicit handlers' issue fields in the catalog so imported `false` disables issue creation, not reporting. The catalog also determines which limit rule runs and the first error reported.
+
 The `workflow` package is the compilation core of `gh-aw`. It transforms parsed markdown frontmatter (from `pkg/parser`) and markdown body text into complete GitHub Actions `.lock.yml` files. Compilation covers the full lifecycle: frontmatter parsing into strongly-typed configuration structs, multi-pass validation (schema, permissions, security, strict mode), engine-specific step generation (Copilot, Claude, Codex, Gemini, custom), safe-output job construction, and final YAML serialization.
 
 The package is organized around three major subsystems:
@@ -16,6 +42,12 @@ The package is organized around three major subsystems:
 
 The package is intentionally large (~520 source files) because it encodes all GitHub Actions generation logic, including per-action job builders for every supported safe-output type (add comment, add labels, assign to user, close issue, update PR, etc.).
 
+### Job builder inputs
+
+Keep the compiler in the caller. Resolve action references, read and check reusable workflows, and prepare steps before assembly. Pass builders only the declaration, settings and prepared results they need. The caller decides whether to register the job.
+
+`TestJobBuildersIndependentOfCompiler` allows five exceptions because they coordinate several parts of a compile: activation combines trigger checks and prompt generation; the agent coordinates engines, tools and storage; consolidated safe outputs coordinate handlers and credentials; detection combines detector engines, checkouts and artifacts; conclusion collects results and usage across the graph.
+
 ## Public API
 
 ### Core Compiler Types
@@ -24,8 +56,35 @@ The package is intentionally large (~520 source files) because it encodes all Gi
 |------|------|-------------|
 | `Compiler` | struct | Main compilation engine; use `NewCompiler(opts...)` |
 | `CompilerOption` | func type | Functional option for configuring a `Compiler` |
-| `WorkflowData` | struct | Complete in-memory representation of a compiled workflow |
+| `WorkflowData` | struct | Parsed workflow inputs, including workflow-local engine definitions |
 | `FileCreationTracker` | interface | Abstraction for tracking written files |
+| `GenerateWorkQueueDispatcherWorkflowsOptions` | struct | Configures dispatcher generation, including workflow data, destination, action references, repository settings, and runner policy. |
+
+`(*WorkflowData).PRTriggerExposesPullRequestRead()` reports whether a workflow has a pull request, pull request target, pull request review, or pull request review comment trigger and exposes the GitHub MCP `pull_request_read` tool to the primary agent.
+
+`WorkflowData.Connectors` now groups resolved connector plans and webhook subscriptions. In Go callers, replace `data.Connectors[alias]` with `data.Connectors.Resolved[alias]` and `data.WebhookSubscriptions` with `data.Connectors.WebhookSubscriptions`.
+
+Use `ParseWorkflowFile`, `ParseWorkflowString` or `ParseWorkflowDocument` to inspect a workflow without building jobs. The returned `WorkflowData` holds resolved settings, engine declarations, `Triggers.ScheduleSources` and `Document.UnresolvedActions`. Use `Document.Source.Snapshot()` for an editable copy of the authored source. String and document inputs retain their virtual source kind.
+
+`WorkflowData.PreSteps`, `Steps`, `PreAgentSteps` and `PostSteps` hold read-only lists of merged step maps, not YAML strings. A nil list means absent; an empty list means declared. Use `AgentJobSteps()` for checks that also need agent hooks. The job writer renders YAML after applying job-local changes such as checkout IDs and proxy settings.
+
+You can parse several workflows on one compiler before compiling any of them. Keep parse-only state, such as sandboxed step numbering and affected sections, in `workflowBuildContext`, not on `Compiler`. The final count and first sandboxed section tell the writer how to number custom job steps and where to install AWF. Each compile binds the declarations to the receiving compiler's adapters and starts a fresh job graph. Go callers that read `WorkflowData.AgentJobNeeds` should instead read `jobs.agent.needs` from the generated YAML.
+
+Workflows can share the action cache, resolver and warning history. Each build collects its own generated action references, image pins and lookup failures. Source lookup failures stay with the parsed workflow until reporting. Generated GitHub App steps are tracked separately: only one matching step in the same job and build can use an explicit wildcard repository choice. In a batch, only accepted attempts contribute action usage for cache pruning.
+
+For engine inspection, use `ResolveEffectiveEngineID` for upgrade setup or `ResolveEffectiveEngineConfig` for settings with routing-goal validation. Both apply engine-stage checks, host overrides and import policy without validating the whole workflow or building jobs. Imported engine registrations stay local to the query, so inspection can run between parsing and compiling another workflow.
+
+Only the agent job stages durable session files and passes its plan to redaction. Redaction uses the staged files only for Copilot. Safe-output and work-queue jobs pass no plan, even when the agent is durable, because they redact their own logs.
+
+One Markdown scan covers the workflow, its imports and the assembled prompt fragments. Activation receives self-contained records for that workflow only. The lock header also includes repository agents the workflow did not reference. It deduplicates a copy of the records without reading the sources again.
+
+The compiler renders jobs once. Document finalization collects secrets and mapped actions before adding the header, so the manifest and safe updates describe the body, not the header itself. Adding secret declarations to a reusable workflow rebuilds only the preamble. After all document rewrites, the calling build validates and lints the exact bytes it will return, verify or write.
+
+During activation, prompt construction leaves placeholders for values that arrive later, such as a release ID from a custom job. It returns the bindings with the activation result. The agent and detection receive the same bindings: the agent substitutes the values into its copy of the prompt, while detection waits for the producer jobs and stages their values separately as untrusted evidence.
+
+Only the activation artifact supplies instructions and restores metadata. If activation exists, a failed download stops preparation. Without activation, detection skips that download and rejects any staged prompt. The assessment records "No prompt file found" rather than using the agent's copy, so workflow intent remains unavailable. Structural analysis requires activation and unified-session publication and excludes work-queue participants.
+
+Structural analysis, detection and safe outputs add jobs to the graph supplied by the build. Detection resolves its own engine from the build's adapters. A custom handler can require a job the agent did not need. Conclusion combines authored dependencies with jobs already in this graph to identify agent prerequisites, not handler-only dependencies. Generated checkout positions stay with the job that emitted them for final validation.
 
 ### Experimental Feature Catalog
 
@@ -53,7 +112,10 @@ compiler notices and the feature lookup API.
 |--------|-----------|-------------|
 | `CompileWorkflow` | `func(*Compiler) CompileWorkflow(markdownPath string) error` | Compiles a markdown file and writes the `.lock.yml` |
 | `CompileWorkflowData` | `func(*Compiler) CompileWorkflowData(workflowData *WorkflowData, markdownPath string) error` | Compiles pre-parsed `WorkflowData` |
+| `CompileWorkflowDataWithResult` | `func(*Compiler) CompileWorkflowDataWithResult(workflowData *WorkflowData, markdownPath string) (*CompileResult, error)` | Compiles pre-parsed `WorkflowData` and returns explicit post-compile results |
 | `ParseWorkflowDocument` | `func(*Compiler) ParseWorkflowDocument(document *aw.Document, virtualPath string) (*WorkflowData, error)` | Parses an authored AW document into workflow data for compilation |
+| `ResolveEffectiveEngineID` | `func(*Compiler) ResolveEffectiveEngineID(content, markdownPath string) (string, error)` | Resolves the effective engine ID, including imported settings, without validating its model-routing goal. |
+| `PrepareWorkQueuePolicy` | `func(*Compiler) PrepareWorkQueuePolicy(data *WorkflowData, markdownPath string) error` | Applies repository work queue settings, validates the configuration, and compiles the workflow's queue policy. |
 
 #### Compiler Options
 
@@ -65,18 +127,24 @@ compiler notices and the feature lookup API.
 | `WithNoEmit(bool)` | Validate without writing lock files |
 | `WithFailFast(bool)` | Stop at first validation error |
 | `WithWorkflowIdentifier(string)` | Set the workflow identifier |
-| `NewCompiler(opts ...CompilerOption)` | Creates a new `Compiler` |
+| `NewCompiler(opts ...CompilerOption)` | Creates a file compiler with functional overrides |
+| `NewFileCompiler(CompilerOptions)` | Copies file host options and the prior manifest index. Validation is opt-in. |
+| `NewStringCompiler(identifier string)` | Creates the editor/Wasm host for string input and in-memory YAML output. |
+| `NewAuthorizationVerificationCompiler(root string)` | Uses local imports, offline resolution, and no file emission for protected verification. |
+| `(*Compiler).BatchReport() BatchReport` | Returns counts, notices, diagnostics, and warnings without sharing mutable collections. |
 | `WithVersion(string) CompilerOption` | Sets a specific compiler version |
+| `WithDefaultGHHost(string) CompilerOption` | Sets the default GitHub host for this compiler when `GH_HOST` is unset |
+| `WithEngineCatalog(*EngineCatalog) CompilerOption` | Snapshots the base engine registrations; registered engines and definitions must be immutable |
 
 ### Engine Architecture
 
 | Type | Kind | Description |
 |------|------|-------------|
 | `Engine` | interface | Core identity: `GetID()`, `GetDisplayName()`, `GetDescription()`, `IsExperimental()` |
-| `CapabilityProvider` | interface | Optional feature detection via `GetCapabilities()` |
+| `CapabilityProvider` | interface | Optional feature detection via `GetCapabilities()` and `UsesWebFetchFallback(*WorkflowData)`, which reports whether the engine needs an MCP fallback independently of whether `tools.web-fetch` is enabled. |
 | `WorkflowExecutor` | interface | Compilation: `GetDeclaredOutputFiles`, `GetInstallationSteps`, `GetExecutionSteps` |
 | `MCPConfigProvider` | interface | MCP configuration generation |
-| `LogParser` | interface | Log parsing for audit/metrics |
+| `LogParser` | interface | Workflow log script metadata. Runtime metrics are decoded by [agentlogs](../agentlogs). |
 | `SecurityProvider` | interface | Security-related configuration |
 | `ModelEnvVarProvider` | interface | Model environment variable mapping |
 | `AgentFileProvider` | interface | Custom agent file support |
@@ -121,16 +189,11 @@ compiler notices and the feature lookup API.
 | Type | Kind | Description |
 |------|------|-------------|
 | `FrontmatterConfig` | struct | Full parsed frontmatter with typed and legacy fields |
-| `RuntimeConfig` | struct | Single runtime version configuration (version string) |
-| `RuntimesConfig` | struct | All runtime versions (node, python, go, uv, bun, deno) |
-| `PermissionsConfig` | struct | GitHub Actions permissions (shorthand + detailed fields) |
-| `GitHubActionsPermissionsConfig` | struct | Detailed permissions with all scope fields |
-| `GitHubAppPermissionsConfig` | struct | GitHub App permission scopes |
+| `runtimes.Config` | struct | Runtime versions, owned by `feature/runtimes`. |
+| `model.Permissions` | alias | GitHub Actions and GitHub App permissions, owned by `model/permission`. |
 | `CheckoutConfig` | struct | Parsed `checkout:` entry controlling repository/ref/path/auth/fetch behavior for generated checkout steps |
-| `CheckoutManager` | struct | Merges and resolves one or more `checkout:` entries into deterministic checkout-step plans |
-| `ObservabilityConfig` | struct | OTLP/observability configuration |
-| `RateLimitConfig` | struct | Rate limit settings |
-| `OTLPConfig` | struct | OpenTelemetry protocol configuration |
+| `CheckoutManager` | struct | Prepares job-specific checkout steps and credentials from merged requests |
+| `observability.Config` | struct | OTLP configuration, owned by `feature/observability`. |
 | `EngineConfig` | struct | Parsed `engine:` frontmatter block — see [Engine Configuration Fields](#engine-configuration-fields) |
 | `EngineAuthConfig` | struct | Engine-level auth config (`engine.auth.*` → `AWF_AUTH_*` env vars for API proxy) |
 | `NetworkPermissions` | struct | Parsed `network:` frontmatter block; controls allowed/blocked domain lists |
@@ -142,11 +205,13 @@ The `checkout:` frontmatter key is parsed by `ParseCheckoutConfigs` into one or 
 
 - `github-app` changes the authentication used by the generated `actions/checkout` step itself.
 - `safe-outputs-github-app` mints a GitHub App token only for later `safe_outputs` git operations (fetch/push) against the checkout target; it does **not** change activation or agent-job checkout authentication.
-- `CheckoutManager` merges compatible checkout requests, unions sparse-checkout patterns, deduplicates overlapping repo/ref pairs, and tracks whether any checkout requires GitHub App token minting for later safe_outputs operations.
+- The [checkout package](feature/checkout/README.md) merges compatible requests. Use the same merged result for default and current checkout lookups and external root detection. Prepare a separate `CheckoutManager` for each job that renders steps or configures credentials.
 
 #### Engine Configuration Fields
 
 `EngineConfig` is populated by `ExtractEngineConfig` from the `engine:` frontmatter key. It is stored on `EngineNetworkConfig.Engine` and forwarded to each engine's `GetExecutionSteps` / `GetInstallationSteps` implementations.
+
+When adding an engine, return an `installation` from the internal `getInstallationSteps` method. Mark Node.js setup with `installNode` and the firewall binary with `installAWF` at the point you add them. Leave other steps unmarked. Give Node.js setup its effective `condition` so ARC can use the same gate for the path step. Return `.actions()` from the public `GetInstallationSteps` method. Engines that only implement the public method still use the compatibility adapter.
 
 | Field | Type | YAML key | Description |
 |-------|------|----------|-------------|
@@ -180,36 +245,52 @@ The `checkout:` frontmatter key is parsed by `ParseCheckoutConfigs` into one or 
 
 ### Permissions System
 
+Use [permissions](./permissions/) to parse GitHub token permissions and construct common sets.
+The returned [permission values](./model/permission/) provide `Get`, `Set` and `Merge`. The workflow package
+keeps the type aliases, validation, toolset requirements and generated comments.
+
 | Type | Kind | Description |
 |------|------|-------------|
 | `Permissions` | struct | Runtime permissions representation for the compiled workflow |
 | `PermissionLevel` | string alias | Permission level: `read`, `write`, `none` |
 | `PermissionScope` | string alias | Permission scope (e.g., `contents`, `issues`, `pull-requests`) |
-| `PermissionsParser` | struct | Parses YAML permissions blocks into `Permissions` |
+| `permissions.Parser` | struct | Parses YAML permissions blocks into `Permissions` |
 | `PermissionsValidationResult` | struct | Result of `ValidatePermissions` |
 
 #### Permissions Functions
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `NewPermissionsParser` | `func(permissionsYAML string) *PermissionsParser` | Creates a parser from YAML text |
-| `NewPermissionsParserFromValue` | `func(permissionsValue any) *PermissionsParser` | Creates a parser from parsed YAML value |
+| `permissions.NewParser` | `func(permissionsYAML string) *permissions.Parser` | Creates a parser from YAML text |
+| `permissions.NewParserFromValue` | `func(permissionsValue any) *permissions.Parser` | Creates a parser from parsed YAML value |
 | `ValidatePermissions` | `func(*Permissions, ValidatableTool) *PermissionsValidationResult` | Validates permissions for a given tool |
 | `FormatValidationMessage` | `func(*PermissionsValidationResult, bool) string` | Formats a validation result as a human-readable message |
-| `ComputePermissionsForSafeOutputs` | `func(*SafeOutputsConfig) *Permissions` | Computes required permissions for safe-output types |
-| `SortPermissionScopes` | `func([]PermissionScope)` | Sorts permission scopes alphabetically |
+| `safeoutputs.ComputePermissionsForSafeOutputs` | `func(*SafeOutputsConfig) *Permissions` | Computes required permissions for safe-output types |
+| `permissions.SortScopes` | `func([]PermissionScope)` | Sorts permission scopes alphabetically |
 
 #### Permissions Factory (common combinations)
 
 | Function | Description |
 |----------|-------------|
-| `NewPermissionsContentsWritePRWrite()` | contents:write + pull-requests:write |
-| `NewPermissionsContentsWriteIssuesWritePRWrite()` | contents:write + issues:write + pull-requests:write |
-| `NewPermissionsContentsReadDiscussionsWrite()` | contents:read + discussions:write |
-| `NewPermissionsContentsReadPRWrite()` | contents:read + pull-requests:write |
-| `NewPermissionsContentsReadSecurityEventsWrite()` | contents:read + security-events:write |
+| `permissions.NewContentsWritePRWrite()` | contents:write + pull-requests:write |
+| `permissions.NewContentsWriteIssuesWritePRWrite()` | contents:write + issues:write + pull-requests:write |
+| `permissions.NewContentsReadDiscussionsWrite()` | contents:read + discussions:write |
+| `permissions.NewContentsReadPRWrite()` | contents:read + pull-requests:write |
+| `permissions.NewContentsReadSecurityEventsWrite()` | contents:read + security-events:write |
 
 ### Tools Configuration
+
+`toolconfig.Decode` reads built-ins, disabled settings and custom MCP declarations.
+The compiler checks engine restrictions before removing unsupported tools. It decodes
+the effective map again without memory and work queue fields, restores custom servers
+with those names, and attaches resolved LSP settings separately. Authored refusals
+remain distinct from effective disables after imports.
+
+After validation, `toolconfig.ApplyDefaults` takes the resolved sandbox, steering
+and Git command requirements. GitHub defaults to read-only. Sandboxing enables
+omitted Bash and edit tools, but respects explicit refusals. Active steering
+requires issue read access even with `github: false`. When Git is required,
+`bash: false` gets the basic commands and required Git commands, not a wildcard.
 
 | Type | Kind | Description |
 |------|------|-------------|
@@ -224,9 +305,9 @@ The `checkout:` frontmatter key is parsed by `ParseCheckoutConfigs` into one or 
 | `AgenticWorkflowsToolConfig` | struct | Nested agentic workflows tool config |
 | `CacheMemoryToolConfig` | struct | Cache-memory persistence tool config |
 | `CommentMemoryToolConfig` | struct | Comment-memory tool config wrapper (raw value dispatched to `comment_memory.go`) |
-| `RepoMemoryToolConfig` | struct | Repository-memory tool config wrapper (raw value dispatched to `repo_memory.go`) |
+| `RepoMemoryToolConfig` | struct | Raw repository-memory declaration captured by `toolconfig.Decode` |
 | `MCPServerConfig` | struct | Generic MCP server configuration |
-| `MCPGatewayRuntimeConfig` | struct | MCP Gateway runtime configuration |
+| `MCPGatewayRuntimeConfig` | struct | MCP gateway runtime configuration |
 | `GitHubToolName` | string alias | Named GitHub MCP tool (e.g., `"issue_read"`) |
 | `GitHubAllowedTools` | `[]GitHubToolName` | Typed slice with conversion helpers |
 | `GitHubToolset` | string alias | Named GitHub toolset (e.g., `"default"`, `"repos"`) |
@@ -237,11 +318,10 @@ The `checkout:` frontmatter key is parsed by `ParseCheckoutConfigs` into one or 
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `NewTools` | `func(map[string]any) *Tools` | Creates a `Tools` from a raw map |
+| `NewTools` | `func(map[string]any) *Tools` | Compatibility entry point for `toolconfig.Decode` |
 | `ParseToolsConfig` | `func(map[string]any) (*ToolsConfig, error)` | Parses the `tools:` frontmatter section |
 | `ValidateGitHubToolsAgainstToolsets` | `func([]string, []string) error` | Validates tool names against enabled toolsets |
 | `GetSafeOutputToolOptions` | `func() []SafeOutputToolOption` | Returns valid safe-output tool option definitions |
-| `GetValidationConfigJSON` | `func(enabledTypes []string) (string, error)` | Returns JSON validation config for given safe-output types |
 
 ### Connector Declarations
 
@@ -253,6 +333,9 @@ and lowers selected capabilities into the runtime plan described in the
 |------|-------------|
 | `ConnectorDeclaration` | Typed AW frontmatter declaration for connector endpoints, credentials, resources, triggers, tools, MCP servers, and safe outputs. |
 | `ConnectorCredential` | Credential configuration selecting a secret token, GitHub App, or GitHub OIDC route. |
+| `ConnectorAzureOIDC` | Azure OIDC settings for an inference-phase connector credential. |
+| `ConnectorInferenceSelection` | Exact connector, profile, and model selected by `engine.inference`. |
+| `ResolvedConnectorInference` | Compiler-only provider settings, authentication, and allowed firewall domains resolved from a selection; it is not a connector tool plan. |
 
 ### Safe Outputs
 
@@ -268,9 +351,9 @@ and lowers selected capabilities into the runtime plan described in the
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `HasSafeOutputsEnabled` | `func(*SafeOutputsConfig) bool` | Returns whether any safe-output type is enabled |
-| `ParseTargetConfig` | `func(map[string]any) (SafeOutputTargetConfig, bool)` | Parses a target configuration block |
-| `ParseFilterConfig` | `func(map[string]any) SafeOutputFilterConfig` | Parses a filter configuration block |
-| `SafeOutputsConfigFromKeys` | `func([]string) *SafeOutputsConfig` | Creates a config from a list of type keys |
+| `safeoutputs.ParseTargetConfig` | `func(map[string]any) (SafeOutputTargetConfig, bool)` | Parses a target configuration block |
+| `safeoutputs.ParseFilterConfig` | `func(map[string]any) SafeOutputFilterConfig` | Parses a filter configuration block |
+| `safeoutputs.SafeOutputsConfigFromKeys` | `func([]string) *SafeOutputsConfig` | Creates a config from a list of type keys |
 
 #### Safe Output Tool Configuration Types
 
@@ -424,7 +507,6 @@ The MCP renderer subsystem provides unified rendering for MCP server configurati
 | `GetDefaultDomainsForEngine` | `func(EngineName, model string) ([]string, error)` | Returns the engine's default required domains (model-aware for Pi and engines declaring `behaviors.network`) |
 | `GetAllowedDomainsForEngine` | `func(EngineName, *NetworkPermissions, ...) string` | Returns allowed domains for a specific engine |
 | `GetAllowedDomainsForEngineWithModel` | `func(EngineName, model string, *NetworkPermissions, ...) (string, error)` | Returns allowed domains for a model-aware engine |
-| `GetThreatDetectionAllowedDomains` | `func(*NetworkPermissions) string` | Allowed domains for threat detection jobs |
 
 ### Error Types
 
@@ -437,6 +519,7 @@ The MCP renderer subsystem provides unified rendering for MCP server configurati
 | `SharedWorkflowError` | struct | Error for shared/reusable workflow violations |
 | `RedirectOnlyWorkflowError` | struct | Error indicating a workflow only contains redirect/import steps |
 | `FieldLocation` | type alias | `= console.ErrorPosition` — source location for validation errors |
+| `ErrWorkQueueDispatcherWorkflow` | error variable | Marks dispatcher generation failures that must fail compilation even in non-strict mode. |
 
 #### Error Functions
 
@@ -459,7 +542,11 @@ The MCP renderer subsystem provides unified rendering for MCP server configurati
 
 ### Markdown Security Scanner
 
-Detects dangerous patterns in externally-sourced markdown files (e.g., from `gh aw add` or `gh aw trial`) and produces hard errors that cannot be overridden.
+[`contentscan`](./contentscan) accepts Markdown text or resource bytes and returns ordered
+findings with original 1-based lines and excerpts. Markdown skips frontmatter; resources
+receive only Unicode checks and invalid UTF-8 returns no findings. `ToFinding` reports
+high severity at column 1. The compiler and CLI select the input, format diagnostics and
+decide whether to reject it. The workflow package retains the original Go API.
 
 | Type | Kind | Description |
 |------|------|-------------|
@@ -492,12 +579,30 @@ Detects dangerous patterns in externally-sourced markdown files (e.g., from `gh 
 | `ActionCache` | struct | Cache for resolved action SHAs |
 | `ActionResolver` | struct | Resolves action SHAs from GitHub |
 
+#### Action Advisory Checks
+
+| Type | Kind | Description |
+|------|------|-------------|
+| `ActionAdvisoryChecker` | struct | Resolves action references to GitHub Security Advisories and caches results for its lifetime. |
+| `ActionAdvisoryFetcher` | func type | Fetches advisories for an action repository. |
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `NewActionAdvisoryChecker` | `func(fetch ActionAdvisoryFetcher) *ActionAdvisoryChecker` | Creates an advisory checker; a nil fetch uses the GitHub advisory APIs through `gh`. |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Prefetch` | `func(*ActionAdvisoryChecker) Prefetch(ctx context.Context, contents ...string)` | Batch-fetches advisories for precisely pinned actions found in the supplied workflow contents. |
+| `Index` | `func(*ActionAdvisoryChecker) Index(ctx context.Context, cache *ActionCache, contents ...string) (map[string][]workflowlint.ActionAdvisory, error)` | Returns advisories matched to action references in the supplied workflow contents and reports lookup failures. |
+
 #### `ActionResolver` Methods
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `NewActionResolver` | `func(cache *ActionCache) *ActionResolver` | Creates a new `ActionResolver` backed by the given cache |
 | `ResolveSHA` | `func(ctx context.Context, repo, version string) (string, error)` | Resolves a GitHub Action repo+version to its full commit SHA; serves cache hits first |
+| `CommitReachability` | `func(*ActionResolver) CommitReachability(ctx context.Context, action, sha string) workflowlint.CommitReachability` | Checks whether a pinned commit is reachable from a branch or tag of the action's repository. Inconclusive or unavailable checks return `Unknown`; results are cached for the current batch. |
+| `ResetCommitReachability` | `func(*ActionResolver) ResetCommitReachability()` | Clears reachability results and unavailable state to start a new verification batch. |
 
 #### `ActionCache` Constructors
 
@@ -521,8 +626,6 @@ Detects dangerous patterns in externally-sourced markdown files (e.g., from `gh 
 | `SanitizeName` | `func(string, *SanitizeOptions) string` | Sanitizes a name for use in GitHub Actions |
 | `SanitizeWorkflowName` | `func(string) string` | Sanitizes a workflow name |
 | `SanitizeWorkflowIDForCacheKey` | `func(string) string` | Sanitizes a workflow ID for use as a cache key |
-| `PrettifyToolName` | `func(string) string` | Returns a human-readable tool name |
-| `ShortenCommand` | `func(string) string` | Shortens a long command for display |
 | `GenerateHeredocDelimiterFromContent` | `func(name, content string) string` | Generates a stable heredoc delimiter |
 | `ValidateHeredocContent` | `func(content, delimiter string) error` | Validates heredoc content safety |
 | `ValidateHeredocDelimiter` | `func(string) error` | Validates a heredoc delimiter |
@@ -552,18 +655,11 @@ Detects dangerous patterns in externally-sourced markdown files (e.g., from `gh 
 | `UnquoteYAMLKey` | `func(yamlStr, key string) string` | Removes unnecessary quotes from a YAML key |
 | `MarshalWithFieldOrder` | `func(map[string]any, []string) ([]byte, error)` | Marshals a map with priority-ordered fields |
 | `OrderMapFields` | `func(map[string]any, []string) yaml.MapSlice` | Returns an ordered map slice |
-| `CleanYAMLNullValues` | `func(string) string` | Removes null values from YAML output |
 | `ConvertStepToYAML` | `func(map[string]any) (string, error)` | Converts a step map to YAML text |
 
 ### Trigger Parsing
 
-| Type | Kind | Description |
-|------|------|-------------|
-| `TriggerIR` | struct | Intermediate representation of a workflow trigger |
-
-| Function | Signature | Description |
-|----------|-----------|-------------|
-| `ParseTriggerShorthand` | `func(string) (*TriggerIR, error)` | Parses a trigger shorthand string |
+The [triggers package](./triggers) parses shorthand and returns event maps and condition fragments. The compiler applies them before rendering YAML.
 
 ### AWF Command Building
 
@@ -643,31 +739,49 @@ Detects dangerous patterns in externally-sourced markdown files (e.g., from `gh 
 
 | Type | Kind | Description |
 |------|------|-------------|
-| `GHAWManifest` | struct | Signed manifest embedded in lock files for integrity checking |
+| `lockmanifest.Manifest` | struct | Inventory embedded in lock file headers |
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `NewGHAWManifest` | `func(secretNames, actionRefs []string, containers []GHAWManifestContainer) *GHAWManifest` | Creates a new manifest |
-| `ExtractGHAWManifestFromLockFile` | `func(string) (*GHAWManifest, error)` | Extracts the manifest from a lock file |
-| `EnforceSafeUpdate` | `func(*GHAWManifest, []string, []string) error` | Validates that a lock file update passes manifest checks |
+| `lockmanifest.New` | `func(...) *lockmanifest.Manifest` | Creates a new manifest |
+| `lockmanifest.Extract` | `func(string) (*lockmanifest.Manifest, error)` | Extracts the manifest from a lock file |
+| `EnforceSafeUpdate` | `func(SafeUpdateOptions) error` | Validates that a lock file update passes manifest checks |
+
+### Authorization and Continuation APIs
+
+| Symbol | Description |
+|--------|-------------|
+| `AuthorizationRoute`, `InspectEffectiveAuthorization` | Describe and inspect compiler-resolved safe-output routes without supplying defaults or changing authorization requirements. |
+| `NewAuthorizationVerificationCompiler`, `Compiler.CompileAuthorizationSnapshot` | Build an isolated, non-emitting compiler and capture the generated lock for authorization verification. |
+| `SafeOutputAuthorization`, `ValidateSafeOutputAuthorization` | Represent and validate the literal authority binding required for safe outputs. |
+| `RequestContinuationConfig` | Records a follow-up request without dispatching work. |
+| `EnginePythonRequirement` | Pins a Python distribution to a version and wheel SHA-256. |
 
 ### Additional API Functions
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
+| `AuthoredAutoModelPath` | `func(frontmatter map[string]any) ([]string, string, bool)` | Finds a statically authored bare `auto` or `copilot/auto` effective model and returns its YAML path and value, checking `engine.pi.model`, then `engine.model`, then top-level `model`. |
+| `FormatAutoModelRoutingWarning` | `func(outcome *AutoModelRoutingOutcome) string` | Formats the deprecation warning and migration guidance for the routing outcome, including routed, blocked, imported, and already-configured cases; nil returns an empty string. |
+| `InspectAutoModelRouting` | `func(content, filePath string) (*AutoModelRoutingOutcome, error)` | Runs the compiler's parse and two-stage auto-routing eligibility pipeline, resolving imports relative to `filePath`. Returns `(nil, nil)` for shared or redirect-only workflows and workflows without an eligible target; otherwise returns the outcome or parse error. |
 | `ComputeGitHubAppManifestWebhookPermissions` | `func(onValue any) map[string]string` | Derives the GitHub App permissions required to receive the selected workflow webhook events. |
 | `DefaultModelRoutingBatchNotice` | `func(count int) string` | Formats the informational notice for workflows using the implicit model-routing default in batch compilation. |
+| `GenerateWorkQueueDispatcherWorkflows` | `func(ctx context.Context, opts GenerateWorkQueueDispatcherWorkflowsOptions) error` | Generates scheduled per-pool dispatcher workflows and removes obsolete generated dispatchers; protects user-owned files and enforces runner policy. |
 | `GenerateWorkQueueEventWorkflow` | `func(ctx context.Context, workflowDataList []*WorkflowData, workflowDir string, repoConfig *RepoConfig, noLogo ...bool) error` | Generates trusted Issue lifecycle handlers for work queue events. |
 | `GitHubCLIHost` | `func() string` | Returns the host used by `gh` helpers; an empty result allows `go-gh` to resolve the host. |
 | `InferGitHubAppTokenPermissionsFromShellScripts` | `func(scripts []string) (map[string]string, bool)` | Infers GitHub App token permissions for scripts containing only GitHub CLI read operations. |
 | `ParseWebhookSubscriptions` | `func(on any, workflowID string) ([]WebhookSubscription, error)` | Validates and normalizes webhook triggers without fetching or hydrating payload fields. |
 | `ParseExperimentMetricOutcomeReference` | `func(metric string) (string, bool)` | Returns the recognized outcome kind for an `outcome:` metric; reports a prefix match with an empty kind for an unknown outcome. |
-| `TransformExecutableShellContent` | `func(content string, transform func(string) string) (string, error)` | Applies a transformation to executable shell content while preserving recognized heredoc and comment boundaries. |
+| `TransformExecutableShellContent` | `func(content string, transform func(string) string) (string, error)` | Compatibility entry point for `shelltext.TransformExecutable`. |
 | `ValidatePostStepsSafeOutputs` | `func(steps []any) error` | Checks user-provided post-steps for disallowed safe-output access. |
 | `WebhookCatalog` | `func() (map[string]WebhookEvent, error)` | Returns an independent copy of the embedded webhook event catalog. |
 | `WebhookDispatchEventType` | `func(workflowID string) string` | Returns the repository-dispatch event type scoped to one workflow. |
+| `ExportSBOM` | `func(lock []byte, name string) ([]byte, error)` | Exports an SBOM from the supplied lock bytes without reading a checkout, resolving mutable references, or substituting current compiler versions. |
+| `SBOMWorkflowHash` | `func(lock []byte) string` | Returns the authored workflow body hash recorded in the lock, or an empty string when unavailable. The exact lock digest also binds generated instructions. |
+| `WithSBOMMetadata` | `func(lock []byte, data *WorkflowData, result *CompileResult) ([]byte, error)` | Adds allowlisted effective compiler dependency metadata to the lock for reproducible SBOM export; does not copy environment variables, headers, or arbitrary arguments. |
+| `RoutingHistoryBranchName` | `func(workflowID string) (string, bool)` | Returns the routing history branch for a valid workflow ID; invalid IDs return false. |
 | `WithLint` | `func(enabled bool) CompilerOption` | Enables or disables built-in AST linting independently of compiler validation. |
-| `WorkQueueIssueMirroringEnabled` | `func(workflowDataList []*WorkflowData) bool` | Reports whether any compiled workflow enables work queue Issue mirroring. |
+| `WorkQueuePolicies.IssueMirroringEnabled` | `func (policies WorkQueuePolicies) IssueMirroringEnabled() bool` | Reports whether any compiled workflow enables work queue Issue mirroring. |
 
 ## Usage Examples
 
@@ -687,14 +801,15 @@ err := compiler.CompileWorkflow(".github/workflows/my-workflow.md")
 registry := workflow.GetGlobalEngineRegistry()
 engine, err := registry.GetEngine("copilot")
 if err == nil {
-    steps := engine.GetExecutionSteps(workflowData)
+    run := workflow.NewMainEngineRun(workflowData)
+    steps := engine.GetExecutionSteps(run, "/tmp/agent.log")
 }
 ```
 
 ### Compute permissions for safe outputs
 
 ```go
-perms := workflow.ComputePermissionsForSafeOutputs(safeOutputsConfig)
+perms := safeoutputs.ComputePermissionsForSafeOutputs(safeOutputsConfig)
 ```
 
 ### Resolve a workflow name
@@ -729,15 +844,18 @@ pkg/workflow ── FrontmatterConfig (typed structs)
 
 ## Design Decisions
 
+- **Workflow environment defaults**: After import resolution, `WorkflowEnv.Sources` credits only variables declared by the workflow or its imports. Telemetry supplies ordered defaults for local metrics or configured exporters. `withWorkflowEnvDefaults` appends missing entries without rewriting authored YAML. Generated entries are visible to lookups but get no source annotation in the lock header.
+- **Dry-run workflow environment**: Validation reads the original declarations. Before building jobs, `filterDryRunWorkflowEnv` returns a `WorkflowEnv` with the filtered YAML and a separate copy of its source annotations. Lookups and rendering use that YAML, and the lock header lists only surviving authored names. Removing an imported telemetry endpoint leaves a local `REGION` override attributed to the main workflow. The caller can compile the original input again.
 - **File-per-domain decomposition**: Each validation concern and job-builder lives in its own file. The 300-line limit is enforced by convention; validation files exceeding it SHOULD be split.
 - **Functional compiler options**: `CompilerOption` functions follow the standard Go functional-options pattern, keeping `NewCompiler` signature stable as options are added.
 - **Engine interface composition**: Rather than one monolithic `Engine` interface, capabilities are split into focused interfaces (`CapabilityProvider`, `WorkflowExecutor`, etc.) and combined via `CodingAgentEngine`. This prevents engines from being forced to implement unused methods.
 - **Content-addressed lock files**: Lock files are only written when the normalized YAML content changes (heredoc delimiters are normalized before comparison). This avoids unnecessary git churn.
-- **YAML 1.1/1.2 compatibility**: The package uses `goccy/go-yaml` for all GitHub Actions YAML generation to ensure compatibility with GitHub Actions' YAML parser.
+- **YAML 1.1/1.2 compatibility**: The package uses `goccy/go-yaml` for GitHub Actions YAML generation to ensure compatibility with GitHub Actions' YAML parser. Typed YAML decoding and node-tree parsing/editing use `go.yaml.in/yaml/v3`.
 
 ## Dependencies
 
 **Internal**:
+- `github.com/github/gh-aw/pkg/bom` — software bill of materials models and validation
 - `github.com/github/gh-aw/pkg/parser` — frontmatter extraction and import processing
 - `github.com/github/gh-aw/pkg/connectors` — connector declarations and capability resolution
 - `github.com/github/gh-aw/pkg/constants` — engine names, feature flags, job/step IDs
@@ -748,7 +866,17 @@ pkg/workflow ── FrontmatterConfig (typed structs)
 - `github.com/github/gh-aw/pkg/semverutil` — semantic version helpers
 - `github.com/github/gh-aw/pkg/typeutil` — safe type conversions
 - `github.com/github/gh-aw/pkg/tty` — terminal capability detection
+- `github.com/github/gh-aw/pkg/workflow/actions` — native GitHub Actions workflow AST
+- `github.com/github/gh-aw/pkg/workflow/actionslanguageservice` — Actions expression parsing
+- `github.com/github/gh-aw/pkg/workflow/aw` — agentic workflow source AST
+- `github.com/github/gh-aw/pkg/workflow/cachepolicy` — cache writer event policy
+- `github.com/github/gh-aw/pkg/workflow/checkoutpolicy` — checkout input policy
 - `github.com/github/gh-aw/pkg/workflow/compilerenv` — enterprise compiler-default and model-override helpers
+- [`shelltext`](shelltext/README.md) — Bash text boundaries shared with CLI migrations
+- `github.com/github/gh-aw/pkg/workflow/gradershell` — Bash AST helpers for grader steps
+- `github.com/github/gh-aw/pkg/workflow/lint` — workflow AST linting
+- `github.com/github/gh-aw/pkg/workflow/shellpattern` — shell expansion detection
+- `github.com/github/gh-aw/pkg/workflow/taint` — workflow source-to-sink analysis
 - `github.com/github/gh-aw/pkg/stringutil`, `github.com/github/gh-aw/pkg/fileutil`, `github.com/github/gh-aw/pkg/gitutil`, `github.com/github/gh-aw/pkg/sliceutil` — utilities
 - `github.com/github/gh-aw/pkg/syncutil` — thread-safe one-shot caching (used for repository feature cache)
 - `github.com/github/gh-aw/pkg/types` — shared MCP types
@@ -758,27 +886,53 @@ pkg/workflow ── FrontmatterConfig (typed structs)
 - `github.com/github/gh-aw/pkg/setutil` — set operations backed by `map[K]struct{}`
 - `github.com/github/gh-aw/pkg/ctxutil` — non-nil `context.Context` fallback for optional context options
 - `github.com/github/gh-aw/pkg/validationerror` — structured validation errors
-- `github.com/github/gh-aw/pkg/workqueue` — native work-queue workflow contracts
+- `github.com/github/gh-aw/pkg/workqueue` — native work queue workflow contracts
 
 **Test-only**:
 - `github.com/github/gh-aw/pkg/testutil` — shared test fixtures and assertion helpers used by workflow package tests
 
 **External**:
 - `github.com/goccy/go-yaml` — YAML 1.1/1.2 compatible marshaling
+- `go.yaml.in/yaml/v3` — typed YAML decoding and node-tree parsing/editing
 - `github.com/cli/go-gh/v2` — GitHub CLI API and repository integration
 - `github.com/santhosh-tekuri/jsonschema/v6` — JSON schema validation
 
+## Choosing where compiler state belongs
+
+- **Resolution** reads one source and its imports. Return declarations on `WorkflowData`, not working engine registrations or jobs.
+- **Compilation** builds one resolved workflow. Treat the supplied data as read-only, bind declarations using the receiving compiler's settings, and keep derived facts on the private build. Pass the graph and step history to the builders that need them. Never store a build on `Compiler` or retain the compiler in a builder callback.
+- **File attempt** keeps the observations and pending effects needed to accept or replay one file, even if resolution or compilation fails. Retain the facts, not the resolver or build.
+
+For example, a retry starts with fresh step history but can reuse action lookups. Previously published warnings still count. See the [ownership decision](../../docs/adr/88818-isolate-per-workflow-run-state.md).
+
+During resolution, validation and compilation, use `emitCountedWarning` for ordinary warnings. It counts each occurrence once even if writing the message fails. Use `emitDiagnostic` for uncounted notices and `emitCheckedWarning` when only a successful write should count. Keep deduplication and special subtotals in their dedicated helpers.
+
 ## Thread Safety
 
-`Compiler` instances are NOT safe for concurrent use. Create a new `Compiler` for each concurrent compilation. The `GetGlobalEngineRegistry()` singleton is initialized once at startup and is safe for concurrent reads thereafter.
+`Compiler` instances are NOT safe for concurrent use. Use a separate compiler for each concurrent compilation. Construction captures the CLI build and default host. Each workflow starts with its own copy of the compiler's base registrations, including in worker clones. The `GetGlobalEngineRegistry()` singleton remains available for standalone callers and is not used by the compiler.
+
+For an ordered file batch, configure the parent, call `PrepareWorkerBatch()` once, and defer `FinishWorkerBatch()` until after all workers and replays finish. This restores live pin selection even if no outcome is accepted. Use `CloneForWorker()` for each file. Set its file context, parse and compile normally, and collect `WorkerOutcome()` even on failure. Leave the parent idle except for cloning until all workers finish. Injected callbacks must support concurrent calls.
+
+Put job settings in `buildSettings`, not in caches or per-file results. `NewFileCompiler` sets host defaults. `beginCompilation` calls `bindBuildSettings` once to apply workflow and file choices before building jobs. Pass a job only the values it needs, such as `effectiveTrial()` or `dryRunEffects()`. Source checks run before binding and use `forValidation` for their own strictness.
+
+When adding a `Compiler` field, classify it in both `TestCompilerResolverFieldOwnership` and `TestCompilerWorkerFieldOwnership` and exercise it with a non-default value. Resolution and compilation snapshot `compilerInputs` by value, replace file identity and direct reads, and keep the caller's import handle. File and string parses bind the request until exit, retain worker output, share tip suppression and merge their own counts and diagnostics even on failure. Nested inspections use the already-bound request and diagnostic destination without deferring worker effects. Engine inspection shares only feature counts; continuation inspection shares the enclosing report.
+
+Workers instead copy settings explicitly in `CloneForWorker()`. They inherit the repository snapshot (including load errors), immutable registrations and synchronized lookup services. They share the import directory, not the handle. Keep read observations, prior-manifest maps, warnings, action usage and pending output private to each attempt. Only the parent tracks created files and runs post-processing.
+
+Parsing and compilation each start with fresh reads. `ReadOtherWorkflow()` reports only the last operation's lock observation. On every exit, including failure, a worker keeps the observed paths and flags without retaining the parser or job graph. `WorkerOutcome()` combines both operations so `LockChanges.RequiresReplay` can match an earlier write even when parsing found a missing include and compilation never ran. Protected verification tracks its resolved local files separately.
+
+Each pending lock keeps the original Markdown path alongside its destination and YAML. The parent uses that source path for the success message, even if the lock is unchanged or `--no-emit` is set. Collecting the outcome does not need the worker's current file.
+
+Merge accepted outcomes once in input order with `parent.MergeBatchState(outcome)`. The parent adds the file's contributions, replays earlier diagnostics and retains the first safe-update baseline. It then finishes lint, publishes routing and safe-update reports, records generated actions and finally writes the lock. The return value reports whether a lock actually changed.
+
+A checked failure stops later stages without undoing counts or messages already delivered. For example, a failed lint write keeps earlier warnings but prevents the safe-update report and lock write. Discarding an outcome instead skips all these stages, including commit-reachability lookups. Advisory lookups share a failure cache, but only an accepted result can consume the warning. Other per-file stderr output is not buffered.
 
 Constants (`MaxLockFileSize`) and action pin data are read-only after initialization and are safe for concurrent access.
 
 ### Additional exported helpers
 
 - Safe-output builder methods on `handlerConfigBuilder`: `AddBoolPtr`, `AddBoolPtrOrDefault`, `AddDefault`, `AddIfNotEmpty`, `AddIfPositive`, `AddIfTrue`, `AddMapSlice`, `AddStringPtr`, `AddStringSlice`, `AddTemplatableBool`, `AddTemplatableBoolOrInt`, `AddTemplatableInt`, `AddTemplatableStringSlice`, `Build`
-- Permission factory helpers: `NewPermissionsChecksWrite`, `NewPermissionsChecksWritePRRead`, `NewPermissionsDiscussionsWrite`, `NewPermissionsIssuesWrite`, `NewPermissionsIssuesWriteDiscussionsWrite`, `NewPermissionsIssuesWritePRWrite`, `NewPermissionsOrganizationProjWrite`, `NewPermissionsOrganizationProjWriteIssuesRead`, `NewPermissionsPRWrite`, `NewPermissionsSecurityEventsWrite`, `NewPermissionsSecurityEventsWriteActionsRead`
-- Compiler/runtime methods and helpers: `SetBatchMode`, `SetCopilotTipNeeded`, `CopilotRequestsTipNeeded`, `SetExperimentalFeatureUsage`, `GetExperimentalFeatureUsage`, `WorkflowStateBranchName`, `GetCompiledVersionForEmission`, `GetValidationConfigJSONWithDataSchema`, `GenerateMicroVMNpmCLIInstallStep`, `GetMicroVMNpmCLIPathSetup`, `ContainsJobOutputExpr`, `IsIntentionalFailure`, `IsInPayload`, `ParseEvalsFromFrontmatter`, `ParseExperimentMetricEvalReference`, `GetSecretFailureMessage`, `HasAnyWriteScope`
+- Compiler/runtime methods and helpers: `NewFileCompiler`, `NewStringCompiler`, `NewAuthorizationVerificationCompiler`, `BatchReport`, `WorkflowStateBranchName`, `GetCompiledVersionForEmission`, `GenerateMicroVMNpmCLIInstallStep`, `GetMicroVMNpmCLIPathSetup`, `ContainsJobOutputExpr`, `IsIntentionalFailure`, `IsInPayload`, `ParseExperimentMetricEvalReference`, `GetSecretFailureMessage`, `HasAnyWriteScope`
 - Exported `Get` methods are provided on multiple types: `ActionCache.Get`, `EngineCatalog.Get`, and `Permissions.Get`
 
 <!-- BEGIN SOURCE-VERIFIED EXPORT COVERAGE -->
@@ -788,11 +942,11 @@ This appendix is generated from the current non-test Go source files in this pac
 
 | Category | Count |
 |----------|------:|
-| Types | 337 |
-| Constants | 151 |
-| Variables | 43 |
-| Functions and methods | 670 |
-| Additional symbols documented in this appendix | 857 |
+| Types | 335 |
+| Constants | 145 |
+| Variables | 42 |
+| Functions and methods | 669 |
+| Additional symbols documented in this appendix | 850 |
 
 ### Additional types
 
@@ -823,13 +977,9 @@ This appendix is generated from the current non-test Go source files in this pac
 | `awf_config.go` | `AWFRunnerConfig` | `type AWFRunnerConfig struct { // Topology identifies the runner execution topology. // Currently supported values: "arc-dind" (ARC with Docker-in-Docker sidecar). // When set to "arc-dind", AWF activates split-filesystem handling, network // isolation, sysroot image staging, and DinD pre-staging automatically. Topology string `json:"topology,omitempty"` }` | AWFRunnerConfig is the "runner" section of the AWF config file. |
 | `behavior_defined_engine.go` | `BehaviorDefinedEngine` | `type BehaviorDefinedEngine struct { UniversalLLMConsumerEngine definition *EngineDefinition }` | BehaviorDefinedEngine is a declarative CodingAgentEngine built from an engine definition's behaviors block. |
 | `cache_config.go` | `CacheMemoryConfig` | `type CacheMemoryConfig struct { Caches []CacheMemoryEntry `yaml:"caches,omitempty"` // cache configurations }` | CacheMemoryConfig holds configuration for cache-memory functionality |
-| `cache_config.go` | `CacheMemoryEntry` | `type CacheMemoryEntry struct { ID string `yaml:"id"` // cache identifier (required for array notation) Key string `yaml:"key,omitempty"` // custom cache key Description string `yaml:"description,omitempty"` // optional description for this cache RetentionDays *int `yaml:"retention-days,omitempty"` // retention days for upload-artifact action RestoreOnly bool `yaml:"restore-only,omitempty"` // if true, only restore cache without saving Scope string `yaml:"scope,omitempty"` // scope for restore keys: "workflow" (default) or "repo" AllowedExtensions []string `yaml:"allowed-extensions,omitempty"` // allowed file extensions (default: [".json", ".jsonl", ".txt", ".md", ".csv"]) }` | CacheMemoryEntry represents a single cache-memory configuration |
+| `cache_config.go` | `CacheMemoryEntry` | `type CacheMemoryEntry struct { ID string `yaml:"id"` // cache identifier (required for array notation) Key string `yaml:"key,omitempty"` // custom cache key Description string `yaml:"description,omitempty"` // optional description for this cache RetentionDays *int `yaml:"retention-days,omitempty"` // retention days for upload-artifact action RestoreOnly bool `yaml:"restore-only,omitempty"` // if true, only restore cache without saving Scope string `yaml:"scope,omitempty"` // scope for restore keys: "workflow" (default) or "repo" AllowedExtensions []string `yaml:"allowed-extensions,omitempty"` // allowed file extensions (default: empty, all extensions allowed) }` | CacheMemoryEntry represents a single cache-memory configuration |
 | `call_workflow.go` | `CallWorkflowConfig` | `type CallWorkflowConfig struct { BaseSafeOutputConfig `yaml:",inline"` Workflows []string `yaml:"workflows,omitempty"` // List of workflow names (without .md extension) to allow calling WorkflowFiles map[string]string `yaml:"workflow_files,omitempty"` // Map of workflow name to file path (relative, e.g. ./.github/workflows/x.lock.yml) - populated at compile time }` | CallWorkflowConfig holds configuration for calling workflows via workflow_call chaining. |
-| `compiler_experiments.go` | `ExperimentStorageMode` | `type ExperimentStorageMode string` | ExperimentStorageMode controls how experiment state is persisted across runs. |
-| `copilot_logs.go` | `SessionContent` | `type SessionContent struct { Type string `json:"type"` Text string `json:"text,omitempty"` ID string `json:"id,omitempty"` Name string `json:"name,omitempty"` Input map[string]any `json:"input,omitempty"` ToolUseID string `json:"tool_use_id,omitempty"` Content string `json:"content,omitempty"` }` | SessionContent represents content items in messages |
-| `copilot_logs.go` | `SessionEntry` | `type SessionEntry struct { Type string `json:"type"` Subtype string `json:"subtype,omitempty"` Message *SessionMessage `json:"message,omitempty"` Usage *SessionUsage `json:"usage,omitempty"` NumTurns int `json:"num_turns,omitempty"` RawData map[string]any `json:"-"` }` | SessionEntry represents a single entry in a Copilot session JSONL file |
-| `copilot_logs.go` | `SessionMessage` | `type SessionMessage struct { Content []SessionContent `json:"content"` }` | SessionMessage represents the message field in session entries |
-| `copilot_logs.go` | `SessionUsage` | `type SessionUsage struct { InputTokens int `json:"input_tokens"` OutputTokens int `json:"output_tokens"` }` | SessionUsage represents token usage in a session result entry |
+| `feature/experiments/experiments.go` | `experiments.StorageMode` | `type StorageMode string` | Controls how experiment state is persisted across runs. |
 | `dependabot.go` | `DependabotConfig` | `type DependabotConfig struct { Version int `yaml:"version"` Updates []DependabotUpdateEntry `yaml:"updates"` }` | DependabotConfig represents the structure of . |
 | `dependabot.go` | `DependabotUpdateEntry` | `type DependabotUpdateEntry struct { PackageEcosystem string `yaml:"package-ecosystem"` Directory string `yaml:"directory"` Schedule struct { Interval string `yaml:"interval"` } `yaml:"schedule"` }` | DependabotUpdateEntry represents a single update configuration in dependabot. |
 | `dependabot.go` | `GoDependency` | `type GoDependency struct { Path string // import path (e.g., github.com/user/repo) Version string // version or pseudo-version }` | GoDependency represents a parsed Go package |
@@ -848,8 +998,8 @@ This appendix is generated from the current non-test Go source files in this pac
 | `error_recovery.go` | `PrioritizedError` | `type PrioritizedError struct { Message string Severity ErrorSeverity Category string Suggestion string }` | PrioritizedError describes a single user-facing error after severity sorting. |
 | `error_recovery.go` | `PrioritizedErrorReport` | `type PrioritizedErrorReport struct { TotalCount int DisplayedErrors []PrioritizedError HiddenCount int SuppressedCount int RecoveryPlan *RecoveryPlan }` | PrioritizedErrorReport contains the final prioritized compilation report. |
 | `error_recovery.go` | `RecoveryPlan` | `type RecoveryPlan struct { Steps []string }` | RecoveryPlan describes the recommended next steps for a set of related errors. |
-| `evals_config.go` | `EvalDefinition` | `type EvalDefinition struct { ID string Question string // Model is an optional per-question model override. When set, it takes precedence over // EvalsConfig.Model. Use a model alias such as "small" or a full model ID. Model string }` | EvalDefinition represents a single binary evaluation question in a BinEval workflow. |
-| `evals_config.go` | `EvalsConfig` | `type EvalsConfig struct { // Questions is the ordered list of binary evaluation questions. Questions []EvalDefinition // Model is the default LLM model to use for evaluations. Use a model alias such as // "small" or a full model ID. Per-question Model fields override this value. // When empty, the compiler default ("small") is used. Model string // RunsOn allows overriding the runner for the evals job. RunsOn string }` | EvalsConfig holds the configuration for BinEval-style evaluations declared in workflow frontmatter. |
+| [`feature/evals/evals.go`](feature/evals/evals.go) | `evals.Question` | `type Question struct { ID string; Question string }` | One binary evaluation question. |
+| [`feature/evals/evals.go`](feature/evals/evals.go) | `evals.Config` | `type Config struct { Questions []Question; Model string; RunsOn any }` | Configuration decoded from the main workflow's `evals` section by `evals.Decode`. |
 | `expression_extraction.go` | `ExpressionExtractor` | `type ExpressionExtractor struct { mappings map[string]*ExpressionMapping // key is the original expression counter int }` | ExpressionExtractor extracts GitHub Actions expressions from markdown content and creates environment variable mappings for them |
 | `expression_extraction.go` | `ExpressionMapping` | `type ExpressionMapping struct { Original string // The original ${{ ... }} expression EnvVar string // The GH_AW_ prefixed environment variable name Content string // The expression content without ${{ }} }` | ExpressionMapping represents a mapping between a GitHub expression and its environment variable |
 | `expression_nodes.go` | `AndNode` | `type AndNode struct { Left, Right ConditionNode }` | AndNode represents an AND operation between two conditions |
@@ -863,7 +1013,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `expression_nodes.go` | `OrNode` | `type OrNode struct { Left, Right ConditionNode }` | OrNode represents an OR operation between two conditions |
 | `expression_nodes.go` | `PropertyAccessNode` | `type PropertyAccessNode struct { PropertyPath string }` | PropertyAccessNode represents property access like github. |
 | `expression_nodes.go` | `StringLiteralNode` | `type StringLiteralNode struct { Value string }` | StringLiteralNode represents a string literal value |
-| `expression_parser.go` | `ExpressionParser` | `type ExpressionParser struct { tokens []token pos int }` | ExpressionParser handles parsing of expression strings into ConditionNode trees |
 | `firewall.go` | `FirewallConfig` | `type FirewallConfig struct { Enabled bool `yaml:"enabled,omitempty"` // Enable/disable AWF (default: true for copilot when network restrictions present) Version string `yaml:"version,omitempty"` // AWF version (empty = latest) Args []string `yaml:"args,omitempty"` // Additional arguments to pass to AWF LogLevel string `yaml:"log_level,omitempty"` // AWF log level (default: "info") SSLBump bool `yaml:"ssl_bump,omitempty"` // AWF-only: Enable SSL Bump for HTTPS content inspection (allows URL path filtering) AllowURLs []string `yaml:"allow_urls,omitempty"` // AWF-only: URL patterns to allow for HTTPS (requires SSLBump), e.g., "https://github.com/githubnext/*" }` | FirewallConfig represents AWF (gh-aw-firewall) configuration for network egress control. |
 | `frontmatter_types.go` | `ExperimentConfig` | `type ExperimentConfig struct { // Variants is the ordered list of variant strings for this experiment (required, ≥ 2). Variants []string `json:"variants"` // Description is a human-readable explanation of what the experiment tests. Description string `json:"description,omitempty"` // Hypothesis states the null and alternative hypotheses for the experiment. // e.g. "H0: no change in aic. H1: concise reduces tokens by >=15%" Hypothesis string `json:"hypothesis,omitempty"` // Metric names the primary metric that should be observed (e.g. "aic"). Metric string `json:"metric,omitempty"` // SecondaryMetrics lists additional metrics to track alongside the primary metric. SecondaryMetrics []string `json:"secondary_metrics,omitempty"` // GuardrailMetrics defines thresholds that must not degrade during the experiment. // If any guardrail is violated the experiment should be aborted. GuardrailMetrics []GuardrailMetric `json:"guardrail_metrics,omitempty"` // MinSamples is the minimum number of runs required per variant before // statistical analysis is considered reliable. MinSamples int `json:"min_samples,omitempty"` // Weight holds an optional per-variant probability weight. When provided its length // must equal the length of Variants. Values are relative (they need not sum to 100). Weight []int `json:"weight,omitempty"` // Issue is an optional GitHub issue number that tracks this experiment. Issue int `json:"issue,omitempty"` // StartDate is an optional ISO-8601 date (YYYY-MM-DD) before which the experiment // is not active. When today is before this date the control variant (first variant) // is used. StartDate string `json:"start_date,omitempty"` // EndDate is an optional ISO-8601 date (YYYY-MM-DD) after which the experiment is // no longer active. When today is after this date the control variant is used. EndDate string `json:"end_date,omitempty"` // AnalysisType declares the statistical test used by automated reporting tooling. // Valid values: t_test, mann_whitney, proportion_test, bayesian_ab. AnalysisType string `json:"analysis_type,omitempty"` // Tags are free-form labels for filtering experiments in dashboards. Tags []string `json:"tags,omitempty"` // Notify specifies where to post significance alerts when the experiment concludes. Notify *ExperimentNotify `json:"notify,omitempty"` }` | ExperimentConfig represents the rich metadata for a single A/B experiment. |
 | `frontmatter_types.go` | `ExperimentNotify` | `type ExperimentNotify struct { // Discussion is a GitHub discussion number to post a significance comment to. Discussion int `json:"discussion,omitempty"` // Issue is a GitHub issue number to post a significance comment to. Issue int `json:"issue,omitempty"` }` | ExperimentNotify specifies where to post significance alerts when an experiment reaches statistical significance. |
@@ -879,15 +1028,12 @@ This appendix is generated from the current non-test Go source files in this pac
 | `lock_schema.go` | `LockMetadata` | `type LockMetadata struct { SchemaVersion LockSchemaVersion `json:"schema_version"` FrontmatterHash string `json:"frontmatter_hash,omitempty"` BodyHash string `json:"body_hash,omitempty"` StopTime string `json:"stop_time,omitempty"` CompilerVersion string `json:"compiler_version,omitempty"` Strict bool `json:"strict,omitempty"` AgentID string `json:"agent_id,omitempty"` AgentModel string `json:"agent_model,omitempty"` DetectionAgentID string `json:"detection_agent_id,omitempty"` DetectionAgentModel string `json:"detection_agent_model,omitempty"` EngineVersions map[string]string `json:"engine_versions,omitempty"` AgentImageRunner string `json:"agent_image_runner,omitempty"` }` | LockMetadata represents the structured metadata embedded in lock files |
 | `lock_schema.go` | `LockSchemaVersion` | `type LockSchemaVersion string` | LockSchemaVersion represents a lock file schema version |
 | `lsp_manager.go` | `LSPManager` | `type LSPManager struct { servers map[string]LSPServerConfig }` | LSPManager handles LSP configuration normalization, validation, and generation. |
-| `lsp_manager.go` | `LSPServerConfig` | `type LSPServerConfig struct { Command string `json:"command,omitempty"` Args []string `json:"args,omitempty"` FileExtensions map[string]string `json:"fileExtensions,omitempty"` // Version pins the package version for the language server. When set, it overrides the // built-in default version for known LSP servers. Accepts standard semver version strings // (e.g. "5.3.0") without a leading "v". Has no effect for custom servers not in the // built-in install spec table. Version string `json:"version,omitempty"` }` | LSPServerConfig defines a single language server entry under top-level frontmatter "lsp:". |
-| `maintenance_workflow.go` | `GenerateMaintenanceWorkflowOptions` | `type GenerateMaintenanceWorkflowOptions struct { WorkflowDataList []*WorkflowData WorkflowDir string Version string ActionMode ActionMode ActionTag string RepoConfig *RepoConfig RepoSlug string }` | GenerateMaintenanceWorkflowOptions configures a maintenance workflow generation run. |
+| `lsp_manager.go` | `LSPServerConfig` | `type LSPServerConfig struct { Command string `json:"command,omitempty"` Args []string `json:"args,omitempty"` FileExtensions map[string]string `json:"fileExtensions,omitempty"` // Version pins the package version for the language server. When set, it overrides the // built-in default version for known LSP servers. Accepts standard semver version strings // (e.g. "5.3.0") without a leading "v". Has no effect for custom servers not in the // built-in install spec table. Version string `json:"version,omitempty"` }` | Defines a native language server under `tools.lsp.servers`. |
+| `compiler_maintenance.go` | `GenerateMaintenanceWorkflowOptions` | `type GenerateMaintenanceWorkflowOptions struct { WorkflowDataList []*WorkflowData WorkflowDir string Version string ActionMode ActionMode ActionTag string RepoConfig *RepoConfig RepoSlug string }` | GenerateMaintenanceWorkflowOptions configures a maintenance workflow generation run. |
 | `mcp_config_types.go` | `MCPConfigRenderer` | `type MCPConfigRenderer struct { // IndentLevel controls the indentation level for properties (e.g., " " for JSON, " " for TOML) IndentLevel string // Format specifies the output format ("json" for JSON-like, "toml" for TOML-like) Format string // RequiresCopilotFields indicates if the engine requires "type" and "tools" fields (true for copilot engine) RequiresCopilotFields bool // RewriteLocalhostToDocker indicates if localhost URLs should be rewritten to host.docker.internal // This is needed when the agent runs inside a firewall container and needs to access MCP servers on the host RewriteLocalhostToDocker bool // GuardPolicies contains the write-sink guard policies to render at the end of the MCP server configuration. // For JSON format, they are added as the last field inside the server object. // For TOML format, they are added as a separate TOML section after the server config. // Nil when no guard policies should be applied. GuardPolicies map[string]any }` | MCPConfigRenderer contains configuration options for rendering MCP config |
 | `mcp_config_types.go` | `MapToolConfig` | `type MapToolConfig map[string]any` | MapToolConfig implements ToolConfig for map[string]any |
 | `mcp_config_types.go` | `ToolConfig` | `type ToolConfig interface { GetString(key string) (string, bool) GetStringArray(key string) ([]string, bool) GetStringMap(key string) (map[string]string, bool) GetAny(key string) (any, bool) }` | ToolConfig represents a tool configuration interface for type safety |
 | `mcp_config_types.go` | `WellKnownContainer` | `type WellKnownContainer struct { Image string // Container image (e.g., "node:lts-alpine") Entrypoint string // Entrypoint command (e.g., "npx") }` | WellKnownContainer represents a container configuration for a well-known command |
-| `metrics.go` | `FinalizeToolMetricsOptions` | `type FinalizeToolMetricsOptions struct { Metrics *LogMetrics ToolCallMap map[string]*ToolCallInfo CurrentSequence []string Turns int TokenUsage int }` | FinalizeToolMetricsOptions holds the options for FinalizeToolMetrics |
-| `metrics.go` | `LogMetrics` | `type LogMetrics struct { TokenUsage int EstimatedCost float64 Turns int // Number of turns needed to complete the task ToolCalls []ToolCallInfo // Tool call statistics ToolSequences [][]string // Sequences of tool calls preserving order AvgTimeBetweenTurns time.Duration // Mean time between consecutive LLM API calls (computed from per-turn timestamps when available) MaxTimeBetweenTurns time.Duration // Maximum time between any two consecutive LLM API calls MedianTimeBetweenTurns time.Duration // Median time between consecutive LLM API calls // StdDevTimeBetweenTurns is the sample standard deviation (Bessel's correction, n-1 // denominator) of inter-turn intervals, treating the observed turns as a sample of // the agent's execution behaviour rather than an exhaustive population. StdDevTimeBetweenTurns time.Duration }` | LogMetrics represents extracted metrics from log files |
-| `metrics.go` | `ToolCallInfo` | `type ToolCallInfo struct { Name string // Prettified tool name (e.g., "github::search_issues", "bash") CallCount int // Number of times this tool was called MaxInputSize int // Maximum input size for any call (engine-dependent units, often bytes/chars) MaxOutputSize int // Maximum output size for any call (engine-dependent units, often bytes/chars) MaxDuration time.Duration // Maximum execution duration for any call OutputSample string // Preview of the largest tool response (first few lines, truncated) }` | ToolCallInfo represents statistics for a single tool |
 | `model_identifier.go` | `ParsedModelIdentifier` | `type ParsedModelIdentifier struct { // Raw is the original unparsed string. Raw string // Base is the base identifier (before "?"). Base string // Provider is the provider token (empty for bare identifiers). Provider string // ModelToken is the model-token portion after the "/" (empty for bare identifiers). ModelToken string // IsGlob reports whether the model token contains a "*" wildcard. IsGlob bool // Params holds the URL-style query parameters (key → value). Params map[string]string }` | ParsedModelIdentifier holds the components of a parsed model identifier. |
 | `noop.go` | `NoOpConfig` | `type NoOpConfig struct { BaseSafeOutputConfig `yaml:",inline"` ReportAsIssue *string `yaml:"report-as-issue,omitempty"` // Controls whether noop runs are reported as issue comments (default: true) }` | NoOpConfig holds configuration for no-op safe output (logging only) |
 | `permissions_toolset_data.go` | `GitHubToolsetPermissions` | `type GitHubToolsetPermissions struct { ReadPermissions []PermissionScope WritePermissions []PermissionScope Tools []string // List of tools in this toolset (for verification) }` | GitHubToolsetPermissions maps GitHub MCP toolsets to their required permissions |
@@ -902,7 +1048,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `safe_outputs_config_runtime.go` | `SafeOutputStepConfig` | `type SafeOutputStepConfig struct { StepName string // Human-readable step name (e.g., "Create Issue") StepID string // Step ID for referencing outputs (e.g., "create_issue") Script string // JavaScript script to execute (for inline mode) ScriptName string // Name of the script in the registry (for file mode) CustomEnvVars []string // Environment variables specific to this step Condition ConditionNode // Step-level condition (if clause) Token string // GitHub token for this step UseCopilotRequestsToken bool // Whether to use Copilot requests token preference chain UseCopilotCodingAgentToken bool // Whether to use Copilot coding agent token preference chain PreSteps []string // Optional steps to run before the script step PostSteps []string // Optional steps to run after the script step Outputs map[string]string // Outputs from this step ContinueOnError bool // Whether to continue the job even if this step fails (continue-on-error: true) }` | SafeOutputStepConfig holds configuration for building a single safe output step within the consolidated safe-outputs job |
 | `safe_outputs_config_types.go` | `MentionsConfig` | `type MentionsConfig struct { // Enabled can be: // true: mentions always allowed (error in strict mode) // false: mentions always escaped // nil: use default behavior with team members and context Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"` // AllowedCollaborators determines if repository collaborators can be mentioned (default: true) AllowedCollaborators *bool `yaml:"allowed-collaborators,omitempty" json:"allowedCollaborators,omitempty"` // AllowContext determines if mentions from event context are allowed (default: true) AllowContext *bool `yaml:"allow-context,omitempty" json:"allowContext,omitempty"` // Allowed is a list of user/bot names always allowed (bots not allowed by default) Allowed []string `yaml:"allowed,omitempty" json:"allowed,omitempty"` // AllowedTeams is a list of team slugs whose members are always allowed to be mentioned. // Accepts "team-slug" (resolved against the current org) or "org/team-slug" format. // Requires the workflow token to have read:org scope (a fine-grained PAT, classic PAT with // read:org, or a GitHub App with the Members:Read permission). The default GITHUB_TOKEN // does not include read:org and will produce a 403/404 warning; team members will be skipped // but the workflow will not fail. AllowedTeams []string `yaml:"allowed-teams,omitempty" json:"allowedTeams,omitempty"` // Max is the maximum number of mentions per message (default: 50) Max *int `yaml:"max,omitempty" json:"max,omitempty"` }` | MentionsConfig holds configuration for @mention filtering in safe outputs |
 | `safe_outputs_config_types.go` | `SafeOutputMessagesConfig` | `type SafeOutputMessagesConfig struct { Footer string `yaml:"footer,omitempty" json:"footer,omitempty"` // Custom footer message template FooterInstall string `yaml:"footer-install,omitempty" json:"footerInstall,omitempty"` // Custom installation instructions template FooterWorkflowRecompile string `yaml:"footer-workflow-recompile,omitempty" json:"footerWorkflowRecompile,omitempty"` // Custom footer template for workflow recompile issues FooterWorkflowRecompileComment string `yaml:"footer-workflow-recompile-comment,omitempty" json:"footerWorkflowRecompileComment,omitempty"` // Custom footer template for comments on workflow recompile issues StagedTitle string `yaml:"staged-title,omitempty" json:"stagedTitle,omitempty"` // Custom styled mode title template StagedDescription string `yaml:"staged-description,omitempty" json:"stagedDescription,omitempty"` // Custom staged mode description template AppendOnlyComments bool `yaml:"append-only-comments,omitempty" json:"appendOnlyComments,omitempty"` // If true, post run status as new comments instead of updating the activation comment ActivationComments string `yaml:"activation-comments,omitempty" json:"activationComments,omitempty"` // If "false", disable all activation/fallback comments entirely. Supports templatable boolean values (literal "true"/"false" or GitHub Actions expressions). Empty/unset preserves default enabled behavior. RunStarted string `yaml:"run-started,omitempty" json:"runStarted,omitempty"` // Custom workflow activation message template RunSuccess string `yaml:"run-success,omitempty" json:"runSuccess,omitempty"` // Custom workflow success message template RunFailure string `yaml:"run-failure,omitempty" json:"runFailure,omitempty"` // Custom workflow failure message template DetectionFailure string `yaml:"detection-failure,omitempty" json:"detectionFailure,omitempty"` // Custom detection job failure message template PullRequestCreated string `yaml:"pull-request-created,omitempty" json:"pullRequestCreated,omitempty"` // Custom message template for pull request creation link. Placeholders: {item_number}, {item_url} IssueCreated string `yaml:"issue-created,omitempty" json:"issueCreated,omitempty"` // Custom message template for issue creation link. Placeholders: {item_number}, {item_url} CommitPushed string `yaml:"commit-pushed,omitempty" json:"commitPushed,omitempty"` // Custom message template for commit push link. Placeholders: {commit_sha}, {short_sha}, {commit_url} AgentFailureIssue string `yaml:"agent-failure-issue,omitempty" json:"agentFailureIssue,omitempty"` // Custom footer template for agent failure tracking issues AgentFailureComment string `yaml:"agent-failure-comment,omitempty" json:"agentFailureComment,omitempty"` // Custom footer template for comments on agent failure tracking issues BodyHeader string `yaml:"body-header,omitempty" json:"bodyHeader,omitempty"` // Custom header text prepended to every message body (issues, comments, PRs, discussions). Placeholders: {workflow_name}, {run_url} DisclosureHeader string `yaml:"disclosure-header,omitempty" json:"disclosureHeader,omitempty"` // AI authorship disclosure header prepended to every message body. Set to "true" for built-in default text, or provide a custom template string. Placeholders: {workflow_name}, {run_url} }` | SafeOutputMessagesConfig holds custom message templates for safe-output footer and notification messages |
-| `safe_outputs_config_types.go` | `SecretMaskingConfig` | `type SecretMaskingConfig struct { Steps []map[string]any `yaml:"steps,omitempty"` // Additional secret redaction steps to inject after built-in redaction }` | SecretMaskingConfig holds configuration for secret redaction behavior |
 | `safe_outputs_jobs.go` | `SafeOutputJobConfig` | `type SafeOutputJobConfig struct { // Job metadata JobName string // e.g., "create_issue" StepName string // e.g., "Create Output Issue" StepID string // e.g., "create_issue" MainJobName string // Main workflow job name for dependencies // Custom environment variables specific to this safe output type CustomEnvVars []string // JavaScript script constant to include in the GitHub Script step Script string // Script name for looking up custom action path (optional) // If provided and action mode is custom, the compiler will use a custom action // instead of inline JavaScript. Example: "create_issue" ScriptName string // Job configuration Permissions *Permissions // Job permissions Outputs map[string]string // Job outputs Condition ConditionNode // Job condition (if clause) Needs []string // Job dependencies PreSteps []string // Optional steps to run before the GitHub Script step PostSteps []string // Optional steps to run after the GitHub Script step Token string // GitHub token for this output type UseCopilotRequestsToken bool // Whether to use Copilot token preference chain UseCopilotCodingAgentToken bool // Whether to use agent token preference chain (config token > GH_AW_AGENT_TOKEN) TargetRepoSlug string // Target repository for cross-repo operations }` | SafeOutputJobConfig holds configuration for building a safe output job This config struct extracts the common parameters across all safe output job builders |
 | `safe_outputs_parser.go` | `CloseJobConfig` | `type CloseJobConfig struct { SafeOutputTargetConfig `yaml:",inline"` SafeOutputFilterConfig `yaml:",inline"` }` | CloseJobConfig represents common configuration for close operations (close-issue, close-discussion, close-pull-request) |
 | `safe_outputs_parser.go` | `ListJobConfig` | `type ListJobConfig struct { SafeOutputTargetConfig `yaml:",inline"` SafeOutputAllowBlockConfig `yaml:",inline"` }` | ListJobConfig represents common configuration for list-based operations (add-labels, add-reviewer, assign-milestone) |
@@ -910,17 +1055,14 @@ This appendix is generated from the current non-test Go source files in this pac
 | `safe_outputs_parser.go` | `SafeOutputDiscussionFilterConfig` | `type SafeOutputDiscussionFilterConfig struct { SafeOutputFilterConfig `yaml:",inline"` RequiredCategory string `yaml:"required-category,omitempty"` // Required category for discussion operations }` | SafeOutputDiscussionFilterConfig extends SafeOutputFilterConfig with discussion-specific fields. |
 | `safe_outputs_steps.go` | `GitHubScriptStepConfig` | `type GitHubScriptStepConfig struct { // Step metadata StepName string // e.g., "Create Output Issue" StepID string // e.g., "create_issue" // Main job reference for agent output MainJobName string // Environment variables specific to this safe output type // These are added after GH_AW_AGENT_OUTPUT CustomEnvVars []string // JavaScript script constant to format and include (for inline mode) Script string // ScriptFile is the .cjs filename to require (e.g., "noop.cjs") // If empty, Script will be inlined instead ScriptFile string // CustomToken configuration (passed to addSafeOutputGitHubTokenForConfig or addSafeOutputCopilotGitHubTokenForConfig) CustomToken string // UseCopilotRequestsToken indicates whether to use the Copilot token preference chain // custom token > COPILOT_GITHUB_TOKEN // This should be true for Copilot-related operations like creating agent tasks, // assigning copilot to issues, or adding copilot as PR reviewer UseCopilotRequestsToken bool // UseCopilotCodingAgentToken indicates whether to use the agent token preference chain // (config token > GH_AW_AGENT_TOKEN) // This should be true for agent assignment operations (assign-to-agent) UseCopilotCodingAgentToken bool // StepCondition is an optional `if:` expression for the step. // When non-empty, `if: {StepCondition}` is inserted after the step ID so the // step runs only when the condition is true. Use "always()" to run even after // earlier steps in the same job have failed. StepCondition string }` | GitHubScriptStepConfig holds configuration for building a GitHub Script step |
 | `safe_outputs_tools_generation.go` | `ToolsMeta` | `type ToolsMeta struct { // DescriptionSuffixes maps tool name → constraint text to append to the base description. // Example: " CONSTRAINTS: Maximum 5 issue(s) can be created." DescriptionSuffixes map[string]string `json:"description_suffixes"` // RepoParams maps tool name → "repo" inputSchema property definition, only present // when allowed-repos or a wildcard target-repo is configured for that tool. RepoParams map[string]map[string]any `json:"repo_params"` // DynamicTools contains tool definitions for custom safe-jobs, dispatch_workflow // targets, and call_workflow targets. These are workflow-specific and cannot be // derived from the static safe_outputs_tools.json at runtime. DynamicTools []map[string]any `json:"dynamic_tools"` // RequiredFieldRemovals maps tool name → list of field names to remove from the // inputSchema.required array. Used when a field that is required in the static // safe_outputs_tools.json should be optional for this specific workflow (e.g. when // allow-body: false is configured for close_discussion or close_issue). RequiredFieldRemovals map[string][]string `json:"required_field_removals,omitempty"` // RequiredFieldAdditions maps tool name → list of field names to add to the // inputSchema.required array. Used when a field that is optional in the static // safe_outputs_tools.json should be required for this specific workflow. RequiredFieldAdditions map[string][]string `json:"required_field_additions,omitempty"` }` | ToolsMeta is the structure written to tools_meta. |
-| `safe_outputs_validation_config.go` | `FieldValidation` | `type FieldValidation struct { Required bool `json:"required,omitempty"` Type string `json:"type,omitempty"` TypeHint string `json:"typeHint,omitempty"` // Overrides the type description in error messages (e.g. "GraphQL node ID string") Sanitize bool `json:"sanitize,omitempty"` MaxLength int `json:"maxLength,omitempty"` MinLength int `json:"minLength,omitempty"` PositiveInteger bool `json:"positiveInteger,omitempty"` OptionalPositiveInteger bool `json:"optionalPositiveInteger,omitempty"` IssueOrPRNumber bool `json:"issueOrPRNumber,omitempty"` IssueNumberOrTemporaryID bool `json:"issueNumberOrTemporaryId,omitempty"` Enum []string `json:"enum,omitempty"` ItemType string `json:"itemType,omitempty"` ItemSanitize bool `json:"itemSanitize,omitempty"` ItemMaxLength int `json:"itemMaxLength,omitempty"` Pattern string `json:"pattern,omitempty"` PatternError string `json:"patternError,omitempty"` TemporaryID bool `json:"temporaryId,omitempty"` // StripOnError marks optional enrichment fields (e.g. confidence, rationale) that should be // silently dropped when they fail validation instead of rejecting the entire item. // Serialised as "x-strip-on-error" to follow the x- extension convention used in JSON Schema. StripOnError bool `json:"x-strip-on-error,omitempty"` }` | FieldValidation defines validation rules for a single field |
-| `safe_outputs_validation_config.go` | `TypeValidationConfig` | `type TypeValidationConfig struct { DefaultMax int `json:"defaultMax"` Fields map[string]FieldValidation `json:"fields"` CustomValidation string `json:"customValidation,omitempty"` }` | TypeValidationConfig defines validation configuration for a safe output type |
-| `safe_update_manifest.go` | `GHAWManifestAction` | `type GHAWManifestAction struct { Repo string `json:"repo"` SHA string `json:"sha"` Version string `json:"version,omitempty"` }` | GHAWManifestAction represents a single GitHub Action referenced in a compiled workflow. |
-| `safe_update_manifest.go` | `GHAWManifestResolutionFailure` | `type GHAWManifestResolutionFailure struct { Repo string `json:"repo"` Ref string `json:"ref"` ErrorType string `json:"error_type"` }` | GHAWManifestResolutionFailure represents an action-ref pinning failure captured during compilation. |
+| `lockmanifest/manifest.go` | `lockmanifest.Action` | `type lockmanifest.Action struct { Repo string `json:"repo"` SHA string `json:"sha"` Version string `json:"version,omitempty"` }` | lockmanifest.Action represents a single GitHub Action referenced in a compiled workflow. |
+| `lockmanifest/manifest.go` | `lockmanifest.ResolutionFailure` | `type lockmanifest.ResolutionFailure struct { Repo string `json:"repo"` Ref string `json:"ref"` ErrorType string `json:"error_type"` }` | lockmanifest.ResolutionFailure represents an action-ref pinning failure captured during compilation. |
 | `samples_replay.go` | `SampleEntry` | `type SampleEntry struct { // Tool is the snake_case MCP tool name (e.g. "create_pull_request"). Tool string `json:"tool"` // Arguments are passed verbatim as the MCP `tools/call` arguments. // Sample sidecar fields (e.g. `patch`) have already been stripped. Arguments map[string]any `json:"arguments"` // Sidecars carries fields stripped from Arguments that need out-of-band // pre-staging by the driver (e.g. `patch` for create_pull_request). Sidecars map[string]any `json:"sidecars,omitempty"` }` | SampleEntry is the per-call payload consumed by apply_samples. |
 | `sandbox.go` | `AgentAPIProxyTargetConfig` | `type AgentAPIProxyTargetConfig struct { // AuthHeader is the custom authentication header name sent with API requests. // When set, the raw agent ID is sent as "<authHeader>: <key>" instead of the // provider default ("Authorization" for OpenAI, "x-api-key" for Anthropic). // Example: "api-key" for Azure OpenAI gateways. AuthHeader string `yaml:"authHeader,omitempty"` // ExtraHeaders holds additional non-sensitive headers to include on Copilot BYOK // upstream requests. Applies only to the "copilot" provider target. // Maps to apiProxy.targets.copilot.extraHeaders in the AWF config (AWF_BYOK_EXTRA_HEADERS). ExtraHeaders map[string]string `yaml:"extraHeaders,omitempty"` // ExtraBodyFields holds additional non-sensitive JSON body fields to include on Copilot // BYOK upstream requests. Applies only to the "copilot" provider target. // Maps to apiProxy.targets.copilot.extraBodyFields in the AWF config (AWF_BYOK_EXTRA_BODY_FIELDS). ExtraBodyFields map[string]string `yaml:"extraBodyFields,omitempty"` // SessionId is an opt-in session identifier injected as the x-session-id request header // and session_id body field on Copilot BYOK upstream requests. Applies only to the // "copilot" provider target. // Maps to apiProxy.targets.copilot.sessionId in the AWF config (AWF_PROVIDER_SESSION_ID). SessionId string `yaml:"sessionId,omitempty"` }` | AgentAPIProxyTargetConfig configures a single LLM provider's API proxy target. |
 | `sandbox.go` | `AgentRuntime` | `type AgentRuntime string` | AgentRuntime represents the container runtime to use for the agent container. |
 | `script_registry.go` | `ScriptRegistry` | `type ScriptRegistry struct { mu sync.RWMutex scripts map[string]*scriptEntry }` | ScriptRegistry manages script metadata and custom action paths. |
 | `secret_extraction.go` | `SecretExpression` | `type SecretExpression struct { VarName string // The secret variable name (e.g., "DD_API_KEY") FullExpr string // The full expression (e.g., "${{ secrets.DD_API_KEY }}") }` | SecretExpression represents a parsed secret expression |
 | `side_repo_maintenance.go` | `SideRepoTarget` | `type SideRepoTarget struct { // Repository is the static owner/repo slug of the target (e.g. "my-org/main-repo"). // Expression-based repositories (containing "${{") are excluded. Repository string // GitHubToken is the token expression used to authenticate against the target // repository, e.g. "${{ secrets.GH_AW_MAIN_REPO_TOKEN }}". Empty when the // checkout config does not specify a custom token. // Mutually exclusive with GitHubApp. GitHubToken string // GitHubApp carries the GitHub App authentication config discovered from the // source checkout. When set, each cross-repo maintenance job gets a // create-github-app-token mint step and the minted token is used for all // github-token: inputs and GH_TOKEN: env vars. // Mutually exclusive with GitHubToken. GitHubApp *GitHubAppConfig }` | SideRepoTarget represents a target repository inferred from a checkout block with current: true in a compiled workflow. |
-| `skills_frontmatter.go` | `SkillReference` | `type SkillReference struct { Skill string `json:"skill,omitempty"` GitHubToken string `json:"github-token,omitempty"` GitHubApp *GitHubAppConfig `json:"github-app,omitempty"` }` | SkillReference describes a single skills[] entry in workflow frontmatter. |
 | `step_order_validation.go` | `StepOrderTracker` | `type StepOrderTracker struct { steps []StepRecord nextOrder int secretRedactionAdded bool secretRedactionOrder int afterAgentExecution bool // Track whether we're after agent execution step }` | StepOrderTracker tracks the order of steps generated during compilation |
 | `step_order_validation.go` | `StepRecord` | `type StepRecord struct { Type StepType Name string Order int // Order in which this step was added UploadPaths []string // For artifact upload steps, the paths being uploaded }` | StepRecord tracks a step that was generated during compilation |
 | `step_order_validation.go` | `StepType` | `type StepType int` | StepType represents the type of step being generated |
@@ -939,7 +1081,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `update_entity_helpers.go` | `UpdateEntityJobParams` | `type UpdateEntityJobParams struct { EntityType UpdateEntityType ConfigKey string // e.g., "update-issue", "update-pull-request" JobName string // e.g., "update_issue", "update_pull_request" StepName string // e.g., "Update Issue", "Update Pull Request" ScriptGetter func() string PermissionsFunc func() *Permissions CustomEnvVars []string // Type-specific environment variables Outputs map[string]string // Type-specific outputs Condition ConditionNode // Job condition expression }` | UpdateEntityJobParams holds the parameters needed to build an update entity job |
 | `update_entity_helpers.go` | `UpdateEntityParseOptions` | `type UpdateEntityParseOptions struct { EntityType UpdateEntityType // Type of entity being parsed ConfigKey string // Config key (e.g., "update-issue") Logger *logger.Logger // Logger for this entity type Fields []UpdateEntityFieldSpec // Field specifications to parse CustomParser func(map[string]any) // Optional custom field parser }` | UpdateEntityParseOptions holds options for parsing entity-specific configuration |
 | `update_entity_helpers.go` | `UpdateEntityType` | `type UpdateEntityType string` | UpdateEntityType represents the type of entity being updated |
-| `workflow_data.go` | `SkipIfCheckFailingConfig` | `type SkipIfCheckFailingConfig struct { Include []string // check names to include (empty = all checks) Exclude []string // check names to exclude Branch string // optional branch name to check (defaults to triggering ref or PR base branch) AllowPending bool // if true, pending/in-progress checks are not treated as failing (default: treat pending as failing) }` | SkipIfCheckFailingConfig holds the configuration for skip-if-check-failing conditions |
+| `feature/skipconditions/skipconditions.go` | `skipconditions.CheckFailingConfig` | `type CheckFailingConfig struct { Include []string; Exclude []string; Branch string; AllowPending bool }` | Configuration for skip-if-check-failing conditions. |
 | `workflow_data.go` | `SkipIfMatchConfig` | `type SkipIfMatchConfig struct { Query string // GitHub search query to check before running workflow Max int // Maximum number of matches before skipping (defaults to 1) Scope string // Scope for the query: "none" disables auto repo:owner/repo scoping }` | SkipIfMatchConfig holds the configuration for skip-if-match conditions |
 | `workflow_data.go` | `SkipIfNoMatchConfig` | `type SkipIfNoMatchConfig struct { Query string // GitHub search query to check before running workflow Min int // Minimum number of matches required to proceed (defaults to 1) Scope string // Scope for the query: "none" disables auto repo:owner/repo scoping }` | SkipIfNoMatchConfig holds the configuration for skip-if-no-match conditions |
 | `sandbox.go` | `AiCreditsPricingConfig` | `type AiCreditsPricingConfig struct { Input float64 Output float64 CachedInput *float64 CacheWrite *float64 }` | AiCreditsPricingConfig defines per-token pricing inputs used for AI-credit accounting. |
@@ -955,6 +1097,8 @@ This appendix is generated from the current non-test Go source files in this pac
 | `nodejs.go` | `NPMInstallOptions` | `type NPMInstallOptions struct { IncludeNodeSetup bool IsGlobal bool RunInstallScripts bool CooldownEnabled bool }` | NPMInstallOptions controls Node.js/npm bootstrap behavior in generated jobs. |
 | `frontmatter_types.go` | `OTLPWorkloadIdentityConfig` | `type OTLPWorkloadIdentityConfig struct { Provider string Audience string ServiceAccount string }` | OTLPWorkloadIdentityConfig holds workload-identity metadata for OTLP exporters. |
 | `safe_outputs_parser.go` | `SafeOutputAllowedLabelsConfig` | `type SafeOutputAllowedLabelsConfig struct { AllowedLabels []string }` | SafeOutputAllowedLabelsConfig configures optional safe-output label allowlists. |
+| `issue_status_filter.go` | `IssueStatusFilterConfig` | `type IssueStatusFilterConfig struct { StatusIDs []int64 StatusCategories []string }` | Filters issue status-transition events by status ID (`StatusIDs`) or planning-status category (`StatusCategories`). |
+| `set_issue_status.go` | `SetIssueStatusConfig` | `type SetIssueStatusConfig struct { BaseSafeOutputConfig SafeOutputTargetConfig SafeOutputFilterConfig Allowed []any AllowClose bool AllowReopen bool }` | Configures planning-status changes as a safe output. The embedded fields provide base safe-output settings, target selection, and filtering; `Allowed` lists permitted planning statuses, while `AllowClose` and `AllowReopen` control legacy issue-state changes. |
 
 ### Additional constants and variables
 
@@ -976,8 +1120,8 @@ This appendix is generated from the current non-test Go source files in this pac
 | `compiler.go` | `const` | `MaxPromptChunks` | `const MaxPromptChunks = 5` | MaxPromptChunks is the maximum number of chunks allowed when splitting prompt text This prevents excessive step generation for extremely large prompt texts |
 | `compiler_aw_context.go` | `const` | `AwContextInputName` | `const AwContextInputName = "aw_context"` | AwContextInputName is the name of the internal aw_context workflow_dispatch input. |
 | `compiler_aw_context.go` | `const` | `NetworkAllowedInputName` | `const NetworkAllowedInputName = "network_allowed"` | NetworkAllowedInputName is the optional workflow_call input that extends the compiled network allowlist at runtime for reusable workflows. |
-| `compiler_experiments.go` | `const` | `ExperimentsStorageCache` | `const ExperimentsStorageCache ExperimentStorageMode = "cache"` | ExperimentsStorageCache uses GitHub Actions cache to persist experiment state. |
-| `compiler_experiments.go` | `const` | `ExperimentsStorageRepo` | `const ExperimentsStorageRepo ExperimentStorageMode = "repo"` | ExperimentsStorageRepo uses a git branch (repo-memory) to persist experiment state. |
+| `feature/experiments/experiments.go` | `const` | `experiments.StorageCache` | `const StorageCache StorageMode = "cache"` | Uses GitHub Actions cache to persist experiment state. |
+| `feature/experiments/experiments.go` | `const` | `experiments.StorageRepo` | `const StorageRepo StorageMode = "repo"` | Uses a git branch to persist experiment state. |
 | `engine.go` | `const` | `WorkflowCallNetworkAllowedEnvVar` | `const WorkflowCallNetworkAllowedEnvVar = "GH_AW_WORKFLOW_CALL_NETWORK_ALLOWED"` | Exported constant declared in `engine.go`. |
 | `engine_api_targets.go` | `const` | `DefaultGeminiAPITarget` | `const DefaultGeminiAPITarget = "generativelanguage.googleapis.com"` | DefaultGeminiAPITarget is the default Gemini API endpoint hostname. |
 | `engine_definition.go` | `const` | `AuthStrategyAPIKey` | `const AuthStrategyAPIKey AuthStrategy = "api-key"` | AuthStrategyAPIKey uses a direct agent ID sent via a header (default when Secret is set). |
@@ -990,7 +1134,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `error_recovery.go` | `const` | `SeverityHigh` | `const SeverityHigh` | Exported constant declared in `error_recovery.go`. |
 | `error_recovery.go` | `const` | `SeverityLow` | `const SeverityLow` | Exported constant declared in `error_recovery.go`. |
 | `error_recovery.go` | `const` | `SeverityMedium` | `const SeverityMedium` | Exported constant declared in `error_recovery.go`. |
-| `frontmatter_types.go` | `const` | `RunnerTopologyArcDind` | `const RunnerTopologyArcDind = "arc-dind"` | RunnerTopologyArcDind is the topology value for ARC runners with Docker-in-Docker sidecars. |
+| `feature/runner/runner.go` | `const` | `runner.TopologyArcDind` | `const TopologyArcDind Topology = "arc-dind"` | Runner topology for ARC runners with Docker-in-Docker sidecars. |
 | `llm_provider.go` | `const` | `LLMProviderAnthropic` | `const LLMProviderAnthropic = "anthropic"` | Exported constant declared in `llm_provider.go`. |
 | `llm_provider.go` | `const` | `LLMProviderGitHub` | `const LLMProviderGitHub = "github"` | Exported constant declared in `llm_provider.go`. |
 | `llm_provider.go` | `const` | `LLMProviderOpenAI` | `const LLMProviderOpenAI = "openai"` | Exported constant declared in `llm_provider.go`. |
@@ -1062,12 +1206,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `repo_config.go` | `const` | `RepoConfigFileName` | `const RepoConfigFileName = ".github/workflows/aw.json"` | RepoConfigFileName is the path of the repository-level configuration file relative to the git root. |
 | `safe_outputs_validation.go` | `const` | `SafeOutputsURLsPolicyAllowedOnly` | `const SafeOutputsURLsPolicyAllowedOnly = "allowed-only"` | Exported constant declared in `safe_outputs_validation.go`. |
 | `safe_outputs_validation.go` | `const` | `SafeOutputsURLsPolicyAllowedOrCodeRegion` | `const SafeOutputsURLsPolicyAllowedOrCodeRegion = "allowed-or-code-region"` | Exported constant declared in `safe_outputs_validation.go`. |
-| `safe_outputs_validation_config.go` | `const` | `MaxBodyLength` | `const MaxBodyLength = 65000` | Constants for validation |
-| `safe_outputs_validation_config.go` | `const` | `MaxGitHubTeamSlugLength` | `const MaxGitHubTeamSlugLength = 100` | Constants for validation |
-| `safe_outputs_validation_config.go` | `const` | `MaxGitHubUsernameLength` | `const MaxGitHubUsernameLength = 39` | Constants for validation |
-| `safe_outputs_validation_config.go` | `const` | `MinDiscussionBodyLength` | `const MinDiscussionBodyLength = 64` | Constants for validation |
-| `safe_outputs_validation_config.go` | `const` | `MinIssueBodyLength` | `const MinIssueBodyLength = 20` | Constants for validation |
-| `safe_outputs_validation_config.go` | `const` | `MinReleaseBodyLength` | `const MinReleaseBodyLength = 20` | Constants for validation |
 | `setup_action_paths.go` | `const` | `GhAwBinaryPath` | `const GhAwBinaryPath = constants.GhAwRootDirShell + "/gh-aw"` | GhAwBinaryPath is the path to the gh-aw binary on the runner |
 | `setup_action_paths.go` | `const` | `GhAwMCPScriptsDir` | `const GhAwMCPScriptsDir = constants.GhAwRootDirShell + "/mcp-scripts"` | GhAwMCPScriptsDir is the directory for MCP scripts files on the runner |
 | `setup_action_paths.go` | `const` | `SafeJobsDownloadDir` | `const SafeJobsDownloadDir = constants.GhAwRootDirShell + "/safe-jobs/"` | SafeJobsDownloadDir is the directory for safe job files on the runner |
@@ -1139,7 +1277,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `mcp_github_default_fields.go` | `var` | `GitHubMCPDefaultFields` | `var GitHubMCPDefaultFields = map[string][]string{...}` | GitHubMCPDefaultFields defines default response fields injected for selected GitHub MCP operations. |
 | `mcp_github_default_fields.go` | `const` | `GitHubMCPFeatureFieldsParam` | `const GitHubMCPFeatureFieldsParam = "fields_param"` | GitHubMCPFeatureFieldsParam names the feature-flag key that enables default field-parameter injection. |
 | `npm_validation_errors.go` | `var` | `ErrNpmNotAvailable` | `var ErrNpmNotAvailable = errors.New("npm not available")` | ErrNpmNotAvailable is returned by validateNpxPackages when npm is not installed on the system. |
-| `safe_outputs_validation_config.go` | `var` | `ValidationConfig` | `var ValidationConfig = map[string]TypeValidationConfig{ "create_issue": { DefaultMax: 1, Fields: map[s…` | ValidationConfig contains all safe output type validation rules This is the single source of truth for validation rules |
 | `script_registry.go` | `var` | `DefaultScriptRegistry` | `var DefaultScriptRegistry = NewScriptRegistry()` | DefaultScriptRegistry is the global script registry used by the workflow package. |
 | `yaml_options.go` | `var` | `DefaultMarshalOptions` | `var DefaultMarshalOptions = []yaml.EncodeOption{ yaml.Indent(2), yaml.UseLiteralStyleIfMultiline(true), }` | DefaultMarshalOptions provides standard YAML formatting options used throughout gh-aw for workflow and frontmatter generation. |
 
@@ -1163,7 +1300,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `action_cache.go` | `(*ActionCache).GetInputs` | `func (*ActionCache).GetInputs(repo, version string) (map[string]*ActionYAMLInput, bool)` | GetInputs retrieves the cached action inputs for the given repo and version. |
 | `action_cache.go` | `(*ActionCache).GetReleasedAt` | `func (*ActionCache).GetReleasedAt(repo, version string) (time.Time, bool)` | GetReleasedAt retrieves the cached release date for the given repo and version. |
 | `action_cache.go` | `(*ActionCache).Load` | `func (*ActionCache).Load() error` | Load loads the cache from disk |
-| `action_cache.go` | `(*ActionCache).PruneOrphanedEntries` | `func (*ActionCache).PruneOrphanedEntries(referencedKeys map[string]struct{}) int` | PruneOrphanedEntries removes action cache entries whose keys are not present in referencedKeys. |
+| `action_pins.go` | `(*ActionCache).PruneOrphanedEntries` | `func (*ActionCache).PruneOrphanedEntries(referencedKeys map[string]struct{}) int` | Removes unreferenced pins except for compiler-generated actions. An empty reference set skips pruning. |
 | `action_cache.go` | `(*ActionCache).PruneStaleContainerPins` | `func (*ActionCache).PruneStaleContainerPins(knownImages map[string]struct { }) int` | PruneStaleContainerPins removes container pin entries whose keys are not present in knownImages. |
 | `action_cache.go` | `(*ActionCache).PruneStaleGHAWEntries` | `func (*ActionCache).PruneStaleGHAWEntries(currentVersion string, actionsRepoPrefix string)` | PruneStaleGHAWEntries removes entries from the cache for the gh-aw-actions repository whose version does not match the current compiler version. |
 | `action_cache.go` | `(*ActionCache).Save` | `func (*ActionCache).Save() error` | Save saves the cache to disk with sorted entries If the cache is empty, the file is not created or is deleted if it exists Deduplicates entries by keeping only the most precise version reference for each repo+SHA combin… |
@@ -1176,7 +1313,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `action_mode.go` | `(ActionMode).IsScript` | `func (ActionMode).IsScript() bool` | IsScript returns true if the action mode is script mode |
 | `action_mode.go` | `(ActionMode).IsValid` | `func (ActionMode).IsValid() bool` | IsValid checks if the action mode is valid |
 | `action_mode.go` | `(ActionMode).UsesExternalActions` | `func (ActionMode).UsesExternalActions() bool` | UsesExternalActions returns true (always true since inline mode was removed) |
-| `action_mode.go` | `GetActionModeFromWorkflowData` | `func GetActionModeFromWorkflowData(workflowData *WorkflowData) ActionMode` | GetActionModeFromWorkflowData extracts the ActionMode from WorkflowData, defaulting to dev mode if nil |
 | `action_reference.go` | `ResolveSetupActionReference` | `func ResolveSetupActionReference(ctx context.Context, actionMode ActionMode, version string, actionTag string, resolver SHAResolver) string` | ResolveSetupActionReference resolves the actions/setup action reference based on action mode and version. |
 | `action_resolver.go` | `(*ActionResolver).GetUsedCacheKeys` | `func (*ActionResolver).GetUsedCacheKeys() map[string]struct{}` | GetUsedCacheKeys returns the set of cache keys (in "repo@version" format) that were successfully resolved from the cache or written to the cache during this run. |
 | `action_resolver.go` | `(*ActionResolver).MarkCacheKeyAsUsed` | `func (*ActionResolver).MarkCacheKeyAsUsed(cacheKey string)` | MarkCacheKeyAsUsed explicitly marks a cache key as used during this compilation run. |
@@ -1195,7 +1331,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `agentic_engine.go` | `(*BaseEngine).GetRequiredSecretNames` | `func (*BaseEngine).GetRequiredSecretNames(workflowData *WorkflowData) []string` | GetRequiredSecretNames returns an empty list by default Engines must override this to specify their required secrets |
 | `agentic_engine.go` | `(*BaseEngine).GetSecretValidationStep` | `func (*BaseEngine).GetSecretValidationStep(workflowData *WorkflowData) GitHubActionStep` | GetSecretValidationStep returns an empty step by default. |
 | `agentic_engine.go` | `(*BaseEngine).GetSupportedEnvVarKeys` | `func (*BaseEngine).GetSupportedEnvVarKeys() []string` | GetSupportedEnvVarKeys returns an empty list by default. |
-| `agentic_engine.go` | `(*BaseEngine).ParseLogMetrics` | `func (*BaseEngine).ParseLogMetrics(logContent string, verbose bool) LogMetrics` | ParseLogMetrics provides a default no-op implementation for log parsing Engines can override this to provide detailed log parsing and metrics extraction |
 | `agentic_engine.go` | `(*BaseEngine).RenderConfig` | `func (*BaseEngine).RenderConfig(_ *ResolvedEngineTarget) ([]map[string]any, error)` | RenderConfig returns nil by default — engines that need to write config files before execution (e. |
 | `agentic_engine.go` | `(*BaseEngine).RenderMCPConfig` | `func (*BaseEngine).RenderMCPConfig(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) error` | RenderMCPConfig provides a default no-op implementation for MCP configuration Engines can override this to provide custom MCP server configuration |
 | `agentic_engine.go` | `(*EngineRegistry).GetAllAgentManifestFiles` | `func (*EngineRegistry).GetAllAgentManifestFiles() []string` | GetAllAgentManifestFiles returns the union of all engines' GetAgentManifestFiles(). |
@@ -1252,7 +1387,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `claude_engine.go` | `(*ClaudeEngine).GetSquidLogsSteps` | `func (*ClaudeEngine).GetSquidLogsSteps(workflowData *WorkflowData) []GitHubActionStep` | GetSquidLogsSteps returns the steps for uploading and parsing Squid logs (after secret redaction) |
 | `claude_engine.go` | `(*ClaudeEngine).GetSupportedEnvVarKeys` | `func (*ClaudeEngine).GetSupportedEnvVarKeys() []string` | GetSupportedEnvVarKeys returns the engine. |
 | `claude_engine.go` | `(*ClaudeEngine).ResolveLLMProvider` | `func (*ClaudeEngine).ResolveLLMProvider(workflowData *WorkflowData) string` | ResolveLLMProvider returns the effective provider for Claude inference. |
-| `claude_logs.go` | `(*ClaudeEngine).ParseLogMetrics` | `func (*ClaudeEngine).ParseLogMetrics(logContent string, verbose bool) LogMetrics` | ParseLogMetrics implements engine-specific log parsing for Claude |
 | `claude_mcp.go` | `(*ClaudeEngine).RenderMCPConfig` | `func (*ClaudeEngine).RenderMCPConfig(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) error` | RenderMCPConfig renders the MCP configuration for Claude engine |
 | `codex_engine.go` | `(*CodexEngine).GetAgentManifestFiles` | `func (*CodexEngine).GetAgentManifestFiles() []string` | GetAgentManifestFiles returns Codex-specific instruction files that should be treated as security-sensitive manifests. |
 | `codex_engine.go` | `(*CodexEngine).GetAgentManifestPathPrefixes` | `func (*CodexEngine).GetAgentManifestPathPrefixes() []string` | GetAgentManifestPathPrefixes returns Codex-specific config directory prefixes. |
@@ -1263,9 +1397,8 @@ This appendix is generated from the current non-test Go source files in this pac
 | `codex_engine.go` | `(*CodexEngine).GetSquidLogsSteps` | `func (*CodexEngine).GetSquidLogsSteps(workflowData *WorkflowData) []GitHubActionStep` | GetSquidLogsSteps returns the steps for uploading and parsing Squid logs (after secret redaction) |
 | `codex_engine.go` | `(*CodexEngine).GetSupportedEnvVarKeys` | `func (*CodexEngine).GetSupportedEnvVarKeys() []string` | GetSupportedEnvVarKeys returns the engine. |
 | `codex_engine.go` | `(*CodexEngine).ResolveLLMProvider` | `func (*CodexEngine).ResolveLLMProvider(workflowData *WorkflowData) string` | ResolveLLMProvider returns the effective provider for Codex inference. |
-| `codex_logs.go` | `(*CodexEngine).GetErrorDetectionScriptId` | `func (*CodexEngine).GetErrorDetectionScriptId() string` | GetErrorDetectionScriptId returns the JavaScript script name for detecting post-run agent errors from the host runner (including invalid/unsupported model names). |
-| `codex_logs.go` | `(*CodexEngine).GetLogParserScriptId` | `func (*CodexEngine).GetLogParserScriptId() string` | GetLogParserScriptId returns the JavaScript script name for parsing Codex logs |
-| `codex_logs.go` | `(*CodexEngine).ParseLogMetrics` | `func (*CodexEngine).ParseLogMetrics(logContent string, verbose bool) LogMetrics` | ParseLogMetrics implements engine-specific log parsing for Codex |
+| `codex_engine.go` | `(*CodexEngine).GetErrorDetectionScriptId` | `func (*CodexEngine).GetErrorDetectionScriptId() string` | GetErrorDetectionScriptId returns the JavaScript script name for detecting post-run agent errors from the host runner (including invalid/unsupported model names). |
+| `codex_engine.go` | `(*CodexEngine).GetLogParserScriptId` | `func (*CodexEngine).GetLogParserScriptId() string` | GetLogParserScriptId returns the JavaScript script name for parsing Codex logs |
 | `codex_mcp.go` | `(*CodexEngine).RenderMCPConfig` | `func (*CodexEngine).RenderMCPConfig(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) error` | RenderMCPConfig generates MCP server configuration for Codex |
 | `comment.go` | `FilterCommentEvents` | `func FilterCommentEvents(identifiers []string) []CommentEventMapping` | FilterCommentEvents returns only the comment events specified by the identifiers If identifiers is nil or empty, returns all comment events |
 | `comment.go` | `GetActualGitHubEventName` | `func GetActualGitHubEventName(identifier string) string` | GetActualGitHubEventName returns the actual GitHub Actions event name for a given identifier This maps pull_request_comment to issue_comment since that's the actual event in GitHub Actions |
@@ -1281,42 +1414,19 @@ This appendix is generated from the current non-test Go source files in this pac
 | `compiler_mutators.go` | `(*Compiler).GetActionMode` | `func (*Compiler).GetActionMode() ActionMode` | GetActionMode returns the current action mode |
 | `compiler_mutators.go` | `(*Compiler).GetActionTag` | `func (*Compiler).GetActionTag() string` | GetActionTag returns the action tag override (empty if not set) |
 | `compiler_mutators.go` | `(*Compiler).GetRepositorySlug` | `func (*Compiler).GetRepositorySlug() string` | GetRepositorySlug returns the repository slug (owner/repo) set on this compiler instance. |
-| `compiler_mutators.go` | `(*Compiler).GetSafeUpdateWarnings` | `func (*Compiler).GetSafeUpdateWarnings() []string` | GetSafeUpdateWarnings returns all accumulated safe update warnings for this compiler instance. |
-| `compiler_mutators.go` | `(*Compiler).GetScheduleWarnings` | `func (*Compiler).GetScheduleWarnings() []string` | GetScheduleWarnings returns all accumulated schedule warnings for this compiler instance |
 | `compiler_mutators.go` | `(*Compiler).GetSharedActionCache` | `func (*Compiler).GetSharedActionCache() *ActionCache` | GetSharedActionCache returns the shared action cache used by this compiler instance. |
 | `compiler_mutators.go` | `(*Compiler).GetSharedActionResolver` | `func (*Compiler).GetSharedActionResolver() *ActionResolver` | GetSharedActionResolver returns the shared action resolver used by this compiler instance. |
-| `compiler_mutators.go` | `(*Compiler).GetWarningCount` | `func (*Compiler).GetWarningCount() int` | GetWarningCount returns the current warning count |
 | `compiler_mutators.go` | `(*Compiler).IncrementWarningCount` | `func (*Compiler).IncrementWarningCount()` | IncrementWarningCount increments the warning counter |
-| `compiler_mutators.go` | `(*Compiler).IsRepositorySlugLocked` | `func (*Compiler).IsRepositorySlugLocked() bool` | IsRepositorySlugLocked reports whether the repository slug has been locked via LockRepositorySlug and must not be overridden by per-file detection. |
-| `compiler_mutators.go` | `(*Compiler).LockRepositorySlug` | `func (*Compiler).LockRepositorySlug()` | LockRepositorySlug marks the repository slug as explicitly set (e. |
+| `compiler_mutators.go` | `(*Compiler).IsRepositorySlugLocked` | `func (*Compiler).IsRepositorySlugLocked() bool` | IsRepositorySlugLocked reports whether the repository slug has been locked by a schedule seed and must not be overridden by per-file detection. |
 | `compiler_mutators.go` | `(*Compiler).ResetWarningCount` | `func (*Compiler).ResetWarningCount()` | ResetWarningCount resets the warning counter to zero |
-| `compiler_mutators.go` | `(*Compiler).SetActionMode` | `func (*Compiler).SetActionMode(mode ActionMode)` | SetActionMode configures the action mode for JavaScript step generation |
-| `compiler_mutators.go` | `(*Compiler).SetActionTag` | `func (*Compiler).SetActionTag(tag string)` | SetActionTag sets the action tag override for actions/setup |
-| `compiler_mutators.go` | `(*Compiler).SetActionsRepo` | `func (*Compiler).SetActionsRepo(repo string)` | SetActionsRepo sets the external actions repository override. |
-| `compiler_mutators.go` | `(*Compiler).SetAllowActionRefs` | `func (*Compiler).SetAllowActionRefs(allow bool)` | SetAllowActionRefs configures whether unresolved action refs are warnings. |
-| `compiler_mutators.go` | `(*Compiler).SetApprove` | `func (*Compiler).SetApprove(approve bool)` | SetApprove configures whether to skip safe update enforcement via the CLI --approve flag. |
 | `compiler_mutators.go` | `(*Compiler).SetContext` | `func (*Compiler).SetContext(ctx context.Context)` | SetContext sets the context used for network operations such as SHA resolution. |
-| `compiler_mutators.go` | `(*Compiler).SetFileTracker` | `func (*Compiler).SetFileTracker(tracker FileCreationTracker)` | SetFileTracker sets the file tracker for tracking created files |
-| `compiler_mutators.go` | `(*Compiler).SetForceRefreshActionPins` | `func (*Compiler).SetForceRefreshActionPins(force bool)` | SetForceRefreshActionPins configures whether to force refresh of action pins |
-| `compiler_mutators.go` | `(*Compiler).SetForceStaged` | `func (*Compiler).SetForceStaged(force bool)` | SetForceStaged configures whether safe-outputs should always compile in staged mode. |
-| `compiler_mutators.go` | `(*Compiler).SetGHESCompat` | `func (*Compiler).SetGHESCompat(enabled bool)` | SetGHESCompat enables GHES compatibility mode via the --ghes CLI flag. |
-| `compiler_mutators.go` | `(*Compiler).SetNoEmit` | `func (*Compiler).SetNoEmit(noEmit bool)` | SetNoEmit configures whether to validate without generating lock files |
-| `compiler_mutators.go` | `(*Compiler).SetPriorManifests` | `func (*Compiler).SetPriorManifests(manifests map[string]*GHAWManifest)` | SetPriorManifests replaces the entire pre-cached manifest map. |
-| `compiler_mutators.go` | `(*Compiler).SetQuiet` | `func (*Compiler).SetQuiet(quiet bool)` | SetQuiet configures whether to suppress success messages (for interactive mode) |
-| `compiler_mutators.go` | `(*Compiler).SetRefreshStopTime` | `func (*Compiler).SetRefreshStopTime(refresh bool)` | SetRefreshStopTime configures whether to force regeneration of stop-after times |
 | `compiler_mutators.go` | `(*Compiler).SetRepositorySlug` | `func (*Compiler).SetRepositorySlug(slug string)` | SetRepositorySlug sets the repository slug for schedule scattering |
-| `compiler_mutators.go` | `(*Compiler).SetRepositorySlugIfUnlocked` | `func (*Compiler).SetRepositorySlugIfUnlocked(slug string)` | SetRepositorySlugIfUnlocked sets the repository slug only when it has not been locked via LockRepositorySlug. |
-| `compiler_mutators.go` | `(*Compiler).SetRequireDocker` | `func (*Compiler).SetRequireDocker(require bool)` | SetRequireDocker configures whether Docker must be available for container image validation. |
-| `compiler_mutators.go` | `(*Compiler).SetSkipValidation` | `func (*Compiler).SetSkipValidation(skip bool)` | SetSkipValidation configures whether to skip schema validation |
-| `compiler_mutators.go` | `(*Compiler).SetStrictMode` | `func (*Compiler).SetStrictMode(strict bool)` | SetStrictMode configures whether to enable strict validation mode |
-| `compiler_mutators.go` | `(*Compiler).SetTrialLogicalRepoSlug` | `func (*Compiler).SetTrialLogicalRepoSlug(repo string)` | SetTrialLogicalRepoSlug configures the target repository for trial mode |
-| `compiler_mutators.go` | `(*Compiler).SetTrialMode` | `func (*Compiler).SetTrialMode(trialMode bool)` | SetTrialMode configures whether to run in trial mode (suppresses safe outputs) |
-| `compiler_mutators.go` | `(*Compiler).SetUseSamples` | `func (*Compiler).SetUseSamples(use bool)` | SetUseSamples configures whether to replace the agentic step with a deterministic replay driver that feeds `samples` entries to the safe-outputs MCP server via real `tools/call` JSON-RPC. |
+| `compiler_mutators.go` | `(*Compiler).SetRepositorySlugIfUnlocked` | `func (*Compiler).SetRepositorySlugIfUnlocked(slug string)` | SetRepositorySlugIfUnlocked sets the repository slug only when it has not been locked by a schedule seed. |
 | `compiler_mutators.go` | `(*Compiler).SetWorkflowIdentifier` | `func (*Compiler).SetWorkflowIdentifier(identifier string)` | SetWorkflowIdentifier sets the identifier for the current workflow being compiled This is used for deterministic schedule scattering |
 | `compiler_orchestrator_workflow.go` | `(*Compiler).ParseWorkflowFile` | `func (*Compiler).ParseWorkflowFile(markdownPath string) (*WorkflowData, error)` | ParseWorkflowFile parses a workflow markdown file and returns a WorkflowData structure. |
 | `compiler_string_api.go` | `(*Compiler).CompileToYAML` | `func (*Compiler).CompileToYAML(workflowData *WorkflowData, markdownPath string) (string, error)` | CompileToYAML compiles workflow data and returns the YAML as a string without writing to disk. |
 | `compiler_string_api.go` | `(*Compiler).ParseWorkflowString` | `func (*Compiler).ParseWorkflowString(content string, virtualPath string) (*WorkflowData, error)` | ParseWorkflowString parses workflow markdown content from a string rather than a file. |
-| `compiler_workflow_helpers.go` | `ContainsCheckout` | `func ContainsCheckout(customSteps string) bool` | ContainsCheckout returns true if the given custom steps contain an actions/checkout step |
+| `compiler_workflow_helpers.go` | `ContainsCheckout` | `func ContainsCheckout(customSteps model.StepList) bool` | Reports whether the merged steps contain an actions/checkout step |
 | `config_helpers.go` | `ParseBoolFromConfig` | `func ParseBoolFromConfig(m map[string]any, key string, debugLog *logger.Logger) bool` | ParseBoolFromConfig is a generic helper that extracts and validates a boolean value from a map. |
 | `config_helpers.go` | `ParseStringArrayFromConfig` | `func ParseStringArrayFromConfig(m map[string]any, key string, debugLog *logger.Logger) []string` | ParseStringArrayFromConfig is a generic helper that extracts and validates a string array from a map Returns a slice of strings, or nil if not present or invalid If log is provided, it will log the extracted values for … |
 | `config_helpers.go` | `ParseStringArrayOrExprFromConfig` | `func ParseStringArrayOrExprFromConfig(m map[string]any, key string, debugLog *logger.Logger) []string` | ParseStringArrayOrExprFromConfig is like ParseStringArrayFromConfig but also accepts a GitHub Actions expression string as a valid value. |
@@ -1332,10 +1442,9 @@ This appendix is generated from the current non-test Go source files in this pac
 | `copilot_engine.go` | `(*CopilotEngine).GetSupportedEnvVarKeys` | `func (*CopilotEngine).GetSupportedEnvVarKeys() []string` | GetSupportedEnvVarKeys returns the engine. |
 | `copilot_engine.go` | `(*CopilotEngine).ResolveLLMProvider` | `func (*CopilotEngine).ResolveLLMProvider(workflowData *WorkflowData) string` | ResolveLLMProvider returns the effective provider for Copilot inference. |
 | `copilot_engine_installation.go` | `(*CopilotEngine).GetSecretValidationStep` | `func (*CopilotEngine).GetSecretValidationStep(workflowData *WorkflowData) GitHubActionStep` | GetSecretValidationStep returns the secret validation step for the Copilot engine. |
-| `copilot_logs.go` | `(*CopilotEngine).GetErrorDetectionScriptId` | `func (*CopilotEngine).GetErrorDetectionScriptId() string` | GetErrorDetectionScriptId returns the JavaScript script name for detecting agent errors from the agent stdio log. |
-| `copilot_logs.go` | `(*CopilotEngine).GetLogFileForParsing` | `func (*CopilotEngine).GetLogFileForParsing() string` | GetLogFileForParsing returns the log directory for Copilot CLI logs Copilot writes detailed debug logs to /tmp/gh-aw/sandbox/agent/logs/ |
-| `copilot_logs.go` | `(*CopilotEngine).GetLogParserScriptId` | `func (*CopilotEngine).GetLogParserScriptId() string` | GetLogParserScriptId returns the JavaScript script name for parsing Copilot logs |
-| `copilot_logs.go` | `(*CopilotEngine).ParseLogMetrics` | `func (*CopilotEngine).ParseLogMetrics(logContent string, verbose bool) LogMetrics` | ParseLogMetrics implements engine-specific log parsing for Copilot CLI. |
+| `copilot_engine.go` | `(*CopilotEngine).GetErrorDetectionScriptId` | `func (*CopilotEngine).GetErrorDetectionScriptId() string` | GetErrorDetectionScriptId returns the JavaScript script name for detecting agent errors from the agent stdio log. |
+| `copilot_engine.go` | `(*CopilotEngine).GetLogFileForParsing` | `func (*CopilotEngine).GetLogFileForParsing() string` | GetLogFileForParsing returns the log directory for Copilot CLI logs Copilot writes detailed debug logs to /tmp/gh-aw/sandbox/agent/logs/ |
+| `copilot_engine.go` | `(*CopilotEngine).GetLogParserScriptId` | `func (*CopilotEngine).GetLogParserScriptId() string` | GetLogParserScriptId returns the JavaScript script name for parsing Copilot logs |
 | `copilot_mcp.go` | `(*CopilotEngine).RenderMCPConfig` | `func (*CopilotEngine).RenderMCPConfig(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) error` | RenderMCPConfig generates MCP server configuration for Copilot CLI |
 | `dependabot.go` | `(*Compiler).GenerateDependabotManifests` | `func (*Compiler).GenerateDependabotManifests(workflowDataList []*WorkflowData, workflowDir string, forceOverwrite bool) error` | GenerateDependabotManifests generates manifest files and dependabot. |
 | `dependabot.go` | `(*Compiler).ReconcileManagedDependabotIgnores` | `func (*Compiler).ReconcileManagedDependabotIgnores(path string) error` | ReconcileManagedDependabotIgnores updates existing github-actions entries in . |
@@ -1362,7 +1471,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `error_recovery.go` | `(ErrorSeverity).Icon` | `func (ErrorSeverity).Icon() string` | Icon returns a terminal-friendly severity icon. |
 | `error_recovery.go` | `BuildPrioritizedErrorReportFromMessages` | `func BuildPrioritizedErrorReportFromMessages(messages []string, showAll bool) PrioritizedErrorReport` | BuildPrioritizedErrorReportFromMessages classifies, suppresses, and limits messages. |
 | `error_recovery.go` | `ExpandErrorMessages` | `func ExpandErrorMessages(err error) []string` | ExpandErrorMessages unwraps joined compiler errors into individual display messages. |
-| `evals_config.go` | `(*EvalsConfig).HasEvals` | `func (*EvalsConfig).HasEvals() bool` | HasEvals returns true when the config contains at least one evaluation question. |
+| [`feature/evals/evals.go`](feature/evals/evals.go) | `evals.Config.HasEvals` | `func (Config) HasEvals() bool` | HasEvals returns true when the config contains at least one evaluation question. |
 | `event_validation.go` | `ValidateEventTypes` | `func ValidateEventTypes(frontmatter map[string]any) error` | ValidateEventTypes validates that the event types in the 'on:' section of a workflow are recognized GitHub Actions events. |
 | `expression_builder.go` | `BuildAnd` | `func BuildAnd(left ConditionNode, right ConditionNode) ConditionNode` | BuildAnd creates an AND node combining two conditions |
 | `expression_builder.go` | `BuildBooleanLiteral` | `func BuildBooleanLiteral(value bool) *BooleanLiteralNode` | BuildBooleanLiteral creates a boolean literal node |
@@ -1415,8 +1524,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `gemini_engine.go` | `(*GeminiEngine).GetRequiredSecretNames` | `func (*GeminiEngine).GetRequiredSecretNames(workflowData *WorkflowData) []string` | GetRequiredSecretNames returns the list of secrets required by the Gemini engine This includes GEMINI_API_KEY and optionally MCP_GATEWAY_AGENT_ID, GITHUB_MCP_SERVER_TOKEN, HTTP MCP header secrets, and mcp-scripts secrets |
 | `gemini_engine.go` | `(*GeminiEngine).GetSecretValidationStep` | `func (*GeminiEngine).GetSecretValidationStep(workflowData *WorkflowData) GitHubActionStep` | GetSecretValidationStep returns the secret validation step for the Gemini engine. |
 | `gemini_engine.go` | `(*GeminiEngine).GetSupportedEnvVarKeys` | `func (*GeminiEngine).GetSupportedEnvVarKeys() []string` | GetSupportedEnvVarKeys returns the engine. |
-| `gemini_logs.go` | `(*GeminiEngine).GetLogParserScriptId` | `func (*GeminiEngine).GetLogParserScriptId() string` | GetLogParserScriptId returns the script ID for parsing Gemini logs |
-| `gemini_logs.go` | `(*GeminiEngine).ParseLogMetrics` | `func (*GeminiEngine).ParseLogMetrics(logContent string, verbose bool) LogMetrics` | ParseLogMetrics parses Gemini CLI log output and extracts metrics. |
+| `gemini_engine.go` | `(*GeminiEngine).GetLogParserScriptId` | `func (*GeminiEngine).GetLogParserScriptId() string` | GetLogParserScriptId returns the script ID for parsing Gemini logs |
 | `gemini_mcp.go` | `(*GeminiEngine).RenderMCPConfig` | `func (*GeminiEngine).RenderMCPConfig(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) error` | RenderMCPConfig renders MCP server configuration for Gemini CLI |
 | `git_helpers.go` | `RunGitCombined` | `func RunGitCombined(spinnerMessage string, args ...string) ([]byte, error)` | RunGitCombined executes a git command with an optional spinner, returning combined stdout+stderr. |
 | `github_cli.go` | `ExecGH` | `func ExecGH(args ...string) *exec.Cmd` | ExecGH wraps gh CLI calls and ensures proper token configuration. |
@@ -1433,9 +1541,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `github_cli_wasm.go` | `ExecGHWithOutput` | `func ExecGHWithOutput(args ...string) (stdout, stderr bytes.Buffer, err error)` | Returns empty output buffers and an error because the GitHub CLI is unavailable in Wasm. |
 | `github_toolset_validation_error.go` | `NewGitHubToolsetValidationError` | `func NewGitHubToolsetValidationError(missingToolsets map[string][]string) *GitHubToolsetValidationError` | NewGitHubToolsetValidationError creates a new validation error |
 | `github_toolsets.go` | `ParseGitHubToolsets` | `func ParseGitHubToolsets(toolsetsStr string) []string` | ParseGitHubToolsets parses the toolsets string and expands "default" and "all" into their constituent toolsets. |
-| `imports.go` | `(*Compiler).MergeFeatures` | `func (*Compiler).MergeFeatures(topFeatures map[string]any, importedFeatures []map[string]any) (map[string]any, error)` | MergeFeatures merges features configurations from imports with top-level features Features from top-level take precedence over imported features |
 | `imports.go` | `(*Compiler).MergeMCPServers` | `func (*Compiler).MergeMCPServers(topMCPServers map[string]any, importedMCPServersJSON string) (map[string]any, error)` | MergeMCPServers merges mcp-servers from imports with top-level mcp-servers Takes object maps and merges them directly |
-| `imports.go` | `(*Compiler).MergeNetworkPermissions` | `func (*Compiler).MergeNetworkPermissions(topNetwork *NetworkPermissions, importedNetworkJSON string) (*NetworkPermissions, error)` | MergeNetworkPermissions merges network permissions from imports with top-level network permissions Combines allowed domains from both sources into a single list |
 | `imports.go` | `(*Compiler).MergeSafeOutputs` | `func (*Compiler).MergeSafeOutputs(topSafeOutputs *SafeOutputsConfig, importedSafeOutputsJSON []string, topRawSafeOutputs map[string]any) (*SafeOutputsConfig, error)` | MergeSafeOutputs merges safe-outputs configurations from imports into the top-level safe-outputs. |
 | `imports.go` | `(*Compiler).MergeTools` | `func (*Compiler).MergeTools(topTools map[string]any, includedToolsJSON string) (map[string]any, error)` | MergeTools merges two tools maps, combining allowed arrays when keys coincide Handles newline-separated JSON objects from multiple imports/includes |
 | `inputs.go` | `ParseInputDefinition` | `func ParseInputDefinition(inputConfig map[string]any) *InputDefinition` | ParseInputDefinition parses an input definition from a map. |
@@ -1474,7 +1580,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `lsp_manager.go` | `(*LSPManager).RuntimeRequirements` | `func (*LSPManager).RuntimeRequirements() []RuntimeRequirement` | RuntimeRequirements returns the set of runtime requirements for all configured LSP servers. |
 | `lsp_manager.go` | `NewLSPManager` | `func NewLSPManager(servers map[string]LSPServerConfig) *LSPManager` | Normalizes language keys and commands and discards empty or duplicate language keys. |
 | `maintenance_workflow.go` | `FetchDefaultBranch` | `func FetchDefaultBranch(slug string) string` | FetchDefaultBranch queries the GitHub API to determine the default branch of the given repository slug (owner/repo). |
-| `maintenance_workflow.go` | `GenerateMaintenanceWorkflow` | `func GenerateMaintenanceWorkflow(ctx context.Context, opts GenerateMaintenanceWorkflowOptions) error` | GenerateMaintenanceWorkflow generates the agentics-maintenance. |
+| `compiler_maintenance.go` | `GenerateMaintenanceWorkflow` | `func GenerateMaintenanceWorkflow(ctx context.Context, opts GenerateMaintenanceWorkflowOptions) error` | Adapts compiled workflows to maintenance inputs. |
 | `markdown_security_scanner.go` | `FormatSecurityFindings` | `func FormatSecurityFindings(findings []SecurityFinding, filePath string) string` | FormatSecurityFindings formats a list of findings into a human-readable error message filePath: the workflow file path to include in error messages |
 | `resource_security_scanner.go` | `FormatResourceSecurityFindings` | `func FormatResourceSecurityFindings(findings []SecurityFinding, filePath string) string` | Formats resource findings without Markdown-specific wording |
 | `mcp_cli_mount.go` | `GetMCPCLIPathSetup` | `func GetMCPCLIPathSetup(data *WorkflowData) string` | GetMCPCLIPathSetup returns a shell command that adds the MCP CLI bin directory to PATH inside the AWF container. |
@@ -1493,11 +1599,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `mcp_renderer_github.go` | `(*MCPConfigRendererUnified).RenderGitHubMCP` | `func (*MCPConfigRendererUnified).RenderGitHubMCP(yaml *strings.Builder, githubTool map[string]any, workflowData *WorkflowData)` | RenderGitHubMCP generates the GitHub MCP server configuration Supports both local (Docker) and remote (hosted) modes |
 | `mcp_renderer_github.go` | `RenderGitHubMCPDockerConfig` | `func RenderGitHubMCPDockerConfig(yaml *strings.Builder, options GitHubMCPDockerOptions)` | RenderGitHubMCPDockerConfig renders the GitHub MCP server configuration for Docker (local mode). |
 | `mcp_renderer_github.go` | `RenderGitHubMCPRemoteConfig` | `func RenderGitHubMCPRemoteConfig(yaml *strings.Builder, options GitHubMCPRemoteOptions)` | RenderGitHubMCPRemoteConfig renders the GitHub MCP server configuration for remote (hosted) mode. |
-| `metrics.go` | `ExtractJSONCost` | `func ExtractJSONCost(data map[string]any) float64` | ExtractJSONCost extracts cost information from JSON data |
-| `metrics.go` | `ExtractJSONMetrics` | `func ExtractJSONMetrics(line string, verbose bool) LogMetrics` | ExtractJSONMetrics extracts metrics from streaming JSON log lines |
-| `metrics.go` | `ExtractJSONTokenUsage` | `func ExtractJSONTokenUsage(data map[string]any) int` | ExtractJSONTokenUsage extracts token usage from JSON data |
-| `metrics.go` | `FinalizeToolCallsAndSequence` | `func FinalizeToolCallsAndSequence( metrics *LogMetrics, toolCallMap map[string]*ToolCallInfo, currentSequence []string, )` | FinalizeToolCallsAndSequence completes the tool call and sequence finalization. |
-| `metrics.go` | `FinalizeToolMetrics` | `func FinalizeToolMetrics(opts FinalizeToolMetricsOptions)` | FinalizeToolMetrics completes the metric collection process by finalizing sequences, converting tool call maps to sorted slices, and optionally counting errors using patterns. |
 | `model_alias_validation.go` | `ValidateEffortParam` | `func ValidateEffortParam(value string) error` | ValidateEffortParam validates the "effort" parameter value (V-MAF-002). |
 | `model_alias_validation.go` | `ValidateKnownParams` | `func ValidateKnownParams(params map[string]string) error` | ValidateKnownParams validates the known parameters in a parsed identifier. |
 | `model_alias_validation.go` | `ValidateTemperatureParam` | `func ValidateTemperatureParam(value string) error` | ValidateTemperatureParam validates the "temperature" parameter value (V-MAF-003). |
@@ -1513,37 +1614,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `nodejs.go` | `GetNpmBinPathSetup` | `func GetNpmBinPathSetup() string` | GetNpmBinPathSetup returns a simple shell command that adds hostedtoolcache bin directories to PATH. |
 | `package_extraction.go` | `(*PackageExtractor).ExtractPackages` | `func (*PackageExtractor).ExtractPackages(commands string) []string` | ExtractPackages extracts package names from command strings using the configured extraction rules. |
 | `package_extraction.go` | `(*PackageExtractor).FindPackageName` | `func (*PackageExtractor).FindPackageName(words []string, startIndex int) string` | findPackageName finds and processes the package name starting at the given index. |
-| `permissions.go` | `GetAllGitHubAppOnlyScopes` | `func GetAllGitHubAppOnlyScopes() []PermissionScope` | GetAllGitHubAppOnlyScopes returns all GitHub App-only permission scopes. |
-| `permissions.go` | `GetAllPermissionScopes` | `func GetAllPermissionScopes() []PermissionScope` | GetAllPermissionScopes returns all GitHub Actions permission scopes (supported by GITHUB_TOKEN). |
-| `permissions.go` | `IsGitHubAppOnlyScope` | `func IsGitHubAppOnlyScope(scope PermissionScope) bool` | IsGitHubAppOnlyScope returns true if the scope is a GitHub App-only permission (not supported by GITHUB_TOKEN). |
-| `permissions_factory.go` | `(*Permissions).Clone` | `func (*Permissions).Clone() *Permissions` | Clone returns a deep copy of the Permissions object. |
-| `permissions_factory.go` | `NewPermissions` | `func NewPermissions() *Permissions` | NewPermissions creates a new Permissions with an empty map |
-| `permissions_factory.go` | `NewPermissionsActionsWrite` | `func NewPermissionsActionsWrite() *Permissions` | NewPermissionsActionsWrite creates permissions with actions: write This is required for dispatching workflows via workflow_dispatch |
-| `permissions_factory.go` | `NewPermissionsAllRead` | `func NewPermissionsAllRead() *Permissions` | NewPermissionsAllRead creates a Permissions with all: read |
-| `permissions_factory.go` | `NewPermissionsContentsRead` | `func NewPermissionsContentsRead() *Permissions` | NewPermissionsContentsRead creates permissions with contents: read |
-| `permissions_factory.go` | `NewPermissionsContentsReadCodeQualityWritePRRead` | `func NewPermissionsContentsReadCodeQualityWritePRRead() *Permissions` | NewPermissionsContentsReadCodeQualityWritePRRead creates permissions with contents: read, code-quality: write, pull-requests: read (required by actions/upload-code-coverage) |
-| `permissions_factory.go` | `NewPermissionsContentsReadDiscussionsWrite` | `func NewPermissionsContentsReadDiscussionsWrite() *Permissions` | NewPermissionsContentsReadDiscussionsWrite creates permissions with contents: read and discussions: write |
-| `permissions_factory.go` | `NewPermissionsContentsReadIssuesWrite` | `func NewPermissionsContentsReadIssuesWrite() *Permissions` | NewPermissionsContentsReadIssuesWrite creates permissions with contents: read and issues: write |
-| `permissions_factory.go` | `NewPermissionsContentsReadPRWrite` | `func NewPermissionsContentsReadPRWrite() *Permissions` | NewPermissionsContentsReadPRWrite creates permissions with contents: read and pull-requests: write |
-| `permissions_factory.go` | `NewPermissionsContentsReadSecurityEventsWrite` | `func NewPermissionsContentsReadSecurityEventsWrite() *Permissions` | NewPermissionsContentsReadSecurityEventsWrite creates permissions with contents: read and security-events: write |
-| `permissions_factory.go` | `NewPermissionsContentsReadSecurityEventsWriteActionsRead` | `func NewPermissionsContentsReadSecurityEventsWriteActionsRead() *Permissions` | NewPermissionsContentsReadSecurityEventsWriteActionsRead creates permissions with contents: read, security-events: write, actions: read |
-| `permissions_factory.go` | `NewPermissionsContentsWrite` | `func NewPermissionsContentsWrite() *Permissions` | NewPermissionsContentsWrite creates permissions with contents: write |
-| `permissions_factory.go` | `NewPermissionsContentsWriteIssuesWritePRWrite` | `func NewPermissionsContentsWriteIssuesWritePRWrite() *Permissions` | NewPermissionsContentsWriteIssuesWritePRWrite creates permissions with contents: write, issues: write, pull-requests: write |
-| `permissions_factory.go` | `NewPermissionsContentsWritePRWrite` | `func NewPermissionsContentsWritePRWrite() *Permissions` | NewPermissionsContentsWritePRWrite creates permissions with contents: write, pull-requests: write (used when create-pull-request has fallback-as-issue: false) |
-| `permissions_factory.go` | `NewPermissionsEmpty` | `func NewPermissionsEmpty() *Permissions` | NewPermissionsEmpty creates a Permissions that explicitly renders as "permissions: {}" |
-| `permissions_factory.go` | `NewPermissionsFromMap` | `func NewPermissionsFromMap(perms map[PermissionScope]PermissionLevel) *Permissions` | NewPermissionsFromMap creates a Permissions from a map of scopes to levels |
-| `permissions_factory.go` | `NewPermissionsNone` | `func NewPermissionsNone() *Permissions` | NewPermissionsNone creates a Permissions with none shorthand |
-| `permissions_factory.go` | `NewPermissionsReadAll` | `func NewPermissionsReadAll() *Permissions` | NewPermissionsReadAll creates a Permissions with read-all shorthand |
-| `permissions_factory.go` | `NewPermissionsWriteAll` | `func NewPermissionsWriteAll() *Permissions` | NewPermissionsWriteAll creates a Permissions with write-all shorthand |
-| `permissions_operations.go` | `(*Permissions).GetExplicit` | `func (*Permissions).GetExplicit(scope PermissionScope) (PermissionLevel, bool)` | GetExplicit returns the permission level only if the scope was explicitly declared in the permissions map. |
-| `permissions_operations.go` | `(*Permissions).HasContentsReadAccess` | `func (*Permissions).HasContentsReadAccess() bool` | HasContentsReadAccess returns true if the permissions allow reading the repository contents. |
-| `permissions_operations.go` | `(*Permissions).HasCopilotRequestsWrite` | `func (*Permissions).HasCopilotRequestsWrite() bool` | HasCopilotRequestsWrite returns true if the permissions grant copilot-requests: write. |
-| `permissions_operations.go` | `(*Permissions).Merge` | `func (*Permissions).Merge(other *Permissions)` | Merge merges another Permissions into this one Write permission takes precedence over read (write implies read) Individual scope permissions override shorthand |
-| `permissions_operations.go` | `(*Permissions).RenderToYAML` | `func (*Permissions).RenderToYAML() string` | RenderToYAML renders the Permissions to GitHub Actions YAML format |
-| `permissions_operations.go` | `HasCopilotRequestsWriteFromFrontmatter` | `func HasCopilotRequestsWriteFromFrontmatter(frontmatter map[string]any) bool` | HasCopilotRequestsWriteFromFrontmatter returns true when the frontmatter permissions map includes copilot-requests: write. |
-| `permissions_parser.go` | `(*PermissionsParser).HasContentsReadAccess` | `func (*PermissionsParser).HasContentsReadAccess() bool` | HasContentsReadAccess returns true if the permissions allow reading contents |
-| `permissions_parser.go` | `(*PermissionsParser).IsAllowed` | `func (*PermissionsParser).IsAllowed(scope, level string) bool` | IsAllowed checks if a specific permission scope has the specified access level scope: "contents", "issues", "pull-requests", etc. |
-| `permissions_parser.go` | `(*PermissionsParser).ToPermissions` | `func (*PermissionsParser).ToPermissions() *Permissions` | ToPermissions converts a PermissionsParser to a Permissions object |
 | `permissions_toolset_data.go` | `(*GitHubToolConfig).GetToolsets` | `func (*GitHubToolConfig).GetToolsets() string` | GetToolsets implements ValidatableTool for GitHubToolConfig |
 | `permissions_toolset_data.go` | `(*GitHubToolConfig).IsReadOnly` | `func (*GitHubToolConfig).IsReadOnly() bool` | IsReadOnly implements ValidatableTool for GitHubToolConfig. |
 | `permissions_validation.go` | `(*Compiler).ValidateIncludedPermissions` | `func (*Compiler).ValidateIncludedPermissions(topPermissionsYAML string, importedPermissionsJSON string) error` | ValidateIncludedPermissions validates that the main workflow permissions satisfy the imported workflow requirements. |
@@ -1557,7 +1627,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `pi_engine.go` | `(*PiEngine).GetSecretValidationStep` | `func (*PiEngine).GetSecretValidationStep(workflowData *WorkflowData) GitHubActionStep` | GetSecretValidationStep returns the secret validation step for the Pi engine. |
 | `pi_engine.go` | `(*PiEngine).GetSupportedEnvVarKeys` | `func (*PiEngine).GetSupportedEnvVarKeys() []string` | GetSupportedEnvVarKeys returns the engine. |
 | `pi_engine.go` | `(*PiEngine).ResolveLLMProvider` | `func (*PiEngine).ResolveLLMProvider(workflowData *WorkflowData) string` | ResolveLLMProvider returns the effective provider for Pi inference. |
-| `pi_logs.go` | `(*PiEngine).ParseLogMetrics` | `func (*PiEngine).ParseLogMetrics(logContent string, verbose bool) LogMetrics` | ParseLogMetrics parses Pi streaming JSONL log output and extracts metrics. |
 | `pi_mcp.go` | `(*PiEngine).RenderMCPConfig` | `func (*PiEngine).RenderMCPConfig(yaml *strings.Builder, tools map[string]any, mcpTools []string, workflowData *WorkflowData) error` | RenderMCPConfig renders the MCP configuration for Pi engine. |
 | `pr.go` | `ShouldGeneratePRCheckoutStep` | `func ShouldGeneratePRCheckoutStep(data *WorkflowData) bool` | ShouldGeneratePRCheckoutStep returns true if the checkout-pr step should be generated based on the workflow permissions. |
 | `repo_config.go` | `(*MaintenanceConfig).IsJobDisabled` | `func (*MaintenanceConfig).IsJobDisabled(jobName string) bool` | IsJobDisabled reports whether the provided maintenance job ID is explicitly disabled in aw. |
@@ -1569,10 +1638,9 @@ This appendix is generated from the current non-test Go source files in this pac
 | `repo_config.go` | `(*RunsOnValue).UnmarshalJSON` | `func (*RunsOnValue).UnmarshalJSON(data []byte) error` | UnmarshalJSON implements json. |
 | `runs_on_unmarshal.go` | `(*SafeOutputsConfig).UnmarshalJSON` | `func (*SafeOutputsConfig).UnmarshalJSON(data []byte) error` | UnmarshalJSON supports string/array/object forms for safe-outputs. |
 | `runs_on_unmarshal.go` | `(*ThreatDetectionConfig).UnmarshalJSON` | `func (*ThreatDetectionConfig).UnmarshalJSON(data []byte) error` | UnmarshalJSON supports string/array/object forms for safe-outputs. |
-| `runtime_deduplication.go` | `DeduplicateRuntimeSetupStepsFromCustomSteps` | `func DeduplicateRuntimeSetupStepsFromCustomSteps(customSteps string, runtimeRequirements []RuntimeRequirement) (string, []RuntimeRequirement, error)` | DeduplicateRuntimeSetupStepsFromCustomSteps removes runtime setup action steps from custom steps to avoid duplication when runtime steps are added before custom steps. |
 | `runtime_detection.go` | `DetectRuntimeRequirements` | `func DetectRuntimeRequirements(workflowData *WorkflowData) []RuntimeRequirement` | DetectRuntimeRequirements analyzes workflow data to detect required runtimes |
 | `runtime_step_generator.go` | `GenerateRuntimeSetupSteps` | `func GenerateRuntimeSetupSteps(requirements []RuntimeRequirement, data *WorkflowData) []GitHubActionStep` | GenerateRuntimeSetupSteps creates GitHub Actions steps for runtime setup. |
-| `safe_update_manifest.go` | `(*GHAWManifest).ToJSON` | `func (*GHAWManifest).ToJSON() (string, error)` | ToJSON serialises the manifest to a compact, single-line JSON string suitable for embedding in a YAML comment header. |
+| `lockmanifest/manifest.go` | `(*lockmanifest.Manifest).ToJSON` | `func (*lockmanifest.Manifest).ToJSON() (string, error)` | ToJSON serialises the manifest to a compact, single-line JSON string suitable for embedding in a YAML comment header. |
 | `script_registry.go` | `(*ScriptRegistry).GetActionPath` | `func (*ScriptRegistry).GetActionPath(name string) string` | GetActionPath retrieves the custom action path for a script, if registered. |
 | `script_registry.go` | `GetAllScriptFilenames` | `func GetAllScriptFilenames() []string` | GetAllScriptFilenames returns a sorted list of all . |
 | `script_registry.go` | `NewScriptRegistry` | `func NewScriptRegistry() *ScriptRegistry` | NewScriptRegistry creates a new empty script registry. |
@@ -1581,7 +1649,6 @@ This appendix is generated from the current non-test Go source files in this pac
 | `secret_extraction.go` | `ExtractSecretsFromMap` | `func ExtractSecretsFromMap(values map[string]string) map[string]string` | ExtractSecretsFromMap extracts all secrets from a map of string values Returns a map of environment variable names to their full secret expressions Example: Input: {"DD_API_KEY": "${{ secrets. |
 | `secret_extraction.go` | `ExtractWorkflowInputExpressionsFromValue` | `func ExtractWorkflowInputExpressionsFromValue(value string) map[string]string` | ExtractWorkflowInputExpressionsFromValue extracts simple workflow input expressions from a string value and maps them to deterministic environment variable names. |
 | `secret_extraction.go` | `ReplaceTemplateExpressionsWithEnvVars` | `func ReplaceTemplateExpressionsWithEnvVars(value string) string` | ReplaceTemplateExpressionsWithEnvVars replaces all template expressions with environment variable references Handles: secrets. |
-| `secret_masking.go` | `(*Compiler).MergeSecretMasking` | `func (*Compiler).MergeSecretMasking(topConfig *SecretMaskingConfig, importedSecretMaskingJSON string) (*SecretMaskingConfig, error)` | MergeSecretMasking merges secret-masking configurations from imports with top-level config |
 | `service_ports.go` | `ExtractServicePortExpressions` | `func ExtractServicePortExpressions(servicesYAML string) (string, []string)` | ExtractServicePortExpressions parses the services: YAML string from WorkflowData. |
 | `step_order_validation.go` | `(*StepOrderTracker).MarkAgentExecutionComplete` | `func (*StepOrderTracker).MarkAgentExecutionComplete()` | MarkAgentExecutionComplete marks that we've passed the agent execution step Validation only applies to steps after this point |
 | `step_order_validation.go` | `(*StepOrderTracker).RecordArtifactUpload` | `func (*StepOrderTracker).RecordArtifactUpload(stepName string, uploadPaths []string)` | RecordArtifactUpload records that an artifact upload step was added |
@@ -1591,7 +1658,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `step_types.go` | `(*WorkflowStep).Clone` | `func (*WorkflowStep).Clone() *WorkflowStep` | Clone creates a deep copy of the WorkflowStep |
 | `step_types.go` | `(*WorkflowStep).IsUsesStep` | `func (*WorkflowStep).IsUsesStep() bool` | IsUsesStep returns true if this step uses an action (has a "uses" field) |
 | `step_types.go` | `(*WorkflowStep).ToMap` | `func (*WorkflowStep).ToMap() map[string]any` | ToMap converts a WorkflowStep to a map[string]any for YAML generation This is used when generating the final workflow YAML output |
-| `stop_after.go` | `ExtractStopTimeFromLockFile` | `func ExtractStopTimeFromLockFile(lockFilePath string) string` | ExtractStopTimeFromLockFile extracts the STOP_TIME value from a compiled workflow lock file |
+| `feature_run_gating.go` | `ExtractStopTimeFromLockFile` | `func ExtractStopTimeFromLockFile(lockFilePath string) string` | ExtractStopTimeFromLockFile extracts the STOP_TIME value from a compiled workflow lock file |
 | `strings.go` | `SanitizeArtifactIdentifier` | `func SanitizeArtifactIdentifier(name string) string` | SanitizeArtifactIdentifier sanitizes a workflow name to create a safe identifier suitable for use as a user agent string or similar context. |
 | `templatables.go` | `(*TemplatableBool).MarshalJSON` | `func (*TemplatableBool).MarshalJSON() ([]byte, error)` | MarshalJSON emits a JSON boolean for literal values and a JSON string for GitHub Actions expressions. |
 | `templatables.go` | `(*TemplatableBool).UnmarshalJSON` | `func (*TemplatableBool).UnmarshalJSON(data []byte) error` | UnmarshalJSON allows TemplatableBool to accept both JSON booleans and JSON strings that are GitHub Actions expressions. |
@@ -1617,14 +1684,12 @@ This appendix is generated from the current non-test Go source files in this pac
 | `tools_types.go` | `(*ToolsConfig).ToMap` | `func (*ToolsConfig).ToMap() map[string]any` | ToMap converts the ToolsConfig back to a map[string]any for backward compatibility. |
 | `tools_types.go` | `(GitHubAllowedTools).ToStringSlice` | `func (GitHubAllowedTools).ToStringSlice() []string` | ToStringSlice converts GitHubAllowedTools to []string |
 | `tools_types.go` | `(GitHubToolsets).ToStringSlice` | `func (GitHubToolsets).ToStringSlice() []string` | ToStringSlice converts GitHubToolsets to []string |
-| `trigger_parser.go` | `(*TriggerIR).ToYAMLMap` | `func (*TriggerIR).ToYAMLMap() map[string]any` | ToYAMLMap converts a TriggerIR to a map structure suitable for YAML generation |
 | `universal_llm_consumer_engine.go` | `(*UniversalLLMConsumerEngine).ApplyUniversalProviderEnv` | `func (*UniversalLLMConsumerEngine).ApplyUniversalProviderEnv(env map[string]string, workflowData *WorkflowData, firewallEnabled bool)` | Populates provider environment variables and, when enabled, the API gateway URL variables. |
 | `universal_llm_consumer_engine.go` | `(*UniversalLLMConsumerEngine).BuildCLIEngineExecutionSteps` | `func (*UniversalLLMConsumerEngine).BuildCLIEngineExecutionSteps( workflowData *WorkflowData, logFile string, cfg UniversalCLIEngineExecutionConfig, ) []GitHubActionStep` | BuildCLIEngineExecutionSteps generates the GitHub Actions execution steps for a universal CLI engine (e. |
 | `universal_llm_consumer_engine.go` | `(*UniversalLLMConsumerEngine).GetUniversalRequiredSecretNames` | `func (*UniversalLLMConsumerEngine).GetUniversalRequiredSecretNames(workflowData *WorkflowData) []string` | Returns the backend's required secrets plus API-key, MCP, GitHub, and HTTP-header secrets used by the workflow. |
 | `universal_llm_consumer_engine.go` | `(*UniversalLLMConsumerEngine).GetUniversalSecretValidationStep` | `func (*UniversalLLMConsumerEngine).GetUniversalSecretValidationStep(workflowData *WorkflowData, engineName, docsURL string) GitHubActionStep` | Builds a GitHub Actions validation step for the resolved backend's core secrets. |
 | `utc_offset.go` | `NormalizeUTCOffset` | `func NormalizeUTCOffset(raw string) (string, error)` | NormalizeUTCOffset validates and normalizes a numeric UTC offset. |
 | `utc_offset.go` | `ParseUTCOffsetLocation` | `func ParseUTCOffsetLocation(raw string) (*time.Location, error)` | ParseUTCOffsetLocation converts a numeric UTC offset to a fixed time. |
-| `workflow_data.go` | `(*WorkflowData).PinContext` | `func (*WorkflowData).PinContext() *actionpins.PinContext` | PinContext returns an actionpins. |
 | `workflow_errors.go` | `(*ErrorCollector).Add` | `func (*ErrorCollector).Add(err error) error` | Add adds an error to the collector If failFast is enabled, returns the error immediately Otherwise, adds it to the collection and returns nil |
 | `workflow_errors.go` | `(*ErrorCollector).Count` | `func (*ErrorCollector).Count() int` | Count returns the number of errors collected |
 | `workflow_errors.go` | `(*ErrorCollector).FormattedError` | `func (*ErrorCollector).FormattedError(category string) error` | FormattedError returns the aggregated error with a formatted header showing the count Returns nil if no errors were collected This method is preferred over Error() + FormatAggregatedError for better accuracy |
@@ -1654,7 +1719,7 @@ The following exported types were verified against source (`pkg/workflow/*.go`) 
 | `AWFCloudHypervisorConfig`, `AWFCloudHypervisorSHA256Config`, `AWFExperimentalConfig`, `AWFFilesystemConfig`, `AWFHostedWebConfig`, `AWFHostedWebPolicy`, `AWFModelRoutingConfig`, `AWFModelRoutingObjective`, `AWFModelRoutingTask` | struct | Agent Workflow Firewall (AWF) configuration sections |
 | `CopilotModelRoutingConfig`, `HostedWebPolicy` | struct | Model routing and hosted-web policy configuration |
 | `AgentEnclaveConfig`, `AgentEnclaveGitHubConfig`, `AgentEnclaveGitHubToolConfig`, `AgentEnclaveToolsConfig`, `ScriptEnclaveConfig`, `EnclaveConfig`, `EnclaveRepository`, `DynamicEnclavePolicy`, `DynamicEnclaveQuotas` | struct | Enclave configuration |
-| `EnclavesConfig` | alias (`[]*EnclaveConfig`) | List of enclave configurations |
+| `enclaves.Config` | struct | Enclave configuration owned by `feature/enclaves`. |
 | `ApproveWorkflowRunConfig`, `UploadCodeCoverageConfig` | struct | Safe-output job configurations |
 | `CloseOlderConfig`, `SafeUpdateOptions`, `ThreatDetectionSuppression` | struct | Safe-output behavior options |
 | `SafeOutputsURLsPolicy` | alias (`string`) | URL policy for safe outputs |
@@ -1662,13 +1727,14 @@ The following exported types were verified against source (`pkg/workflow/*.go`) 
 | `ContinualExperimentConfig`, `ExperimentDecisionConfig` | struct | Experiment configuration |
 | `DriveMemoryConfig`, `DriveMemoryEntry`, `DriveMemoryToolConfig`, `MemoryValidationConfig` | struct | Drive memory and memory validation |
 | `LedgerCompactionConfig`, `LedgerConfig`, `LedgerToolConfig`, `RepoMemoryLedgerCompactionConfig`, `RepoMemoryLedgerConfig` | struct | Ledger and repo-memory ledger configuration |
-| `EnginePluginsDefinition`, `PluginReference` | struct | Engine plugin definitions |
+| `EnginePluginsDefinition` | struct | Engine plugin definitions |
 | `PluginInstallationProvider` | interface | Engine-specific plugin installation |
 | `PostConfigPluginInstallationProvider` | interface | Installs plugin state after runtime configuration is written |
-| `GHAWManifestDetectionPolicy` | struct | Effective threat-detection compiler policy recorded in the manifest independently of jobs |
-| `GHAWManifestMCPServer`, `GHAWManifestMemoryValidationScript` | struct | gh-aw manifest entries |
+| `lockmanifest.DetectionPolicy` | struct | Effective threat-detection compiler policy recorded in the manifest independently of jobs |
+| `lockmanifest.MCPServer`, `lockmanifest.MemoryValidationScript` | struct | gh-aw manifest entries |
 | `MCPGatewayAgentPolicy` | struct | MCP gateway agent policy |
-| `MCPParamType`, `ReactionType`, `RunnerTopology` | alias (`string`) | String-typed enumerations |
+| `MCPParamType` | alias (`string`) | MCP parameter type enumeration |
+| `runner.Topology` | defined type (`string`) | Runner topology, owned by `feature/runner`. |
 | `PullRequestEventTransition` | struct | Pull-request event transition description |
 | `ShellScriptResource` | struct | Embedded shell script resource |
 | `WorkflowFile`, `WorkflowFileJob`, `WorkflowFilePermissions` | struct | Parsed GitHub Actions workflow file model |
@@ -1677,20 +1743,34 @@ The following exported types were verified against source (`pkg/workflow/*.go`) 
 | `AWFNVXConfig`, `AgentNVXConfig` | struct | NVX preview runtime config for the AWF config file and agent sandbox overrides |
 | `MemoryJSONSchemaConfig` | struct | JSON schema file/format settings for memory validation |
 | `AgyEngine` | struct | Agy engine (constructed with `NewAgyEngine`) |
-| `WorkQueueClaimAdapter`, `WorkQueueGraphQL`, `WorkQueueGitTree`, `WorkQueueRestRequest`, `WorkQueueRestVerifier` | struct | Work-queue claim adapter binding custom output to a verified effect |
-| `WorkQueueIssuesConfig`, `WorkQueueMemoryConfig`, `WorkQueuePolicyConfig` | struct | Work-queue issues, memory, and policy configuration (policy is a proposal; the installed ledger policy grants authority) |
+| `WorkQueueClaimAdapter`, `WorkQueueGraphQL`, `WorkQueueGitTree`, `WorkQueueRestRequest`, `WorkQueueRestVerifier` | struct | Work queue claim adapter binding custom output to a verified effect |
+| `WorkQueueMemoryConfig` | struct | Work queue memory configuration (issue configuration and resolved policy live in `Tools.WorkQueue`) |
 
-### Additional exported declarations (verified 2026-11-13)
+### Additional exported declarations (verified 2026-11-26)
 
 | Area | Exported symbols | Description |
 |------|------------------|-------------|
 | Connector declarations and credentials | `DevelopmentConnector`, `LoadDevelopmentConnector`, `ConnectorWebhookSource`, `ConnectorGitHubApp`, `ConnectorToken`, `ConnectorGitHubOIDC`, `ConnectorOperationOptions`, `ConnectorRegistration`, `WorkflowConnector` | Compiler-resolved connector declarations, source policy, credential adapters, and workflow-owned operation controls. Selection remains phase-scoped. |
 | Durable and engine helpers | `DurableExecutionProvider`, `GetDurableExecutionPlan`, `GetInternalLogsDir`, `GetPluginInstallationSteps`, `GetLogParserScriptSource`, `GetPostConfigPluginInstallationSteps`, `EngineDurableDefinition`, `DurableConfig`, `DurableExecutionPlan`, `DurableRestoreStepName`, `PiSessionDirectory`, `DynamicWorkflowsEnabled`, `ResolveEffectiveEngineConfig` | Engine capabilities and helpers for durable execution, plugin setup, log capture, session restoration, and resolving effective engine configuration. |
-| Compiler controls | `SetSkipDefaultCheckout`, `SetDefaultPushToken`, `SetDynamicPushToken`, `SetRequireSelfHostedRunners`, `SetLockFileLogo`, `DefaultModelRoutingWorkflowCount`, `IsNoEmit`, `SetReadOnly`, `SetDryRun`, `SetEnvironmentOverride`, `IncrementExperimentalWarningCount`, `GetExperimentalWarningCount`, `SetConfiguredModelValidator` | Compiler mutators and accessors for checkout credentials, runner requirements, output mode, environment overrides, dry-run state, and optional model validation. |
-| Grader and security configuration | `BuiltinGraderRegistry`, `BuiltinGraderIDs`, `HasGraders`, `EnabledGraderIDs`, `CustomGraderIDs`, `DefaultGraderIDs`, `AddSecurityAdvisoryCommentConfig`, `CreateSecurityAdvisoryConfig`, `ContentsIsNone`, `RepoProtectedFilesConfig`, `TokenBrokerConfig`, `IsReportAsIssueEnabled`, `IsLockFileLogoEnabled` | Grader registry and selection helpers, security safe-output configuration, protected-file settings, token-broker selection, and permission or reporting checks. |
-| Workflow metadata and webhooks | `GHAWManifestWorkQueue`, `GHAWMarkdownMetadata`, `GHAWMarkdownMetadataRecord`, `WebhookDispatch`, `WebhookFilter`, `WebhookCondition`, `WebhookContext`, `WebhookBatch`, `WebhookPayloadProjection`, `WebhookPayloadProjectionPolicy`, `WebhookCommandFilter`, `WebhookActivityNormalization` | Manifest and authored-metadata records plus bounded webhook matching, projection, batching, and activity-normalization declarations. |
-| Work-queue and MCP integration | `WorkQueueAssignmentInputName`, `WorkQueueClaimInputName`, `RenderWorkQueueMCP`, `RenderLedgerMCP`, `MCPScriptParamItems` | Agent input names and MCP rendering helpers for immutable queue snapshots and participant-scoped intent. |
+| Compiler controls | `CompilerOptions`, `BatchReport`, `SetContext`, `IsNoEmit`, `CompilerDiagnostic` | Choose validation, runner, output, and repository settings at construction. Read counts and diagnostics together from a detached batch snapshot. |
+| Dynamic secret references | `CollectDynamicSecretReferences`, `ExtractDynamicSecretReferencesFromValue` | Finds dynamic `secrets[...]` references in YAML content or an individual expression value. |
+| Experiment storage | `experiments.StorageBroker` | Selects broker-backed experiment assignment and reporting storage. |
+| Request continuation | `RequestContinuationInputName`, `RequestContinuationRouteDispatch`, `RequestContinuationRouteIssue`, `RequestContinuationRouteWorkqueue` | Names the continuation dispatch input and its supported routing destinations. |
+| OpenTelemetry attribute keys | `OTelAttrCicdPipelineName`, `OTelAttrCicdPipelineRunID`, `OTelAttrCicdPipelineRunUrlFull`, `OTelAttrCicdPipelineTaskName`, `OTelAttrDeploymentEnvironmentName`, `OTelAttrErrorType`, `OTelAttrGenAiAgentName`, `OTelAttrGenAiProviderName`, `OTelAttrGenAiTokenModality`, `OTelAttrGenAiUsageCacheWriteInputTokens`, `OTelAttrGhAwSafeOutputGateBinding`, `OTelAttrGhAwSafeOutputGateExecutor`, `OTelAttrGhAwSafeOutputGatePhase`, `OTelAttrGhAwSafeOutputGateReasonCode`, `OTelAttrGhAwSafeOutputGateRequirementSource`, `OTelAttrGhAwSafeOutputGateState`, `OTelAttrServerAddress`, `OTelAttrVcsProviderName`, `OTelAttrVcsRefHeadName`, `OTelAttrVcsRefHeadRevision`, `OTelAttrVcsRepositoryUrlFull` | Stable OpenTelemetry semantic-convention and gh-aw safe-output gate attribute keys. |
+| Test-only release lookup | `SetEngineReleaseTimeLookupForTesting` | Replaces the engine release-time lookup for deterministic tests and returns a restore function; not for production use. |
+| Grader and security configuration | `BuiltinGraderRegistry`, `BuiltinGraderIDs`, `HasGraders`, `EnabledGraderIDs`, `CustomGraderIDs`, `DefaultGraderIDs`, `AddSecurityAdvisoryCommentConfig`, `CreateSecurityAdvisoryConfig`, `ContentsIsNone`, `RepoProtectedFilesConfig`, `IsReportAsIssueEnabled`, `IsLockFileLogoEnabled` | Grader registry and selection helpers, security safe-output configuration, protected-file settings, and permission or reporting checks. |
+| Workflow metadata and webhooks | `lockmanifest.WorkQueue`, `lockmanifest.MarkdownMetadata`, `lockmanifest.MarkdownMetadataRecord`, `WebhookDispatch`, `WebhookFilter`, `WebhookCondition`, `WebhookContext`, `WebhookBatch`, `WebhookPayloadProjection`, `WebhookPayloadProjectionPolicy`, `WebhookCommandFilter`, `WebhookActivityNormalization` | Manifest and authored-metadata records plus bounded webhook matching, projection, batching, and activity-normalization declarations. |
+| Work queue and MCP integration | `WorkQueueAssignmentInputName`, `WorkQueueClaimInputName`, `RenderWorkQueueMCP`, `RenderLedgerMCP`, `MCPScriptParamItems` | Agent input names and MCP rendering helpers for immutable queue snapshots and participant-scoped intent. |
 | Other package helpers | `AgyDefaultDomains`, `FindNewestEntryForRepo`, `ToFinding`, `ShellScriptResources`, `SafeOutputsUploadCodeCoverageStagingArtifactName`, `ParseError`, `MarshalYAML` | Engine defaults, scanner conversion, embedded-script discovery, cache lookup, and parsing/serialization helpers. |
+| AWF environment | `AWFEnvironmentConfig` | Environment forwarding and excluded-variable configuration for the Agent Workflow Firewall. |
+| Action advisory lookup | `ActionAdvisoryBatchFetcher`, `ActionAdvisoryUnavailableHint`, `GitHubActionAdvisory`, `GitHubActionAdvisoryVulnerability`, `GitHubComTokenEnvVar` | Callback, response types, and credential guidance for GitHub Actions vulnerability advisory lookups. |
+| Safe-output configuration | `CreateIssueArtifactConfig`, `CreatePullRequestReviewConfig` | Configuration for attaching artifacts to issues and supplying credentials for automated pull-request reviews. |
+| Language-server configuration | `LSPToolConfig`, `LSPInstallPins`, `LSPStructuralDiffConfig` | Configures language-server consumers, trusted install assets, and structural-diff path filters. |
+| GitHub CLI host helpers | `ForceGitHubComGHEnv`, `SetOriginRemoteHostDetector` | Targets GitHub.com for CLI requests and registers origin-host detection. |
+
+The exported method name `handlerConfigBuilder.AddTemplatableString` is excluded
+from the public API because its receiver is private and it is used only to build
+internal safe-output configuration.
 
 ### Additional exported functions
 
@@ -1715,7 +1795,7 @@ runtime modes; `LedgerMutationDefaultMax` is the default mutation limit.
 The `OTelAttr*` constants are stable attribute keys used to describe workflow
 and engine telemetry. They cover standard GenAI and GitHub identity, gh-aw
 workflow and session state, model routing, graders and evaluations, network and
-MCP activity, work-queue accounting, and token working-set measurements:
+MCP activity, work queue accounting, and token working-set measurements:
 
 `OTelAttrDeploymentEnvironment`, `OTelAttrEngineID`,
 `OTelAttrExceptionMessage`, `OTelAttrExceptionType`,
@@ -1777,39 +1857,26 @@ MCP activity, work-queue accounting, and token working-set measurements:
 `OTelAttrGhAwTrackerID`, `OTelAttrGhAwTriggerCommentID`,
 `OTelAttrGhAwTriggerItemNumber`, `OTelAttrGhAwTriggerItemType`,
 `OTelAttrGhAwTriggerLabel`, `OTelAttrGhAwTurns`, `OTelAttrGhAwWarningCount`,
-`OTelAttrGhAwWorkQueueAdmissionPaused`,
-`OTelAttrGhAwWorkQueueCapacityLogicalLimit`,
-`OTelAttrGhAwWorkQueueCapacityLogicalSaturatedPools`,
-`OTelAttrGhAwWorkQueueCapacityNativeLimit`,
-`OTelAttrGhAwWorkQueueCapacityNativeSaturatedPools`,
-`OTelAttrGhAwWorkQueueClaimsOpen`, `OTelAttrGhAwWorkQueueCommittedClaim`,
+`OTelAttrGhAwWorkQueueClaimsOpen`, `OTelAttrGhAwWorkQueueCommittedBound`,
+`OTelAttrGhAwWorkQueueCommittedClaim`,
 `OTelAttrGhAwWorkQueueCommittedClaimCancellation`,
 `OTelAttrGhAwWorkQueueCommittedCompletion`,
-`OTelAttrGhAwWorkQueueCommittedDeliveryFailure`,
 `OTelAttrGhAwWorkQueueCommittedDispatch`,
-`OTelAttrGhAwWorkQueueCommittedRelease`,
-`OTelAttrGhAwWorkQueueCommittedResult`, `OTelAttrGhAwWorkQueueCommittedWork`,
+`OTelAttrGhAwWorkQueueCommittedRelease`, `OTelAttrGhAwWorkQueueCommittedWork`,
 `OTelAttrGhAwWorkQueueCommittedWorkCancellation`,
-`OTelAttrGhAwWorkQueueDeliveryFailed`, `OTelAttrGhAwWorkQueueDeliveryPending`,
-`OTelAttrGhAwWorkQueueErrorType`, `OTelAttrGhAwWorkQueueGrantsPaused`,
-`OTelAttrGhAwWorkQueueInitialized`, `OTelAttrGhAwWorkQueueObservedAtUnixMs`,
+`OTelAttrGhAwWorkQueueDispatchesBound`,
+`OTelAttrGhAwWorkQueueDispatchesReserved`,
+`OTelAttrGhAwWorkQueueDispatchesStarted`, `OTelAttrGhAwWorkQueueErrorType`,
 `OTelAttrGhAwWorkQueueOperation`, `OTelAttrGhAwWorkQueueOutcome`,
 `OTelAttrGhAwWorkQueuePublicationAmbiguous`,
 `OTelAttrGhAwWorkQueuePublicationAttempts`,
 `OTelAttrGhAwWorkQueuePublicationCommits`,
 `OTelAttrGhAwWorkQueuePublicationConflict`,
 `OTelAttrGhAwWorkQueuePublicationRecovered`, `OTelAttrGhAwWorkQueueQueueID`,
-`OTelAttrGhAwWorkQueueReason`, `OTelAttrGhAwWorkQueueReconciliationChecked`,
-`OTelAttrGhAwWorkQueueReconciliationUnresolved`,
-`OTelAttrGhAwWorkQueueRequestKind`, `OTelAttrGhAwWorkQueueReservationsActive`,
-`OTelAttrGhAwWorkQueueReservationsUnbound`,
-`OTelAttrGhAwWorkQueueReservationsUncertain`,
-`OTelAttrGhAwWorkQueueReservationsUnresolved`,
+`OTelAttrGhAwWorkQueueReason`, `OTelAttrGhAwWorkQueueRequestKind`,
 `OTelAttrGhAwWorkQueueSnapshotPresent`, `OTelAttrGhAwWorkQueueWorkAvailable`,
 `OTelAttrGhAwWorkQueueWorkCancelled`, `OTelAttrGhAwWorkQueueWorkClaimed`,
-`OTelAttrGhAwWorkQueueWorkCompleted`, `OTelAttrGhAwWorkQueueWorkExpired`,
-`OTelAttrGhAwWorkQueueWorkOldestAvailableAgeMs`,
-`OTelAttrGhAwWorkQueueWorkRetryDelayed`, `OTelAttrGhAwWorkQueueWorkTotal`,
+`OTelAttrGhAwWorkQueueWorkCompleted`, `OTelAttrGhAwWorkQueueWorkTotal`,
 `OTelAttrGhAwWorkflowCallID`, `OTelAttrGhAwWorkflowCallParentID`,
 `OTelAttrGhAwWorkflowRunConclusion`,
 `OTelAttrGhAwWorkingSetCumulativeInputTokens`,
@@ -1827,12 +1894,15 @@ MCP activity, work-queue accounting, and token working-set measurements:
 
 `PermissionCodeQuality`, `PermissionDrives`,
 `PermissionRepositoryAdvisories`, and `PermissionSecretScanningAlerts` name
-permission levels. `ReactionTypeConfused`, `ReactionTypeEyes`,
-`ReactionTypeHeart`, `ReactionTypeHooray`, `ReactionTypeLaugh`,
-`ReactionTypeMinusOne`, `ReactionTypeNone`, `ReactionTypePlusOne`, and
-`ReactionTypeRocket` identify supported GitHub reaction values.
+permission levels. The `activationfeedback` feature package defines the supported
+GitHub reaction values (`activationfeedback.ReactionType`).
 
 ## Workflow Subpackages
+
+Run `go test ./pkg/workflow/feature/memory` for standalone memory settings,
+including identifiers, branch prefixes, file policies, timeouts and schema parsing.
+Keep tests that use shared schema fixtures, convert timeouts for generated scripts
+or check compiled jobs in `pkg/workflow`.
 
 Subpackages have separate specifications for their package-level contracts: [`actions`](actions/README.md), [`actionslanguageservice`](actionslanguageservice/README.md), [`aw`](aw/README.md), [`cachepolicy`](cachepolicy/README.md), [`checkoutpolicy`](checkoutpolicy/README.md), [`codemod`](codemod/README.md), [`compilerenv`](compilerenv/README.md), [`gradershell`](gradershell/README.md), [`lint`](lint/README.md), [`shellpattern`](shellpattern/README.md), and [`taint`](taint/README.md).
 
@@ -1840,15 +1910,15 @@ Subpackages have separate specifications for their package-level contracts: [`ac
 
 Verified against source on 2026-11-13: added grouped coverage for connector declarations, durable runtime helpers, compiler controls, graders, webhook models, and queue integrations above.
 
-Reviewed against source on 2026-10-11: added previously-undocumented hosted-web, NVX, Agy, memory schema, and work-queue types plus `NewAgyEngine`, `ParseStaleCheckMode`, `ScanResourceSecurity`, and `ValidateEnvironmentOverride`.
+Re-verified on 2026-12-03: documented SBOM export and metadata helpers and activation-context parsing.
 
-Reviewed against source on 2026-10-04: added `PostConfigPluginInstallationProvider` and `GHAWManifestDetectionPolicy` to the "Additional Exported Types" table.
+Reviewed against source on 2026-10-11: added previously-undocumented hosted-web, NVX, Agy, memory schema, and work queue types plus `NewAgyEngine`, `ParseStaleCheckMode`, `ScanResourceSecurity`, and `ValidateEnvironmentOverride`.
+
+Reviewed against source on 2026-10-04: added `PostConfigPluginInstallationProvider` and `lockmanifest.DetectionPolicy` to the "Additional Exported Types" table.
 
 Reviewed against source on 2026-10-01: added 66 previously-undocumented exported types to the "Additional Exported Types" table above.
 
 Reviewed against recent source updates on 2026-09-20: added 14 previously-undocumented exported package-level functions (GitHub App manifest permission helpers, engine default domain sets, GitHub CLI proxy-mode detection, operational-value evaluator path helpers, grader/experiment reference rewriting, and secret/shell-env substitution) to the appendix table below. No other public-contract deltas were identified beyond the sections above.
-
-Reviewed against recent source updates on 2026-09-25: added 6 previously-undocumented `NewPermissionsContents*` factory functions from `permissions_factory.go` (`NewPermissionsContentsReadCodeQualityWritePRRead`, `NewPermissionsContentsReadDiscussionsWrite`, `NewPermissionsContentsReadPRWrite`, `NewPermissionsContentsReadSecurityEventsWrite`, `NewPermissionsContentsWriteIssuesWritePRWrite`, `NewPermissionsContentsWritePRWrite`) to the appendix table below. All other public-contract entries (types, engine architecture, `compilerenv` helpers, `CompilerOption` functions) were cross-checked against source and found accurate; no other changes were needed.
 
 ---
 

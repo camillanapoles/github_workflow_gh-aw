@@ -44,6 +44,22 @@ func TestJavaScriptSummaryCatalogSourceIdentity(t *testing.T) {
 	require.NotEmpty(t, files)
 }
 
+func TestJavaScriptSummaryOTLPMetricsHeaders(t *testing.T) {
+	options := summaryTestOptions(t)
+	for _, name := range []string{"getOTLPSecretValues", "getOTLPRunnerMaskValues"} {
+		t.Run(name, func(t *testing.T) {
+			result, err := AnalyzeJavaScript(JavaScriptInput{
+				Name:   "entry.cjs",
+				Source: `console.log(require("./actions/setup/js/otlp_header_helpers.cjs").` + name + `())`,
+				Env:    map[string][]Source{"GH_AW_OTLP_ENDPOINTS": {{Reference: "secrets.metrics", Path: "env.GH_AW_OTLP_ENDPOINTS"}}},
+			}, SecretLeakRule(), *options)
+			require.NoError(t, err)
+			assert.Empty(t, result.Gaps)
+			assert.NotEmpty(t, result.Findings)
+		})
+	}
+}
+
 func TestJavaScriptFastSummaryEffects(t *testing.T) {
 	options := summaryTestOptions(t)
 	tests := []struct {
@@ -67,6 +83,7 @@ func TestJavaScriptFastSummaryEffects(t *testing.T) {
 		{"error retains source", `console.log(require("./actions/setup/js/error_helpers.cjs").getErrorMessage({message:process.env.TOKEN}))`, true, false, true},
 		{"error request id retains source", `console.log(require("./actions/setup/js/error_helpers.cjs").getErrorMessage({message:"",response:{headers:{"x-github-request-id":process.env.TOKEN}}}))`, true, false, true},
 		{"error status retains source", `console.log(require("./actions/setup/js/error_helpers.cjs").getErrorStatus({response:{status:process.env.TOKEN}}))`, true, false, true},
+		{"API error status retains source", `console.log(require("./actions/setup/js/error_helpers.cjs").getApiErrorStatus({status:process.env.TOKEN}))`, true, false, true},
 		{"error predicate", `console.log(require("./actions/setup/js/error_helpers.cjs").isLockedError({message:process.env.TOKEN,status:403}))`, false, false, false},
 		{"comment limit predicate", `console.log(require("./actions/setup/js/error_helpers.cjs").isCommentLimitError({message:process.env.TOKEN,status:403}))`, false, false, false},
 		{"OTLP returns credentials", `console.log(require("./actions/setup/js/otlp_header_helpers.cjs").getOTLPSecretValues())`, true, false, true},

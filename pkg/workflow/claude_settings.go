@@ -3,16 +3,14 @@ package workflow
 import (
 	"strings"
 
-	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 )
 
 var claudeSettingsLog = logger.New("workflow:claude_settings")
 
 // claudeSettingsEnvVar carries Claude Code --settings JSON to claude_harness.cjs.
-// The external threat-detect binary builds its own Claude Code arguments and
-// launches Claude Code through the harness, so the harness appends --settings
-// from this variable when the arguments do not already contain one.
+// The harness appends --settings from this variable for detection when the
+// arguments do not already contain one.
 const claudeSettingsEnvVar = "GH_AW_CLAUDE_SETTINGS"
 
 // claudeArgsHaveSettings reports whether args pass --settings in either the
@@ -43,19 +41,18 @@ func claudeArgsSettingsValue(args []string) (string, bool) {
 
 // claudeDetectionSettings returns the --settings value for claude_harness.cjs in a
 // Claude-on-Copilot detection run: the workflow's own --settings from engine.args
-// on the external detector path, where threat-detect
-// builds its own Claude Code arguments and does not receive engine.args.
-func claudeDetectionSettings(workflowData *WorkflowData) string {
-	if !claudeUsesCopilotInference(workflowData) || workflowData.EngineConfig == nil ||
-		!isFeatureEnabled(constants.GHAWDetectionFeatureFlag, workflowData) {
+// on the bundled detector path.
+func claudeDetectionSettings(workflowData *EngineRun) string {
+	if !claudeUsesCopilotInference(workflowData) || workflowData.EngineConfig() == nil {
 		return ""
 	}
-	settings, found := claudeArgsSettingsValue(workflowData.EngineConfig.Args)
+	settings, found := claudeArgsSettingsValue(workflowData.EngineConfig().Args)
 	claudeSettingsLog.Printf("Using workflow-provided --settings for detection run: found=%t", found)
 	return settings
 }
 
 // claudeUsesCopilotInference reports whether Claude Code runs on GitHub Copilot inference.
-func claudeUsesCopilotInference(workflowData *WorkflowData) bool {
+func claudeUsesCopilotInference(input engineInput) bool {
+	workflowData := engineSettings(input)
 	return NewClaudeEngine().ResolveLLMProvider(workflowData) == LLMProviderGitHub
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -113,12 +114,11 @@ func TestCacheMemorySyntaxVariations(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler()
 			tools := map[string]any{
 				"cache-memory": tt.cacheValue,
 			}
 
-			config, err := compiler.extractCacheMemoryConfigFromMap(tools)
+			config, err := testDecodeCacheMemory(tools)
 
 			// Check if error matches expectation
 			if !tt.shouldWork {
@@ -198,8 +198,8 @@ func TestCacheMemorySyntaxVariations(t *testing.T) {
 }
 
 func TestCacheMemoryValidationConfigAndGeneratedSteps(t *testing.T) {
-	compiler := NewCompiler()
-	config, err := compiler.extractCacheMemoryConfigFromMap(map[string]any{
+	compiler := newJobBuilderCompiler()
+	config, err := testDecodeCacheMemory(map[string]any{
 		"cache-memory": []any{
 			map[string]any{
 				"id":  "default",
@@ -233,8 +233,8 @@ func TestCacheMemoryValidationConfigAndGeneratedSteps(t *testing.T) {
 	assert.Empty(t, config.Caches[1].Validation.Script)
 
 	data := &WorkflowData{
-		CacheMemoryConfig: config,
-		SafeOutputs:       &SafeOutputsConfig{ThreatDetection: &ThreatDetectionConfig{}},
+		SafeOutputs: &SafeOutputsConfig{ThreatDetection: &ThreatDetectionConfig{}},
+		Tools:       &ToolsConfig{Memory: memory.Config{Cache: config}},
 	}
 
 	var validation strings.Builder
@@ -256,7 +256,7 @@ func TestCacheMemoryValidationConfigAndGeneratedSteps(t *testing.T) {
 	job, err := compiler.buildUpdateCacheMemoryJob(data, true)
 	require.NoError(t, err)
 	require.NotNil(t, job)
-	updateYAML := strings.Join(job.Steps, "\n")
+	updateYAML := strings.Join(job.stepFragments(), "\n")
 	assert.Contains(t, updateYAML, "Validate cache-memory before save (default)")
 	assert.Contains(t, updateYAML, "VALIDATION_TIMEOUT_SECONDS: 60")
 	assert.Contains(t, updateYAML, "MEMORY_JSON_SCHEMAS_REQUIRED: 'true'")

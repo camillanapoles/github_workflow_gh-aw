@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/workflow/actions"
+	"github.com/github/gh-aw/pkg/workflow/feature/observability"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -138,8 +139,8 @@ func TestGatewayProvenanceJobCannotBeCustomized(t *testing.T) {
 }
 
 func TestGatewayProvenanceGuardsLoweredTypedAndStatusConditions(t *testing.T) {
-	compiler := newWebhookCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := withTestJobs(newWebhookCompiler())
+
 	require.NoError(t, compiler.jobManager.AddJob(&Job{
 		Name:    gatewayProvenanceJobName,
 		Outputs: map[string]string{"verified": "${{ steps.verify.outputs.verified }}"},
@@ -158,8 +159,8 @@ func TestGatewayProvenanceGuardsLoweredTypedAndStatusConditions(t *testing.T) {
 		}},
 	}))
 	require.NoError(t, compiler.jobManager.resolveActions())
-	data := &WorkflowData{WebhookSubscriptions: []WebhookSubscription{{Event: "projects_v2_item"}}}
-	require.NoError(t, compiler.guardGatewayProvenanceJobs(data))
+	data := &WorkflowData{Connectors: ConnectorState{WebhookSubscriptions: []WebhookSubscription{{Event: "projects_v2_item"}}}}
+	require.NoError(t, compiler.jobManager.guardGatewayProvenanceJobs(data))
 	require.NoError(t, compiler.jobManager.ValidateDependencies())
 	content := renderActionsASTJobs(compiler.jobManager)
 	var parsed struct {
@@ -202,10 +203,10 @@ func TestGatewayProvenanceRejectsInterpolatedConditions(t *testing.T) {
 		"${{ }}",
 	} {
 		t.Run(condition, func(t *testing.T) {
-			compiler := newWebhookCompiler()
-			compiler.jobManager = NewJobManager()
+			compiler := withTestJobs(newWebhookCompiler())
+
 			require.NoError(t, compiler.jobManager.AddJob(&Job{Name: "custom", If: condition}))
-			err := compiler.guardGatewayProvenanceJobs(&WorkflowData{WebhookSubscriptions: []WebhookSubscription{{Event: "projects_v2_item"}}})
+			err := compiler.jobManager.guardGatewayProvenanceJobs(&WorkflowData{Connectors: ConnectorState{WebhookSubscriptions: []WebhookSubscription{{Event: "projects_v2_item"}}}})
 			require.ErrorContains(t, err, "jobs.custom.if must be one GitHub Actions expression")
 		})
 	}
@@ -233,25 +234,32 @@ func TestGatewayProvenanceDoesNotChangeNativeAuthorization(t *testing.T) {
 func TestGatewayProvenanceSetupDoesNotMintConfiguredCredentials(t *testing.T) {
 	for _, mode := range []ActionMode{ActionModeRelease, ActionModeScript} {
 		t.Run(string(mode), func(t *testing.T) {
-			compiler := newWebhookCompiler()
-			compiler.SetActionMode(mode)
-			compiler.jobManager = NewJobManager()
+			compiler := withTestJobs(newWebhookCompiler())
+			compiler.actionMode = mode
+
 			data := &WorkflowData{
-				Name: "configured", WorkflowID: "configured",
-				WebhookSubscriptions: []WebhookSubscription{{Event: "projects_v2_item"}},
-				ParsedFrontmatter: &FrontmatterConfig{
-					Observability: &ObservabilityConfig{
-						OTLP: &OTLPConfig{GitHubApp: &OTLPGitHubAppConfig{Audience: "https://example.com/collector"}},
-					},
+				DisplayName: "configured",
+				WorkflowID:  "configured",
+				Connectors:  ConnectorState{WebhookSubscriptions: []WebhookSubscription{{Event: "projects_v2_item"}}},
+				Observability: observability.Resolved{
+					State:     observability.StateConfigured,
+					Endpoints: []observability.ResolvedEndpoint{{URL: "https://example.com/collector"}},
+					GitHubApp: &observability.GitHubAppAuth{Audience: "https://example.com/collector"},
 				},
 			}
-			require.NoError(t, compiler.addGatewayProvenanceJob(data))
-			compiler.ensureOTLPOIDCJobPermissions(data)
+			require.NoError(t, compiler.addGatewayProvenanceJob(compiler.engineBinding, compiler.jobManager, data))
+			compiler.jobManager.ensureOTLPOIDCJobPermissions()
 			gate, exists := compiler.jobManager.GetJob(gatewayProvenanceJobName)
 			require.True(t, exists)
-			assert.NotContains(t, strings.Join(gate.Steps, ""), "mint-otlp-oidc-token")
-			assert.NotContains(t, strings.Join(gate.Steps, ""), "https://example.com/collector")
-			assert.NotContains(t, gate.Permissions, "id-token")
+			requireSetupParity(t, gate)
+			assert.NotContains(t, strings.Join(gate.stepFragments(), ""), "mint-otlp-oidc-token")
+			assert.NotContains(t, strings.Join(gate.stepFragments(), ""), "https://example.com/collector")
+			assert.NotContains(t, gate.Permissions.RenderToYAML(), "id-token")
+			if mode.IsScript() {
+				assert.Contains(t, strings.Join(gate.stepFragments(), ""), "if: always()\n        run: |\n          bash \"${GH_AW_ACTIONS_SOURCE_DIR}/actions/setup/clean.sh\"")
+			} else {
+				assert.NotContains(t, strings.Join(gate.stepFragments(), ""), "Clean Scripts")
+			}
 		})
 	}
 }

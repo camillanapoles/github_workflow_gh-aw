@@ -99,6 +99,34 @@ describe("frontmatter_hash_pure (text-based)", () => {
     });
   });
 
+  describe("bundled connector imports", () => {
+    it("hashes the connector source shipped with the action", async () => {
+      const workflowPath = ".github/workflows/connector-hash.md";
+      const workflow = "---\nengine: copilot\nimports:\n  - connector:linear\n---\nReview.\n";
+      const connectorPath = path.resolve(__dirname, "../../../.github/workflows/connectors/linear.md");
+      const connector = fs.readFileSync(connectorPath, "utf8");
+      const { frontmatterText: connectorFrontmatter } = extractFrontmatterAndBody(connector);
+      const fileReader = vi.fn(async filePath => {
+        if (filePath === workflowPath) return workflow;
+        throw new Error(`Unexpected repository read: ${filePath}`);
+      });
+      const expected = crypto
+        .createHash("sha256")
+        .update(
+          marshalCanonicalJSON({
+            "frontmatter-text": "engine: copilot\nimports:\n  - connector:linear",
+            imports: ["connector:linear"],
+            "imported-frontmatters": normalizeFrontmatterText(connectorFrontmatter),
+          })
+        )
+        .digest("hex");
+
+      await expect(computeFrontmatterHash(workflowPath, { fileReader, readerMode: "github-api" })).resolves.toBe(expected);
+      expect(fileReader).toHaveBeenCalledTimes(1);
+      expect(fileReader).toHaveBeenCalledWith(workflowPath);
+    });
+  });
+
   describe("import read failures", () => {
     const workflowPath = ".github/workflows/test.md";
     const cases = [
@@ -273,6 +301,16 @@ description: Test`;
 
       const result = extractImportsFromText(frontmatterText);
       expect(result).toEqual(["shared/test.md", "shared/common.md"]);
+    });
+
+    it("should ignore only YAML comments in import values", () => {
+      const frontmatterText = String.raw`imports:
+  - shared/tool.md#section  # comment with "quotes"
+  - uses: "shared/tool.md#a \"quoted\" # heading" # comment
+  - path: 'shared/tool.md#it''s a # heading' # comment
+  - shared/a'b.md # apostrophe in a plain value`;
+
+      expect(extractImportsFromText(frontmatterText)).toEqual(["shared/tool.md#section", String.raw`shared/tool.md#a \"quoted\" # heading`, "shared/tool.md#it''s a # heading", "shared/a'b.md"]);
     });
 
     it("should stop at next top-level key", () => {

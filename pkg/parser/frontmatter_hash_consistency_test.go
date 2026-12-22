@@ -3,12 +3,13 @@
 package parser
 
 import (
+	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/nodejs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -212,6 +213,22 @@ Use config variable: ${{ vars.MY_CONFIG }}
 			}
 		})
 	}
+}
+
+func TestHashConsistencyWithBuiltinConnectorAlias(t *testing.T) {
+	connectorContent, err := os.ReadFile("../../.github/workflows/connectors/linear.md")
+	require.NoError(t, err)
+	RegisterBuiltinVirtualFile(BuiltinPathPrefix+"connectors/linear.md", connectorContent)
+
+	workflowPath := filepath.Join(t.TempDir(), "workflow.md")
+	workflowContent := "---\nengine: copilot\nimports:\n  - connector:linear\n---\nReview approved evidence.\n"
+	require.NoError(t, os.WriteFile(workflowPath, []byte(workflowContent), 0600))
+
+	goHash, err := ComputeFrontmatterHashFromFile(workflowPath, NewImportCache(""))
+	require.NoError(t, err)
+	jsHash, err := computeHashViaNode(workflowPath)
+	require.NoError(t, err)
+	assert.Equal(t, goHash, jsHash)
 }
 
 // TestHashStability_SameInputSameOutput validates that computing the hash
@@ -865,7 +882,10 @@ main();
 	}
 
 	// Run the Node.js script
-	cmd := exec.Command("node", testScript, workflowPath)
+	cmd, err := nodejs.Command(context.Background(), testScript, workflowPath)
+	if err != nil {
+		return "", err
+	}
 	cmd.Dir = repoRoot
 
 	// Use Output() instead of CombinedOutput() to only capture stdout

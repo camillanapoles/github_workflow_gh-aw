@@ -24,8 +24,12 @@ network:
   allowed: []
 runtimes:
   go:
-    version: "1.27.4"
+    version: "1.27.5"
 tools:
+  lsp:
+    agent: false
+    mcp: true
+    languages: [go]
   edit:
   bash:
     - "*"
@@ -33,15 +37,13 @@ safe-outputs:
   create-pull-request:
     title-prefix: "[aider] "
     labels: [automation, cleanup]
-  missing-tool:
+  report-missing-tool:
 timeout-minutes: 30
 imports:
   - shared/pr-safe-output-defaults.md
   - shared/aider.md
   - shared/otlp.md
   - shared/reporting.md
-features:
-  gh-aw-detection: true
 evals:
   - id: eligible-cleanup
     question: For a proposed cleanup PR, does every resolved TODO or FIXME come from a source comment eligible under the workflow's selection rules? Return UNKNOWN when no PR is proposed.

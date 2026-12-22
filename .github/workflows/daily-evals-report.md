@@ -20,7 +20,7 @@ sandbox:
     id: awf
     memory: 4g
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 timeout-minutes: 45
 tools:
   work-queue:

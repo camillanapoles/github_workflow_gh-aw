@@ -18,8 +18,8 @@ permissions:
 
   copilot-requests: write
 engine:
-  id: copilot
-  copilot-sdk: true
+  id: pi
+  model-provider: github
 max-tool-denials: 3
 strict: false
 
@@ -45,7 +45,7 @@ imports:
   - shared/otlp.md
 timeout-minutes: 10
 features:
-  gh-aw-detection: true
+  system-prompt: eager # Pi lazy mode does not support the imported PR data setup steps.
 evals:
   - id: merged_prs_analyzed
     question: Did the agent analyze Copilot pull requests merged in the last 24 hours?

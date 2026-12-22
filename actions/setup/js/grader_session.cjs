@@ -1,7 +1,11 @@
 // @ts-check
 
-const { calculateWorkingSetFromEntries } = require("./working_set_metrics.cjs");
+const { isDeepStrictEqual } = require("node:util");
+const { calculateWorkingSetFromEntries } = require("./working_set_metrics_core.cjs");
+const { computeInclusiveInputTokens } = require("./input_token_accounting.cjs");
 const { ERR_GRADER_SESSION_INVALID } = require("./error_codes.cjs");
+const { isCollectorSessionCheckpoint, migrateLegacyAgyCheckpointEvent } = require("./session_checkpoint.cjs");
+const { isNonzeroToolExitCode } = require("./tool_exit_code.cjs");
 
 /** @typedef {import("./types/unified_session").UnifiedSession} UnifiedSession */
 
@@ -40,7 +44,54 @@ function stableStringify(value) {
 
 /** @param {any} call @returns {boolean} */
 function isToolFailure(call) {
-  return call.completed === false || call.success === false || call.isError === true || call.status === "error" || call.status === "failure" || (call.error !== undefined && call.error !== null);
+  return call.completed === false || call.success === false || call.isError === true || call.status === "error" || call.status === "failure" || (call.error !== undefined && call.error !== null) || isNonzeroToolExitCode(call.exitCode);
+}
+
+/**
+ * Check a collector's dense, zero-based source inventory before filtering by
+ * grader eligibility. No manifest means no completeness assertion, not an
+ * empty source. Do not use for sources indexed by original line numbers.
+ * @param {ReturnType<typeof createSessionLookups>} lookups
+ * @param {string} component
+ * @param {string} phase
+ * @param {Set<string>} paths
+ * @param {UnifiedSession} rows All projected records for these sources, including ineligible items.
+ * @returns {string|null}
+ */
+function sourceInventoryIssue(lookups, component, phase, paths, rows) {
+  const collector = event => event.provenance.component === "collector" && event.provenance.phase === "conclusion" && event.provenance.path === "usage/aw_session.jsonl";
+  if (lookups.eventsOfType("session.collection_warning").some(event => collector(event) && typeof event.data.path === "string" && paths.has(event.data.path))) return "Collector reported an incomplete source.";
+  const manifests = lookups.eventsOfType("session.collection").filter(collector);
+  if (!manifests.length) return null;
+
+  const matches = p => p?.component === component && p.phase === phase && paths.has(p.path);
+  const actual = new Map();
+  for (const row of rows) {
+    if (!matches(row.provenance)) continue;
+    const { path, index } = row.provenance;
+    if (count(index) === null) return "Invalid source coordinate.";
+    const indexed = actual.get(path) ?? new Map();
+    if (indexed.has(index) && !isDeepStrictEqual(indexed.get(index), row)) return "Conflicting records at one source coordinate.";
+    indexed.set(index, row);
+    actual.set(path, indexed);
+  }
+  for (const { data } of manifests) {
+    if (!Array.isArray(data.sources)) return "Missing collector source inventory.";
+    const declared = new Set();
+    for (const source of data.sources.filter(matches)) {
+      const { path, events } = source;
+      const indexed = actual.get(path);
+      if (declared.has(path) || count(events) === null || (indexed?.size ?? 0) !== events) return "Recorded rows disagree with the collector source inventory.";
+      for (const index of indexed?.keys() ?? []) {
+        if (index >= events) return "Source coordinate exceeds the collector inventory.";
+      }
+      declared.add(path);
+    }
+    for (const path of actual.keys()) {
+      if (!declared.has(path)) return "Recorded source is absent from the collector inventory.";
+    }
+  }
+  return null;
 }
 
 const startupScope = (id, startupId) => startupId ?? (typeof id === "string" ? /^(startup:[1-9][0-9]*):harness:/.exec(id)?.[1] : undefined);
@@ -75,15 +126,8 @@ function attemptHistory(session) {
   return [...attempts.values()];
 }
 
-/**
- * Materialize indexes and accounting once. Only main-agent observations contribute
- * to execution metrics; detection and evals have their own usage in the same log.
- * @param {UnifiedSession} session
- */
-function createSessionLookups(session) {
-  if (!Array.isArray(session) || !session.every(event => isRecord(event) && typeof event.type === "string" && isRecord(event.data) && isRecord(event.provenance))) {
-    throw new Error(`${ERR_GRADER_SESSION_INVALID}: graders require an in-memory unified session event array`);
-  }
+/** @param {UnifiedSession} session */
+function createEventLookups(session) {
   /** @type {Map<string, UnifiedSession>} */
   const eventsByType = new Map();
   for (const event of session) {
@@ -93,6 +137,41 @@ function createSessionLookups(session) {
   }
   /** @param {string} type @returns {UnifiedSession} */
   const eventsOfType = type => eventsByType.get(type) ?? [];
+  /** @type {Map<string, UnifiedSession> | undefined} */
+  let eventsByPath;
+  /** @param {string} component @param {string} phase @param {Set<string>} paths @returns {UnifiedSession} */
+  function eventsOfSource(component, phase, paths) {
+    if (!eventsByPath) {
+      eventsByPath = new Map();
+      for (const event of session) {
+        const path = event.provenance.path;
+        const bucket = eventsByPath.get(path) ?? [];
+        bucket.push(event);
+        eventsByPath.set(path, bucket);
+      }
+    }
+    const records = [];
+    for (const path of paths) {
+      for (const event of eventsByPath.get(path) ?? []) {
+        if (event.provenance.component === component && event.provenance.phase === phase) records.push(event);
+      }
+    }
+    return records;
+  }
+  return { eventsOfType, eventsOfSource };
+}
+
+/**
+ * Materialize indexes and accounting once. Only main-agent observations contribute
+ * to execution metrics; detection and evals have their own usage in the same log.
+ * @param {UnifiedSession} session
+ */
+function createSessionLookups(session) {
+  if (!Array.isArray(session) || !session.every(event => isRecord(event) && typeof event.type === "string" && isRecord(event.data) && isRecord(event.provenance))) {
+    throw new Error(`${ERR_GRADER_SESSION_INVALID}: graders require an in-memory unified session event array`);
+  }
+  session = session.filter(event => !isCollectorSessionCheckpoint(event)).map(migrateLegacyAgyCheckpointEvent);
+  const { eventsOfType, eventsOfSource } = createEventLookups(session);
   const agentEvents = session.filter(event => event.provenance?.phase === "agent");
   const attempts = attemptHistory(session);
   const attemptScopes = new Map();
@@ -168,36 +247,105 @@ function createSessionLookups(session) {
     }
   }
 
-  const nativeCallIds = new Set(
-    toolCalls
-      .filter(call => call.toolCallId !== undefined && call.toolCallId !== null)
-      .map(call => JSON.stringify([String(call.toolCallId), ...(call.attemptId ? [resolvedAttempt(call.attemptId, call.startupAttemptId, call.sessionId)] : [])]))
-  );
+  const callAttemptScope = call => (call.attemptId ? [resolvedAttempt(call.attemptId, call.startupAttemptId, call.sessionId)] : []);
+  const nativeCallIds = new Map();
+  const nativeCallsByName = new Map();
+  for (const call of toolCalls) {
+    if (call.toolCallId !== undefined && call.toolCallId !== null) {
+      const key = JSON.stringify([String(call.toolCallId), ...callAttemptScope(call)]);
+      const calls = nativeCallIds.get(key) ?? [];
+      calls.push(call);
+      nativeCallIds.set(key, calls);
+    }
+    if (typeof call.mcpServerName === "string" && call.mcpServerName && call.name) {
+      const key = JSON.stringify([call.mcpServerName, call.name, ...callAttemptScope(call)]);
+      const calls = nativeCallsByName.get(key) ?? [];
+      calls.push(call);
+      nativeCallsByName.set(key, calls);
+    }
+  }
   const gatewayCalls = new Map();
+  const gatewayCallIds = new Map();
+  const otherRequests = new Map();
+  /** @type {Map<string, {keys: string[], next: number}>} */
+  const anonymousRequests = new Map();
   for (const event of agentEvents) {
     if (!["mcp.tool_call", "mcp.rpc.request", "mcp.rpc.response"].includes(event.type)) continue;
     const data = event.data;
-    if (data.method && data.method !== "tools/call") continue;
     const id = data.toolCallId ?? data.rpcId ?? data.requestId;
-    if (!data.toolName && id === undefined) continue;
-    const key = JSON.stringify([data.serverName, id ?? eventIndices.get(event), ...attemptScope(event), ...(event.provenance.attemptId ? [data.sessionId ?? "", data.agentId ?? ""] : [])]);
-    if (!data.toolName && !gatewayCalls.has(key)) continue;
-    const call = gatewayCalls.get(key) ?? {
+    const pendingKey = JSON.stringify([data.serverName, ...attemptScope(event)]);
+    let key = JSON.stringify([data.serverName, id ?? { eventIndex: eventIndices.get(event) }, ...attemptScope(event), ...(event.provenance.attemptId ? [data.sessionId ?? "", data.agentId ?? ""] : [])]);
+    if (data.method && data.method !== "tools/call") {
+      if (event.type === "mcp.rpc.request" && id != null) otherRequests.set(key, (otherRequests.get(key) ?? 0) + 1);
+      if (event.type === "mcp.rpc.response" && id != null && (otherRequests.get(key) ?? 0) > 0) otherRequests.set(key, otherRequests.get(key) - 1);
+      continue;
+    }
+    let call = gatewayCalls.get(key);
+    if (event.type === "mcp.rpc.response" && (otherRequests.get(key) ?? 0) > 0) {
+      otherRequests.set(key, otherRequests.get(key) - 1);
+      continue;
+    }
+    if (event.type === "mcp.rpc.response" && (!call || call.completed)) {
+      const pending = anonymousRequests.get(pendingKey);
+      let pendingIndex = -1;
+      for (let index = pending?.next ?? 0; pending && index < pending.keys.length; index++) {
+        const candidate = gatewayCalls.get(pending.keys[index]);
+        if (!candidate || candidate.completed) continue;
+        if (!data.toolName || candidate.name === data.toolName) {
+          pendingIndex = index;
+          break;
+        }
+      }
+      if (pending && pendingIndex >= 0) {
+        key = pending.keys[pendingIndex];
+        call = gatewayCalls.get(key);
+        if (pendingIndex === pending.next) pending.next++;
+      } else if (!data.toolName) {
+        continue;
+      } else {
+        call = undefined;
+      }
+    }
+    if (!call && !data.toolName) continue;
+    const created = !call;
+    call ??= {
       name: data.toolName ?? "",
+      serverName: data.serverName,
       completed: false,
       eventIndex: eventIndices.get(event),
       attemptId: event.provenance.attemptId,
       startupAttemptId: event.provenance.startupAttemptId,
       sessionId: data.sessionId,
     };
+    if (event.type !== "mcp.rpc.response" && id != null) gatewayCallIds.set(call, id);
+    if (event.type === "mcp.rpc.response" && data.toolCallId != null) gatewayCallIds.set(call, data.toolCallId);
+    else if (event.type === "mcp.rpc.response" && created && id != null) gatewayCallIds.set(call, id);
     if (data.toolName) call.name = data.toolName;
     if (event.type !== "mcp.rpc.request") Object.assign(call, data, { completed: true });
     gatewayCalls.set(key, call);
+    if (event.type === "mcp.rpc.request" && id == null) {
+      const pending = anonymousRequests.get(pendingKey) ?? { keys: [], next: 0 };
+      pending.keys.push(key);
+      anonymousRequests.set(pendingKey, pending);
+    }
   }
+  const matchedNativeCalls = new Set();
   toolCalls.push(
     ...[...gatewayCalls.values()].filter(call => {
-      const id = call.toolCallId ?? call.rpcId ?? call.requestId;
-      return id === undefined || id === null || !nativeCallIds.has(JSON.stringify([String(id), ...(call.attemptId ? [resolvedAttempt(call.attemptId, call.startupAttemptId, call.sessionId)] : [])]));
+      const id = gatewayCallIds.get(call);
+      const byId =
+        id == null
+          ? []
+          : (nativeCallIds.get(JSON.stringify([String(id), ...callAttemptScope(call)])) ?? []).filter(candidate => {
+              const nameMatches = candidate.name === call.name || candidate.name === `${call.serverName}-${call.name}`;
+              return nameMatches && (!candidate.mcpServerName || candidate.mcpServerName === call.serverName);
+            });
+      const byName = nativeCallsByName.get(JSON.stringify([call.serverName, `${call.serverName}-${call.name}`, ...callAttemptScope(call)])) ?? [];
+      const byUnprefixedName = nativeCallsByName.get(JSON.stringify([call.serverName, call.name, ...callAttemptScope(call)])) ?? [];
+      const native = [...byId, ...byName, ...byUnprefixedName].find(candidate => !matchedNativeCalls.has(candidate));
+      if (!native) return true;
+      matchedNativeCalls.add(native);
+      return false;
     })
   );
 
@@ -205,14 +353,30 @@ function createSessionLookups(session) {
   const usageEvents = proxyUsage.length ? proxyUsage : agentEvents.filter(event => event.type === "usage.report");
   const tokenUsageEntries = usageEvents.map(event => {
     const usage = isRecord(event.data.usage) ? event.data.usage : {};
+    const overflow = usage.overflowedTokens;
+    /** @param {string} key */
+    const observed = key => (overflow === undefined || (Array.isArray(overflow) && !overflow.includes(key)) ? count(usage[key]) : null);
+    const included = usage.inputTokensIncludeCache;
+    const inclusiveInput =
+      included === undefined || typeof included === "boolean"
+        ? computeInclusiveInputTokens({
+            provider: typeof event.data.provider === "string" ? event.data.provider : "",
+            inputTokens: observed("inputTokens"),
+            cacheReadTokens: observed("cacheReadInputTokens"),
+            cacheWriteTokens: observed("cacheCreationInputTokens"),
+            inputTokensIncludeCache: included,
+          })
+        : undefined;
     return {
       input_tokens: count(usage.inputTokens),
+      inclusive_input_tokens: count(inclusiveInput),
       output_tokens: count(usage.outputTokens),
       duration_ms: duration(event.data.durationMs),
       model: event.data.model,
     };
   });
   const totalInputTokens = sumMeasurements(tokenUsageEntries.map(entry => entry.input_tokens));
+  const totalInclusiveInputTokens = sumMeasurements(tokenUsageEntries.map(entry => entry.inclusive_input_tokens));
   const totalOutputTokens = sumMeasurements(tokenUsageEntries.map(entry => entry.output_tokens));
   const executionDuration = agentEvents.find(event => event.type === "execution.result" && duration(event.data.durationMs) !== null)?.data.durationMs;
   const totalDurationMs = sumMeasurements(tokenUsageEntries.map(entry => entry.duration_ms)) ?? duration(executionDuration);
@@ -231,7 +395,7 @@ function createSessionLookups(session) {
     .filter(event => event.data.status !== undefined || !safeJobOutcomeTypes.has(event.data.type))
     .map(event => event.data);
   const failedToolCalls = toolCalls.filter(isToolFailure).length;
-  const workingSet = calculateWorkingSetFromEntries(tokenUsageEntries).workingSet;
+  const workingSet = calculateWorkingSetFromEntries(tokenUsageEntries.map(entry => ({ input_tokens: entry.inclusive_input_tokens }))).workingSet;
   const trajectory = eventsOfType("trajectory.ir")
     .filter(event => event.provenance.phase === "agent")
     .at(-1)?.data;
@@ -244,6 +408,7 @@ function createSessionLookups(session) {
     toolCalls,
     tokenUsageEntries,
     totalInputTokens,
+    totalInclusiveInputTokens,
     totalOutputTokens,
     totalRequests: usageEvents.length,
     totalDurationMs,
@@ -255,6 +420,8 @@ function createSessionLookups(session) {
   };
   return {
     eventsOfType,
+    eventsOfSource,
+    eventIndex: event => eventIndices.get(event),
     toolCalls,
     toolCallsById,
     trace,
@@ -287,4 +454,4 @@ function serializeLookupsForWorker(lookups) {
   };
 }
 
-module.exports = { createSessionLookups, serializeLookupsForWorker, stableStringify, isToolFailure, isRecord };
+module.exports = { createEventLookups, createSessionLookups, serializeLookupsForWorker, stableStringify, isToolFailure, isRecord, sourceInventoryIssue, startupScope };

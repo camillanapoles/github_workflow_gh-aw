@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"github.com/github/gh-aw/pkg/importinpututil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/workflow/actionslanguageservice"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
 
 var expressionExtractionLog = logger.New("workflow:expression_extraction")
@@ -32,11 +32,16 @@ func (m *ExpressionMapping) environmentValue() string {
 }
 
 type ExpressionExtractor struct {
+	diagnosticSink
 	mappings map[string]*ExpressionMapping
 }
 
 func NewExpressionExtractor() *ExpressionExtractor {
-	return &ExpressionExtractor{mappings: make(map[string]*ExpressionMapping)}
+	return newExpressionExtractor(diagnosticSink{})
+}
+
+func newExpressionExtractor(sink diagnosticSink) *ExpressionExtractor {
+	return &ExpressionExtractor{diagnosticSink: sink, mappings: make(map[string]*ExpressionMapping)}
 }
 
 type contentTransformer func(string) string
@@ -86,7 +91,7 @@ func (e *ExpressionExtractor) processMatch(original, rawContent string) error {
 		return nil
 	}
 	if content != originalContent && strings.HasPrefix(content, "steps.sanitized.outputs.") {
-		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(
+		e.emitDiagnostic(console.FormatWarningMessage(
 			fmt.Sprintf("Deprecated expression ${{ %s }}: use ${{ %s }} instead.", originalContent, content)))
 	}
 	envVar := e.generateEnvVarName(content)
@@ -128,7 +133,7 @@ func transformActivationOutputs(source string) string {
 	})
 }
 
-var experimentNameRegex = contextAccessPattern("experiments", 1, 1, false)
+var experimentNameRegex = conditions.ContextAccessPattern("experiments", 1, 1, false)
 
 func ExperimentEnvVarName(experimentName string) string {
 	return "GH_AW_EXPERIMENTS_" + normalizeJobNameForEnvVar(experimentName)
@@ -182,7 +187,7 @@ func transformExperimentsExpression(source string) string {
 		operand = expression.Child(0)
 	}
 	path, ok := actionslanguageservice.Reference(operand)
-	if !ok || len(path) != 2 || path[0] != "experiments" || !namedAccessPath(path) {
+	if !ok || len(path) != 2 || path[0] != "experiments" || !conditions.NamedAccessPath(path) {
 		return source
 	}
 	return actionslanguageservice.RewriteReferences(normalized, func(path []string) (string, bool) {
@@ -226,7 +231,7 @@ var simpleIdentifierRegex = actionslanguageservice.Pattern{Whole: true, Unwrappe
 		return nil
 	}
 	for _, part := range path {
-		if !secretIdentifier(part) {
+		if !conditions.SecretIdentifier(part) {
 			return nil
 		}
 	}
@@ -284,7 +289,7 @@ func (e *ExpressionExtractor) generateEnvVarName(content string) string {
 }
 
 func (e *ExpressionExtractor) ReplaceExpressionsWithEnvVars(markdown string) string {
-	return ExpressionPattern.ReplaceAllStringFunc(markdown, func(original string) string {
+	return conditions.ExpressionPattern.ReplaceAllStringFunc(markdown, func(original string) string {
 		if mapping, ok := e.mappings[original]; ok {
 			return "__" + mapping.EnvVar + "__"
 		}
@@ -323,8 +328,8 @@ func SubstituteImportInputs(content string, importInputs map[string]any) string 
 			return match
 		}
 	}
-	result := AWInputsExpressionPattern.ReplaceAllStringFunc(content, substitute(AWInputsExpressionPattern))
-	return AWImportInputsExpressionPattern.ReplaceAllStringFunc(result, substitute(AWImportInputsExpressionPattern))
+	result := conditions.AWInputsExpressionPattern.ReplaceAllStringFunc(content, substitute(conditions.AWInputsExpressionPattern))
+	return conditions.AWImportInputsExpressionPattern.ReplaceAllStringFunc(result, substitute(conditions.AWImportInputsExpressionPattern))
 }
 
 func marshalImportInputValue(value any) string {

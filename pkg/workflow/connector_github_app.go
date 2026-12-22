@@ -1,19 +1,17 @@
 package workflow
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"path"
 	"regexp"
 	"slices"
 	"strings"
 
-	"github.com/github/gh-aw/pkg/connectors"
 	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/workflow/model"
 )
 
-const connectorAppSecretPrefix = "GH_AW_CONNECTOR_APP_"
+const connectorAppSecretPrefix = model.ConnectorAppSecretPrefix
 
 var (
 	connectorAppIDPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$|^\$\{\{\s*(?:vars|secrets)\.[A-Za-z_][A-Za-z0-9_]*\s*\}\}$`)
@@ -22,31 +20,26 @@ var (
 	connectorAppRepoPattern  = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 )
 
-type ConnectorGitHubApp struct {
-	GitHubAppConfig
-	LegacyAppID string `json:"app-id,omitempty"`
-	phase       string
-}
+type ConnectorGitHubApp = model.ConnectorGitHubApp
 
 func connectorAppSecret(alias, credential string) string {
-	digest := sha256.Sum256([]byte(path.Join(alias, credential)))
-	return fmt.Sprintf("%s%X", connectorAppSecretPrefix, digest[:16])
+	return model.ConnectorAppSecret(alias, credential)
 }
 
 func connectorAppStepID(secret string) string {
 	return "connector-app-" + strings.ToLower(strings.TrimPrefix(secret, connectorAppSecretPrefix))
 }
 
-func (app *ConnectorGitHubApp) validate(phase string) error {
+func validateConnectorGitHubApp(app *ConnectorGitHubApp, phase string) error {
 	if phase != "agent" && phase != "safe-output" {
 		return errors.New("connector github-app requires the agent or safe-output phase")
 	}
-	app.phase = phase
+	app.Phase = phase
 	if app.AppID == "" {
 		app.AppID = app.LegacyAppID
 	}
-	if !connectorAppIDPattern.MatchString(app.AppID) || !connectorAppKeyPattern.MatchString(app.PrivateKey) {
-		return errors.New("connector github-app requires a literal client-id or vars/secrets reference and a private-key secrets reference")
+	if !app.HasRequiredCredentials() || !connectorAppIDPattern.MatchString(app.AppID) || (!app.WorkloadFederation && !connectorAppKeyPattern.MatchString(app.PrivateKey)) {
+		return errors.New("connector github-app requires a literal client-id or vars/secrets reference and either a private-key secrets reference or workload-federation: true")
 	}
 	if app.IgnoreIfMissing {
 		return errors.New("connector github-app cannot ignore missing credentials")
@@ -81,7 +74,7 @@ func validateConnectorGitHubApps(alias string, registration ConnectorRegistratio
 	for name, ref := range registration.Credentials {
 		if strings.HasPrefix(ref.Secret, connectorAppSecretPrefix) &&
 			(ref.Secret != connectorAppSecret(alias, name) ||
-				(registration.GitHubApps[name] == nil && registration.OIDCTokens[name] == nil)) {
+				(registration.GitHubApps[name] == nil && registration.OIDCTokens[name] == nil && registration.AzureOIDC[name] == nil)) {
 			return errors.New("connector minted-token references cannot alias another credential")
 		}
 	}
@@ -93,7 +86,7 @@ func validateConnectorGitHubApps(alias string, registration ConnectorRegistratio
 		if credential.Header != "Authorization" || (credential.Scheme != "bearer" && credential.Scheme != "token") {
 			return errors.New("connector github-app credentials require Authorization with bearer or token scheme")
 		}
-		if err := app.validate(credential.Phase); err != nil {
+		if err := validateConnectorGitHubApp(app, credential.Phase); err != nil {
 			return err
 		}
 	}
@@ -101,6 +94,9 @@ func validateConnectorGitHubApps(alias string, registration ConnectorRegistratio
 }
 
 func connectorSecretExpression(config *WorkflowConnector, secret string) string {
+	if config.AzureRoute(secret) != nil {
+		return "${{ format('{0}/token.sock', " + connectorAzureDirectory(secret) + ") }}"
+	}
 	for name := range config.GitHubApps {
 		if connectorAppSecret(config.Alias, name) == secret {
 			return "${{ steps." + connectorAppStepID(secret) + ".outputs.token }}"
@@ -114,47 +110,78 @@ func connectorSecretExpression(config *WorkflowConnector, secret string) string 
 	return "${{ secrets." + secret + " }}"
 }
 
-func (c *Compiler) connectorGitHubAppSteps(data *WorkflowData, phase string) []string {
-	_, mintEnabled := connectorMintCondition(c, data, phase)
-	if !mintEnabled {
-		return nil
+type connectorRoute struct {
+	alias, name, secret string
+	condition, staged   string
+}
+
+type connectorJobRoutes struct {
+	apps, oidc, brokers []connectorRoute
+}
+
+func (c *compilation) routesForJob(data *WorkflowData, phase string) connectorJobRoutes {
+	if routes, ok := c.compileState.connectorRoutes[phase]; ok {
+		return routes
 	}
-	var steps []string
-	for _, alias := range sliceutil.SortedKeys(data.Connectors) {
-		config := data.Connectors[alias]
-		var plan *connectors.Plan
-		if phase == "agent" {
-			plan = config.Agent
-		} else {
+	// Standalone step generation has no job build.
+	return c.selectConnectorRoutes(data, phase)
+}
+
+func (c *compilation) selectConnectorRoutes(data *WorkflowData, phase string) connectorJobRoutes {
+	var routes connectorJobRoutes
+	for _, alias := range sliceutil.SortedKeys(data.Connectors.Resolved) {
+		config := data.Connectors.Resolved[alias]
+		plan := config.Agent
+		if phase == "safe-output" {
 			plan = config.SafeOutputs
 		}
 		if plan == nil {
 			continue
 		}
-		for _, name := range sliceutil.SortedKeys(config.GitHubApps) {
+		secrets := plan.Secrets()
+		add := func(name string, target *[]connectorRoute) {
 			secret := connectorAppSecret(alias, name)
-			if !slices.Contains(plan.Secrets(), secret) {
-				continue
+			if !slices.Contains(secrets, secret) {
+				return
 			}
-			app := config.GitHubApps[name]
-			if app.phase != phase {
-				continue
+			condition, staged, enabled := c.connectorCredentialMintCondition(data, config, secret, phase)
+			if enabled {
+				*target = append(*target, connectorRoute{alias, name, secret, condition, staged})
 			}
-			condition, staged, enabled := connectorCredentialMintCondition(c, data, config, secret, phase)
-			if !enabled {
-				continue
+		}
+		for _, name := range sliceutil.SortedKeys(config.GitHubApps) {
+			if config.GitHubApps[name].Phase == phase {
+				add(name, &routes.apps)
 			}
-			mint := c.buildGitHubAppTokenMintStepWithMeta(&app.GitHubAppConfig,
-				&Permissions{}, "${{ github.event.repository.name }}", "",
-				fmt.Sprintf("Mint connector GitHub App token %s/%s", alias, name), connectorAppStepID(secret))
-			if condition != "" {
-				mint = slices.Insert(mint, 2, condition)
-				mint = appendStepEnvAssignments(mint, []stepEnvAssignment{{
-					Name: "GH_AW_CONNECTOR_STAGED", Value: staged,
-				}})
+		}
+		for _, name := range sliceutil.SortedKeys(config.OIDCTokens) {
+			if config.OIDCTokens[name].Phase == phase {
+				add(name, &routes.oidc)
 			}
-			steps = append(steps, mint...)
+		}
+		for _, name := range sliceutil.SortedKeys(config.AzureOIDC) {
+			add(name, &routes.brokers)
 		}
 	}
-	return append(steps, c.connectorOIDCSteps(data, phase)...)
+	return routes
+}
+
+func (c *compilation) connectorGitHubAppSteps(data *WorkflowData, phase string) []string {
+	routes := c.routesForJob(data, phase)
+	var steps []string
+	for _, route := range routes.apps {
+		app := data.Connectors.Resolved[route.alias].GitHubApps[route.name]
+		mint := c.buildGitHubAppTokenMintStepWithMeta(&app.GitHubAppConfig,
+			&Permissions{}, "${{ github.event.repository.name }}", "",
+			fmt.Sprintf("Mint connector GitHub App token %s/%s", route.alias, route.name), connectorAppStepID(route.secret))
+		if route.condition != "" {
+			mint = slices.Insert(mint, 2, route.condition)
+			mint = appendStepEnvAssignments(mint, []stepEnvAssignment{{
+				Name: "GH_AW_CONNECTOR_STAGED", Value: route.staged,
+			}})
+		}
+		steps = append(steps, mint...)
+	}
+	steps = append(steps, c.connectorOIDCSteps(data, routes.oidc)...)
+	return append(steps, c.connectorAzureBrokerStartSteps(data, phase, routes.brokers)...)
 }

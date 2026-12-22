@@ -451,6 +451,27 @@ func TestClearLine(t *testing.T) {
 	})
 }
 
+func TestFormatRules(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		fn   func(int) string
+		char string
+	}{
+		{"section", FormatRule, "━"},
+		{"light", FormatLightRule, "─"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, width := range []int{-1, 0, 1, 60} {
+				got := tt.fn(width)
+				want := strings.Repeat(tt.char, max(width, 0))
+				if got != want {
+					t.Errorf("width %d: got %q, want %q", width, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestRenderTitleBox(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -506,9 +527,8 @@ func TestRenderErrorBox(t *testing.T) {
 	}{
 		{
 			name:  "security advisory",
-			title: "🔴 SECURITY ADVISORIES",
+			title: "SECURITY ADVISORIES",
 			expected: []string{
-				"🔴",
 				"SECURITY ADVISORIES",
 			},
 		},
@@ -533,6 +553,11 @@ func TestRenderErrorBox(t *testing.T) {
 			// Join output for checking
 			fullOutput := strings.Join(output, "\n")
 
+			plainOutput := strings.Join(renderErrorBoxWithTTY(tt.title, func() bool { return false }, nil), "\n")
+			if plainOutput != "✗ "+tt.title {
+				t.Errorf("renderErrorBoxWithTTY() plain output = %q, want %q", plainOutput, "✗ "+tt.title)
+			}
+
 			// Check that title appears in output
 			for _, expected := range tt.expected {
 				if !strings.Contains(fullOutput, expected) {
@@ -540,6 +565,27 @@ func TestRenderErrorBox(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBoxAndInfoSectionColorProfiles(t *testing.T) {
+	renderers := map[string]func(string, func() bool, []string) []string{
+		"error": renderErrorBoxWithTTY,
+		"info":  renderInfoSectionWithTTY,
+	}
+	for name, render := range renderers {
+		output := strings.Join(render("sample", func() bool { return true }, []string{"TERM=xterm-256color"}), "\n")
+		if !strings.Contains(output, "\x1b[") || !strings.Contains(output, "sample") {
+			t.Errorf("%s color-capable tty: expected styled output, got %q", name, output)
+		}
+		for _, terminal := range []bool{false, true} {
+			for _, environ := range [][]string{{"TERM=xterm-256color", "NO_COLOR=1"}, {"TERM=dumb"}} {
+				output := strings.Join(render("sample", func() bool { return terminal }, environ), "\n")
+				if strings.Contains(output, "\x1b[") || !strings.Contains(output, "sample") {
+					t.Errorf("%s tty=%t env=%v: unexpected output %q", name, terminal, environ, output)
+				}
+			}
+		}
 	}
 }
 

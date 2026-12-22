@@ -2,11 +2,19 @@
 runtimes:
   python:
     version: "3.12"
+  uv:
+    version: "0.13.14"
 engine:
   id: aider
   detection-engine: copilot
   version: "0.86.2"
   display-name: Aider
+  options:
+    model-selection:
+      endpoints: ["/chat/completions"]
+      allow-endpoint-override: false
+      supported-efforts: [none, minimal, low, medium, high, xhigh, max]
+      selector-providers: [copilot]
   description: Aider AI pair programming CLI running in scripting (non-interactive) mode
   experimental: true
   mcp: false
@@ -14,13 +22,16 @@ engine:
     name: github
   behaviors:
     secret-strategy: universal-llm-consumer
+    capabilities:
+      task-model-routing: true
     installation:
       package-manager: pip
       package-name: aider-chat
       step-name: Install Aider Python packages
       docs-url: https://aider.chat/docs/install.html
-      # Complete Linux x86-64 / CPython 3.12 wheel lock. Regenerate with
-      # pip download --only-binary=:all: and sha256sum.
+      # Use the patched fork and compatibility shim instead of Aider's orjson pin.
+      exclude-dependencies: [orjson]
+      # Linux x86-64 / CPython 3.12 wheel lock, excluding orjson.
       requirements:
         - name: aider-chat
           version: "0.86.2"
@@ -160,6 +171,12 @@ engine:
         - name: mdurl
           version: "0.1.2"
           sha256: 84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8
+        - name: meteorjson
+          version: "3.13.0"
+          sha256: 2cebda4463266ab9fa4cb7d6131412c4d3f3e99575a324b26e14648a8c7f196d
+        - name: meteorjson-orjson
+          version: "0.1.0"
+          sha256: a6fb3a285d6a8388b5aaf9de3ff721acedcb3b195a98c9767f4ede9998e6db40
         - name: mixpanel
           version: "5.0.0"
           sha256: 5c5fee75a304bd2940828a08a31f74fae7f02d5fe81914a851ed87e8884096ec
@@ -178,9 +195,6 @@ engine:
         - name: openai
           version: "2.20.0"
           sha256: 38d989c4b1075cd1f76abc68364059d822327cf1a932531d429795f4fc18be99
-        - name: orjson
-          version: "3.11.7"
-          sha256: e7745312efa9e11c17fbd3cb3097262d079da26930ae9ae7ba28fb738367cbad
         - name: oslex
           version: "0.1.3"
           sha256: 71acb8a1d42ed78ddd213a1d3a628bbf837f758bd2999c91df7ce57972466bdf
@@ -354,11 +368,7 @@ engine:
         - .aider/
     network:
       defaults:
-        - host.docker.internal
-        - github.com
-        - raw.githubusercontent.com
-        - api.github.com
-        - objects.githubusercontent.com
+        - gh-aw-native-engine
       provider-domains:
         copilot: api.githubcopilot.com
         anthropic: api.anthropic.com
@@ -377,6 +387,9 @@ engine:
           from uuid import uuid4
 
           sys.path.insert(0, os.environ["GH_AW_PYTHON_PACKAGES"])
+          # Direct sys.path insertion does not process .pth files.
+          import _meteorjson_orjson
+          _meteorjson_orjson.install()
           from aider import main as aider_main
           from aider.coders import base_coder
           from aider.io import InputOutput
@@ -559,7 +572,7 @@ engine:
                           "No editable files have been added yet. This is expected for this unattended workflow, "
                           "not a request to wait for files. Follow the workflow request: first run its repository "
                           "discovery commands in fenced bash blocks, then use their results to choose the next step. "
-                          "You can create new files with SEARCH/REPLACE blocks with an empty SEARCH section. "
+                          "When the workflow permits creating files, use SEARCH/REPLACE blocks with an empty SEARCH section. "
                           "Do not stop or ask the user to supply files merely because the initial file list is empty. "
                           "Emit the appropriate safeoutputs command only after evaluating the actual task results."
                       )
@@ -604,12 +617,21 @@ engine:
                       "durationMs": int((time.monotonic() - tool_started_at) * 1000),
                   })
                   raise
-              command_results.append(f"Command: {command}\nExit code: {exit_code}")
+              command_results.append(
+                  f"Command: {command}\nExit code: {exit_code}"
+                  + ("\nOutput: (empty)" if output == "" else "")
+              )
               emit("tool.execution_complete", {
                   "toolCallId": tool_id, "toolName": "bash", "success": exit_code == 0,
                   "exitCode": exit_code, "output": output,
                   "durationMs": int((time.monotonic() - tool_started_at) * 1000),
               })
+              if isinstance(output, str) and len(output) > 4096:
+                  output = (
+                      output[:2048]
+                      + f"\n... [command output truncated; {len(output)} characters total; do not treat as complete] ...\n"
+                      + output[-2048:]
+                  )
               return exit_code, output
 
           aider_main.InputOutput = WorkflowInputOutput
@@ -618,6 +640,23 @@ engine:
           base_coder.run_cmd = workflow_run_cmd
           base_coder.Coder.run_shell_commands = workflow_run_shell_commands
           base_coder.Coder.get_chat_files_messages = workflow_get_chat_files_messages
+          if os.environ.get("GH_AW_AIDER_OMIT_REASONING_EFFORT") == "1":
+              from aider import models as aider_models
+              model_cls = getattr(aider_models, "Model", None)
+              if model_cls is None or not callable(getattr(model_cls, "set_reasoning_effort", None)) or not callable(getattr(model_cls, "send_completion", None)):
+                  raise RuntimeError("Incompatible Aider Model API: expected callable set_reasoning_effort and send_completion to suppress reasoning_effort")
+              model_cls.set_reasoning_effort = lambda self, effort: None
+              original_send_completion = model_cls.send_completion
+              def workflow_send_completion(self, *args, **kwargs):
+                  if isinstance(self.extra_params, dict):
+                      extra_body = self.extra_params.get("extra_body")
+                      if isinstance(extra_body, dict):
+                          extra_body.pop("reasoning_effort", None)
+                          if not extra_body:
+                              self.extra_params.pop("extra_body", None)
+                      self.extra_params.pop("reasoning_effort", None)
+                  return original_send_completion(self, *args, **kwargs)
+              model_cls.send_completion = workflow_send_completion
           emit("session.init", {"model": os.environ.get("AIDER_MODEL"), "cwd": os.getcwd()})
           emit("user.message", {
               "content": Path(os.environ["GH_AW_PROMPT"]).read_text(encoding="utf-8"),
@@ -670,32 +709,36 @@ engine:
       const { homedir } = require("os");
       const { runProcess } = require("./process_runner.cjs");
       const { fetchAWFReflect, deriveBaseUrlFromModelsURL, normalizeReflectProviderName, REFLECT_PROVIDER_ALIASES } = require("./awf_reflect.cjs");
+      const { resolveDeclarativeModelRouting, selectDeclarativeModelFromAWF } = require("./awf_model_routing.cjs");
 
       const [command, ...commandArgs] = process.argv.slice(2);
       const log = message => process.stderr.write(`[aider-harness] ${message}\n`);
 
       const main = async () => {
         if (!command) throw new Error("Aider command is required");
+        const routingRequired = process.env.GH_AW_MODEL_ROUTING === "1";
         const selectedModel = process.env.AIDER_MODEL;
         const separator = selectedModel?.indexOf("/") ?? -1;
-        if (separator <= 0 || separator === selectedModel.length - 1) {
+        if (!routingRequired && (separator <= 0 || separator === selectedModel.length - 1)) {
           throw new Error("AIDER_MODEL must use provider/model format");
         }
         const provider = process.env.GH_AW_LLM_PROVIDER;
         if (!["github", "anthropic", "openai"].includes(provider)) {
           throw new Error("GH_AW_LLM_PROVIDER must be github, anthropic, or openai");
         }
-        const isAnthropic = provider === "anthropic";
-        let model = selectedModel.slice(separator + 1);
-        if (provider === "github") {
-          model = model.replace(/^(claude-(?:haiku|sonnet|opus)-\d+)-(\d+)$/, "$1.$2");
+        if (routingRequired && (provider !== "github" || process.env.AWF_REFLECT_ENABLED !== "1")) {
+          throw new Error("Aider task-level routing requires GitHub Copilot inference in the AWF sandbox");
         }
+        const isAnthropic = provider === "anthropic";
+        let model = routingRequired ? "" : selectedModel.slice(separator + 1);
         const promptFile = process.env.GH_AW_PROMPT;
         if (!promptFile) throw new Error("GH_AW_PROMPT is not set");
         readFileSync(promptFile, "utf8");
 
         let baseURL;
         let apiKey;
+        const launchArgs = [...commandArgs];
+        let selection = null;
         if (process.env.AWF_REFLECT_ENABLED === "1") {
           const result = await fetchAWFReflect({ logger: log });
           if (!result.ok || !result.reflectData) {
@@ -710,6 +753,28 @@ engine:
           }
           baseURL = deriveBaseUrlFromModelsURL(endpoint.models_url);
           apiKey = "awf-proxy";
+          const envEffort = String(process.env.AIDER_REASONING_EFFORT || "").trim();
+          const selectionResult = routingRequired
+            ? resolveDeclarativeModelRouting("aider", result.reflectData)
+            : await selectDeclarativeModelFromAWF({
+                engine: "aider",
+                configuredModel: selectedModel,
+                provider,
+                reflectData: result.reflectData,
+                effortOverride: envEffort || null,
+                logger: log,
+              });
+          if (selectionResult.status === "selected") {
+            selection = selectionResult;
+            model = selectionResult.selection.wire_model;
+            launchArgs.push("--model", `${isAnthropic ? "anthropic" : "openai"}/${model}`, "--openai-api-base", baseURL);
+            if (selectionResult.mappedEffort) {
+              launchArgs.push("--reasoning-effort", selectionResult.mappedEffort, "--no-check-model-accepts-settings");
+            }
+            log(`inference routing: mode=${routingRequired ? "awf-router" : "awf-tier-selector"} model=${model} effort=${selectionResult.selection.effort || "(unset)"} endpoint=${selectionResult.selection.endpoint}`);
+          } else if (provider === "github") {
+            model = model.replace(/^(claude-(?:haiku|sonnet|opus)-\d+)-(\d+)$/, "$1.$2");
+          }
         } else {
           if (provider === "github") throw new Error("Aider Copilot routing requires the AWF sandbox");
           baseURL = isAnthropic ? process.env.ANTHROPIC_BASE_URL || "https://api.anthropic.com" : process.env.OPENAI_BASE_URL || "https://api.openai.com/v1";
@@ -722,6 +787,11 @@ engine:
           PATH: `${localBin}:${process.env.PATH || ""}`,
           AIDER_MODEL: `${isAnthropic ? "anthropic" : "openai"}/${model}`,
         };
+        if (selection) {
+          delete env.AIDER_REASONING_EFFORT;
+        }
+        if (selection && !selection.mappedEffort) env.GH_AW_AIDER_OMIT_REASONING_EFFORT = "1";
+        else delete env.GH_AW_AIDER_OMIT_REASONING_EFFORT;
         delete env.GITHUB_COPILOT_TOKEN;
         delete env.COPILOT_GITHUB_TOKEN;
         delete env.CODEX_API_KEY;
@@ -744,13 +814,14 @@ engine:
           delete env.ANTHROPIC_API_KEY;
           delete env.AIDER_ANTHROPIC_API_KEY;
         }
+        selection?.publish();
         let reportedError = false;
         const observeLine = line => {
           if (/\blitellm\.\w*Error:/.test(line)) reportedError = true;
         };
         const result = await runProcess({
           command,
-          args: [...commandArgs, "--message-file", promptFile],
+          args: [...launchArgs, "--message-file", promptFile],
           logArgs: ["(configured arguments)", "--message-file", "(prompt file)"],
           attempt: 0,
           log,
@@ -774,42 +845,20 @@ engine:
       function parseLog(logContent) {
         const { parseLogEntries, generateCopilotCliStyleSummary } = require("./log_parser_shared.cjs");
         const { isSessionEvent } = require("./agent_session.cjs");
+        const { hasUnifiedSessionPayload } = require("./unified_session_payload.cjs");
+        const { isUnifiedRuntimeEventType } = require("./unified_session_render.cjs");
         // Shell stdout can contain JSON; interpreted evidence requires Aider attribution.
-        // Unknown native extensions stay opaque, including within core namespaces.
-        const interpretedTypes = new Set([
-          "session.init", "session.start", "session.info", "session.shutdown",
-          "session.task_complete", "user.message",
-          "assistant.message", "assistant.message_delta", "assistant.message_update",
-          "assistant.reasoning", "assistant.reasoning_delta", "assistant.refusal",
-          "skill.inventory", "skill.conflict", "skill.invoked", "skill.context_delivered_ref",
-          "assistant.usage", "assistant.turn_end", "model.call_failure", "model.inventory",
-          "tool.execution_start", "tool.execution_update", "tool.execution_complete",
-          "session.result", "session.error", "agent.execution", "harness.decision",
-          "harness.retry", "durable.restore", "durable.session",
-          "harness.attempt", "engine.retry",
-          "detection.result", "session.format",
-          "session.collection", "session.collection_warning",
-          "prompt.system", "prompt.user",
-          "mcp.rpc.request", "mcp.rpc.response", "mcp.difc.filtered",
-          "mcp.guard.blocked", "mcp.tool_call", "mcp.event", "mcp.configuration",
-          "firewall.http_access", "firewall.token_usage", "firewall.model_routing",
-          "firewall.upstream_error", "firewall.steering", "firewall.event", "model_routing.outcome",
-          "model_endpoint.mismatch", "model.resolution", "model.config", "model.baseline_estimate",
-          "safe_output.request", "safe_output.result", "safe_output.execution", "safe_output.error",
-          "lifecycle.adoption",
-          "experiment.state", "experiment.assignment", "grader.manifest", "grader.result",
-          "eval.result", "github_api.rate_limit", "usage.report", "execution.result",
-          "guardrail.admission", "guardrail.daily_aic", "guard.tool_denials_exceeded", "workflow.info", "workflow.job_result", "memory.push",
-          "workflow.run_started", "workflow.run_updated", "workflow.run_settled",
-          "dynamicWorkflows.task_started", "dynamicWorkflows.task_progress",
-          "dynamicWorkflows.task_updated", "dynamicWorkflows.task_notification",
-          "dynamicWorkflows.background_tasks_changed",
-          "claude.assistant_error", "claude.api_retry", "turn.failed",
-          "claude.stream_event", "claude.assistant_snapshot", "gemini.message_snapshot",
-          "pi.message_snapshot",
+        const nativeConsumerTypes = new Set([
+          "session.compaction_end", "assistant.message_delta", "assistant.reasoning_delta",
+          "assistant.usage", "assistant.turn_end", "model.call_failure",
+          "model.config", "model.baseline_estimate", "guard.tool_denials_exceeded",
+          "claude.assistant_error", "claude.api_retry", "turn.failed", "claude.stream_event",
+          "claude.assistant_snapshot", "gemini.message_snapshot", "pi.message_snapshot",
         ]);
-        const isInterpreted = entry => interpretedTypes.has(entry.type) ||
-          entry.type.startsWith("subagent.") || entry.type.startsWith("otel.");
+        // The subagent renderer consumes fields from every subagent.* event.
+        const isInterpreted = ({ type }) => nativeConsumerTypes.has(type) ||
+          (type !== "plugin.installation" && hasUnifiedSessionPayload(type)) ||
+          isUnifiedRuntimeEventType(type) || type.startsWith("subagent.");
         const logEntries = (parseLogEntries(logContent) || []).filter(
           entry => isSessionEvent(entry) && (
             entry.data.sourceEngine === "aider" ||
@@ -819,7 +868,7 @@ engine:
         // Older Aider versions expose provider failures before any model reply.
         // Require the native startup preamble; unframed conversation/tool text
         // cannot establish diagnostic attribution.
-        if (!logEntries.length) {
+        if (!logEntries.some(isInterpreted)) {
           const lines = logContent.split("\n");
           let banner = false;
           let startup = false;
@@ -850,7 +899,7 @@ engine:
           }
         }
         return {
-          markdown: generateCopilotCliStyleSummary(logEntries),
+          markdown: generateCopilotCliStyleSummary(logEntries.filter(isInterpreted)),
           logEntries,
           mcpFailures: [],
           maxTurnsHit: false,
@@ -895,12 +944,12 @@ Import this file and set `engine: id: aider` to use it:
 ```yaml
 engine:
   id: aider
-model: copilot/auto
+model: copilot/claude-haiku-5.5
 imports:
   - shared/aider.md
 ```
 
-`model` must use `provider/model` format. Supported providers are `copilot`,
+Use `provider/model` for non-routed models. Supported providers are `copilot`,
 `anthropic`, `openai`, and `codex` (an alias for `openai`). The sample pins
 `aider-chat==0.86.2`, the latest stable PyPI package (GitHub's latest release
 entry still names 0.86.0).
@@ -911,6 +960,22 @@ Endpoint and authentication settings are supplied through environment variables,
 without overwriting repository `.aider.conf.yml` settings.
 Copilot Claude aliases such as `claude-sonnet-4-5` are normalized to the dotted
 model IDs exposed by the proxy, such as `claude-sonnet-4.5`.
+On GitHub Copilot inside AWF v0.29.22+ with the model catalogue enabled, an
+unshadowed automatic model such as `copilot/auto` (or `copilot/auto?effort=...`)
+uses the shared `selectDeclarativeModelFromAWF` helper (`POST /select-model`)
+with Aider's `/chat/completions` endpoint declared above and
+passes `--model` and `--openai-api-base` explicitly so repository `.env`
+settings cannot override the selected model or proxy endpoint. When AWF selects a reasoning effort, the harness passes
+`--reasoning-effort` with `--no-check-model-accepts-settings` so Aider forwards
+it for proxied models; when effort is omitted, the entrypoint suppresses
+`reasoning_effort` before the LiteLLM call so repository `.aider.conf.yml`
+settings cannot reintroduce it. Selection provenance is recorded in
+`usage/aw_session.jsonl`. Concrete pins, shadowed `models.auto` aliases,
+non-Copilot providers, `engine.model-catalog: false`, and older AWF proxies
+without `/select-model` keep their existing passthrough behavior.
+For task-level routing, set `model: router` with both AWF and its API proxy at
+v0.29.22 or newer. The harness applies the Copilot Chat Completions selection
+from `/reflect`, including AWF fallback, without calling `/select-model`.
 Without AWF, OpenAI and Anthropic use their provider API key and optional
 `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL`. Copilot requires AWF.
 

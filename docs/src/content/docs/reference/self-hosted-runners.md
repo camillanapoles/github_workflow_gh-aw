@@ -40,7 +40,7 @@ Self-hosted runners may require `sudo` depending on the selected engine and conf
 
 - **AWF (Agentic Workflow Firewall)**: Runs rootless in the default network-isolation mode. Egress is enforced via Docker network topology — an internal Docker network (`awf-net`) with no internet route and a dual-homed Squid proxy as the sole egress path. No `sudo` and no `NET_ADMIN` are required on the runner for AWF in this mode. Container-level `iptables`, Squid proxy ACLs, and capability drops provide defense in depth, all managed inside the Docker daemon's domain.
 
-- **Copilot CLI and threat-detect installation**: Root and passwordless-sudo runners install these binaries to `/usr/local/bin`. Rootless installation uses the job-scoped `$RUNNER_TEMP/gh-aw/bin` directory without `sudo`.
+- **Copilot CLI installation**: Root and passwordless-sudo runners install the CLI to `/usr/local/bin`. Rootless installation uses the job-scoped `$RUNNER_TEMP/gh-aw/bin` directory without `sudo`.
 
 ### Unprivileged CLI installation
 
@@ -56,7 +56,7 @@ runner:
 Triage this issue.
 ```
 
-This setting applies to the generated Copilot CLI and threat-detect installers in the agent and detection jobs, including when `safe-outputs.threat-detection.runs-on` selects a different runner. Rootless installs use `$RUNNER_TEMP/gh-aw/bin`, a job-scoped directory that AWF mounts read-only, and publish it through `GITHUB_PATH`. This protects host-executed binaries from sandbox changes. The directory must be writable during setup. External threat detection stages the verified detector there so the sandbox can resolve it independently of its home directory. Release pins, checksum verification, HTTPS requirements, platform checks, and Copilot's trusted toolcache policy remain unchanged.
+This setting applies to Copilot CLI installation in the agent and detection jobs, including when `safe-outputs.threat-detection.runs-on` selects a different runner. Rootless installs use `$RUNNER_TEMP/gh-aw/bin`, a job-scoped directory that AWF mounts read-only, and publish it through `GITHUB_PATH`. The directory must be writable during setup. The detector itself ships with the setup action and needs no separate installation.
 
 Omitting `runner.installation` preserves the existing defaults. Explicit `privileged` selects the native sudo-based installation and is rejected with `runner.topology: arc-dind`.
 
@@ -64,13 +64,50 @@ Installation privilege does not change AWF runtime privileges or enable split-fi
 
 When `runner.installation` is omitted, native installers automatically choose rootless mode if the runner is neither root nor able to run `sudo -n true`; root and passwordless-sudo runners retain privileged installation. ARC/DinD explicitly selects rootless mode even when sudo is available.
 
-`engine.command` skips standard Copilot installation only for the primary agent. External Copilot threat detection still installs and uses the standard `copilot` executable; it does not run the primary agent's custom command. A preinstalled executable on `PATH` does not skip either installer or its privilege checks.
+`engine.command` skips standard Copilot installation only for the primary agent. Bundled Copilot threat detection still installs and uses the standard `copilot` executable; it does not run the primary agent's custom command. A preinstalled executable on `PATH` does not skip the installer or its privilege checks.
 
 Rootless installation cannot repair root-owned state from previous privileged AWF runs. If preparing `~/.copilot` fails, installation stops with an ownership-repair diagnostic. Before retrying, a runner administrator must restore ownership of that directory and its contents to the runner's UID and GID and make it writable. Installers clean only their own staging directories, not shared `/tmp/awf-*-chroot-home` or `/tmp/awf-chroot-*` directories that may belong to active jobs. A runner administrator must remove confirmed stale directories before the runner is reused.
+
+## Shared-daemon concurrency
+
+Self-hosted jobs using the same Docker daemon are **serialized**, not run concurrently inside AWF. Setup acquires the daemon-visible `gh-aw-daemon-lease` container before modifying shared runtime state and holds it through the action's always/post cleanup. Another job waits up to ten minutes, then fails without starting AWF or stopping the lease owner's services. Startup retries retain the lease. Separate runs, reruns, and matrix copies receive distinct SHA-256 invocation identities incorporating run metadata and a random UUID.
+
+The lease and its private image carry the `io.github.gh-aw.invocation` label. The image is imported locally from a minimal archive containing a static pause executable for the Docker daemon's architecture; the network-isolated lease container runs that executable with an `unless-stopped` restart policy so ordinary Docker prune operations do not remove an active lease. No lock image or executable is downloaded. The container also records repository, run ID, attempt, and job labels. Acquisition uses Docker's atomic container-name reservation, not a local lock file, so separate runner processes targeting the same daemon coordinate. Cleanup verifies the invocation label and removes the lease by immutable container ID.
+
+### Compatibility resource inventory
+
+The current AWF compatibility boundary includes these shared resources:
+
+| Resource | Names or listeners | Coordination |
+| --- | --- | --- |
+| gh-aw containers | `awmg-mcpg`, `awmg-cli-proxy`, `awmg-proxy` | Startup and stop scripts require a validated lease; replacement and cleanup also verify the container's invocation label. |
+| AWF containers | `awf-agent`, `awf-squid`, `awf-iptables-init`, `awf-api-proxy`, `awf-router`, `awf-doh-proxy`, `awf-cli-proxy`, `awf-enclave-mcp-server`, `awf-enclave-agent-api-proxy` | Upstream fixed names remain inside the exclusive lease. |
+| Networks and addresses | `awf-net`, `awf-ext`, enclave networks; default subnet `172.30.0.0/24` and fixed sidecar addresses | Serialized with AWF's setup and teardown. Changing a subnet alone does not isolate resource names. |
+| Host listeners | MCP gateway `8080` by default, delegation control at gateway port + 10, MCP scripts `3000`, DIFC/CLI proxy `18443` | The entire listener lifecycle is serialized, including custom gateway ports. The MCP Scripts host PID is tracked and must exit before lease release. |
+| Sandbox listeners | Inspector `3001`, Copilot SDK `3002`; Squid `3128`, CLI proxy `11000`, provider proxies `10000`–`10005`, DNS `53` | Private to the sandbox topology, whose fixed names and addresses are serialized. |
+| Volumes and storage | Runtime bind mounts, Compose-managed state, shared `/tmp/gh-aw`, caches and image tags | No new shared named data volume is introduced. Residual `awf-*`/`awmg-*` containers, networks, volumes, and resources labelled with an `awf-*` Compose project block reuse. Image pulls retain normal content-addressed Docker behavior. |
+
+The pinned AWF release has no general resource-namespace option. gh-aw therefore cannot independently rename all upstream containers, networks, and listeners. Per-job runtime paths do **not** imply unrestricted same-host concurrency. Full parallelism requires separate hosts/VMs and Docker daemons, including isolated writable state and host listener namespaces.
+
+All jobs sharing this boundary must use this setup/cleanup implementation and the same daemon. Do not mix it with older gh-aw actions, standalone AWF commands, or unrelated workloads using the reserved names or ports. Separate daemons sharing one host's runtime paths or host networking do not coordinate with each other. Runner administrators must provide isolation for that topology. A lease is coordination between trusted runner components, not a security boundary between trust domains.
+
+### Failed or interrupted jobs
+
+Normal failure cleanup stops invocation-owned host listeners before lease release. If an MCP Scripts process, AWF container, network, or volume remains, cleanup fails closed and retains the lease instead of guessing that the resource is stale. A hard interruption that prevents post cleanup also leaves the running lease in place. There is no age-based expiry or automatic lock stealing: an old job can still have live listeners or containers.
+
+For recovery, first drain the affected runners and confirm that the recorded workflow invocation and all its processes have stopped. Inspect the lease metadata:
+
+```bash
+docker container inspect gh-aw-daemon-lease --format '{{json .Config.Labels}}'
+```
+
+A runner administrator must identify and remove only that invocation's confirmed stale resources and listeners, then remove its lease container and private image by their inspected IDs. Do not prune the daemon or remove resources by name while another invocation might be active. A lease-free daemon containing reserved AWF resources is also rejected during setup; ownership cannot be inferred merely from a stopped container or an old timestamp.
 
 ## Runner HTTP proxy settings
 
 On runners that require an HTTP proxy for outbound access, configure `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` in the runner environment before the CLI proxy and MCP gateway start. Both containers inherit defined values, including the lowercase forms `http_proxy`, `https_proxy`, and `no_proxy`. Explicit MCP gateway environment settings take precedence over inherited values.
+
+Repo-memory clones ignore the runner's system and global git config, so `http.proxy`, `http.sslCAInfo`, and client certificate settings there do not apply. Provide a proxy through `HTTPS_PROXY`/`https_proxy` and `NO_PROXY`, and a custom CA through `GIT_SSL_CAINFO` or `GIT_SSL_CAPATH`, in the runner environment.
 
 The MCP gateway extends inherited proxy exclusions for its internal backend hosts so local MCP traffic remains reachable. If you explicitly override the gateway's `NO_PROXY` or `no_proxy`, include the internal hosts `host.docker.internal` and `awf-enclave-mcp` along with your organization's exclusions.
 
@@ -83,10 +120,9 @@ For a complete ARC DinD setup walkthrough for the gh-aw Copilot engine, see [How
 Actions Runner Controller (ARC) deployments that use a Docker-in-Docker sidecar split the runner container and the Docker daemon container across separate filesystems.
 
 Set `runner.topology: arc-dind` in workflow frontmatter for this environment.
-Compiled workflows emit a runtime probe that inspects `DOCKER_HOST`.
-Any `tcp://` endpoint (for example `tcp://localhost:2375`, `tcp://dind:2375`, or `tcp://172.30.0.5:2375`) is treated as ARC DinD, so ensure `DOCKER_HOST` points to the DinD daemon for that runner pod.
+This topology supports both the ARC chart's default `DOCKER_HOST=unix:///var/run/docker.sock` and custom `tcp://` endpoints such as `tcp://localhost:2375`. A Unix socket alone does not select the ARC DinD topology.
 
-With ARC DinD handling enabled, AWF receives `--docker-host`, shared-work sysroot staging is applied, and chroot config patching is enabled. The runtime no longer uses `--docker-host-path-prefix`.
+With this topology, shared-volume staging and chroot configuration apply to either endpoint. The compiled workflow passes `--docker-host` to AWF only for TCP endpoints. It does not use `--docker-host-path-prefix`.
 
 ### Docker socket override for split-daemon topologies
 
@@ -187,7 +223,9 @@ The detection job runs on a separate runner from the agent job. Ensure the selec
 
 ## Configuring the framework job runner
 
-Framework jobs — activation, pre-activation, safe-outputs, unlock, APM, update_cache_memory, and push_repo_memory — default to `ubuntu-slim`. Use `runs-on-slim:` to override all of them at once:
+Framework jobs — activation, pre-activation, safe-outputs, unlock, APM, update_cache_memory, and push_repo_memory — generally default to GitHub-hosted `ubuntu-slim`. The `safe-outputs` job defaults to GitHub-hosted `ubuntu-latest` when it creates or pushes pull requests, because it checks out and publishes repository code; staged handlers do not trigger this switch. An explicit job timeout over 15 minutes can also select `ubuntu-latest` when the framework runner is not overridden.
+
+Setting only `runs-on:` does not select the runner for these jobs. To keep them on a self-hosted pool, set `runs-on-slim:` for framework jobs or `safe-outputs.runs-on:` specifically for safe-output jobs:
 
 ```aw
 ---
@@ -201,8 +239,12 @@ safe-outputs:
 ```
 
 > [!NOTE]
-> `runs-on` controls only the main agent job. `runs-on-slim` controls all framework/generated jobs. `safe-outputs.runs-on` still takes precedence over `runs-on-slim` for safe-output jobs specifically.
+> `runs-on` controls only the main agent job. `runs-on-slim` controls the framework jobs listed above, but not every generated job. `safe-outputs.runs-on` takes precedence for safe-output jobs.
 > `runs-on-slim` accepts the same string, array, or runner-group object forms as `runs-on`.
+>
+> The detection job defaults to `ubuntu-latest` and uses `safe-outputs.threat-detection.runs-on`; the main evals job defaults to `ubuntu-latest` and uses `evals.runs-on`. Neither inherits `runs-on-slim`. The custom graders job and drive-memory update job always use `ubuntu-latest` and have no runner override. Drive memory also requires the agent job to use `ubuntu-latest` during the private preview. A self-hosted-only policy cannot be used with these fixed-runner jobs.
+
+Enable `require_self_hosted_runners` to fail compilation if any generated job, including `safe-outputs`, defaults to a GitHub-hosted runner such as `ubuntu-latest`. The check accepts the `self-hosted` label or a runner group; ensure any selected group contains the intended self-hosted runners.
 
 ## Configuring the maintenance workflow runner
 
@@ -228,7 +270,7 @@ The generated `agentics-maintenance.yml` workflow defaults to `ubuntu-slim` for 
 }
 ```
 
-This setting applies to every job in `agentics-maintenance.yml` (close-expired-entities, cleanup-cache-memory, run_operation, apply_safe_outputs, create_labels, validate_workflows, and activity_report). Re-run `gh aw compile` after changing `aw.json` to regenerate the workflow.
+This setting applies to every job in `agentics-maintenance.yml` (close-expired-entities, cleanup-cache-memory, run_operation, apply_safe_outputs, create_labels, validate_workflows, and activity_report) and to the `dispatch` job of every generated `wq-<pool>.yml` work queue dispatcher unless `work_queue.runs_on` is set; set `work_queue.runs_on` to choose the dispatcher runner separately or while maintenance is disabled. Re-run `gh aw compile` after changing `aw.json` to regenerate the workflow.
 
 > [!NOTE]
 > `aw.json` is separate from individual workflow frontmatter. It provides repository-level settings for generated infrastructure workflows.
@@ -426,6 +468,14 @@ Self-hosted runners need outbound HTTPS access to:
 - `github.com` (or your GHES instance)
 - `ghcr.io` (to pull the MCP gateway container image)
 - Any domains listed in your workflow's `network.allowed` configuration
+
+For GitHub Enterprise Cloud with data residency, a tenant such as `yourorg.ghe.com` also needs runner-side access to:
+
+- `yourorg.ghe.com` for Git and GitHub services
+- `api.yourorg.ghe.com` for the CLI proxy upstream
+- `copilot-api.yourorg.ghe.com` for the Copilot API and AWF api-proxy
+
+These runner egress requirements are separate from the agent-firewall allow-list. See [Debugging GHE Cloud with Data Residency](/gh-aw/troubleshooting/debug-ghe/#required-domains-reference) for the sandbox domains and configuration.
 
 ## GHES (GitHub Enterprise Server)
 

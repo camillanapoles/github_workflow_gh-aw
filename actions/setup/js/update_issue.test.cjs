@@ -937,6 +937,115 @@ describe("update_issue.cjs - cross-repo and operation integration", () => {
     expect(capturedBody).toContain("Replacement content");
   });
 
+  it("preserves stacked values on one physical table row in a replacement body", async () => {
+    const issue = { number: 100, title: "Test", body: "Old body to replace", html_url: "https://github.com/testowner/testrepo/issues/100" };
+    mockGithub.rest.issues.get.mockResolvedValue({ data: issue });
+    mockGithub.rest.issues.update.mockImplementation(async ({ body }) => ({ data: { ...issue, body } }));
+
+    const table = "| Flag | Last evaluated |\n| --- | --- |\n| `flag-a` | prod:&nbsp;never<br>stg:&nbsp;2&nbsp;days&nbsp;ago |";
+    const { main } = await import("./update_issue.cjs");
+    const handler = await main({ target: "*" });
+    const result = await handler({ issue_number: 100, operation: "replace", body: table }, {});
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.issues.update).toHaveBeenCalledTimes(1);
+    const published = mockGithub.rest.issues.update.mock.calls[0][0].body;
+    expect(published.split("\n\n", 1)[0]).toBe(table);
+  });
+
+  it("preserves literal named entities through consecutive issue updates", async () => {
+    let issue = {
+      number: 100,
+      title: "Test",
+      body: "Existing literals: &amp;nbsp; &amp;mdash; &amp;ndash;",
+      html_url: "https://github.com/testowner/testrepo/issues/100",
+    };
+    mockGithub.rest.issues.get.mockImplementation(async () => ({ data: issue }));
+    mockGithub.rest.issues.update.mockImplementation(async ({ body }) => {
+      issue = { ...issue, body };
+      return { data: issue };
+    });
+
+    const { main } = await import("./update_issue.cjs");
+    const handler = await main({ target: "*" });
+    for (const body of ["First update", "Second update"]) {
+      const result = await handler({ issue_number: 100, operation: "append", body }, {});
+      expect(result.success).toBe(true);
+      expect(issue.body).toContain("Existing literals: &amp;nbsp; &amp;mdash; &amp;ndash;");
+    }
+  });
+
+  it("publishes stable literal entities in code, image alt text, and link destinations", async () => {
+    let issue = { number: 100, title: "Test", body: "Old body", html_url: "https://github.com/testowner/testrepo/issues/100" };
+    mockGithub.rest.issues.get.mockImplementation(async () => ({ data: issue }));
+    mockGithub.rest.issues.update.mockImplementation(async ({ body }) => {
+      issue = { ...issue, body };
+      return { data: issue };
+    });
+
+    const source = "`&amp;nbsp;` ![&amp;mdash;](https://github.com/image) [link](https://github.com/path?x=&amp;ndash;)";
+    const expected = "`&nbsp;` ![&amp;mdash;](https://github.com/image) [link](https://github.com/path?x=&amp;ndash;)";
+    const { main } = await import("./update_issue.cjs");
+    const handler = await main({ target: "*" });
+    for (const body of [source, expected]) {
+      const result = await handler({ issue_number: 100, operation: "replace", body }, {});
+      expect(result.success).toBe(true);
+      expect(issue.body.split("\n\n", 1)[0]).toBe(expected);
+      expect(issue.body).not.toContain("gh-aw-literal-entity-");
+    }
+  });
+
+  it("replaces issue bodies with typed inline formatting and supported block elements", async () => {
+    const issue = { number: 100, title: "Test", body: "Old body to replace", html_url: "https://github.com/testowner/testrepo/issues/100" };
+    mockGithub.rest.issues.get.mockResolvedValue({ data: issue });
+    mockGithub.rest.issues.update.mockImplementation(async ({ body }) => ({ data: { ...issue, body } }));
+
+    const source = [
+      "<p>Press <kbd>Ctrl</kbd>+<kbd>C</kbd>, then run <code>copy()</code><sup>1</sup> &mdash; safely.</p>",
+      "<p><EM>value</EM> and <STRONG>bold</STRONG> with <B>bold</B></p>",
+      "Paragraph\n  # continuation",
+      "<h2>Heading</h2>",
+      "  <h4>Indented heading</h4>",
+      "<blockquote><p>Quote</p></blockquote>",
+      "<ul><li>one</li><li>two</li></ul>",
+      "<ol><li>first</li><li>second</li></ol>",
+      "  <ol><li>third</li><li>fourth</li></ol>",
+      "<hr>",
+      "<pre><code>literal</code></pre>",
+      "<table><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr></tbody></table>",
+      "<table><tr><td>First<br>line</td><td><code>value</code> &mdash; <kbd>K</kbd></td></tr></table>",
+      "<table><tr><th>Key</th><th>Value</th></tr><tr><td>a</td><td>First\nsecond<br>third</td></tr></table>",
+    ].join("\n\n");
+    const expected = [
+      "Press <kbd>Ctrl</kbd>+<kbd>C</kbd>, then run <code>copy()</code><sup>1</sup> &mdash; safely.",
+      "*value* and **bold** with **bold**",
+      "Paragraph\n \\# continuation",
+      "## Heading",
+      "#### Indented heading",
+      "> Quote",
+      "- one\n- two",
+      "1. first\n2. second",
+      "1. third\n2. fourth",
+      "---",
+      "```\nliteral\n```",
+      "| Key | Value |\n| --- | --- |\n| a | b |",
+      "<table><tr><td>First<br>line</td><td><code>value</code> &mdash; <kbd>K</kbd></td></tr></table>",
+      "| Key | Value |\n| --- | --- |\n| a | First second<br>third |",
+    ].join("\n\n");
+    const { main } = await import("./update_issue.cjs");
+    const handler = await main({ target: "*" });
+    const result = await handler({ issue_number: 100, operation: "replace", body: source }, {});
+
+    expect(result.success).toBe(true);
+    expect(mockGithub.rest.issues.update).toHaveBeenCalledTimes(1);
+    const published = mockGithub.rest.issues.update.mock.calls[0][0].body;
+    expect(published.slice(0, expected.length)).toBe(expected);
+    expect(published).not.toContain("Old body to replace");
+    const repeated = await handler({ issue_number: 100, operation: "replace", body: expected }, {});
+    expect(repeated.success).toBe(true);
+    expect(mockGithub.rest.issues.update.mock.calls[1][0].body.startsWith(`${expected}\n\n`)).toBe(true);
+  });
+
   it("should apply 'prepend' operation: new content placed before existing body", async () => {
     let capturedBody;
 
@@ -1033,11 +1142,10 @@ describe("update_issue.cjs - cross-repo and operation integration", () => {
           },
         };
       }
-      if (query.includes("updateIssue(input: { id: $issueId, labels: $labels })")) {
+      if (query.includes("addLabelsToLabelable")) {
         return {
-          updateIssue: {
-            issue: {
-              id: variables.issueId,
+          addLabelsToLabelable: {
+            labelable: {
               labels: {
                 nodes: [{ name: "bug" }, { name: "perf" }],
               },
@@ -1066,7 +1174,7 @@ describe("update_issue.cjs - cross-repo and operation integration", () => {
     expect(mockGithub.graphql).toHaveBeenCalledWith(
       expect.stringContaining("labels: $labels"),
       expect.objectContaining({
-        issueId: "I_kwDO_testissue",
+        labelableId: "I_kwDO_testissue",
         labels: [
           {
             labelId: "LA_bug",
@@ -1161,11 +1269,10 @@ describe("update_issue.cjs - cross-repo and operation integration", () => {
           },
         };
       }
-      if (query.includes("updateIssue(input: { id: $issueId, labels: $labels })")) {
+      if (query.includes("addLabelsToLabelable")) {
         return {
-          updateIssue: {
-            issue: {
-              id: variables.issueId,
+          addLabelsToLabelable: {
+            labelable: {
               labels: {
                 nodes: [{ name: "bug" }],
               },
@@ -1189,12 +1296,117 @@ describe("update_issue.cjs - cross-repo and operation integration", () => {
     expect(result.success).toBe(true);
     expect(capturedRestBody).toBeUndefined();
     expect(mockGithub.graphql).toHaveBeenCalledWith(
-      expect.stringContaining("labels: $labels"),
+      expect.stringContaining("labelIds: $addLabelIds"),
       expect.objectContaining({
-        issueId: "I_kwDO_testissue",
-        labels: [{ labelId: "LA_bug" }],
-        headers: { "GraphQL-Features": "update_issue_suggestions" },
+        labelableId: "I_kwDO_testissue",
+        addLabelIds: ["LA_bug"],
       })
     );
+  });
+
+  it("retries label additions without removing existing or concurrently added labels", async () => {
+    let issueReadCount = 0;
+    const issueWithLabels = labels => ({
+      number: 100,
+      node_id: "I_kwDO_testissue",
+      title: "Test",
+      labels: labels.map(name => ({ name })),
+      html_url: "https://github.com/testowner/testrepo/issues/100",
+    });
+    mockGithub.rest.issues.get.mockImplementation(async () => {
+      issueReadCount++;
+      // captureBefore, first execution read, then retry after "concurrent" was added.
+      return { data: issueWithLabels(issueReadCount < 3 ? ["old"] : ["old", "concurrent"]) };
+    });
+
+    const mutationCalls = [];
+    mockGithub.graphql.mockImplementation(async (query, variables) => {
+      if (query.includes("repository(owner")) {
+        return {
+          repository: {
+            labels: {
+              nodes: [
+                { id: "LA_old", name: "old" },
+                { id: "LA_desired", name: "desired" },
+                { id: "LA_concurrent", name: "concurrent" },
+              ],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        };
+      }
+
+      mutationCalls.push({ query, variables });
+      if (mutationCalls.length === 1) {
+        // The first additive mutation fails transiently before the retry succeeds.
+        const error = new Error("temporary GitHub failure");
+        error.status = 503;
+        throw error;
+      }
+      return {
+        addLabelsToLabelable: {
+          labelable: { labels: { nodes: [{ name: "desired" }, { name: "concurrent" }] } },
+        },
+      };
+    });
+
+    const { main } = await import("./update_issue.cjs");
+    const handler = await main({ target: "*" });
+    vi.useFakeTimers();
+    try {
+      const resultPromise = handler({ issue_number: 100, labels: ["desired"] }, {});
+      await vi.runAllTimersAsync();
+      const result = await resultPromise;
+
+      expect(result.success).toBe(true);
+      expect(mutationCalls).toHaveLength(2);
+      expect(mutationCalls.every(call => !call.query.includes("removeLabelsFromLabelable"))).toBe(true);
+      expect(mutationCalls.every(call => !Object.hasOwn(call.variables, "removeLabelIds"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([[{ name: "suggested", suggest: true }], [{ name: "immediate" }, { name: "suggested", suggest: true }]])("preserves existing labels when requested labels include suggestions: %j", async (...labels) => {
+    mockGithub.rest.issues.get.mockResolvedValue({
+      data: {
+        number: 100,
+        node_id: "I_kwDO_testissue",
+        title: "Test",
+        labels: [{ name: "existing" }],
+        html_url: "https://github.com/testowner/testrepo/issues/100",
+      },
+    });
+    let mutationCall;
+    mockGithub.graphql.mockImplementation(async (query, variables) => {
+      if (query.includes("repository(owner")) {
+        return {
+          repository: {
+            labels: {
+              nodes: [
+                { id: "LA_existing", name: "existing" },
+                { id: "LA_immediate", name: "immediate" },
+                { id: "LA_suggested", name: "suggested" },
+              ],
+              pageInfo: { hasNextPage: false, endCursor: null },
+            },
+          },
+        };
+      }
+      mutationCall = { query, variables };
+      return {
+        addLabelsToLabelable: {
+          labelable: { labels: { nodes: [{ name: "existing" }, ...labels.map(label => ({ name: label.name }))] } },
+        },
+      };
+    });
+
+    const { main } = await import("./update_issue.cjs");
+    const handler = await main({ target: "*" });
+    const result = await handler({ issue_number: 100, labels }, {});
+
+    expect(result.success).toBe(true);
+    expect(mutationCall.query).not.toContain("removeLabelsFromLabelable");
+    expect(mutationCall.variables).not.toHaveProperty("removeLabelIds");
   });
 });

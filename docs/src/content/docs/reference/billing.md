@@ -21,17 +21,23 @@ Inference costs depend on which engine the workflow uses.
 
 There are two billing paths for the Copilot engine (`engine: copilot`, the default):
 
-**Organization billing** — Inference is charged as AI Credits (AIC) against the organization's Copilot tenant. This requires all three of the following:
+**Organization billing** — Inference is charged as AI Credits (AIC) against the organization's Copilot tenant. This requires all of the following:
 
-1. The organization has centralized billing enabled for Copilot requests in its Copilot policies. Enable it under **Organization → Settings → Copilot → Policies → Copilot CLI → "Allow use of Copilot CLI billed to the organization"**. See also [Authentication](/gh-aw/reference/auth/#copilot-requests-write-permission).
+1. The workflow repository is organization-owned.
 
-2. The workflow declares `copilot-requests: write` under `permissions`:
+2. The organization has a Copilot subscription with centralized billing enabled for Copilot requests in its Copilot policies. Enable it under **Organization → Settings → Copilot → Policies → Copilot CLI → "Allow use of Copilot CLI billed to the organization"**. See also [Authentication](/gh-aw/reference/auth/#copilot-requests-write-permission).
+
+3. The Actions token has Copilot access.
+
+4. The workflow declares `copilot-requests: write` under `permissions`:
 
        permissions:
          contents: read
          copilot-requests: write
 
-3. The workflow has been compiled (`gh aw compile`) and the updated `.lock.yml` committed to the repository.
+5. The workflow has been compiled (`gh aw compile`) and the updated `.lock.yml` committed to the repository.
+
+The Actions job token used for organization billing can see fewer Copilot models than an organization member's token. Check `sandbox/firewall/awf-reflect.json` in the same run's `agent` artifact: `models_fetch_complete` must be `true` and the configured Copilot provider must have a valid `models` array before a missing model ID can be considered unadvertised. Otherwise, availability is unknown. See [Check the run's model list](/gh-aw/reference/auth/#check-the-runs-model-list) for details. If the model was not advertised but is available to you, and your organization allows PAT-based inference, switch to individual/seat billing with your fine-grained PAT as [`COPILOT_GITHUB_TOKEN`](/gh-aw/reference/auth/#copilot_github_token) and omit `copilot-requests: write`.
 
 `gh aw compile` does **not** auto-inject `copilot-requests: write` into arbitrary workflow source. The permission must be declared in the workflow frontmatter. Some authoring flows such as `gh aw add` can insert it when the author explicitly chooses Copilot org billing, but the compiler otherwise only emits an informational tip.
 

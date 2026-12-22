@@ -5,6 +5,8 @@ package workflow
 import (
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 func TestAllowedDomainsParsing(t *testing.T) {
@@ -188,8 +190,9 @@ func TestSafeOutputsConfigGeneration(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler()
-			config := compiler.extractSafeOutputsConfig(tt.frontmatter)
+			host := NewCompiler()
+			compiler := withTestJobs(host)
+			config := host.extractSafeOutputsConfig(tt.frontmatter)
 
 			// Test the config generation in generateOutputCollectionStep by creating a mock workflow data
 			workflowData := &WorkflowData{
@@ -347,7 +350,7 @@ func TestCreateDiscussionConfigParsing(t *testing.T) {
 				t.Errorf("Expected category %q, but got %q", tt.expectedCategory, discussionConfig.Category)
 			}
 
-			if templatableIntValue(discussionConfig.Max) != tt.expectedMax {
+			if safeoutputs.TemplatableIntValue(discussionConfig.Max) != tt.expectedMax {
 				t.Errorf("Expected max %d, but got %v", tt.expectedMax, discussionConfig.Max)
 			}
 		})

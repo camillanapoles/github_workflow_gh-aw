@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
 
 var modelRoutingCandidatesLog = logger.New("workflow:model_routing_candidates")
@@ -31,26 +33,9 @@ type modelRoutingCandidateGroup struct {
 	Patterns []string
 }
 
-// modelRoutingEngineNativeProviders names the alias-table provider whose models
-// share the wire API of engines that are limited to one model family.
-var modelRoutingEngineNativeProviders = map[string]string{
-	"claude": "anthropic/",
-	"codex":  "openai/",
-}
-
-func modelRoutingAliasMap(data *WorkflowData) map[string][]string {
-	if data != nil && len(data.ModelMappings) > 0 {
-		return data.ModelMappings
-	}
-	return getBuiltinOnlyAliasMap()
-}
-
 // workflowProviderModelIDs returns model IDs explicitly declared in the workflow overlay.
-func workflowProviderModelIDs(data *WorkflowData, provider string) map[string]any {
-	if data == nil {
-		return nil
-	}
-	providers, ok := data.ModelCosts["providers"].(map[string]any)
+func workflowProviderModelIDs(costs map[string]any, provider string) map[string]any {
+	providers, ok := costs["providers"].(map[string]any)
 	if !ok {
 		return nil
 	}
@@ -75,11 +60,12 @@ func workflowProviderModelIDs(data *WorkflowData, provider string) map[string]an
 // the engine's model family for Claude and Codex. Remaining entries must be GitHub
 // Actions expressions or plausible exact model ids; they are not checked against a
 // live catalogue.
-func resolveModelRoutingCandidateGroups(data *WorkflowData, engineName string) ([]modelRoutingCandidateGroup, error) {
+func resolveModelRoutingCandidateGroups(input engineInput, engineName string) ([]modelRoutingCandidateGroup, error) {
+	data := engineSettings(input)
 	if !isModelRoutingEnabled(data) {
 		return nil, nil
 	}
-	routing := data.EngineConfig.ModelRouting
+	routing := data.EngineConfig().ModelRouting
 	if routing.AllowedModels == nil {
 		return nil, nil
 	}
@@ -92,7 +78,12 @@ func resolveModelRoutingCandidateGroups(data *WorkflowData, engineName string) (
 		return nil, fmt.Errorf("engine.model-routing.allowed-models must contain at least one %s", modelLabel)
 	}
 	modelRoutingCandidatesLog.Printf("Resolving %d allowed-models entries for engine=%s namespace=%s", len(routing.AllowedModels), engineName, namespace)
-	aliases := modelRoutingAliasMap(data)
+	policy := data.ModelPolicy()
+	aliases := policy.Aliases
+	if len(aliases) == 0 {
+		aliases = getBuiltinOnlyAliasMap()
+	}
+	explicitModels := workflowProviderModelIDs(policy.Costs, namespace)
 	groups := make([]modelRoutingCandidateGroup, 0, len(routing.AllowedModels))
 	seen := make(map[string]struct{}, len(routing.AllowedModels))
 	for _, model := range routing.AllowedModels {
@@ -105,8 +96,8 @@ func resolveModelRoutingCandidateGroups(data *WorkflowData, engineName string) (
 		if !validModelRoutingCandidate(model) {
 			return nil, fmt.Errorf("engine.model-routing.allowed-models contains invalid %s %q", modelLabel, model)
 		}
-		_, explicitModel := workflowProviderModelIDs(data, namespace)[model]
-		exact := prefixed || containsExpression(model) || explicitModel
+		_, explicitModel := explicitModels[model]
+		exact := prefixed || conditions.ContainsExpression(model) || explicitModel
 		key := model
 		if !exact && aliases[model] != nil {
 			key = "alias:" + model
@@ -167,7 +158,7 @@ func stripModelRoutingNamespacePrefix(model, namespace string) (string, bool, er
 		unprefixed = strings.TrimPrefix(unprefixed, "copilot/")
 		return unprefixed, unprefixed != model, nil
 	}
-	masked := ExpressionPattern.ReplaceAllStringFunc(model, func(expression string) string {
+	masked := conditions.ExpressionPattern.ReplaceAllStringFunc(model, func(expression string) string {
 		return strings.Repeat("x", len(expression))
 	})
 	slash := strings.IndexByte(masked, '/')
@@ -175,7 +166,7 @@ func stripModelRoutingNamespacePrefix(model, namespace string) (string, bool, er
 		return model, false, nil
 	}
 	provider, name := model[:slash], model[slash+1:]
-	if containsExpression(provider) {
+	if conditions.ContainsExpression(provider) {
 		return model, false, nil
 	}
 	if strings.EqualFold(provider, namespace) {
@@ -199,8 +190,9 @@ func plausibleConcreteModelID(model string) bool {
 // claude-sonnet*). AWF resolves these patterns against its current model inventory.
 func expandModelRoutingAliasInNamespace(alias string, aliases map[string][]string, engineName, namespace string) ([]string, error) {
 	engineName = strings.ToLower(engineName)
-	familyPrefix, familyLimited := modelRoutingEngineFamilyPrefixes[engineName]
-	nativeProvider := modelRoutingEngineNativeProviders[engineName]
+	routing := builtinEnginePolicies[engineName].routing
+	familyPrefix := routing.family
+	nativeProvider := string(routing.nativeProvider()) + "/"
 	var patterns []string
 	walkModelPatterns(alias, aliases, namespace, func(pattern, source string) {
 		name, ok := strings.CutPrefix(pattern, namespace+"/")
@@ -208,7 +200,7 @@ func expandModelRoutingAliasInNamespace(alias string, aliases map[string][]strin
 			return
 		}
 		names := []string{name}
-		if familyLimited && !strings.HasPrefix(strings.ToLower(name), familyPrefix) {
+		if familyPrefix != "" && !strings.HasPrefix(strings.ToLower(name), familyPrefix) {
 			if !slices.ContainsFunc(aliases[source], func(entry string) bool {
 				return strings.HasPrefix(entry, nativeProvider)
 			}) {
@@ -223,14 +215,10 @@ func expandModelRoutingAliasInNamespace(alias string, aliases map[string][]strin
 	if len(patterns) > 0 {
 		return patterns, nil
 	}
-	switch engineName {
-	case "claude":
-		return nil, fmt.Errorf("alias %q has no models compatible with Claude's native Messages API; allow only Claude models", alias)
-	case "codex":
-		return nil, fmt.Errorf("alias %q has no models compatible with Codex's Responses API; allow only GPT models", alias)
-	default:
-		return nil, fmt.Errorf("alias %q has no GitHub Copilot models", alias)
+	if routing.apiRestriction != "" {
+		return nil, fmt.Errorf("alias %q has no models compatible with %s", alias, routing.apiRestriction)
 	}
+	return nil, fmt.Errorf("alias %q has no GitHub Copilot models", alias)
 }
 
 // intersectModelPatternWithFamily returns path.Match patterns that together match the
@@ -278,7 +266,7 @@ func intersectModelRoutingPolicy(groups []modelRoutingCandidateGroup, allowed, b
 	for _, group := range groups {
 		kept := 0
 		for _, candidate := range group.Patterns {
-			if containsExpression(candidate) {
+			if conditions.ContainsExpression(candidate) {
 				if len(allowed) > 0 || len(blocked) > 0 {
 					return nil, nil, errors.New("GitHub Actions expressions in engine.model-routing.allowed-models cannot be checked against models.allowed or models.blocked")
 				}
@@ -457,14 +445,15 @@ func modelPatternsMayOverlap(a, b string) bool {
 // candidates keep their github-copilot/ prefix; native routing.candidateModels are bare
 // model ids or patterns of the routing provider named by apiProxy.routing.provider, while
 // native candidates on the legacy allowlist keep their provider prefix.
-func modelRoutingAWFCandidates(data *WorkflowData, engineName string, allowed, blocked []string) ([]string, error) {
+func modelRoutingAWFCandidatesWithCache(input engineInput, engineName string, allowed, blocked []string, cache *actioncache.ActionCache) ([]string, error) {
+	data := engineSettings(input)
 	modelRoutingCandidatesLog.Printf("Resolving model-routing AWF candidates for engine=%s", engineName)
 	groups, err := resolveModelRoutingCandidateGroups(data, engineName)
 	if err != nil {
 		return nil, NewValidationError("engine.model-routing.allowed-models", "", "invalid model-routing candidates", err.Error())
 	}
 	namespace := modelRoutingNamespace(data, engineName)
-	supportsCandidates := apiProxySupportsRoutingCandidateModels(data)
+	supportsCandidates := apiProxySupportsRoutingCandidateModelsWithCache(data, cache)
 	var candidates []string
 	if len(groups) > 0 {
 		candidates, _, err = intersectModelRoutingPolicy(groups, allowed, blocked, !supportsCandidates)

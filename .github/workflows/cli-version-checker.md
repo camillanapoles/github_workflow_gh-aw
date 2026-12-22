@@ -1,7 +1,7 @@
 ---
 private: true
 emoji: "🔢"
-description: Monitors and updates agentic CLI tools (Claude Code, GitHub Copilot CLI, OpenAI Codex, GitHub MCP Server, Playwright CLI, MCP Gateway, Pi, threat-detect) and Docker images (actionlint, syft, grype, grant, zizmor, poutine, runner-guard, yamllint) for new versions
+description: Monitors and updates agentic CLI tools (Claude Code, GitHub Copilot CLI, OpenAI Codex, GitHub MCP Server, Playwright CLI, MCP Gateway, Pi) and Docker images (actionlint, syft, grype, grant, zizmor, poutine, runner-guard, yamllint) for new versions
 on:
   schedule: daily
   workflow_dispatch:
@@ -28,6 +28,19 @@ imports:
 sandbox:
   agent:
     id: awf
+steps:
+  - name: Setup Go
+    uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+    with:
+      go-version-file: go.mod
+      cache: false
+  - name: Install golangci-lint
+    run: |
+      set -euo pipefail
+      export GOPATH="${RUNNER_TOOL_CACHE:?}/gh-aw-golangci-lint"
+      make install-golangci-lint
+      test -x "$GOPATH/bin/golangci-lint"
+      "$GOPATH/bin/golangci-lint" version
 tools:
   cli-proxy: true
   web-fetch:
@@ -44,8 +57,6 @@ safe-outputs:
     labels: [automation, dependencies, cookie]
     close-older-pull-requests: true
 timeout-minutes: 45
-features:
-  gh-aw-detection: true
 evals:
   - id: cli_versions_checked
     question: Did the agent check for new versions of agentic CLI tools (Claude Code, GitHub Copilot CLI, Codex, MCP servers, etc.)?
@@ -58,7 +69,7 @@ evals:
 
 # CLI Version Checker
 
-Monitor and update agentic CLI tools: Claude Code, GitHub Copilot CLI, OpenAI Codex, GitHub MCP Server, Playwright CLI, MCP Gateway, Pi, and threat-detect.
+Monitor and update agentic CLI tools: Claude Code, GitHub Copilot CLI, OpenAI Codex, GitHub MCP Server, Playwright CLI, MCP Gateway, and Pi.
 
 **Repository**: ${{ github.repository }} | **Run**: ${{ github.run_id }}
 
@@ -70,15 +81,16 @@ Monitor and update agentic CLI tools: Claude Code, GitHub Copilot CLI, OpenAI Co
 3. If no CLI version, Docker image version, or Docker image digest changes are detected, call `noop` as the terminal safe output and exit successfully
 
 **CRITICAL**: If version or digest changes are detected, implement and validate them and create a pull request using `create_pull_request`, including minor updates. Report concrete blockers with `report_incomplete`.
+For Copilot CLI, update the version and checksum together using `make update-copilot-version COPILOT_VERSION=VERSION`; follow its verification requirements and report blockers rather than updating the version alone.
 
-For each CLI/MCP server and threat-detect:
+For each CLI/MCP server:
 1. Resolve the newest stable version eligible under the global 3-day release cooldown below (use npm view commands for package metadata)
 2. Compare with the current version constant in `./pkg/constants/`
 3. If newer version exists, research changes and prepare update
 
 ### Global 3-Day Release Cooldown
 
-Apply this policy to **all release resolution**: every CLI, MCP server, threat-detect, and Docker image, including cached candidates and fallback sources.
+Apply this policy to **all release resolution**: every CLI, MCP server, and Docker image, including cached candidates and fallback sources.
 
 1. Capture one UTC check time for the run and compute `cutoff = check_time - 259200 seconds` (72 hours).
 2. Only select stable releases with a valid publication timestamp **at or before the cutoff**. A release exactly 72 hours old is eligible; one 71 hours 59 minutes old is not. Never use creation/modification time as a substitute for publication time.
@@ -113,10 +125,7 @@ Apply this policy to **all release resolution**: every CLI, MCP server, threat-d
 - **Pi**: Use `npm view @earendil-works/pi-coding-agent versions time --json` and apply the global cooldown
   - Package: https://www.npmjs.com/package/@earendil-works/pi-coding-agent
   - Constant: `DefaultPiVersion` in `pkg/constants/version_constants.go`
-- **Threat-detect**: Check `https://api.github.com/repos/github/gh-aw-threat-detection/releases?per_page=100` (apply the global cooldown)
-  - Release notes: https://github.com/github/gh-aw-threat-detection/releases
-  - Constant: `DefaultThreatDetectVersion` in `pkg/constants/version_constants.go`
-  - Update the version with the `v` prefix used by GitHub release tags
+
 **Optimization**: Fetch all versions in parallel using multiple npm view or WebFetch calls in a single turn.
 
 ### Research & Analysis
@@ -163,7 +172,6 @@ For each update, analyze intermediate versions:
 - **Pi**: No public GitHub repository; rely on NPM metadata and CLI help output
   - Use `npm view @earendil-works/pi-coding-agent --json` for package metadata
   - Compare CLI help output between versions
-- **Threat-detect**: Fetch release notes from https://github.com/github/gh-aw-threat-detection/releases
 **NPM Metadata Fallback**: When GitHub release notes are unavailable, use:
 - `npm view <package> --json` for package metadata
 - Keep the version selected by the global cooldown; fallback metadata is for research, not permission to select an unfiltered latest release
@@ -176,7 +184,7 @@ Check cache-memory first (`/tmp/gh-aw/cache-memory/`). Only install and run `--h
 For each CLI tool update, install (`npm install -g <package>@<version>`), run `--help` on the main command and key subcommands (Copilot: `config`, `environment`), and compare with the cached output to identify new flags, removed features, or behavior changes.
 
 ### Update Process
-1. Edit the appropriate version constant in `./pkg/constants/` with cooldown-eligible CLI version(s). **Copilot CLI is special**: use the paired version/checksum refresh below instead of editing its constants by hand.
+1. Edit the appropriate version constant in `./pkg/constants/` with cooldown-eligible CLI version(s). For **Copilot CLI**, use its paired version/checksum updater instead of editing constants by hand.
 2. Edit `./pkg/cli/docker_images.go` with new Docker image version(s) and digest(s), including digest-only changes where the tag is unchanged
 3. Run `make fmt` after editing any Go files
 4. **REQUIRED**: Run `make recompile` in the **foreground** — do NOT background it with `&` or follow it with `sleep`. Wait for it to finish completely before proceeding. Example: `make recompile && echo "done"`.
@@ -185,16 +193,18 @@ For each CLI tool update, install (`npm install -g <package>@<version>`), run `-
 
 ### Copilot CLI Version and Checksum Refresh
 
-After selecting a cooldown-eligible Copilot release, run `bash scripts/update-copilot-version.sh VERSION` (for example, `bash scripts/update-copilot-version.sh 1.0.103`). This offline resolver updates `DefaultCopilotVersion` and `DefaultCopilotChecksumsSHA256` together from the reviewed pin table in `actions/setup/sh/release_integrity.sh`. It does not discover releases or enforce the cooldown, so apply the global policy first.
+After selecting a cooldown-eligible Copilot release, run `make update-copilot-version COPILOT_VERSION=VERSION` (for example, `make update-copilot-version COPILOT_VERSION=1.0.103`). This target updates `DefaultCopilotVersion` and `DefaultCopilotChecksumsSHA256` together from the reviewed pin table in `actions/setup/sh/release_integrity.sh`, then syncs the installer and compatibility metadata. It does not discover releases or enforce the cooldown, so apply the global policy first.
 
-If the release has no reviewed pin, first obtain an independently authenticated SHA256 for its `SHA256SUMS.txt`, then run:
+If the release has no reviewed pin, resolve the `SHA256SUMS.txt` digest from GitHub's HTTPS release API metadata, independently of the manifest download, then verify and add it:
 
 ```bash
-bash scripts/update-release-pins.sh github/copilot-cli VERSION SHA256SUMS.txt TRUSTED_MANIFEST_SHA256
-bash scripts/update-copilot-version.sh VERSION
+set -euo pipefail
+TRUSTED_MANIFEST_SHA256="$(bash scripts/resolve-copilot-manifest-sha.sh VERSION)"
+bash scripts/update-release-pins.sh github/copilot-cli VERSION SHA256SUMS.txt "$TRUSTED_MANIFEST_SHA256"
+make update-copilot-version COPILOT_VERSION=VERSION
 ```
 
-Never derive `TRUSTED_MANIFEST_SHA256` solely from a manifest downloaded alongside the executable, bypass pin validation, or change only the version constant. If independent authentication is unavailable, leave the Copilot pins unchanged, report the blocker with `report_incomplete`, and continue with other eligible updates.
+The API digest and release asset share GitHub as publisher: this is not independent publisher provenance. Include the release API URL, digest, and this trust limitation in the pull request for human review. Never derive the digest solely from a manifest downloaded alongside the executable, bypass pin validation, or change only the version constant. If release metadata or verification is unavailable, leave the Copilot pins unchanged, report the blocker with `report_incomplete`, and continue with other eligible updates.
 
 ## Pull Request Format
 

@@ -2,15 +2,17 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"strings"
 	"time"
 
 	"charm.land/huh/v2"
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/constants"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 // checkStatusAndOfferRun checks if the workflow appears in status and offers to run it
@@ -74,7 +76,7 @@ func (c *AddInteractiveConfig) checkStatusAndOfferRun(ctx context.Context) error
 func (c *AddInteractiveConfig) waitForWorkflowStatus(ctx context.Context) (bool, error) {
 	addInteractiveLog.Printf("Waiting for workflow %q to appear in status (up to 5 attempts)", c.primaryWorkflowName())
 
-	// Use spinner only in non-verbose mode (spinner can't be restarted after stop)
+	// Use spinner only in non-verbose mode.
 	var spinner *console.SpinnerWrapper
 	if !c.Verbose {
 		spinner = console.NewSpinner("Waiting for workflow to be available...")
@@ -240,7 +242,7 @@ func findWorkflowsByFilenamePattern(pattern, repoOverride string, verbose bool) 
 		fmt.Fprintf(os.Stderr, "Running: gh %s\n", strings.Join(args, " "))
 	}
 
-	output, err := workflow.RunGH("Checking workflow status...", args...)
+	output, err := ghcli.RunGH("Checking workflow status...", args...)
 	if err != nil {
 		if verbose {
 			fmt.Fprintf(os.Stderr, "gh workflow list failed: %v\n", err)
@@ -253,21 +255,38 @@ func findWorkflowsByFilenamePattern(pattern, repoOverride string, verbose bool) 
 		fmt.Fprintf(os.Stderr, "Looking for workflow with filename containing: %s\n", pattern)
 	}
 
-	// Check if any workflow path contains the pattern
-	// The pattern is the workflow name (e.g., "daily-repo-status")
-	// The path is like ".github/workflows/daily-repo-status.lock.yml"
-	// We check if the path contains the pattern
-	if strings.Contains(string(output), pattern+".lock.yml") || strings.Contains(string(output), pattern+".md") {
+	statuses, err := matchWorkflowByFilename(pattern, output)
+	if err != nil {
+		return nil, err
+	}
+	if len(statuses) > 0 {
 		if verbose {
 			fmt.Fprintf(os.Stderr, "Workflow with filename '%s' found in workflow list\n", pattern)
 		}
 		addInteractiveLog.Printf("Workflow lookup by filename pattern=%q: found", pattern)
-		return []WorkflowStatus{{Workflow: pattern}}, nil
+		return statuses, nil
 	}
 
 	if verbose {
 		fmt.Fprintf(os.Stderr, "Workflow with filename '%s' NOT found in workflow list\n", pattern)
 	}
 	addInteractiveLog.Printf("Workflow lookup by filename pattern=%q: not found", pattern)
+	return nil, nil
+}
+
+func matchWorkflowByFilename(pattern string, listJSON []byte) ([]WorkflowStatus, error) {
+	var workflows []struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(listJSON, &workflows); err != nil {
+		return nil, fmt.Errorf("decode workflow list: %w", err)
+	}
+
+	for _, w := range workflows {
+		filename := path.Base(w.Path)
+		if filename == pattern+".lock.yml" || filename == pattern+".md" {
+			return []WorkflowStatus{{WorkflowListItem: WorkflowListItem{Workflow: pattern}}}, nil
+		}
+	}
 	return nil, nil
 }

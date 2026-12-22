@@ -33,11 +33,13 @@ func TestNewLogsCommand(t *testing.T) {
 
 	// Check start-date flag
 	startDateFlag := flags.Lookup("start-date")
-	assert.NotNil(t, startDateFlag, "Should have 'start-date' flag")
+	require.NotNil(t, startDateFlag, "Should have 'start-date' flag")
+	assert.Contains(t, startDateFlag.Usage, "on or after")
 
 	// Check end-date flag
 	endDateFlag := flags.Lookup("end-date")
-	assert.NotNil(t, endDateFlag, "Should have 'end-date' flag")
+	require.NotNil(t, endDateFlag, "Should have 'end-date' flag")
+	assert.Contains(t, endDateFlag.Usage, "on or before")
 
 	// Check engine flag
 	engineFlag := flags.Lookup("engine")
@@ -96,6 +98,7 @@ func TestNewLogsCommand(t *testing.T) {
 	assert.Contains(t, cacheBeforeFlag.Usage, "-1d", "cache-before flag should document day deltas")
 	assert.Contains(t, cacheBeforeFlag.Usage, "-30d", "cache-before flag should document explicit day-count deltas")
 	assert.Contains(t, cacheBeforeFlag.Usage, "(Cache eviction)", "cache-before flag usage should retain cache-eviction prefix text")
+	assert.False(t, strings.HasSuffix(cacheBeforeFlag.Usage, "."))
 
 	// Backward-compatible alias should remain registered but hidden from help output
 	afterAliasFlag := flags.Lookup("after")

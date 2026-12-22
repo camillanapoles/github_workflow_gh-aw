@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -72,7 +73,7 @@ func TestRepoMemoryPathConsistencyAcrossLayers(t *testing.T) {
 			}
 
 			data := &WorkflowData{
-				RepoMemoryConfig: config,
+				Tools: &ToolsConfig{Memory: memory.Config{Repo: config}},
 			}
 
 			// Test 1: Validate prompt section uses correct memory path (with trailing slash)
@@ -110,7 +111,7 @@ func TestRepoMemoryPathConsistencyAcrossLayers(t *testing.T) {
 
 			// Test 3: Validate clone steps
 			var cloneStepsBuilder strings.Builder
-			NewCompiler().generateRepoMemorySteps(&cloneStepsBuilder, data, "agent")
+			newJobBuilderCompiler().generateRepoMemorySteps(&cloneStepsBuilder, data, "agent")
 			cloneStepsOutput := cloneStepsBuilder.String()
 
 			assert.Contains(t, cloneStepsOutput,
@@ -122,12 +123,12 @@ func TestRepoMemoryPathConsistencyAcrossLayers(t *testing.T) {
 				"Clone step should use correct branch name")
 
 			// Test 4: Validate push job artifact download
-			compiler := NewCompiler()
+			compiler := newJobBuilderCompiler()
 			pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
 			require.NoError(t, err, "Should successfully build push job")
 			require.NotNil(t, pushJob, "Push job should not be nil")
 
-			pushJobOutput := strings.Join(pushJob.Steps, "\n")
+			pushJobOutput := strings.Join(pushJob.stepFragments(), "\n")
 
 			assert.Contains(t, pushJobOutput,
 				"name: "+tt.expectedArtifactName,
@@ -234,7 +235,7 @@ func TestRepoMemoryArtifactPathNoTrailingSlash(t *testing.T) {
 	}
 
 	data := &WorkflowData{
-		RepoMemoryConfig: config,
+		Tools: &ToolsConfig{Memory: memory.Config{Repo: config}},
 	}
 
 	// Test artifact upload
@@ -251,12 +252,12 @@ func TestRepoMemoryArtifactPathNoTrailingSlash(t *testing.T) {
 		"Artifact upload path must not have trailing slash")
 
 	// Test artifact download in push job
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
 	require.NoError(t, err)
 	require.NotNil(t, pushJob)
 
-	pushJobOutput := strings.Join(pushJob.Steps, "\n")
+	pushJobOutput := strings.Join(pushJob.stepFragments(), "\n")
 
 	assert.Contains(t, pushJobOutput, "path: /tmp/gh-aw/repo-memory/test\n",
 		"Artifact download path should not have trailing slash")
@@ -303,7 +304,7 @@ func TestRepoMemoryArtifactNameFormat(t *testing.T) {
 			}
 
 			data := &WorkflowData{
-				RepoMemoryConfig: config,
+				Tools: &ToolsConfig{Memory: memory.Config{Repo: config}},
 			}
 
 			// Check artifact upload
@@ -315,12 +316,12 @@ func TestRepoMemoryArtifactNameFormat(t *testing.T) {
 				"Artifact upload should use correct naming convention")
 
 			// Check artifact download in push job
-			compiler := NewCompiler()
+			compiler := newJobBuilderCompiler()
 			pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
 			require.NoError(t, err)
 			require.NotNil(t, pushJob)
 
-			pushJobOutput := strings.Join(pushJob.Steps, "\n")
+			pushJobOutput := strings.Join(pushJob.stepFragments(), "\n")
 
 			assert.Contains(t, pushJobOutput, "name: "+tt.expectedName,
 				"Artifact download should use same naming convention")
@@ -359,7 +360,7 @@ func TestRepoMemoryBranchNameGeneration(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			branchName := generateDefaultBranchName(tt.memoryID, "memory")
+			branchName := memory.DefaultBranchName(tt.memoryID, "memory")
 			assert.Equal(t, tt.expectedBranchName, branchName,
 				"Generated branch name should match expected pattern")
 		})
@@ -386,7 +387,7 @@ func TestRepoMemoryMultipleMemoriesPathConsistency(t *testing.T) {
 	}
 
 	data := &WorkflowData{
-		RepoMemoryConfig: config,
+		Tools: &ToolsConfig{Memory: memory.Config{Repo: config}},
 	}
 
 	// Test prompt generation
@@ -417,7 +418,7 @@ func TestRepoMemoryMultipleMemoriesPathConsistency(t *testing.T) {
 
 	// Test clone steps
 	var cloneBuilder strings.Builder
-	NewCompiler().generateRepoMemorySteps(&cloneBuilder, data, "agent")
+	newJobBuilderCompiler().generateRepoMemorySteps(&cloneBuilder, data, "agent")
 	cloneOutput := cloneBuilder.String()
 
 	assert.Contains(t, cloneOutput, "Clone repo-memory branch (session)",
@@ -430,12 +431,12 @@ func TestRepoMemoryMultipleMemoriesPathConsistency(t *testing.T) {
 		"Should use correct logs directory")
 
 	// Test push job
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
 	require.NoError(t, err)
 	require.NotNil(t, pushJob)
 
-	pushJobOutput := strings.Join(pushJob.Steps, "\n")
+	pushJobOutput := strings.Join(pushJob.stepFragments(), "\n")
 
 	assert.Contains(t, pushJobOutput, "name: repo-memory-session",
 		"Should download session artifact")
@@ -460,7 +461,7 @@ func TestRepoMemoryPathComponentIsolation(t *testing.T) {
 	}
 
 	data := &WorkflowData{
-		RepoMemoryConfig: config,
+		Tools: &ToolsConfig{Memory: memory.Config{Repo: config}},
 	}
 
 	// Generate prompt section EnvVars (memory ID "test" uses multi template since it's not "default")
@@ -472,13 +473,13 @@ func TestRepoMemoryPathComponentIsolation(t *testing.T) {
 	generateRepoMemoryArtifactUpload(&uploadBuilder, data, getActionPin)
 
 	var cloneBuilder strings.Builder
-	NewCompiler().generateRepoMemorySteps(&cloneBuilder, data, "agent")
+	newJobBuilderCompiler().generateRepoMemorySteps(&cloneBuilder, data, "agent")
 
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	pushJob, err := compiler.buildPushRepoMemoryJob(data, false)
 	require.NoError(t, err)
 	require.NotNil(t, pushJob)
-	pushJobOutput := strings.Join(pushJob.Steps, "\n")
+	pushJobOutput := strings.Join(pushJob.stepFragments(), "\n")
 
 	// Combine all output (using memory list from prompt section EnvVars)
 	allOutput := memoryList + uploadBuilder.String() + cloneBuilder.String() + pushJobOutput

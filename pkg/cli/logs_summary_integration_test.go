@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/github/gh-aw/pkg/testutil"
-	"github.com/github/gh-aw/pkg/workflow"
 )
 
 // TestRunSummaryCachingBehavior tests the complete caching behavior of run summaries
@@ -59,7 +58,7 @@ func TestRunSummaryCachingBehavior(t *testing.T) {
 		UpdatedAt:    time.Now().Add(-10 * time.Minute),
 	}
 
-	testMetrics := workflow.LogMetrics{
+	testMetrics := LogMetrics{
 		TokenUsage:    5000,
 		EstimatedCost: 0.25,
 		Turns:         3,
@@ -185,7 +184,7 @@ func TestRunSummaryPreventsReprocessing(t *testing.T) {
 		ProcessedAt: firstProcessTime,
 		RunAnalysis: RunAnalysis{
 			Run:     WorkflowRun{DatabaseID: 88888},
-			Metrics: workflow.LogMetrics{TokenUsage: 1000},
+			Metrics: LogMetrics{TokenUsage: 1000},
 		},
 		ArtifactsList: []string{"aw_info.json"},
 	}
@@ -217,6 +216,7 @@ func TestRunSummaryPreventsReprocessing(t *testing.T) {
 
 // TestListArtifactsExcludesSummary verifies that the summary file itself is not listed as an artifact
 func TestListArtifactsExcludesSummary(t *testing.T) {
+	t.Parallel()
 	tmpDir := testutil.TempDir(t, "test-*")
 	runDir := filepath.Join(tmpDir, "run-77777")
 	if err := os.MkdirAll(runDir, 0755); err != nil {

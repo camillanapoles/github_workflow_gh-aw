@@ -140,7 +140,7 @@ describe("automatic report size redaction", () => {
         expect(body).not.toContain(secret);
         expect(body).not.toContain("adversarial-split-");
         expect(body).not.toContain("secret-fixture");
-        expect(body.replace(/\\/g, "")).toContain("***");
+        expect(body.replace(/\\/g, "")).toContain("[REDACTED]");
         expect(input).toEqual(copy);
       }
     });
@@ -149,7 +149,7 @@ describe("automatic report size redaction", () => {
       vi.stubEnv("GH_AW_SECRET_NAMES", "ADVERSARIAL_NOTICE");
       vi.stubEnv("SECRET_ADVERSARIAL_NOTICE", SIZE_NOTICE);
       const body = renderSizedReport(report([paragraph("x".repeat(2000))]), 100).body;
-      expect(body).toBe("\\*\\*\\*");
+      expect(body).toBe("\\[REDACTED\\]");
       expect(body).not.toContain(SIZE_NOTICE);
     });
 
@@ -204,7 +204,7 @@ describe("automatic report size redaction", () => {
       const secret = "adversarial-collision-secret";
       vi.stubEnv("GH_AW_SECRET_NAMES", "ADVERSARIAL_COLLISION");
       vi.stubEnv("SECRET_ADVERSARIAL_COLLISION", secret);
-      const data = { [secret]: "private", "***": "public", payload: "x".repeat(2000) };
+      const data = { [secret]: "private", "[REDACTED]": "public", payload: "x".repeat(2000) };
       const input = report([{ type: "structured_data", data, agentTainted: true }]);
       expect(() => renderSizedReport(input, 100)).toThrow("Duplicate report structured data key after redaction");
     });
@@ -347,7 +347,7 @@ describe("automatic report size redaction", () => {
     const protectedNode = { ...paragraph("size-fitting-secret-fixture", false), sizeProtected: true };
     const body = renderSizedReport(report([protectedNode])).body;
     expect(body).not.toContain("size-fitting-secret-fixture");
-    expect(body).toContain("\\*\\*\\*");
+    expect(body).toContain("\\[REDACTED\\]");
   });
 
   it("reserves literal prefix and footer strings without ellipsing them", () => {
@@ -367,6 +367,24 @@ describe("automatic report size redaction", () => {
     expect(() => fitMarkdownBody(input, { prefix: "prefix" })).toThrow("require Markdown string input");
     expect(() => fitMarkdownBody(input, { suffix: "footer" })).toThrow("require Markdown string input");
     expect(() => fitMarkdownBody(input, { allowedMentions: ["@someone"] })).toThrow("require Markdown string input");
+  });
+
+  it("reports whether fitting replaced agent content through the status option", () => {
+    const markdown = { sizeRedacted: true };
+    expect(fitMarkdownBody("short", { maxLength: 100, status: markdown })).toBe("short");
+    expect(markdown.sizeRedacted).toBe(false);
+
+    const typed = { sizeRedacted: true };
+    expect(fitMarkdownBody(report([paragraph("short")]), { maxLength: 100, status: typed })).toBe("short");
+    expect(typed.sizeRedacted).toBe(false);
+
+    const overflow = { sizeRedacted: false };
+    expect(fitMarkdownBody(report([paragraph("x".repeat(1000))]), { maxLength: 100, status: overflow })).toBe(SIZE_NOTICE);
+    expect(overflow.sizeRedacted).toBe(true);
+
+    const framed = { sizeRedacted: false };
+    expect(fitMarkdownBody("x".repeat(1000), { prefix: "P", suffix: "S", maxLength: 200, status: framed })).toBe(`P${SIZE_NOTICE}S`);
+    expect(framed.sizeRedacted).toBe(true);
   });
 
   it.each([0, -1, 1.5, NaN, Infinity])("rejects invalid size budgets %s", maxLength => {

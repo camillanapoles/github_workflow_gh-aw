@@ -20,9 +20,10 @@ permissions:
   pull-requests: read
   copilot-requests: write
 name: Smoke Pi
-model: copilot/auto
+model-routing: false
 engine:
   id: pi
+  model-provider: github
   config: '{"mcp":{"exposure":"direct"}}'
   fallback-models:
     - copilot/gpt-5.6-luna
@@ -60,6 +61,8 @@ tools:
   web-fetch:
 safe-outputs:
     allowed-domains: [default-safe-outputs]
+    threat-detection:
+      model: auto
     add-comment:
       hide-older-comments: true
       max: 2
@@ -67,7 +70,7 @@ safe-outputs:
       expires: 2h
       close-older-issues: true
       close-older-key: "smoke-pi"
-      labels: [automation, testing]
+      labels: [automation, testing, "backlog:smoke-tests"]
     add-labels:
       allowed: [smoke-pi]
     messages:
@@ -76,8 +79,6 @@ safe-outputs:
       run-success: "🚀 [{workflow_name}]({run_url}) **MISSION COMPLETE!** Pi delivered. 🥧"
       run-failure: "⚠️ [{workflow_name}]({run_url}) {status}. Pi encountered unexpected challenges..."
 timeout-minutes: 10
-features:
-  gh-aw-detection: false
 post-steps:
   - name: Assert unified-session contract
     if: always()
@@ -104,7 +105,7 @@ success before starting the next test; use additional turns as needed. Never sub
 file creation, its readback, and Codemode verification as parallel tool calls.
 
 1. **GitHub CLI Testing**: Use `gh` CLI commands to fetch details of exactly 2 merged pull requests from ${{ github.repository }} (title and number only)
-2. **Web Fetch Testing**: Use the web-fetch MCP tool to fetch https://github.com and verify the response contains "GitHub" (do NOT use bash or playwright for this test - use the web-fetch MCP tool directly)
+2. **Web Fetch Testing**: Use `web_fetch` from the built-in `web-fetch` MCP server to fetch https://github.com and verify the response contains "GitHub". Do not use bash or Playwright.
 3. **File Writing Testing**: Create a test file `/tmp/gh-aw/agent/smoke-test-pi-${{ github.run_id }}.txt` with content "Smoke test passed for Pi at $(date)" (create the directory if it doesn't exist)
 4. **Bash Tool Testing**: Execute bash commands to verify file creation was successful (use `cat` to read the file back)
 5. **Build gh-aw**: Run `GOCACHE=/tmp/gh-aw/agent/go-cache GOMODCACHE=/tmp/gh-aw/agent/go-mod make build` to verify the agent can successfully build the gh-aw project. If the command fails, mark this test as ❌ and report the failure.

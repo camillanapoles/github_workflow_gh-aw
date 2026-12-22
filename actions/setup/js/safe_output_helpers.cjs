@@ -28,6 +28,18 @@ function parseAllowedItems(envValue) {
 }
 
 /**
+ * Parse branch pattern configuration from array or comma-separated string.
+ * @param {string[]|string|undefined} value
+ * @returns {string[]}
+ */
+function parseAllowedBranchPatterns(value) {
+  if (Array.isArray(value)) {
+    return value.map(item => String(item).trim()).filter(Boolean);
+  }
+  return (typeof value === "string" && parseAllowedItems(value)) || [];
+}
+
+/**
  * Parse and validate max count from environment variable
  * @param {string|undefined} envValue - Environment variable value
  * @param {number} defaultValue - Default value if not specified
@@ -486,18 +498,35 @@ function isTemplatableTrue(value) {
 
 /**
  * Returns true when the current execution is in staged mode.
- * Staged mode is active when either the global GH_AW_SAFE_OUTPUTS_STAGED
- * environment variable is "true" or when the per-handler config resolves to true.
+ * Staged mode is active when either the global GH_AW_SAFE_OUTPUTS_STAGED or
+ * work-queue Claim adapter GH_AW_CLAIM_ADAPTER_STAGED environment variable is
+ * "true", or when the per-handler config resolves to true.
  * Use this helper in all handlers to ensure consistent staged mode detection.
  * @param {Object} [config] - Handler configuration object (may have staged: true/"true")
  * @returns {boolean}
  */
 function isStagedMode(config) {
-  return process.env.GH_AW_SAFE_OUTPUTS_STAGED === "true" || (config != null && isTemplatableTrue(config.staged));
+  return process.env.GH_AW_SAFE_OUTPUTS_STAGED === "true" || process.env.GH_AW_CLAIM_ADAPTER_STAGED === "true" || (config != null && isTemplatableTrue(config.staged));
 }
 
 /**
- * Checks required-labels and required-title-prefix precondition filters.
+ * Checks a PR author against a GitHub login or an app/<slug> identifier.
+ * @param {{login?: unknown, type?: unknown}|null|undefined} user - GitHub API author
+ * @param {string} requiredAuthor - GitHub login or app slug
+ * @returns {boolean}
+ */
+function matchesRequiredAuthor(user, requiredAuthor) {
+  const authorLogin = typeof user?.login === "string" ? user.login.toLowerCase() : "";
+  const expectedAuthor = requiredAuthor.trim().toLowerCase();
+  if (expectedAuthor.startsWith("app/")) {
+    const appSlug = expectedAuthor.slice(4);
+    return appSlug.length > 0 && user?.type === "Bot" && authorLogin === `${appSlug}[bot]`;
+  }
+  return authorLogin === expectedAuthor;
+}
+
+/**
+ * Checks required-author, required-labels and required-title-prefix precondition filters.
  * Returns a skip result if the item does not pass, or null if it passes.
  * Fetches the issue/PR from GitHub to check its labels and title.
  *
@@ -507,16 +536,22 @@ function isStagedMode(config) {
  * @param {string[]} requiredLabels - Labels that must ALL be present on the item
  * @param {string} requiredTitlePrefix - Title prefix the item must start with
  * @param {string} handlerType - Handler type name used in log messages
+ * @param {string} [requiredAuthor] - GitHub login that must have opened the item
  * @returns {Promise<{success: false, skipped: true, error: string}|null>}
  */
-async function checkRequiredFilter(githubClient, repoParts, itemNumber, requiredLabels, requiredTitlePrefix, handlerType) {
-  if (!requiredLabels.length && !requiredTitlePrefix) return null;
+async function checkRequiredFilter(githubClient, repoParts, itemNumber, requiredLabels, requiredTitlePrefix, handlerType, requiredAuthor = "") {
+  if (!requiredLabels.length && !requiredTitlePrefix && !requiredAuthor) return null;
 
   const { data: item } = await githubClient.rest.issues.get({
     owner: repoParts.owner,
     repo: repoParts.repo,
     issue_number: itemNumber,
   });
+
+  if (requiredAuthor && !matchesRequiredAuthor(item.user, requiredAuthor)) {
+    core.info(`Skipping ${handlerType} for #${itemNumber}: author does not match required-author filter (${requiredAuthor})`);
+    return { success: false, skipped: true, error: `Item author does not match required-author filter` };
+  }
 
   if (requiredLabels.length > 0) {
     const itemLabels = (item.labels || []).map(/** @param {any} l */ l => (typeof l === "string" ? l : l.name || ""));
@@ -536,6 +571,7 @@ async function checkRequiredFilter(githubClient, repoParts, itemNumber, required
 
 module.exports = {
   parseAllowedItems,
+  parseAllowedBranchPatterns,
   parseMaxCount,
   resolveTarget,
   assertTargetAuthorizationInvariant,
@@ -548,6 +584,7 @@ module.exports = {
   isUsernameBlocked,
   isTemplatableTrue,
   isStagedMode,
+  matchesRequiredAuthor,
   logStagedPreviewInfo,
   checkRequiredFilter,
 };

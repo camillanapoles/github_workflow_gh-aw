@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,7 +44,7 @@ func TestSingleCheckoutDoesNotApplyMultiRestrictions(t *testing.T) {
 			assert.Contains(t, steps, "submodules: recursive")
 			assert.Contains(t, steps, "lfs: true")
 			assert.NotContains(t, buildCheckoutsPromptContent([]*CheckoutConfig{cfg}), "<owner>/<repo>")
-			if containsExpression(repository) {
+			if conditions.ContainsExpression(repository) {
 				assert.Contains(t, steps, "validateSingleRepository")
 				assert.Less(t, strings.Index(steps, "validateSingleRepository"), strings.Index(steps, "uses: actions/checkout@"))
 				assert.Contains(t, steps, "GH_AW_CHECKOUT_REPOSITORY:")
@@ -99,7 +100,8 @@ func TestCompileSingleCheckoutExpression(t *testing.T) {
 				}
 			}
 		}
-		assert.Equal(t, 2, validations, "agent and safe-output jobs must both validate single-repo expressions")
+		assert.Equal(t, 2, validations, "agent and safe-output jobs validate expressions; detection validates the recorded state")
+		assert.Contains(t, compiled, "id: detection_checkout_state")
 		assert.NotContains(t, compiled, "GH_AW_DYNAMIC_ALLOWED_REPOS")
 		assert.Contains(t, compiled, "repository: ${{ vars.REPO }}")
 	}
@@ -110,7 +112,7 @@ func TestCheckoutModesDoNotMerge(t *testing.T) {
 		{Repository: "${{ vars.REPOS }}", Path: "targets"},
 		{Repository: "${{ vars.REPOS }}", Path: "targets", Multi: true, AllowedRepos: []string{"org/*"}},
 	})
-	require.Len(t, manager.ordered, 2)
-	assert.False(t, manager.ordered[0].key.multi)
-	assert.True(t, manager.ordered[1].key.multi)
+	require.Len(t, manager.merged.Ordered, 2)
+	assert.False(t, manager.merged.Ordered[0].Multi)
+	assert.True(t, manager.merged.Ordered[1].Multi)
 }

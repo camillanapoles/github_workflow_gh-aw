@@ -9,6 +9,8 @@ import (
 
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -37,7 +39,7 @@ func TestBuildSafeOutputsSectionsSecurityAdvisories(t *testing.T) {
 						config.AddSecurityAdvisoryComment = &AddSecurityAdvisoryCommentConfig{BaseSafeOutputConfig: base}
 					}
 				}
-				sections := buildSafeOutputsSections(config, nil, nil)
+				sections := buildSafeOutputsSections(diagnosticSink{}, config, nil, nil)
 				require.NotEmpty(t, sections)
 				if !tt.enabled {
 					assert.NotContains(t, sections[0].Content, tool)
@@ -65,7 +67,7 @@ func TestBuildSafeOutputsSectionsReportIncomplete(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			config := &SafeOutputsConfig{NoOp: &NoOpConfig{}, ReportIncomplete: tt.config}
-			sections := buildSafeOutputsSections(config, nil, nil)
+			sections := buildSafeOutputsSections(diagnosticSink{}, config, nil, nil)
 			require.NotEmpty(t, sections)
 			manifestTools := collectSafeOutputsManifestTools(&WorkflowData{SafeOutputs: config})
 			assert.Equal(t, tt.config != nil, slices.Contains(manifestTools, "report_incomplete"))
@@ -96,7 +98,7 @@ func TestBuildSafeOutputsSectionsCodeCoverage(t *testing.T) {
 				NoOp:               &NoOpConfig{},
 				UploadCodeCoverage: tt.config,
 			}
-			sections := buildSafeOutputsSections(config, nil, nil)
+			sections := buildSafeOutputsSections(diagnosticSink{}, config, nil, nil)
 			require.NotEmpty(t, sections)
 			_, enabled := computeEnabledToolNames(&WorkflowData{SafeOutputs: config})["upload_code_coverage"]
 			assert.Equal(t, tt.config != nil, enabled)
@@ -277,7 +279,7 @@ func TestBuildSafeOutputsSectionsCustomTools(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sections := buildSafeOutputsSections(tt.safeOutputs, nil, nil)
+			sections := buildSafeOutputsSections(diagnosticSink{}, tt.safeOutputs, nil, nil)
 
 			if tt.expectNil {
 				assert.Nil(t, sections, "Expected nil sections for empty/nil config")
@@ -294,10 +296,31 @@ func TestBuildSafeOutputsSectionsCustomTools(t *testing.T) {
 	}
 }
 
+func TestSafeOutputToolConsumers(t *testing.T) {
+	t.Parallel()
+	cfg := &SafeOutputsConfig{
+		DispatchWorkflow: &DispatchWorkflowConfig{
+			BaseSafeOutputConfig: BaseSafeOutputConfig{Max: strPtr("2")},
+			Workflows:            []string{"first-run", "second-run"},
+		},
+		NoOp: &NoOpConfig{},
+	}
+	data := &WorkflowData{SafeOutputs: cfg}
+	assert.Equal(t, map[string]struct{}{"noop": {}}, computeEnabledToolNames(data))
+	assert.ElementsMatch(t, []string{"dispatch_workflow", "first_run", "second_run", "noop"}, collectSafeOutputsManifestTools(data, false))
+	assert.Equal(t, []string{"noop"}, collectSafeOutputsManifestTools(data, true))
+	tools, shared := safeoutputs.SystemToolBudgets(cfg, nil)
+	assert.Contains(t, tools, "first-run")
+	assert.Contains(t, tools, "second-run")
+	assert.NotContains(t, tools, "dispatch_workflow")
+	assert.Equal(t, map[string]any{"tools": []string{"first-run", "second-run"}, "max": 2}, shared["dispatch_workflow"])
+	assert.Equal(t, []string{"first-run", "second-run"}, cfg.DispatchWorkflow.Workflows)
+}
+
 func TestBuildSafeOutputsSectionsWorkflowBudgetsAreShared(t *testing.T) {
 	dispatchMax := "2"
 	callMax := "3"
-	sections := buildSafeOutputsSections(&SafeOutputsConfig{
+	sections := buildSafeOutputsSections(diagnosticSink{}, &SafeOutputsConfig{
 		DispatchWorkflow: &DispatchWorkflowConfig{
 			BaseSafeOutputConfig: BaseSafeOutputConfig{Max: &dispatchMax},
 			Workflows:            []string{"first-dispatch", "second-dispatch"},
@@ -346,7 +369,7 @@ func TestBuildSafeOutputsSectionsCustomToolsConsistency(t *testing.T) {
 		},
 	}
 
-	sections := buildSafeOutputsSections(config, nil, nil)
+	sections := buildSafeOutputsSections(diagnosticSink{}, config, nil, nil)
 	require.NotNil(t, sections, "Expected non-nil sections")
 
 	actualToolNames := extractToolNamesFromSections(t, sections)
@@ -408,7 +431,7 @@ func TestBuildSafeOutputsSectionsCustomToolsConsistency(t *testing.T) {
 // GitHub Actions 21KB expression-size limit (regression guard for gh-aw#21158).
 func TestBuildSafeOutputsSectionsMaxExpressionExtraction(t *testing.T) {
 	maxExpr := "${{ inputs.review-comment-max }}"
-	sections := buildSafeOutputsSections(&SafeOutputsConfig{
+	sections := buildSafeOutputsSections(diagnosticSink{}, &SafeOutputsConfig{
 		CreatePullRequestReviewComments: &CreatePullRequestReviewCommentsConfig{
 			BaseSafeOutputConfig: BaseSafeOutputConfig{
 				Max: &maxExpr,
@@ -452,7 +475,7 @@ func TestBuildSafeOutputsSectionsMaxExpressionExtraction(t *testing.T) {
 }
 
 func TestBuildSafeOutputsSections_IncludesCommentMemoryPromptFile(t *testing.T) {
-	sections := buildSafeOutputsSections(nil, &CommentMemoryConfig{}, nil)
+	sections := buildSafeOutputsSections(diagnosticSink{}, nil, &CommentMemoryConfig{}, nil)
 
 	require.NotNil(t, sections, "Expected non-nil sections")
 
@@ -474,7 +497,7 @@ func TestBuildSafeOutputsSections_IncludesCommentMemoryPromptFile(t *testing.T) 
 }
 
 func TestBuildSafeOutputsSections_IncludesSteerPromptFile(t *testing.T) {
-	sections := buildSafeOutputsSections(&SafeOutputsConfig{
+	sections := buildSafeOutputsSections(diagnosticSink{}, &SafeOutputsConfig{
 		Steer: true,
 	}, nil, nil)
 
@@ -508,11 +531,11 @@ func TestBuildSafeOutputsSectionsLedgerTools(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			config := &LedgerToolConfig{Ledgers: tt.ledgers}
-			sections := buildSafeOutputsSections(nil, nil, config)
+			sections := buildSafeOutputsSections(diagnosticSink{}, nil, nil, config)
 			require.Equal(t, tt.expected, extractToolNamesFromSections(t, sections))
 
 			for _, safeOutputs := range []*SafeOutputsConfig{nil, {NoOp: &NoOpConfig{}}} {
-				data := &WorkflowData{SafeOutputs: safeOutputs, LedgerConfig: config}
+				data := &WorkflowData{SafeOutputs: safeOutputs, Tools: &ToolsConfig{Memory: memory.Config{Ledger: config}}}
 				names := extractToolNamesFromSections(t, NewCompiler().collectPromptSections(data))
 				require.Subset(t, names, tt.expected)
 				assert.ElementsMatch(t, names, collectSafeOutputsManifestTools(data))

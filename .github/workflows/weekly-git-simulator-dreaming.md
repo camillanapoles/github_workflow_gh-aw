@@ -125,7 +125,7 @@ safe-outputs:
   noop:
 timeout-minutes: 15
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: dreaming-evidence
     question: Does the output distinguish recorded simulator observations from verified current repository evidence and avoid treating queued safe outputs as execution proof? Return UNKNOWN when there are no candidate lessons.

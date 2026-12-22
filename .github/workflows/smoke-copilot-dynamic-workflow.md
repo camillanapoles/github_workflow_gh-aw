@@ -12,7 +12,8 @@ permissions:
   copilot-requests: write
 engine:
   id: copilot
-  version: 1.0.98
+  version: 1.0.113
+  checksums-sha256: 854036b59b745d4f4b44a169327ffc0eab007f39e74b3dc3670f4d609a6c1072
   dynamic-workflows: true
   args: ["--experimental"]
 checkout:
@@ -23,10 +24,8 @@ safe-outputs:
     group: true
     close-older-issues: true
     close-older-key: smoke-copilot-dynamic-workflow
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
 timeout-minutes: 10
-features:
-  gh-aw-detection: false
 evals:
   - id: dynamic-workflow-completed
     question: Does the report show a completed smoke-copilot-dynamic-workflow run with the exact marker GH_AW_DYNAMIC_WORKFLOW_SMOKE_OK, packageVersion 1, supportFile support/.fixture.json, and one subagent?

@@ -8,11 +8,32 @@
 const { iterateJsonl, iterateJsonlEvents } = require("./jsonl_helpers.cjs");
 const fs = require("fs");
 const path = require("path");
+const { execFileSync } = require("node:child_process");
 const { countPermissionDeniedIssues, extractDeniedCommands } = require("./permission_denied_helpers.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { getSafeOutputsByteOffset } = require("./harness_safe_outputs.cjs");
 
 const CLAUDE_RESUME_PROMPT = "Continue the interrupted task using the existing session. Preserve completed work and staged safe outputs; do not repeat them. Complete only unfinished work.";
+
+/** @param {string} command @param {NodeJS.ProcessEnv} env */
+function claudeSupportsSubagentEffort(command, env) {
+  let version;
+  try {
+    version = execFileSync(command, ["--version"], {
+      cwd: env.GH_AW_ENGINE_CWD || env.GITHUB_WORKSPACE || undefined,
+      env,
+      encoding: "utf8",
+      timeout: 10000,
+      maxBuffer: 4096,
+    }).trim();
+  } catch (error) {
+    throw new Error(`Cannot probe installed Claude Code version: ${getErrorMessage(error)}`, { cause: error });
+  }
+  const match = /^v?(\d+)\.(\d+)\.(\d+) \(Claude Code\)$/.exec(version);
+  if (!match) throw new Error(`Cannot determine Claude Code sub-agent effort support from version '${version}'`);
+  const [major, minor, patch] = match.slice(1).map(Number);
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 257)));
+}
 
 /** @param {string} output @returns {Array<Record<string, any>>} */
 function claudeRecords(output) {
@@ -37,11 +58,16 @@ function claudeFailureEvidence(output) {
     if (record.type === "assistant") {
       if (record.is_api_error_message !== true && record.error == null) continue;
     } else if (record.type === "system" && record.error == null) continue;
-    else if (record.type !== "result" && record.type !== "system" && record.error == null) continue;
+    else if (record.type === "stream_event") {
+      if (record.error == null && record.event?.type !== "error") continue;
+    } else if (record.type !== "result" && record.type !== "system" && record.error == null) continue;
     if (record.type === "result") {
       const { result, permission_denials, ...metadata } = record;
       if (record.is_error === true) metadata.result = result;
       lines.push(JSON.stringify(metadata));
+    } else if (record.type === "stream_event" && record.error == null && record.event?.type === "error") {
+      // Unwrap stream_event errors so nativeResponseDiagnostic() and HTML error classifiers recognize them.
+      lines.push(JSON.stringify(record.event));
     } else {
       lines.push(line);
     }
@@ -148,6 +174,7 @@ function removeClaudePlugin(pluginDir) {
 
 module.exports = {
   CLAUDE_RESUME_PROMPT,
+  claudeSupportsSubagentEffort,
   claudeRecords,
   claudeFailureEvidence,
   hasClaudeSessionProgress,

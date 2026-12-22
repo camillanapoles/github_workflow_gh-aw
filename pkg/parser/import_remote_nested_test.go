@@ -3,6 +3,7 @@
 package parser
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,16 +12,155 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/github/gh-aw/pkg/errorutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRemoteRepeatedDependencyWithoutCache(t *testing.T) {
+	originalFactory, originalDownload := createRESTClientForHostFunc, downloadFileViaGitFunc
+	t.Cleanup(func() {
+		createRESTClientForHostFunc, downloadFileViaGitFunc = originalFactory, originalDownload
+	})
+	createRESTClientForHostFunc = func(string) (*api.RESTClient, error) {
+		return nil, errors.New("unauthorized: authentication required")
+	}
+	files := map[string]string{
+		"dir/a.md":      "---\nimports: [shared.md]\n---\nA",
+		"dir/b.md":      "---\nimports: [shared.md]\n---\nB",
+		"dir/shared.md": "---\nconstants: {model: &model gpt-5}\n---\nShared",
+	}
+	downloads := make(map[string]int)
+	downloadFileViaGitFunc = func(_ context.Context, _, _, path, _, _ string) ([]byte, error) {
+		downloads[path]++
+		content, ok := files[path]
+		if !ok {
+			return nil, fmt.Errorf("unexpected path %s", path)
+		}
+		return []byte(content), nil
+	}
+	dir := t.TempDir()
+	frontmatter := map[string]any{"imports": []string{"owner/repo/dir/a.md", "owner/repo/dir/b.md@main", "owner/repo/dir/a.md@main"}}
+	result, err := ProcessImportsFromFrontmatterWithSource(frontmatter, dir, nil, "", "")
+	require.NoError(t, err)
+	require.Len(t, result.ImportedFiles, 3)
+	require.Equal(t, map[string]int{"dir/a.md": 1, "dir/b.md": 1, "dir/shared.md": 1}, downloads)
+
+	cache := NewImportCache(dir)
+	cache.SetReadOnly(true)
+	_, err = ProcessImportsFromFrontmatterWithSource(frontmatter, dir, cache, "", "")
+	require.ErrorContains(t, err, "offline imports require a cached pinned import")
+	require.Equal(t, map[string]int{"dir/a.md": 1, "dir/b.md": 1, "dir/shared.md": 1}, downloads)
+
+	pinned := map[string]any{"imports": []string{"owner/repo/dir/a.md@" + strings.Repeat("a", 40)}}
+	_, err = ProcessImportsFromFrontmatterWithSource(pinned, dir, cache, "", "")
+	require.ErrorContains(t, err, "is not cached")
+	cache.SetLocalOnlyRoot(dir)
+	_, err = ProcessImportsFromFrontmatterWithSource(pinned, dir, cache, "", "")
+	require.ErrorContains(t, err, "protected verification requires local dependency inputs")
+	require.Equal(t, map[string]int{"dir/a.md": 1, "dir/b.md": 1, "dir/shared.md": 1}, downloads)
+
+	files["dir/shared.md"] = "---\nimports: [a.md]\n---\nShared"
+	_, err = ProcessImportsFromFrontmatterWithSource(frontmatter, dir, nil, "", "")
+	var cycle *ImportCycleError
+	require.ErrorAs(t, err, &cycle)
+	require.Equal(t, map[string]int{"dir/a.md": 2, "dir/b.md": 2, "dir/shared.md": 2}, downloads)
+
+	conflicting := map[string]any{"imports": []any{
+		map[string]any{"path": "owner/repo/dir/a.md@main", "with": map[string]any{"value": "one"}},
+		map[string]any{"path": "owner/repo/dir/a.md@main", "with": map[string]any{"value": "two"}},
+	}}
+	_, err = ProcessImportsFromFrontmatterWithSource(conflicting, dir, nil, "", "")
+	require.ErrorContains(t, err, "different 'with' values")
+	require.Equal(t, 3, downloads["dir/a.md"])
+}
+
+func TestRemoteTraversalResolutionKey(t *testing.T) {
+	originalFactory, originalDownload := createRESTClientForHostFunc, downloadFileViaGitFunc
+	t.Cleanup(func() {
+		createRESTClientForHostFunc, downloadFileViaGitFunc = originalFactory, originalDownload
+	})
+	createRESTClientForHostFunc = func(string) (*api.RESTClient, error) {
+		return nil, errors.New("unauthorized: authentication required")
+	}
+	var downloads int
+	downloadFileViaGitFunc = func(context.Context, string, string, string, string, string) ([]byte, error) {
+		downloads++
+		return []byte("content"), nil
+	}
+	state := newImportBFSState()
+	first, err := resolveImportForTraversal("github.com/owner/repo/dir/file.md", "", nil, state)
+	require.NoError(t, err)
+	equivalent, err := resolveImportForTraversal("raw.githubusercontent.com/OWNER/REPO/dir/./file.md@main", "", nil, state)
+	require.NoError(t, err)
+	require.Equal(t, first, equivalent)
+	require.Equal(t, 1, downloads)
+	for _, spec := range []string{
+		"owner/repo/dir/file.md@main",
+		"example.ghe.com/owner/repo/dir/file.md@main",
+		"github.com/owner/repo/dir/file.md@other",
+		"github.com/owner/repo/dir/File.md@main",
+	} {
+		_, err := resolveImportForTraversal(spec, "", nil, state)
+		require.NoError(t, err)
+	}
+	require.Equal(t, 5, downloads)
+	_, err = resolveImportForTraversal("github.com/owner/repo/dir/../../file.md@main", "", nil, state)
+	require.ErrorContains(t, err, "path traversal")
+	require.Equal(t, 5, downloads)
+}
+
+func TestRemoteNestedImportPreservesHostAndDeduplicates(t *testing.T) {
+	originalFactory, originalDownload := createRESTClientForHostFunc, downloadFileViaGitFunc
+	t.Cleanup(func() {
+		createRESTClientForHostFunc, downloadFileViaGitFunc = originalFactory, originalDownload
+	})
+	createRESTClientForHostFunc = func(string) (*api.RESTClient, error) {
+		return nil, errors.New("unauthorized: authentication required")
+	}
+	downloads := make(map[string]int)
+	downloadFileViaGitFunc = func(_ context.Context, _, _, file, _, host string) ([]byte, error) {
+		downloads[host+"/"+file]++
+		if file == "dir/a.md" {
+			return []byte("---\nimports: [b.md]\n---\nA"), nil
+		}
+		return []byte("---\ndescription: B\n---\nB"), nil
+	}
+	frontmatter := map[string]any{"imports": []string{
+		"github.com/owner/repo/dir/a.md",
+		"raw.githubusercontent.com/owner/repo/dir/b.md@main",
+	}}
+	result, err := ProcessImportsFromFrontmatterWithSource(frontmatter, t.TempDir(), nil, "", "")
+	require.NoError(t, err)
+	require.Len(t, result.ImportedFiles, 2)
+	require.Equal(t, map[string]int{"github.com/dir/a.md": 1, "github.com/dir/b.md": 1}, downloads)
+}
 
 func mustParseRemoteOrigin(t *testing.T, spec string) *remoteImportOrigin {
 	t.Helper()
 	origin, err := parseRemoteOrigin(spec)
 	require.NoError(t, err)
 	return origin
+}
+
+func TestStableRemoteImportPathsDetectCycles(t *testing.T) {
+	dir := t.TempDir()
+	cache := NewImportCache(dir)
+	cache.SetRequireStablePaths(true)
+	sha := strings.Repeat("a", 40)
+	for name, content := range map[string]string{
+		"path/a.md": "---\nimports: [b.md]\n---\n",
+		"path/b.md": "---\nimports: [a.md]\n---\n",
+	} {
+		_, err := cache.Set("owner", "repo", name, sha, []byte(content))
+		require.NoError(t, err)
+	}
+	_, err := ProcessImportsFromFrontmatterWithSource(
+		map[string]any{"imports": []string{"owner/repo/path/a.md@" + sha}}, dir, cache, "", "",
+	)
+	var cycle *ImportCycleError
+	require.ErrorAs(t, err, &cycle)
 }
 
 func TestParseRemoteOrigin(t *testing.T) {
@@ -187,6 +327,31 @@ func TestLocalImportResolutionBaseline(t *testing.T) {
 	assert.NotNil(t, result, "Result should not be nil")
 }
 
+func TestRemoteWrapperImportsBuiltinConnector(t *testing.T) {
+	dir := t.TempDir()
+	cache := NewImportCache(dir)
+	const sha = "0123456789012345678901234567890123456789"
+	const alias = "connector:remote-wrapper-test"
+	const builtinPath = BuiltinPathPrefix + "connectors/remote-wrapper-test.md"
+	RegisterBuiltinVirtualFile(builtinPath, []byte("---\ntools:\n  edit:\n---\n"))
+	_, err := cache.Set("owner", "repo", "wrapper.md", sha, []byte("---\nimports:\n  - "+alias+"\n---\n"))
+	require.NoError(t, err)
+
+	result, err := ProcessImportsFromFrontmatterWithSource(
+		map[string]any{"imports": []any{"owner/repo/wrapper.md@" + sha}}, dir, cache, "", "")
+	require.NoError(t, err)
+	require.Contains(t, importedSectionKeys(result.Frontmatters, "tools"), "edit")
+
+	resolved, origin, err := resolveNestedImportPathAndOrigin(importQueueItem{remoteOrigin: &remoteImportOrigin{Owner: "owner", Repo: "repo", Ref: sha}}, alias)
+	require.NoError(t, err)
+	require.Equal(t, alias, resolved)
+	require.Nil(t, origin)
+
+	_, origin, err = resolveNestedImportPathAndOrigin(importQueueItem{remoteOrigin: &remoteImportOrigin{Owner: "owner", Repo: "repo", Ref: sha}}, "connector:Missing")
+	require.ErrorContains(t, err, "invalid built-in connector import")
+	require.Nil(t, origin)
+}
+
 // TestSiblingImportResolution verifies that a file in a subdirectory (e.g.
 // shared/mcp/serena-go.md) can import a sibling file using either a bare filename
 // ("serena.md") or an explicit same-directory prefix ("./serena.md"), and that in
@@ -235,11 +400,9 @@ func TestSiblingImportResolution(t *testing.T) {
 			require.NoError(t, err, "sibling import should resolve to shared/mcp/serena.md")
 			require.NotNil(t, result, "Result should not be nil")
 
-			// Verify that serena.md's mcp-servers configuration was actually merged in.
-			// If the sibling file was NOT found, MergedMCPServers would be empty and this
-			// assertion would catch it even if no error was returned.
-			assert.Contains(t, result.MergedMCPServers, "serena",
-				"MergedMCPServers should contain the serena MCP server configuration from serena.md")
+			// Verify that serena.md's mcp-servers configuration was actually collected.
+			assert.Contains(t, importedSectionKeys(result.Frontmatters, "mcp-servers"), "serena",
+				"imported frontmatters should contain the serena MCP server configuration from serena.md")
 
 			// Verify that the manifest entry for serena.md uses the canonical
 			// root-relative path ("shared/mcp/serena.md") rather than the raw import
@@ -778,10 +941,10 @@ func TestMixedImportStylesInSingleFile(t *testing.T) {
 
 	require.NoError(t, err, "mixed ./ and root-relative imports should both resolve")
 	require.NotNil(t, result, "result should not be nil")
-	assert.Contains(t, result.MergedMCPServers, "base-server",
-		"base-server from ./base.md sibling should be merged")
-	assert.Contains(t, result.MergedMCPServers, "extra-server",
-		"extra-server from shared/extra/extra-server.md root-relative import should be merged")
+	assert.Contains(t, importedSectionKeys(result.Frontmatters, "mcp-servers"), "base-server",
+		"base-server from ./base.md sibling should be collected")
+	assert.Contains(t, importedSectionKeys(result.Frontmatters, "mcp-servers"), "extra-server",
+		"extra-server from shared/extra/extra-server.md root-relative import should be collected")
 }
 
 // TestChainedMixedImportStyles verifies a three-level import chain where each level
@@ -820,7 +983,7 @@ func TestChainedMixedImportStyles(t *testing.T) {
 
 	require.NoError(t, err, "three-level chain with mixed import styles should resolve")
 	require.NotNil(t, result, "result should not be nil")
-	assert.Contains(t, result.MergedMCPServers, "chain-c-server",
+	assert.Contains(t, importedSectionKeys(result.Frontmatters, "mcp-servers"), "chain-c-server",
 		"MCP server from chain-c.md should propagate through all three chain levels")
 }
 
@@ -853,8 +1016,8 @@ func TestCrossDirectoryAbsoluteImport(t *testing.T) {
 
 	require.NoError(t, err, "cross-directory root-relative import from a subdirectory should resolve")
 	require.NotNil(t, result, "result should not be nil")
-	assert.Contains(t, result.MergedMCPServers, "dir-b-server",
-		"MCP server from shared/dir-b/file-b.md should be merged")
+	assert.Contains(t, importedSectionKeys(result.Frontmatters, "mcp-servers"), "dir-b-server",
+		"MCP server from shared/dir-b/file-b.md should be collected")
 }
 
 // TestMultipleSiblingStylesFromSameDirectory verifies that multiple sibling imports
@@ -888,12 +1051,25 @@ func TestMultipleSiblingStylesFromSameDirectory(t *testing.T) {
 
 	require.NoError(t, err, "all three sibling import styles should resolve")
 	require.NotNil(t, result, "result should not be nil")
-	assert.Contains(t, result.MergedMCPServers, "server-a",
-		"server-a from ./server-a.md should be merged")
-	assert.Contains(t, result.MergedMCPServers, "server-b",
-		"server-b from bare server-b.md should be merged")
-	assert.Contains(t, result.MergedMCPServers, "server-c",
-		"server-c from shared/server-c.md root-relative import should be merged")
+	mcpServers := importedSectionKeys(result.Frontmatters, "mcp-servers")
+	assert.Contains(t, mcpServers, "server-a",
+		"server-a from ./server-a.md should be collected")
+	assert.Contains(t, mcpServers, "server-b",
+		"server-b from bare server-b.md should be collected")
+	assert.Contains(t, mcpServers, "server-c",
+		"server-c from shared/server-c.md root-relative import should be collected")
+}
+
+func importedSectionKeys(frontmatters []ImportedFrontmatter, section string) []string {
+	var keys []string
+	for _, imp := range frontmatters {
+		if m, ok := imp.Frontmatter[section].(map[string]any); ok {
+			for k := range m {
+				keys = append(keys, k)
+			}
+		}
+	}
+	return keys
 }
 
 // TestDotGithubAgentsImport verifies the documented import path format

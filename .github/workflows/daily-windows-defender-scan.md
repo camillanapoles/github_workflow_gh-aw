@@ -509,7 +509,7 @@ safe-outputs:
       - ".changeset/**"
   noop:
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 imports:
   - shared/reporting.md
 ---

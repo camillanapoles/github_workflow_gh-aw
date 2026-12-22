@@ -79,6 +79,8 @@ pre-agent-steps:
       cd "$EXPR_GITHUB_WORKSPACE/docs" || exit 1
       node ../scripts/ensure-docs-slide-pdf.js
   - name: Configure Playwright CLI launch options
+    network:
+      allowed: []
     env:
       EXPR_GITHUB_WORKSPACE: ${{ github.workspace }}
     run: |
@@ -118,8 +120,6 @@ pre-agent-steps:
       cd "$EXPR_GITHUB_WORKSPACE/docs" || exit 1
       npm ci
       npm run build
-features:
-  gh-aw-detection: true
 evals:
   - id: device_tests_completed
     question: Did the agent test the documentation site across the requested device form factors?

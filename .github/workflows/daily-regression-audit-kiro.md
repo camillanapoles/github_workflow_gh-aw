@@ -3,7 +3,7 @@ private: true
 emoji: "🧭"
 description: Daily analysis of recent CI test failures and regression patterns
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 on:
   schedule: daily
   workflow_dispatch:
@@ -25,6 +25,10 @@ network:
     - defaults
     - github
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   github:
     mode: local
     toolsets: [repos, issues, actions]
@@ -49,11 +53,11 @@ safe-outputs:
   create-issue:
     expires: 2d
     title-prefix: "[regression] "
-    labels: [automation, testing, reliability]
+    labels: [automation, testing, reliability, "backlog:reports"]
     max: 1
     close-older-issues: true
     close-older-key: daily-regression-audit-kiro
-  missing-tool:
+  report-missing-tool:
 timeout-minutes: 25
 imports:
   - shared/otlp.md

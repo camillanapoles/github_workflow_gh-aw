@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 Use this checklist for AWF 400s mentioning models or endpoints, silent cross-family
 sub-agent failures, `model: auto` failures, install-step 404s after a version pin,
-or questions about version fields. Referenced from [debug-agentic-workflow.md](debug-agentic-workflow.md#identify-the-first-failing-boundary).
+or questions about version fields. Referenced from [debug-evidence-triage.md](debug-evidence-triage.md#identify-the-first-failing-boundary).
 
 Read the [shared debugging strategy](debug-agentic-workflow.md) before running
 these commands or applying fixes. For CLI setup and run-URL scoping, use
@@ -20,6 +20,10 @@ examples below rather than inferring the target from the current checkout.
 before changing model pins or runtimes.
 
 Read the [run artifacts](#5-read-the-run-artifacts) before proposing changes.
+For pricing errors, check [pricing evidence](#ai-credit-pricing-rejection-is-separate-from-alias-or-endpoint-resolution).
+Follow the [fix order](#3-apply-fixes-in-this-order) and consult the
+[version-field mapping](#4-identify-the-version-field-from-the-failing-install-step)
+for install failures.
 Explanation-only sessions inspect evidence without installing or upgrading.
 Preserve intentional pins unless a verified relevant fix requires a change
 within the user's authorized scope.
@@ -107,6 +111,8 @@ succeed without showing the sub-agent failure in its final output. Check for
 `subagent.failed` events in `usage/aw_session.jsonl`, and for the **Sub-agent
 Failed** finding and `deviated` requests in `gh aw audit RUN_ID`.
 
+<!-- instruction-prefix-end -->
+
 ### AI-credit pricing rejection is separate from alias or endpoint resolution
 
 `unknown_model_ai_credits` or `Model "<model>" has no AI credits pricing` means
@@ -124,7 +130,7 @@ provider/runtime metadata or an explicitly configured, accurate pricing table;
 do not invent a fallback rate, disable the budget, or substitute an older model.
 
 The parent can recover and leave Actions green. After collecting compact usage
-with `gh aw logs --artifacts usage`, inspect `gh aw health --logs-dir <cache-dir>`
+with `gh aw logs --artifacts usage`, inspect `gh aw health WORKFLOW --logs-dir <cache-dir>`
 for `subagent_failures_observed`, invocation counts, and affected run URLs.
 Health reuses matching cached summaries without downloading more artifacts;
 missing cached evidence does not establish successful delegation.

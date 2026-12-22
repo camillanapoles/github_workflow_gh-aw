@@ -6,6 +6,10 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/actionrefs"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 var evalsJobLog = logger.New("workflow:evals_job")
@@ -16,141 +20,125 @@ func evalsBranchName(workflowID string) string {
 	return WorkflowStateBranchName(constants.EvalsBranchPrefix, workflowID)
 }
 
+func (c *compilerInputs) hasEvalsJob(data *WorkflowData) bool {
+	return data.Evals.HasEvals() || c.adaptiveRoutingActive(data)
+}
+
+func evalsAgentSucceeded() conditions.ConditionNode {
+	return BuildEquals(BuildPropertyAccess("needs.agent.result"), BuildStringLiteral("success"))
+}
+
 // buildEvalsJob creates a separate evals job that runs after the agent job (and detection
 // job when enabled), allowing it to run in parallel with safe_outputs.
 // The job downloads the agent artifact to access output files, runs a BinEval
 // multi-question evaluation via the Decisions API, and uploads evals.jsonl as an artifact.
-// Returns nil if evals are not declared in the workflow frontmatter.
-func (c *Compiler) buildEvalsJob(data *WorkflowData) (*Job, error) {
-	if !data.Evals.HasEvals() {
-		evalsJobLog.Print("No evals declared; skipping evals job")
+// Returns nil when neither workflow questions nor the routing judge are enabled.
+func (c *compilation) buildEvalsJob(data *WorkflowData) (*Job, error) {
+	if !c.hasEvalsJob(data) {
+		evalsJobLog.Print("No workflow or routing evals; skipping evals job")
 		return nil, nil
 	}
 	evalsJobLog.Print("Building evals job")
 
-	steps := c.buildEvalsPreparationSteps(data)
-
-	// Add the standalone Decisions invocation and result publication steps.
-	steps = append(steps, c.buildEvalsJobSteps(data)...)
-
-	if c.actionMode.IsDev() {
-		steps = append(steps, c.generateRestoreActionsSetupStep())
+	decisionsData := c.buildEvalsDecisionData(data)
+	setup := c.prepareStateSetup(data, "evals")
+	evidence := c.evalsEvidence(data, decisionsData)
+	setup.slots = setup.preStepSlots()
+	setup.steps = append(setup.steps, buildAgentOutputDownloadSteps(evidence.prefix, c.getActionPin)...)
+	setup.steps = append(setup.steps, buildExperimentArtifactDownloadSteps(data, c.getActionPin)...)
+	// Determine runs-on: use evals override if set, otherwise ubuntu-latest.
+	runsOn := "runs-on: ubuntu-latest"
+	if rendered := renderRunsOnSnippet(data.Evals.RunsOn); rendered != "" {
+		runsOn = normalizeRunsOnSnippet(rendered)
 	}
 
+	placement := stateJobPlacement{runsOn: c.indentYAMLLines(runsOn, "    "), environment: c.indentYAMLLines(data.Environment, "    ")}
+	return buildEvalsJob(c.references().generated, setup, placement, decisionsData, evidence, IsDetectionJobEnabled(data.SafeOutputs)), nil
+}
+
+func buildEvalsJob(refs actionrefs.References, setup stateJobSetup, placement stateJobPlacement, decisionsData DecisionsInput, evidence evalsEvidence, detection bool) *Job {
+	steps := append(setup.steps, buildEvalsJobSteps(refs, evidence, decisionsData)...)
+	steps = setup.finish(refs, steps)
+	hasEvals := len(decisionsData.Questions()) > 0
 	// Determine job dependencies.
 	// Evals always depends on agent and activation, and additionally on detection when the detection job is enabled.
 	// This allows evals to run in parallel with safe_outputs.
 	needs := []string{string(constants.AgentJobName), string(constants.ActivationJobName)}
-	if IsDetectionJobEnabled(data.SafeOutputs) {
+	if detection {
 		needs = append(needs, string(constants.DetectionJobName))
 	}
 	evalsJobLog.Printf("Evals job dependencies resolved: needs=%v", needs)
 
-	// Evals job condition: run only after the agent job succeeds.
-	alwaysFunc := BuildFunctionCall("always")
-	agentSucceeded := BuildEquals(
-		BuildPropertyAccess(fmt.Sprintf("needs.%s.result", constants.AgentJobName)),
-		BuildStringLiteral("success"),
-	)
-	jobConditionNode := BuildAnd(alwaysFunc, agentSucceeded)
-	jobCondition := RenderCondition(jobConditionNode)
-
-	// Determine runs-on: use evals override if set, otherwise ubuntu-latest.
-	runsOn := "runs-on: ubuntu-latest"
-	if data.Evals != nil && data.Evals.RunsOn != "" {
-		runsOn = normalizeRunsOnSnippet(data.Evals.RunsOn)
+	agentResult := evalsAgentSucceeded()
+	if evidence.judge {
+		agentFailed := conditions.ConditionNode(BuildEquals(BuildPropertyAccess("needs.agent.result"), BuildStringLiteral("failure")))
+		if prCond := evidence.pr; prCond != nil {
+			if hasEvals {
+				agentResult = BuildOr(agentResult, BuildAnd(agentFailed, prCond))
+			} else {
+				agentResult = BuildAnd(BuildOr(agentResult, agentFailed), prCond)
+			}
+		} else {
+			agentResult = BuildOr(agentResult, agentFailed)
+		}
 	}
+	jobCondition := RenderCondition(BuildAnd(BuildFunctionCall("always"), agentResult))
 
-	evalsAuthData, permissions := c.buildEvalsJobPermissions(data)
-	steps = append(steps, c.buildTokenBrokerInvalidationStep(evalsAuthData)...)
+	permissions := buildEvalsJobPermissions(decisionsData)
+	if decisionsData.APIKey() == tokenBrokerCopilotRequestOutput {
+		steps = append(steps, renderBrokerInvalidationStep(refs.Pin("actions/github-script"), false)...)
+	}
 
 	job := &Job{
 		Name:        string(constants.EvalsJobName),
 		Needs:       needs,
 		If:          jobCondition,
-		RunsOn:      c.indentYAMLLines(runsOn, "    "),
-		Environment: c.indentYAMLLines(data.Environment, "    "),
+		RunsOn:      placement.runsOn,
+		Environment: placement.environment,
 		Permissions: permissions,
 		Outputs: map[string]string{
 			"aic": "${{ steps.parse_evals_token_usage.outputs.aic }}",
 		},
-		Steps: steps,
+		steps: jobsteps.New(steps, setup.slots...),
+		setup: setup.requirements,
+	}
+	if !hasEvals {
+		// Two Decisions requests time out after two minutes each. Bound the new
+		// judge-only job without changing existing workflow evals timeouts.
+		job.TimeoutMinutes = 10
 	}
 
-	return job, nil
+	return job
 }
 
-func (c *Compiler) buildEvalsPreparationSteps(data *WorkflowData) []string {
-	var steps []string
-
-	// Add setup action steps for the shared runtime scripts.
-	setupActionRef := c.resolveActionReference("./actions/setup", data)
-	if setupActionRef != "" || c.actionMode.IsScript() {
-		// For dev mode (local action path), checkout the actions folder first.
-		steps = append(steps, c.generateCheckoutActionsFolder(data)...)
-		// Reuse the activation job trace ID so all jobs share one OTLP trace.
-		evalsTraceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.ActivationJobName)
-		evalsParentSpanID := setupParentSpanNeedsExpr(constants.ActivationJobName)
-		steps = append(steps, c.generateSetupStepForJob("evals", data, setupActionRef, SetupActionDestination, false, evalsTraceID, evalsParentSpanID, "")...)
-	}
-
-	// Download agent output for the shared evaluation evidence.
-	// Use activation-derived prefix since this job always depends on activation.
-	agentArtifactPrefix := artifactPrefixExprForDownstreamJob(data)
-	steps = append(steps, buildAgentOutputDownloadSteps(agentArtifactPrefix, c.getActionPin)...)
-
-	// Download the current experiment variant assignments.
-	return append(steps, buildExperimentArtifactDownloadSteps(data, c.getActionPin)...)
-}
-
-func (c *Compiler) buildEvalsJobPermissions(data *WorkflowData) (*WorkflowData, string) {
-	evalsAuthData := c.buildEvalsDecisionData(data)
-	brokeredInference := usesTokenBrokerInference(evalsAuthData)
-	copilotRequestsEnabled := evalsAuthData.AI == "copilot" && hasCopilotRequestsWritePermission(data) && !brokeredInference
-	perms := NewPermissionsContentsRead()
-	if copilotRequestsEnabled {
+func buildEvalsJobPermissions(input DecisionsInput) *Permissions {
+	perms := tokenperms.NewContentsRead()
+	if input.APIKey() == decisionsGitHubToken {
 		perms.Set(PermissionCopilotRequests, PermissionWrite)
 	}
-	if brokeredInference {
+	if input.APIKey() == tokenBrokerCopilotRequestOutput {
 		perms.Set(PermissionIdToken, PermissionWrite)
 	}
-	if hasOTLPGitHubOIDCAuth(data.ParsedFrontmatter, data.RawFrontmatter) {
-		perms.Set(PermissionIdToken, PermissionWrite)
-	}
-	return evalsAuthData, perms.RenderToYAML()
+	return perms
 }
 
 // buildPushEvalsStateJob creates a job that downloads the evals artifact and commits it to a
 // git branch ("evals/{sanitizedID}") so eval results can be read even when artifacts are absent.
-func (c *Compiler) buildPushEvalsStateJob(data *WorkflowData) (*Job, error) {
-	if data.Evals == nil || !data.Evals.HasEvals() {
+func (c *compilation) buildPushEvalsStateJob(data *WorkflowData) (*Job, error) {
+	if !data.Evals.HasEvals() {
 		return nil, nil
 	}
 
 	evalsJobLog.Printf("Building push_evals_state job (branch=%s)", evalsBranchName(data.WorkflowID))
 
-	var steps []string
+	setup := c.prepareStateCheckout(data, pushEvalsStateJobName)
+	return buildPushEvalsStateJob(c.references().generated, setup, c.formatFrameworkJobRunsOn(data), artifactPrefixExprForDownstreamJob(data), evalsBranchName(data.WorkflowID), c.adaptiveRoutingActive(data)), nil
+}
 
-	setupActionRef := c.resolveActionReference("./actions/setup", data)
-	if setupActionRef != "" || c.actionMode.IsScript() {
-		steps = append(steps, c.generateCheckoutActionsFolder(data)...)
-		traceID := fmt.Sprintf("${{ needs.%s.outputs.setup-trace-id }}", constants.ActivationJobName)
-		parentSpanID := setupParentSpanNeedsExpr(constants.ActivationJobName)
-		steps = append(steps, c.generateSetupStepForJob("push_evals_state", data, setupActionRef, SetupActionDestination, false, traceID, parentSpanID, "")...)
-	}
-
-	steps = append(steps,
-		"      - name: Checkout repository\n",
-		fmt.Sprintf("        uses: %s\n", getActionPin("actions/checkout")),
-		"        with:\n",
-		"          persist-credentials: false\n",
-		"          sparse-checkout: .\n",
-	)
-
-	steps = append(steps, c.generateGitConfigurationStepsWithToken("${{ github.token }}", "${{ github.repository }}")...)
-
-	evalsArtifactName := artifactPrefixExprForDownstreamJob(data) + constants.EvalsArtifactName.String()
-	downloadAction := c.getActionPin("actions/download-artifact")
+func buildPushEvalsStateJob(refs actionrefs.References, setup stateJobSetup, runsOn, prefix, branch string, adaptive bool) *Job {
+	steps := setup.steps
+	evalsArtifactName := prefix + constants.EvalsArtifactName.String()
+	downloadAction := refs.StrictPin("actions/download-artifact")
 	steps = append(steps,
 		"      - name: Download evals artifact\n",
 		fmt.Sprintf("        uses: %s\n", downloadAction),
@@ -160,46 +148,48 @@ func (c *Compiler) buildPushEvalsStateJob(data *WorkflowData) (*Job, error) {
 	steps = append(steps, downloadArtifactInputLines(evalsArtifactName, downloadAction)...)
 	steps = append(steps, fmt.Sprintf("          path: %s\n", evalsStateDir))
 
-	steps = append(steps, buildPushEvalsStateScript(data)...)
-
-	if c.actionMode.IsDev() {
-		steps = append(steps, c.generateRestoreActionsSetupStep())
-	}
+	steps = append(steps, buildPushEvalsStateScript(refs, branch)...)
 
 	evalsFinished := BuildNotEquals(
 		BuildPropertyAccess(fmt.Sprintf("needs.%s.result", constants.EvalsJobName)),
 		BuildStringLiteral("skipped"),
 	)
-	notCancelled := &NotNode{Child: BuildFunctionCall("cancelled")}
-	jobCondition := RenderCondition(BuildAnd(BuildAnd(BuildFunctionCall("always"), notCancelled), evalsFinished))
+	notCancelled := &conditions.NotNode{Child: BuildFunctionCall("cancelled")}
+	jobCondition := BuildAnd(BuildAnd(BuildFunctionCall("always"), notCancelled), evalsFinished)
+	needs := []string{string(constants.EvalsJobName), string(constants.ActivationJobName)}
+	if adaptive {
+		jobCondition = BuildAnd(jobCondition, evalsAgentSucceeded())
+		needs = append(needs, string(constants.AgentJobName))
+	}
 
 	job := &Job{
 		Name:        pushEvalsStateJobName,
-		RunsOn:      c.formatFrameworkJobRunsOn(data),
-		If:          jobCondition,
-		Permissions: "permissions:\n      contents: write",
-		Needs:       []string{string(constants.EvalsJobName), string(constants.ActivationJobName)},
-		Steps:       steps,
+		RunsOn:      runsOn,
+		If:          RenderCondition(jobCondition),
+		Permissions: tokenperms.NewContentsWrite(),
+		Needs:       needs,
+		steps:       jobsteps.New(setup.finish(refs, steps), setup.slots...),
+		setup:       setup.requirements,
 	}
 
-	return job, nil
+	return job
 }
 
 // buildPushEvalsStateScript builds the step that pushes evals.jsonl to the evals state
 // branch. push_evals_state.cjs skips not-evaluated input (evals_status.json) before the
 // generic state writer runs, so the branch keeps answer history only.
-func buildPushEvalsStateScript(data *WorkflowData) []string {
+func buildPushEvalsStateScript(refs actionrefs.References, branch string) []string {
 	return []string{
 		"      - name: Push evals results to git\n",
 		"        id: push_evals_state\n",
 		"        if: always()\n",
-		fmt.Sprintf("        uses: %s\n", getCachedActionPin("actions/github-script", data)),
+		fmt.Sprintf("        uses: %s\n", refs.Pin("actions/github-script")),
 		"        env:\n",
 		"          GH_TOKEN: ${{ github.token }}\n",
 		"          GITHUB_RUN_ID: ${{ github.run_id }}\n",
 		"          GITHUB_SERVER_URL: ${{ github.server_url }}\n",
 		fmt.Sprintf("          GH_AW_STATE_DIR: %s\n", evalsStateDir),
-		fmt.Sprintf("          GH_AW_STATE_BRANCH: %s\n", evalsBranchName(data.WorkflowID)),
+		fmt.Sprintf("          GH_AW_STATE_BRANCH: %s\n", branch),
 		fmt.Sprintf("          GH_AW_STATE_FILES: %s\n", constants.EvalsResultFilename),
 		"          GH_AW_STATE_LABEL: evals results\n",
 		"        with:\n",

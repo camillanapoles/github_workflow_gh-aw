@@ -26,10 +26,12 @@ package workflow
 import (
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/model"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 var runsOnValidationLog = logger.New("workflow:runs_on_validation")
@@ -96,7 +98,7 @@ func validateRunsOnValue(value any) error {
 	}
 
 	switch v := value.(type) {
-	case string:
+	case string, []string:
 		return nil
 	case []any:
 		for _, label := range v {
@@ -116,14 +118,16 @@ func validateRunsOnValue(value any) error {
 					return fmt.Errorf("runs-on.group has type %T, expected a string name. Example: runs-on:\n  group: my-runner-group", value)
 				}
 			case "labels":
-				labels, ok := value.([]any)
-				if !ok {
-					return fmt.Errorf("runs-on.labels has type %T, expected an array of string labels. Example: runs-on:\n  labels: [self-hosted, linux]", value)
-				}
-				for _, label := range labels {
-					if _, ok := label.(string); !ok {
-						return fmt.Errorf("runs-on.labels entry has type %T, expected a string label. Example: runs-on:\n  labels: [self-hosted, linux]", label)
+				switch labels := value.(type) {
+				case []string:
+				case []any:
+					for _, label := range labels {
+						if _, ok := label.(string); !ok {
+							return fmt.Errorf("runs-on.labels entry has type %T, expected a string label. Example: runs-on:\n  labels: [self-hosted, linux]", label)
+						}
 					}
+				default:
+					return fmt.Errorf("runs-on.labels has type %T, expected an array of string labels. Example: runs-on:\n  labels: [self-hosted, linux]", value)
 				}
 			default:
 				return fmt.Errorf("runs-on object key '%s' is not supported, expected 'group' or 'labels'. Example: runs-on:\n  group: my-runner-group\n  labels: [self-hosted]", key)
@@ -135,38 +139,7 @@ func validateRunsOnValue(value any) error {
 	}
 }
 
-func isEmptyRunsOnValue(value any) bool {
-	switch v := value.(type) {
-	case nil:
-		return true
-	case string:
-		return strings.TrimSpace(v) == ""
-	case []any:
-		if len(v) == 0 {
-			return true
-		}
-		for _, label := range v {
-			label, ok := label.(string)
-			if !ok || strings.TrimSpace(label) != "" {
-				return false
-			}
-		}
-		return true
-	case map[string]any:
-		if len(v) == 0 {
-			return true
-		}
-
-		group, hasGroup := v["group"].(string)
-		labels, hasLabels := v["labels"].([]any)
-		if !hasGroup && !hasLabels {
-			return false
-		}
-		return strings.TrimSpace(group) == "" && len(labels) == 0
-	default:
-		return false
-	}
-}
+func isEmptyRunsOnValue(value any) bool { return model.IsEmptyRunsOnValue(value) }
 
 // extractRunnerLabels extracts individual runner label strings from a runs-on value.
 // Handles all supported GitHub Actions runs-on forms:
@@ -179,11 +152,13 @@ func extractRunnerLabels(runsOn any) []string {
 	switch v := runsOn.(type) {
 	case string:
 		labels = append(labels, v)
+	case []string:
+		labels = append(labels, v...)
 	case []any:
-		labels = parseStringSliceAny(v, nil)
+		labels = safeoutputs.ParseStringSliceAny(v, nil)
 	case map[string]any:
 		if labelsVal, ok := v["labels"]; ok {
-			labels = parseStringSliceAny(labelsVal, nil)
+			labels = safeoutputs.ParseStringSliceAny(labelsVal, nil)
 		}
 	}
 
@@ -202,7 +177,7 @@ func validateSelfHostedRunners(workflow map[string]any) error {
 	for name := range jobs {
 		jobNames = append(jobNames, name)
 	}
-	sort.Strings(jobNames)
+	slices.Sort(jobNames)
 
 	var violations []string
 	for _, name := range jobNames {

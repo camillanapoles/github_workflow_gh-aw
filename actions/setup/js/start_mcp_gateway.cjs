@@ -36,20 +36,32 @@ const http = require("http");
 const os = require("os");
 const path = require("path");
 const { renderLogToStdout } = require("./render_log_to_stdout.cjs");
-const { lstatGuard } = require("./symlink_guard.cjs");
+const { lstatGuard, writeGuardedFile } = require("./symlink_guard.cjs");
+const { normalizeMCPInventory } = require("./unified_session_payload.cjs");
+const { writeSessionArtifact } = require("./session_artifact.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
 const { ERR_SAFE_OUTPUTS_GATEWAY_CONFIG } = require("./error_codes.cjs");
 const { getSetupTimeoutMs } = require("./child_process_timeouts.cjs");
 const { applyGatewayRuntimeTimeouts } = require("./tool_timeouts.cjs");
-const { fetchMCPToolsResult } = require("./mount_mcp_as_cli.cjs");
+const { fetchMCPToolsResult, TOOLS_EMPTY_MAX_RETRIES, TOOLS_EMPTY_RETRY_DELAY_MS } = require("./mount_mcp_as_cli.cjs");
 const { writeMcpConfiguration } = require("./mcp_configuration.cjs");
 const { PROXY_ENV_NAMES, STEP_NAME_START_MCP_GATEWAY } = require("./constants.cjs");
 const { redactCliProxyDiagnostics } = require("./redact_cli_proxy_diagnostics.cjs");
 const { prepareMCPServerCAs } = require("./mcp_server_ca.cjs");
 const { ERR_CONFIG, ERR_SYSTEM } = require("./error_codes.cjs");
+const { main: validateDockerLease, OWNER_LABEL } = require("./docker_lease.cjs");
 
 function codedError(message, code = ERR_SYSTEM, options) {
   return new Error(`${code}: ${message}`, options);
+}
+
+function addInvocationLabel(args, env = process.env) {
+  if (env.RUNNER_ENVIRONMENT !== "self-hosted") return args;
+  const owner = env.GH_AW_DOCKER_OWNER;
+  if (!/^[a-f0-9]{64}$/.test(owner || "")) {
+    throw codedError("A validated shared-daemon lease is required before starting the MCP gateway", ERR_CONFIG);
+  }
+  return [args[0], "--label", `${OWNER_LABEL}=${owner}`, ...args.slice(1)];
 }
 
 function setFailed(message) {
@@ -262,7 +274,7 @@ function resolveGatewayHealthRetryConfig(env = process.env) {
  * @param {string | undefined} agentId
  * @param {ReturnType<typeof resolveGatewayHealthRetryConfig>} retryConfig
  * @param {number} [startupStartMs]
- * @returns {Promise<void>}
+ * @returns {Promise<Awaited<ReturnType<typeof fetchMCPToolsResult>> | undefined>}
  */
 async function waitForSafeOutputsReadiness(config, gatewayPort, agentId, retryConfig, startupStartMs = nowMs()) {
   const servers = config.mcpServers;
@@ -283,6 +295,7 @@ async function waitForSafeOutputsReadiness(config, gatewayPort, agentId, retryCo
   let permanentFailure = false;
   let insufficientBudget = false;
   let lastProbe = "shared startup deadline exceeded";
+  let registered;
   core.info("Waiting for MCP gateway safeoutputs tool registration...");
   try {
     await retryGatewayStartup(
@@ -309,6 +322,7 @@ async function waitForSafeOutputsReadiness(config, gatewayPort, agentId, retryCo
           throw codedError("safeoutputs tools/list has no registered tools");
         }
         if (nowMs() < deadline) {
+          registered = result;
           core.info(`MCP gateway safeoutputs is ready with ${result.tools.length} tool(s) after ${attempts} attempt(s)`);
         }
       },
@@ -331,6 +345,114 @@ async function waitForSafeOutputsReadiness(config, gatewayPort, agentId, retryCo
       { nonRetryable: permanentFailure }
     );
     throw readinessError;
+  }
+  return registered;
+}
+
+/**
+ * Reports confirmed backend startup errors without treating intentionally empty
+ * tool lists or backends that are still initializing as failures.
+ *
+ * @param {string[]} emptyServers
+ * @param {string} healthBody
+ * @param {typeof import("@actions/core")} actionsCore
+ * @param {string | undefined} summaryPath
+ */
+function reportBackendStartupErrors(emptyServers, healthBody, actionsCore, summaryPath) {
+  let health;
+  try {
+    health = JSON.parse(healthBody);
+  } catch {
+    return;
+  }
+  const failed = [...new Set(emptyServers)].filter(name => /^[A-Za-z0-9_-]{1,100}$/.test(name) && health?.servers?.[name]?.status === "error");
+  if (!failed.length) return;
+
+  for (const name of failed) {
+    actionsCore.error(`MCP server '${name}' is unhealthy and exposed no tools. Check its startup logs in the MCP gateway artifact.`);
+  }
+  if (summaryPath) {
+    try {
+      fs.appendFileSync(summaryPath, `\n### MCP server startup errors\n\n${failed.map(name => `- \`${name}\` is unhealthy and exposed no tools. See the MCP gateway logs.`).join("\n")}\n`);
+    } catch {
+      actionsCore.warning("Could not write MCP server startup errors to the step summary");
+    }
+  }
+}
+
+/**
+ * @param {Record<string, unknown>} config
+ * @param {string | undefined} port
+ * @param {string | undefined} agentId
+ * @param {string} logDir
+ * @param {Awaited<ReturnType<typeof fetchMCPToolsResult>> | undefined} safeOutputs
+ */
+async function recordGatewayInventory(config, port, agentId, logDir, safeOutputs) {
+  const runId = process.env.GITHUB_RUN_ID || "";
+  const runAttempt = process.env.GITHUB_RUN_ATTEMPT || "";
+  if (!/^[1-9]\d*$/.test(runId) || !/^[1-9]\d*$/.test(runAttempt) || !port || !/^\d+$/.test(port) || !agentId) return;
+  if (!config.mcpServers || typeof config.mcpServers !== "object") return;
+  const names = Object.keys(config.mcpServers)
+    .filter(name => /^[A-Za-z0-9_-]{1,100}$/.test(name))
+    .sort();
+  const safeServer = ["safeoutputs", "safe-outputs"].find(name => names.includes(name));
+  const retryCore = { ...core, warning: () => {} };
+  const recheckDeadline = nowMs() + TOOLS_EMPTY_MAX_RETRIES * TOOLS_EMPTY_RETRY_DELAY_MS;
+  try {
+    const servers = await Promise.all(
+      names.map(async name => {
+        const endpoint = `http://localhost:${port}/mcp/${name}`;
+        let result = name === safeServer && safeOutputs ? safeOutputs : await fetchMCPToolsResult(endpoint, agentId, core, 1000);
+        for (let attempt = 0; attempt < TOOLS_EMPTY_MAX_RETRIES && !result.tools.length && (result.emptyWasSuccessful || result.retryable); attempt++) {
+          await sleep(TOOLS_EMPTY_RETRY_DELAY_MS);
+          result = await fetchMCPToolsResult(endpoint, agentId, retryCore, 1000);
+        }
+        return {
+          name,
+          availability: result.emptyWasSuccessful ? "available" : "unavailable",
+          ...(result.emptyWasSuccessful ? { version: result.version, endpoint: `urn:gh-aw:mcp-gateway:${name}`, toolListComplete: result.complete === true, tools: result.tools.map(tool => tool?.name) } : {}),
+        };
+      })
+    );
+    try {
+      const evidence = normalizeMCPInventory({ runId, runAttempt, servers });
+      if (!evidence) throw new Error(`${ERR_SYSTEM}: Invalid MCP inventory`);
+      writeSessionArtifact(path.join(logDir, "runtime-inventory.json"), [{ type: "mcp.inventory", data: { ...evidence } }]);
+    } catch {
+      core.warning("Gateway tool availability evidence is unavailable");
+    }
+    const emptyServers = servers.filter(server => !server.tools?.length).map(server => server.name);
+    if (emptyServers.length) {
+      const readHealth = () => httpGet(`http://localhost:${port}/health`, 1000).catch(() => undefined);
+      let health = await readHealth();
+      let unresolved = true;
+      if (health?.statusCode === 200 || health?.statusCode === 503) {
+        try {
+          const parsed = JSON.parse(health.body);
+          unresolved = emptyServers.some(name => parsed?.servers?.[name]?.status !== "error");
+        } catch {
+          core.debug("Could not parse MCP gateway health response");
+        }
+      }
+      const remainingMs = recheckDeadline - nowMs();
+      if (unresolved && remainingMs > 0) {
+        await sleep(remainingMs);
+        const finalHealth = await readHealth();
+        if (finalHealth?.statusCode === 200 || finalHealth?.statusCode === 503) {
+          try {
+            JSON.parse(finalHealth.body);
+            health = finalHealth;
+          } catch {
+            core.debug("Could not parse final MCP gateway health response");
+          }
+        }
+      }
+      if (health?.statusCode === 200 || health?.statusCode === 503) {
+        reportBackendStartupErrors(emptyServers, health.body, core, process.env.GITHUB_STEP_SUMMARY);
+      }
+    }
+  } catch {
+    core.warning("Gateway tool availability evidence is unavailable");
   }
 }
 
@@ -403,14 +525,39 @@ function writeGatewayStartupMarker(markerPath) {
 }
 
 /**
+ * Record runner-reported telemetry, not an attestation. Image IDs identify
+ * configuration blobs; only RepoDigests identify registry manifests.
+ */
+function recordGatewayContainerEvidence(logDir, env = process.env, inspect = args => execFileSync("docker", args, { encoding: "utf8", timeout: 5000, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "pipe"] }), write = writeGuardedFile) {
+  try {
+    const runId = env.GITHUB_RUN_ID || "";
+    const runAttempt = env.GITHUB_RUN_ATTEMPT || "";
+    if (!/^[1-9]\d*$/.test(runId) || !/^[1-9]\d*$/.test(runAttempt)) return;
+    if (!["github-hosted", "self-hosted"].includes(env.RUNNER_ENVIRONMENT || "")) return;
+    const container = JSON.parse(inspect(["container", "inspect", "--format", `{"imageId":{{json .Image}},"running":{{json .State.Running}},"owner":{{json (index .Config.Labels "${OWNER_LABEL}")}}}`, "awmg-mcpg"]));
+    if (container?.running !== true || typeof container.imageId !== "string" || container.imageId.length !== 71 || !/^sha256:[0-9a-f]{64}$/.test(container.imageId)) return;
+    if (env.RUNNER_ENVIRONMENT === "self-hosted" && (!/^[0-9a-f]{64}$/.test(env.GH_AW_DOCKER_OWNER || "") || container.owner !== env.GH_AW_DOCKER_OWNER)) return;
+    /** @type {{component: string, imageId: string, repoDigests: string[], runId: string, runAttempt: string, evidenceIntegrity: string}} */
+    const evidence = { component: "mcp-gateway", imageId: container.imageId, repoDigests: [], runId, runAttempt, evidenceIntegrity: "unverified" };
+    try {
+      const digests = JSON.parse(inspect(["image", "inspect", "--format", "{{json .RepoDigests}}", container.imageId]));
+      if (Array.isArray(digests)) evidence.repoDigests = [...new Set(digests.filter(value => typeof value === "string" && value.trim() === value && /^[a-z0-9][a-z0-9.:/_-]*@sha256:[0-9a-f]{64}$/.test(value)))].sort();
+    } catch {
+      // Local images may have an image ID without any registry manifest evidence.
+    }
+    write(path.join(logDir, "runtime-container.json"), Buffer.from(JSON.stringify(evidence)), { mode: 0o600 });
+  } catch {
+    // Optional evidence must not fail startup or expose Docker diagnostics.
+    core.warning("Gateway container runtime evidence is unavailable");
+  }
+}
+
+/**
  * Credential shapes that may appear in gateway stderr (bearer headers and
  * structured `key: value` / `"key": "value"` pairs). They are replaced before
  * the stderr is written to the workflow log.
  */
-const gatewayCredentialRedactions = [
-  { pattern: /(Bearer\s+)\S+/gi, replacement: "$1[REDACTED]" },
-  { pattern: /((?:agent[_-]?id|api[_-]?key|token|secret|password|authorization)"?\s*[:=]\s*"?)[^\s,}"]+/gi, replacement: "$1[REDACTED]" },
-];
+const gatewayCredentialRedactions = [{ pattern: /((?:agent[_-]?id|api[_-]?key|token|secret|password|authorization)"?\s*[:=]\s*"?)([^\s,}"]+)/gi, replacement: "[REDACTED]" }];
 const gatewayInternalProxyHosts = ["host.docker.internal", "awf-enclave-mcp"];
 
 /**
@@ -929,6 +1076,15 @@ async function main() {
   const runnerTemp = process.env.RUNNER_TEMP;
   const githubOutput = process.env.GITHUB_OUTPUT;
 
+  if (process.env.RUNNER_ENVIRONMENT === "self-hosted") {
+    try {
+      await validateDockerLease("assert", process.env, "awmg-mcpg");
+    } catch (err) {
+      setFailed(getErrorMessage(err));
+      return;
+    }
+  }
+
   // -----------------------------------------------------------------------
   // Validate required env vars
   // -----------------------------------------------------------------------
@@ -1066,7 +1222,11 @@ async function main() {
     setFailed(`${ERR_CONFIG}: Configuration is missing required 'gateway' section`);
     return;
   }
-  applyBuiltinMCPRunnerIdentity(configObj);
+  const rootless = isRootlessDockerDaemon();
+  if (rootless) {
+    core.info("Rootless Docker daemon detected; built-in MCP backends run as container root with all capabilities dropped");
+  }
+  applyBuiltinMCPRunnerIdentity(configObj, undefined, undefined, rootless);
   applyGatewayRuntimeTimeouts(configObj, process.env);
   const caMountArgs = prepareMCPServerCAs(configObj);
   mcpConfig = JSON.stringify(configObj);
@@ -1108,7 +1268,7 @@ async function main() {
   const healthRetryConfig = resolveGatewayHealthRetryConfig();
   const gatewayStartupStartedAt = nowMs();
   const startupDeadline = gatewayStartupStartedAt + healthRetryConfig.backendStartupTimeoutMs + MCP_GATEWAY_HEALTH_REGISTRATION_MARGIN_MS;
-  const { gatewayPid, stderrPath } = await startGatewayWithRetry(async sharedStartupDeadline => {
+  const { gatewayPid, stderrPath, safeOutputs } = await startGatewayWithRetry(async sharedStartupDeadline => {
     clearGatewayStartupMarker(gatewayStartupMarker);
 
     // Clean up any stale gateway container from a previous run on this runner.
@@ -1137,6 +1297,7 @@ async function main() {
     if (!cmd) {
       throw codedError("MCP_GATEWAY_DOCKER_COMMAND did not contain an executable command", ERR_CONFIG);
     }
+    args = addInvocationLabel(args);
     const gatewayEnv = { ...process.env };
     // Insert before all existing flags and the image, never into the command string.
     args.splice(1, 0, ...caMountArgs);
@@ -1274,16 +1435,18 @@ async function main() {
       core.info("Health response body: (empty)");
     }
 
+    let safeOutputs;
     if (succeeded) {
       printTiming(healthCheckStart, "Health check wait");
       const safeOutputsReadinessStart = nowMs();
       try {
-        await waitForSafeOutputsReadiness(configObj, gatewayPort, agentId, healthRetryConfig, gatewayStartupStartedAt);
+        safeOutputs = await waitForSafeOutputsReadiness(configObj, gatewayPort, agentId, healthRetryConfig, gatewayStartupStartedAt);
       } finally {
         printTiming(safeOutputsReadinessStart, "Safe outputs readiness wait");
       }
       core.info("Gateway is ready!");
       writeGatewayStartupMarker(gatewayStartupMarker);
+      recordGatewayContainerEvidence(logDir);
     } else {
       core.error("");
       core.error("ERROR: Gateway failed to become ready");
@@ -1364,8 +1527,9 @@ async function main() {
       }
       throw codedError("Gateway did not write output configuration");
     }
-    return { gatewayPid, stderrPath };
+    return { gatewayPid, stderrPath, safeOutputs };
   });
+  await recordGatewayInventory(configObj, gatewayPort, agentId, logDir, safeOutputs);
 
   // Restrict permissions
   try {
@@ -1434,7 +1598,7 @@ async function main() {
     core.info(`Using ${engineType} converter...`);
     const converterPath = path.join(runnerTemp || "", "gh-aw/actions", converterFile);
     try {
-      execFileSync("node", [converterPath], { stdio: "inherit", env: process.env, timeout: CONFIG_CONVERTER_TIMEOUT_MS });
+      execFileSync(process.env.GH_AW_NODE || process.execPath || "node", [converterPath], { stdio: "inherit", env: process.env, timeout: CONFIG_CONVERTER_TIMEOUT_MS });
     } catch (err) {
       stopGatewayProcess(gatewayPid);
       setFailed(getErrorMessage(err));
@@ -1496,15 +1660,12 @@ async function main() {
   // -----------------------------------------------------------------------
   core.info("Checking MCP server functionality...");
   const mcpCheckStart = nowMs();
-  const checkScript = path.join(runnerTemp || "", "gh-aw/actions/check_mcp_servers.sh");
+  const checkScript = path.join(runnerTemp || "", "gh-aw/actions/check_mcp_servers.cjs");
 
   if (fs.existsSync(checkScript)) {
     core.info("Running MCP server checks...");
-    // Pass agentId via MCP_GATEWAY_AGENT_ID env var (already set) rather than
-    // as a shell argument to avoid shell metacharacter injection risks.
-    const safePort = String(gatewayPort).replace(/[^0-9]/g, "");
     try {
-      execFileSync("bash", [checkScript, outputPath, `http://localhost:${safePort}`, process.env.MCP_GATEWAY_AGENT_ID || ""], {
+      execFileSync(process.execPath, [checkScript, outputPath], {
         stdio: "inherit",
         env: { ...process.env, GH_AW_MCP_OPTIONAL_SERVERS: optionalServerNames.join(",") },
         timeout: MCP_SERVER_CHECK_TIMEOUT_MS,
@@ -1617,14 +1778,30 @@ if (require.main === module) {
   });
 }
 
+/** @param {((dockerHost: string) => string) | undefined} [runDockerInfo] */
+function isRootlessDockerDaemon(runDockerInfo, dockerHost = `unix://${process.env.DOCKER_SOCK_PATH || "/var/run/docker.sock"}`) {
+  try {
+    const output = runDockerInfo
+      ? runDockerInfo(dockerHost)
+      : execFileSync("docker", ["--host", dockerHost, "info", "--format", "{{json .SecurityOptions}}"], { encoding: "utf8", timeout: CONTAINER_STATUS_TIMEOUT_MS, maxBuffer: 64 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+    const options = JSON.parse(output);
+    return Array.isArray(options) && options.some(option => typeof option === "string" && option.split(",", 1)[0] === "name=rootless");
+  } catch (err) {
+    const errorCode = err && typeof err === "object" && "code" in err && typeof err.code === "string" && /^[A-Z0-9_]{1,64}$/.test(err.code) ? ` (${err.code})` : "";
+    core.warning(`Docker daemon mode detection failed${errorCode}; assuming rootful Docker behavior.`);
+    return false;
+  }
+}
+
 /**
  * Backend containers do not inherit the gateway container's Docker user.
  * Keep private logs and staged assets runner-owned for redaction and upload.
  * @param {Record<string, unknown>} config
  * @param {number | undefined} [uid]
  * @param {number | undefined} [gid]
+ * @param {boolean} [rootless]
  */
-function applyBuiltinMCPRunnerIdentity(config, uid = process.geteuid?.(), gid = process.getegid?.()) {
+function applyBuiltinMCPRunnerIdentity(config, uid = process.geteuid?.(), gid = process.getegid?.(), rootless = false) {
   const servers = config.mcpServers;
   if (!servers || typeof servers !== "object") return;
   for (const [name, server] of Object.entries(servers)) {
@@ -1635,25 +1812,35 @@ function applyBuiltinMCPRunnerIdentity(config, uid = process.geteuid?.(), gid = 
       throw codedError(`Invalid ${name} container arguments`, ERR_CONFIG);
     }
     // Docker parses any suffix after -u as a username or UID, including -uroot.
-    if (args.some(arg => arg === "--user" || arg === "-u" || arg.startsWith("--user=") || (arg.startsWith("-u") && !arg.startsWith("--")))) continue;
-    if (!Number.isSafeInteger(uid) || !Number.isSafeInteger(gid) || uid === undefined || gid === undefined || uid < 0 || gid < 0) {
+    const hasExplicitUser = args.some(arg => arg === "--user" || arg === "-u" || arg.startsWith("--user=") || (arg.startsWith("-u") && !arg.startsWith("--")));
+    if (hasExplicitUser && name !== "agenticworkflows") continue;
+    if (!hasExplicitUser && !rootless && (!Number.isSafeInteger(uid) || !Number.isSafeInteger(gid) || uid === undefined || gid === undefined || uid < 0 || gid < 0)) {
       throw codedError(`Runner identity is required for the ${name} container`, ERR_CONFIG);
     }
     const env = "env" in server ? server.env : {};
     if (!env || typeof env !== "object" || Array.isArray(env)) {
       throw codedError(`Invalid ${name} container environment`, ERR_CONFIG);
     }
+    // Rootless Docker maps container root to the daemon's host user.
+    const identityArgs = rootless ? ["--user", "0:0", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"] : ["--user", `${uid}:${gid}`];
     Object.assign(server, {
-      args: [...args, "--user", `${uid}:${gid}`],
-      // /tmp is private to this backend container; /root is not writable as the runner.
-      env: { HOME: "/tmp", ...env },
+      ...(hasExplicitUser ? {} : { args: [...args, ...identityArgs] }),
+      // Use a writable, container-local home without exposing the host home.
+      env: {
+        ...(hasExplicitUser ? {} : { HOME: "/tmp" }),
+        ...env,
+        // Use the same bind mount as the agent for the logs file_path handoff.
+        ...(name === "agenticworkflows" ? { GH_AW_MCP_LOGS_REPORT_DIR: "/tmp/gh-aw" } : {}),
+      },
     });
   }
 }
 
 module.exports = {
   resolveMCPConfigExpressions,
+  addInvocationLabel,
   applyBuiltinMCPRunnerIdentity,
+  isRootlessDockerDaemon,
   applyOTLPIgnoreIfMissing,
   clearGatewayStartupMarker,
   createGatewayStderrPath,
@@ -1681,8 +1868,10 @@ module.exports = {
   resolveCopilotConfigPaths,
   validateGatewayAgentIdentifiers,
   waitForSafeOutputsReadiness,
+  reportBackendStartupErrors,
   retryGatewayStartup,
   startGatewayWithRetry,
   httpGet,
   writeGatewayStartupMarker,
+  recordGatewayContainerEvidence,
 };

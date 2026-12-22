@@ -36,14 +36,14 @@ tools:
   agentic-workflows:
   bash:
     - "*"
-features:
-  gh-aw-detection: true
 steps:
   - name: Setup Python
     uses: actions/setup-python@v7.1.0
     with:
       python-version: "3.12"
   - name: Setup local chart workspace
+    network:
+      allowed: []
     run: |
       mkdir -p /tmp/gh-aw/token-audit/charts /tmp/gh-aw/token-audit/site-packages
   - name: Install Python chart dependencies

@@ -26,6 +26,7 @@ const HARNESS_FAILURE_CLASSES = new Set([
   "null_type_tool_call",
   "no_auth_info",
   "authentication_failed",
+  "transient_error",
   "sdk_session_idle_timeout",
   "mcp_gateway_shutdown",
   "permission_denied",
@@ -49,6 +50,7 @@ const HARNESS_FAILURE_CLASSES = new Set([
   "unsupported_model_tools",
   "invalid_request",
   "startup_error",
+  "agent_time_limit_exceeded",
 ]);
 
 /** @param {unknown} value @returns {value is Record<string, any>} */

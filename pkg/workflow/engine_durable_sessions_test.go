@@ -31,6 +31,16 @@ func TestCompileDurableBuiltinEngines(t *testing.T) {
 				lock, err := os.ReadFile(filepath.Join(dir, "continuable.lock.yml"))
 				require.NoError(t, err)
 				text := string(lock)
+				agent := extractJobSection(text, "agent")
+				const marker = `export GH_AW_AWF_EXECUTION_COMPONENT="agent"`
+				require.Equal(t, 1, strings.Count(agent, marker))
+				assertStepOrderInSection(t, agent, "id: agentic_execution", marker, "id: stage_durable_files")
+				if strings.Contains(agent, "GH_AW_AWF_ENGINE_NAME=") {
+					assertStepOrderInSection(t, agent, marker, "GH_AW_AWF_ENGINE_NAME=")
+				}
+				assertStepOrderInSection(t, extractJobSection(text, "agent"),
+					"id: durable_checkpoint", "id: agentic_execution", "id: stage_durable_files",
+					"id: redact_secrets", "id: validate_durable_checkpoint", "id: upload_durable_checkpoint")
 				for _, expected := range []string{"Restore durable workflow state", "Stage durable session files", "Upload durable checkpoint artifact", "GH_AW_DURABLE_RESUMED", "TRACEPARENT:", "Generate usage activity summary and unified session", "GH_AW_DURABLE_ENGINE:"} {
 					require.Contains(t, text, expected)
 				}
@@ -47,7 +57,7 @@ func TestCompileDurableBuiltinEngines(t *testing.T) {
 				require.NotContains(t, text, "Install Pi durable")
 				require.NotContains(t, text, "pi_durable_")
 				if engine == "copilot" {
-					require.Contains(t, text, "Collect Copilot durable session files")
+					assertStepOrderInSection(t, agent, marker, "Collect Copilot durable session files")
 					require.Contains(t, text, "steps.capture_durable_sessions.outcome == 'success'")
 					require.Contains(t, text, "Scope Copilot session logs to current run")
 				} else {
@@ -61,19 +71,64 @@ func TestCompileDurableBuiltinEngines(t *testing.T) {
 	}
 }
 
+type durablePreparationEngine struct {
+	*configRenderingEngine
+	plan  *DurableExecutionPlan
+	calls int
+}
+
+func (e *durablePreparationEngine) GetDurableExecutionPlan(*WorkflowData, string) (*DurableExecutionPlan, error) {
+	e.calls++
+	return e.plan, nil
+}
+
+func TestDurableAgentPreparation(t *testing.T) {
+	c := newJobBuilderCompiler()
+	engine := &durablePreparationEngine{configRenderingEngine: newConfigRenderingEngine(nil)}
+	require.NoError(t, c.engineRegistry.Register(engine))
+	data := &WorkflowData{Engine: &EngineConfig{ID: engine.GetID(), Durable: &DurableConfig{RetentionDays: 7}}}
+	prepare := func() (*preparedAgent, error) {
+		return c.generateEngineInstallAndPreAgentSteps(c.builderInputs(), &strings.Builder{}, data, nil, nil, false, nil)
+	}
+	_, err := prepare()
+	require.ErrorContains(t, err, "incomplete durable execution plan")
+	engine.plan = &DurableExecutionPlan{ExecutionSteps: []GitHubActionStep{{"      - name: Continue session"}}}
+	_, err = prepare()
+	require.ErrorContains(t, err, "requires engine-declared session files")
+
+	engine.plan.Files = []string{"/tmp/gh-aw/agent/example/sessions"}
+	engine.calls = 0
+	agent, err := prepare()
+	require.NoError(t, err)
+	require.Same(t, engine.plan, agent.durablePlan)
+
+	// Preparing a different job must not clear the first agent's execution steps.
+	ordinary := &WorkflowData{Engine: &EngineConfig{ID: engine.GetID()}}
+	other, err := c.generateEngineInstallAndPreAgentSteps(c.builderInputs(), &strings.Builder{}, ordinary, nil, nil, false, nil)
+	require.NoError(t, err)
+	require.Nil(t, other.durablePlan)
+	var execution strings.Builder
+	c.generateEngineExecutionSteps(c.engineBinding, &execution, agent, constants.AgentStdioLogPath)
+	require.Equal(t, "      - name: Continue session\n", execution.String())
+	require.Equal(t, 1, engine.calls)
+}
+
 func TestDurableBuiltinSessionDeclarations(t *testing.T) {
 	registry := NewEngineRegistry()
 	for _, id := range []string{"copilot", "claude", "codex", "gemini", "agy", "pi"} {
 		t.Run(id, func(t *testing.T) {
 			engine, err := registry.GetEngine(id)
 			require.NoError(t, err)
-			data := &WorkflowData{WorkflowID: "test", AI: id, EngineConfig: &EngineConfig{ID: id, Durable: &DurableConfig{RetentionDays: 7}}}
+			data := &WorkflowData{WorkflowID: "test", Engine: &EngineConfig{ID: id, Durable: &DurableConfig{RetentionDays: 7}}}
 			plan, err := engine.GetDurableExecutionPlan(data, constants.AgentStdioLogPath)
 			require.NoError(t, err)
 			require.NoError(t, validateDurableFiles(plan.Files))
 			require.NotEmpty(t, plan.Files)
 			require.Empty(t, plan.InstallationSteps)
 			require.NotEmpty(t, plan.ExecutionSteps)
+			for _, step := range plan.ExecutionSteps {
+				require.NotContains(t, strings.Join(step, "\n"), agentExecutionEvidencePath)
+			}
 			require.NotContains(t, plan.Files, durableSessionDirectory(id)+"/capture-offset.json")
 			for _, file := range plan.Files {
 				require.True(t, strings.HasPrefix(file, durableSessionDirectory(id)+"/"))
@@ -81,10 +136,10 @@ func TestDurableBuiltinSessionDeclarations(t *testing.T) {
 				require.NotContains(t, file, "config.toml")
 			}
 
-			data.EngineConfig.Args = []string{"--custom-supported-flag"}
+			data.Engine.Args = []string{"--custom-supported-flag"}
 			_, err = engine.GetDurableExecutionPlan(data, constants.AgentStdioLogPath)
 			require.NoError(t, err)
-			data.EngineConfig.Driver = "custom.cjs"
+			data.Engine.Driver = "custom.cjs"
 			_, err = engine.GetDurableExecutionPlan(data, constants.AgentStdioLogPath)
 			require.ErrorContains(t, err, "drivers")
 		})
@@ -113,18 +168,17 @@ func TestDurableThreatDetectionStartsFresh(t *testing.T) {
 	for _, id := range []string{"copilot", "claude", "codex", "pi"} {
 		t.Run(id, func(t *testing.T) {
 			data := &WorkflowData{
-				AI: id,
-				EngineConfig: &EngineConfig{
+				Engine: &EngineConfig{
 					ID: id, Durable: &DurableConfig{RetentionDays: 7},
 				},
 				SafeOutputs: &SafeOutputsConfig{ThreatDetection: &ThreatDetectionConfig{}},
 			}
-			detection := buildExternalDetectorWorkflowData(data, id)
-			require.Nil(t, detection.EngineConfig.Durable, "detection must not inherit the primary agent's continuation")
-			text := strings.Join(NewCompiler().buildDetectionEngineExecutionStep(data), "")
+			detection := bundledDetectorSetup(data, id)
+			require.Nil(t, detection.EngineConfig().Durable, "detection must not inherit the primary agent's continuation")
+			text := strings.Join(newJobBuilderCompiler().buildExternalDetectorExecutionStep(data), "")
 			require.NotContains(t, text, "GH_AW_DURABLE_STORAGE")
 			require.NotContains(t, text, durableSessionDirectory(id))
-			require.NotNil(t, data.EngineConfig.Durable)
+			require.NotNil(t, data.Engine.Durable)
 		})
 	}
 }

@@ -1,8 +1,7 @@
 package types
 
 // BaseMCPServerConfig contains the shared fields common to all MCP server configurations.
-// This base type is embedded by both parser.MCPServerConfig and workflow.MCPServerConfig
-// to eliminate duplication while allowing each to have domain-specific fields and struct tags.
+// Both MCPServerConfig and parser.RegistryMCPServerConfig embed it.
 type BaseMCPServerConfig struct {
 	// Common execution fields
 	Command string            `json:"command,omitempty" yaml:"command,omitempty"` // Command to execute (for stdio mode)
@@ -26,13 +25,30 @@ type BaseMCPServerConfig struct {
 	Mounts         []string `json:"mounts,omitempty" yaml:"mounts,omitempty"`                 // Volume mounts for container (format: "source:dest:mode")
 }
 
+// MCPServerConfig holds a custom MCP declaration before startup normalization.
+// For compatibility, direct YAML encoding nests the base under basemcpserverconfig,
+// while JSON uses Go names for the additional fields (e.g. GuardPolicies).
+// Use mcpconfig.ReadDeclaration for flat authored settings instead.
+type MCPServerConfig struct {
+	BaseMCPServerConfig
+
+	Mode          string         `yaml:"mode,omitempty"`
+	Toolsets      []string       `yaml:"toolsets,omitempty"`
+	GuardPolicies map[string]any `yaml:"guard-policies,omitempty"`
+	CustomFields  map[string]any `yaml:",inline"`
+}
+
 // MCPAuthConfig represents upstream authentication configuration for an HTTP MCP server.
 // When configured, the gateway dynamically acquires tokens and injects them as Authorization
-// headers on every outgoing request. Currently only GitHub Actions OIDC is supported.
+// headers on every outgoing request.
 type MCPAuthConfig struct {
 	// Type is the authentication type. Currently only "github-oidc" is supported.
 	Type string `json:"type" yaml:"type"`
-	// Audience is the intended audience (aud claim) for the OIDC token.
-	// If omitted, defaults to the server's url field.
-	Audience string `json:"audience,omitempty" yaml:"audience,omitempty"`
+	// Audience defaults to the server URL for direct OIDC or Azure's exchange audience.
+	Audience      string `json:"audience,omitempty" yaml:"audience,omitempty"`
+	Provider      string `json:"provider,omitempty" yaml:"provider,omitempty"`
+	AzureTenantID string `json:"azure-tenant-id,omitempty" yaml:"azure-tenant-id,omitempty"`
+	AzureClientID string `json:"azure-client-id,omitempty" yaml:"azure-client-id,omitempty"`
+	AzureScope    string `json:"azure-scope,omitempty" yaml:"azure-scope,omitempty"`
+	AzureCloud    string `json:"azure-cloud,omitempty" yaml:"azure-cloud,omitempty"`
 }

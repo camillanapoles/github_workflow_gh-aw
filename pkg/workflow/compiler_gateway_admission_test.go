@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/observability"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -41,7 +42,9 @@ jobs:
     if: ${{ always() || true }}
 `), "version-check.md")
 	require.NoError(t, err)
-	output, err := compiler.CompileToYAML(data, "version-check.md")
+
+	run := compiler.testBuild(t, data, compiler.inputsFor("version-check.md"))
+	output, err := run.compileToYAML(workflowForCompile(data))
 	require.NoError(t, err)
 	var compiled struct {
 		Jobs map[string]struct {
@@ -76,8 +79,10 @@ jobs:
 	assert.Equal(t, "${{ secrets.GH_AW_GATEWAY_OIDC_AUDIENCE || vars.GH_AW_GATEWAY_OIDC_AUDIENCE }}", verify.Env["GH_AW_GATEWAY_OIDC_AUDIENCE"])
 	assert.Equal(t, "${{ github.workflow_sha }}", verify.Env["GH_AW_GATEWAY_WORKFLOW_SHA"])
 	assert.Equal(t, "${{ github.workflow_ref }}", verify.Env["GH_AW_GATEWAY_WORKFLOW_REF"])
-	require.Regexp(t, "^[a-f0-9]{64}$", data.FrontmatterHash)
-	assert.Equal(t, data.FrontmatterHash, verify.Env["GH_AW_GATEWAY_WORKFLOW_HASH"])
+	require.NotNil(t, run.compileState.hashes)
+	hash := run.compileState.hashes.frontmatter
+	require.Regexp(t, "^[a-f0-9]{64}$", hash)
+	assert.Equal(t, hash, verify.Env["GH_AW_GATEWAY_WORKFLOW_HASH"])
 	assert.Equal(t, ".github/workflows/version-check.lock.yml", verify.Env["GH_AW_GATEWAY_WORKFLOW_PATH"])
 	assert.Equal(t, "${{ github.run_id }}", verify.Env["GH_AW_GATEWAY_RUN_ID"])
 	assert.Equal(t, "${{ github.run_attempt }}", verify.Env["GH_AW_GATEWAY_RUN_ATTEMPT"])
@@ -127,38 +132,45 @@ func TestGatewayAdmissionJobCannotBeCustomized(t *testing.T) {
 func TestGatewayAdmissionSetupDoesNotMintOtherCredentials(t *testing.T) {
 	for _, mode := range []ActionMode{ActionModeRelease, ActionModeScript} {
 		t.Run(string(mode), func(t *testing.T) {
-			compiler := newWebhookCompiler()
-			compiler.SetActionMode(mode)
-			compiler.jobManager = NewJobManager()
+			compiler := withTestJobs(newWebhookCompiler())
+			compiler.actionMode = mode
+
 			data := &WorkflowData{
-				Name: "configured", WorkflowID: "configured",
-				FrontmatterHash:      strings.Repeat("a", 64),
-				WebhookSubscriptions: []WebhookSubscription{{Event: "projects_v2_item"}},
-				ParsedFrontmatter: &FrontmatterConfig{
-					Observability: &ObservabilityConfig{OTLP: &OTLPConfig{
-						GitHubApp: &OTLPGitHubAppConfig{Audience: "https://example.com/collector"},
-					}},
+				DisplayName: "configured",
+				WorkflowID:  "configured",
+				Document:    WorkflowDocument{FrontmatterHash: strings.Repeat("a", 64)},
+				Connectors:  ConnectorState{WebhookSubscriptions: []WebhookSubscription{{Event: "projects_v2_item"}}},
+				Observability: observability.Resolved{
+					State:     observability.StateConfigured,
+					Endpoints: []observability.ResolvedEndpoint{{URL: "https://example.com/collector"}},
+					GitHubApp: &observability.GitHubAppAuth{Audience: "https://example.com/collector"},
 				},
 			}
 
-			require.NoError(t, compiler.addGatewayAdmissionJob(data))
-			compiler.ensureOTLPOIDCJobPermissions(data)
+			require.NoError(t, compiler.addGatewayAdmissionJob(compiler.engineBinding, compiler.jobManager, data))
+			compiler.jobManager.ensureOTLPOIDCJobPermissions()
 			job, exists := compiler.jobManager.GetJob(gatewayAdmissionJobName)
 			require.True(t, exists)
-			steps := strings.Join(job.Steps, "")
+			requireSetupParity(t, job)
+			steps := strings.Join(job.stepFragments(), "")
 			assert.NotContains(t, steps, "mint-otlp-oidc-token")
 			assert.NotContains(t, steps, "https://example.com/collector")
 			assert.NotContains(t, steps, "create-github-app-token")
-			assert.Contains(t, job.Permissions, "id-token: write")
+			if mode.IsScript() {
+				assert.Contains(t, steps, "if: always()\n        run: |\n          bash \"${GH_AW_ACTIONS_SOURCE_DIR}/actions/setup/clean.sh\"")
+			} else {
+				assert.NotContains(t, steps, "Clean Scripts")
+			}
+			assert.Contains(t, job.Permissions.RenderToYAML(), "id-token: write")
 		})
 	}
 }
 
 func TestGatewayAdmissionRequiresCompiledFrontmatterHash(t *testing.T) {
-	compiler := newWebhookCompiler()
-	err := compiler.addGatewayAdmissionJob(&WorkflowData{
-		WorkflowID:           "missing-hash",
-		WebhookSubscriptions: []WebhookSubscription{{Event: "projects_v2_item"}},
+	compiler := withTestJobs(newWebhookCompiler())
+	err := compiler.addGatewayAdmissionJob(compiler.engineBinding, compiler.jobManager, &WorkflowData{
+		WorkflowID: "missing-hash",
+		Connectors: ConnectorState{WebhookSubscriptions: []WebhookSubscription{{Event: "projects_v2_item"}}},
 	})
 	require.ErrorContains(t, err, "compiler-generated frontmatter hash")
 }

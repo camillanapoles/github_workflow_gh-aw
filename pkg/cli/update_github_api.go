@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,7 +15,7 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/ctxutil"
 	"github.com/github/gh-aw/pkg/gitutil"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 type updateGitHubClientKey struct{}
@@ -36,7 +35,7 @@ func withUpdateGitHubClient(ctx context.Context, verbose bool) context.Context {
 	}
 	finish := ctxutil.StartOperation(ctx, "GitHub API client setup")
 	opts := api.ClientOptions{
-		Host:    workflow.GitHubCLIHost(),
+		Host:    ghcli.GitHubCLIHost(),
 		Timeout: constants.DefaultHTTPClientTimeout,
 	}
 	if rollout := orgRolloutFromContext(ctx); rollout != nil && rollout.worker && rollout.cacheDir != "" {
@@ -89,7 +88,7 @@ func (c *updateGitHubClient) request(ctx context.Context, client *api.RESTClient
 			err = errors.Join(err, fmt.Errorf("closing GitHub response for %s: %w", endpoint, closeErr))
 		}
 	}()
-	body, err = io.ReadAll(response.Body)
+	body, err = readLimitedBody(response.Body, maxHTTPAPIResponseBytes)
 	if err != nil {
 		return nil, nil, err
 	}

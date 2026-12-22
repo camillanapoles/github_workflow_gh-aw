@@ -16,6 +16,27 @@ function require(id) {
   if (id !== "./handle_agent_failure.cjs") return exports;
   return Object.fromEntries(
     Object.entries(exports).map(([name, value]) => {
+      if (name === "main")
+        return [
+          name,
+          async (...args) => {
+            const issues = global.github?.rest?.issues;
+            const search = global.github?.rest?.search?.issuesAndPullRequests;
+            if (issues && search && !issues.listForRepo) {
+              const listed = new Map();
+              issues.listForRepo = vi.fn(async ({ page, per_page }) => {
+                const result = await search({ q: `is:issue is:open "gh-aw-agentic-workflow:" "workflow_id: ${process.env.GH_AW_WORKFLOW_ID || "test-workflow"}" in:body`, page, per_page });
+                const items = result.data.items.map(item => ({ state: "open", ...item }));
+                for (const item of items) listed.set(item.number, item);
+                return { data: items };
+              });
+              issues.get ||= vi.fn(async ({ issue_number }) => ({ data: listed.get(issue_number) }));
+              issues.listComments ||= vi.fn(async () => ({ data: [] }));
+              issues.update ||= vi.fn(async request => ({ data: request }));
+            }
+            return value(...args);
+          },
+        ];
       if (typeof value !== "function" || !/^build.*Context$/.test(name)) return [name, value];
       return [
         name,
@@ -301,6 +322,159 @@ describe("handle_agent_failure", () => {
     });
   });
 
+  describe("deleted PR head during workflow run", () => {
+    let pr;
+    let run;
+    let events;
+    let output;
+    let jobs;
+
+    beforeEach(() => {
+      const head = { ref: "feature/branch", repo: { id: 17, name: "fork", owner: { login: "contributor" } } };
+      global.context = { repo: { owner: "owner", repo: "repo" }, eventName: "pull_request", runId: 123, payload: { pull_request: { number: 42, head } } };
+      pr = { state: "closed", closed_at: "2026-10-03T12:00:01Z", head };
+      run = { run_started_at: "2026-10-03T11:59:58Z" };
+      events = [{ event: "head_ref_deleted", created_at: "2026-10-03T12:00:01Z" }];
+      vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-10-03T12:00:05Z"));
+      const listEvents = vi.fn();
+      const listJobsForWorkflowRun = vi.fn();
+      jobs = [{ id: 456, name: "agent", conclusion: "success" }];
+      global.github = {
+        paginate: vi.fn(async request => (request === listJobsForWorkflowRun ? jobs : events)),
+        rest: {
+          pulls: { get: vi.fn(async () => ({ data: pr })) },
+          actions: { getWorkflowRun: vi.fn(async () => ({ data: run })), listJobsForWorkflowRun },
+          search: { issuesAndPullRequests: vi.fn().mockResolvedValue({ data: { total_count: 0, items: [] } }) },
+          issues: { listEvents, create: vi.fn().mockRejectedValue(new Error("stop after capturing issue")) },
+        },
+      };
+      output = {
+        success: true,
+        items: [{ type: "report_incomplete", reason: "missing_terminal_safe_output" }],
+        collectorEmptyOutputCause: "missing_terminal_safe_output",
+        collectorFailureCause: "missing_terminal_safe_output",
+      };
+      vi.spyOn(require("./load_agent_output.cjs"), "loadAgentOutput").mockImplementation(() => output);
+      vi.stubEnv("GH_AW_AGENT_CONCLUSION", "success");
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    });
+
+    it("keeps issue-only reporting independent of optional PR metadata", async () => {
+      vi.stubEnv("GH_AW_ISSUE_ONLY", "true");
+      await main();
+      expect(global.github.rest.pulls.get).not.toHaveBeenCalled();
+      expect(global.github.rest.search.issuesAndPullRequests).not.toHaveBeenCalledWith(expect.objectContaining({ q: expect.stringContaining("is:pr") }));
+      expect(global.github.rest.issues.create).toHaveBeenCalled();
+      expect(global.core.setFailed).toHaveBeenCalled();
+    });
+
+    it.each(["during agent", "before agent", "after agent"])("does not fail for a confirmed deleted fork head %s", async timing => {
+      if (timing === "before agent") {
+        pr.closed_at = "2026-10-03T11:59:59Z";
+        events[0].created_at = "2026-10-03T11:59:59Z";
+      }
+      if (timing === "after agent") {
+        pr.closed_at = "2026-10-03T12:00:03Z";
+        events[0].created_at = "2026-10-03T12:00:03Z";
+      }
+      await main();
+      expect(global.github.paginate).toHaveBeenCalledWith(global.github.rest.issues.listEvents, { owner: "owner", repo: "repo", issue_number: 42, per_page: 100 });
+      expect(global.github.rest.actions.getWorkflowRun).toHaveBeenCalledWith({ owner: "owner", repo: "repo", run_id: 123 });
+      expect(global.core.setFailed).not.toHaveBeenCalled();
+      expect(global.github.rest.issues.create).not.toHaveBeenCalled();
+      expect(global.core.info).toHaveBeenCalledWith(expect.stringContaining("skipping missing completion failure"));
+      expect(global.core.debug).toHaveBeenCalledWith(expect.stringContaining('PR head deletion confirmed: {"startedAt":'));
+      expect(global.core.debug).toHaveBeenCalledWith(expect.stringContaining('"closureWithinRun":true,"deletionWithinRun":true'));
+      expect(global.core.warning).not.toHaveBeenCalledWith(expect.stringContaining("Error in handle_agent_failure"));
+    });
+
+    it.each([
+      "open PR",
+      "closed before run",
+      "closed after run",
+      "missing run timing",
+      "different head",
+      "deletion before run",
+      "deletion after run",
+      "restored branch",
+      "missing deletion event",
+      "invalid event time",
+      "event access denied",
+      "not a PR",
+      "driver crash",
+      "agent-authored report",
+      "mixed reports",
+    ])("preserves missing completion failure for %s", async scenario => {
+      if (scenario === "open PR") pr.state = "open";
+      if (scenario === "closed before run") pr.closed_at = "2026-10-03T11:59:57Z";
+      if (scenario === "closed after run") pr.closed_at = "2026-10-03T12:00:06Z";
+      if (scenario === "missing run timing") delete run.run_started_at;
+      if (scenario === "different head") pr.head = { ...pr.head, ref: "other" };
+      if (scenario === "deletion before run") events[0].created_at = "2026-10-03T11:59:57Z";
+      if (scenario === "deletion after run") events[0].created_at = "2026-10-03T12:00:06Z";
+      if (scenario === "restored branch") events.push({ event: "head_ref_restored", created_at: "2026-10-03T12:00:02Z" });
+      if (scenario === "missing deletion event") events = [];
+      if (scenario === "invalid event time") events[0].created_at = "invalid";
+      if (scenario === "event access denied")
+        global.github.paginate.mockImplementation(async request => {
+          if (request === global.github.rest.issues.listEvents) throw new Error("Forbidden");
+          return events;
+        });
+      if (scenario === "not a PR") global.context.eventName = "push";
+      if (scenario === "driver crash") output.collectorFailureCause = "driver_crash";
+      if (scenario === "agent-authored report") {
+        delete output.collectorEmptyOutputCause;
+        delete output.collectorFailureCause;
+      }
+      if (scenario === "mixed reports") output.items.push({ type: "report_incomplete", reason: "mcp_crash" });
+      await main();
+      expect(global.core.setFailed).toHaveBeenCalled();
+      expect(global.core.info).not.toHaveBeenCalledWith(expect.stringContaining("skipping missing completion failure"));
+      if (scenario === "event access denied") {
+        expect(global.core.warning).toHaveBeenCalledWith(expect.stringContaining("Could not confirm deleted PR head branch during workflow run: Forbidden"));
+      } else if (!["driver crash", "agent-authored report", "mixed reports"].includes(scenario)) {
+        expect(global.core.debug).toHaveBeenCalledWith(expect.stringContaining("PR head deletion not confirmed:"));
+      }
+    });
+
+    it("still reports independent failures", async () => {
+      vi.stubEnv("GH_AW_SECRET_VERIFICATION_RESULT", "failed");
+      await main();
+      expect(global.core.info).toHaveBeenCalledWith(expect.stringContaining("skipping missing completion failure"));
+      expect(global.core.info).not.toHaveBeenCalledWith(expect.stringContaining("skipping failure handling"));
+      expect(global.core.warning).not.toHaveBeenCalledWith(expect.stringContaining("Error in handle_agent_failure"));
+      expect(global.github.rest.issues.create).toHaveBeenCalledOnce();
+    });
+
+    it("preserves the failure when the jobs API is unavailable", async () => {
+      global.github.paginate.mockImplementation(async request => {
+        if (request === global.github.rest.actions.listJobsForWorkflowRun) throw Object.assign(new Error("Forbidden"), { status: 403 });
+        return events;
+      });
+      await main();
+      expect(global.core.info).not.toHaveBeenCalledWith(expect.stringContaining("skipping missing completion failure"));
+      expect(global.core.setFailed).toHaveBeenCalled();
+    });
+
+    it("preserves the failure when secret redaction fails", async () => {
+      jobs = [{ id: 456, name: "agent", conclusion: "failure", steps: [{ name: "Redact secrets in logs", conclusion: "failure" }] }];
+      await main();
+      expect(global.core.info).not.toHaveBeenCalledWith(expect.stringContaining("skipping missing completion failure"));
+      expect(global.core.setFailed).toHaveBeenCalled();
+    });
+
+    it("preserves the failure when job diagnostics disagree with the agent conclusion", async () => {
+      jobs = [{ id: 456, name: "agent", conclusion: "failure", steps: [{ name: "Execute agent", conclusion: "failure" }] }];
+      await main();
+      expect(global.core.info).not.toHaveBeenCalledWith(expect.stringContaining("skipping missing completion failure"));
+      expect(global.core.setFailed).toHaveBeenCalled();
+    });
+  });
+
   describe("invalidated PR merge-ref checkout", () => {
     const closedAt = "2026-10-03T12:00:00Z";
     const checkoutCompletedAt = "2026-10-03T12:00:01Z";
@@ -340,6 +514,18 @@ describe("handle_agent_failure", () => {
           issues: { create: vi.fn() },
         },
       };
+    });
+
+    it("checks inherited merge-ref invalidation with Issues-only credentials", async () => {
+      vi.stubEnv("GH_AW_ISSUE_ONLY", "true");
+      global.github.rest.issues.get = vi.fn().mockResolvedValue({ data: { state: "closed", closed_at: closedAt } });
+      try {
+        expect(await require("./handle_agent_failure.cjs").isInvalidatedPRMergeCheckout()).toBe(true);
+        expect(global.github.rest.issues.get).toHaveBeenCalledWith({ owner: "owner", repo: "repo", issue_number: 42 });
+        expect(getPR).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
 
     it.each([0, 1, 2])("preserves native checkout invalidation reporting with %i queue Claims instead of using Work payload issue numbers", async count => {
@@ -1007,7 +1193,7 @@ describe("handle_agent_failure", () => {
     it("explains the incomplete handoff without exposing agent diagnostic details", () => {
       const rendered = buildReportIncompleteContext([{ type: "report_incomplete", reason: "infrastructure_error", details: "agent-generated diagnostic" }]);
       expect(rendered).toContain("completion could not be confirmed");
-      expect(rendered).toContain("Treat the agent-declared reason as a lead, not a confirmed root cause");
+      expect(rendered).toContain("Treat any agent-declared reason as a lead, not a confirmed root cause");
       expect(rendered).toContain("agent diagnostic details are excluded");
       expect(rendered).not.toContain("agent-generated");
       expect(rendered).toContain("infrastructure_error");
@@ -1411,7 +1597,7 @@ describe("handle_agent_failure", () => {
       try {
         await main();
 
-        expect(capturedIssueBody).toContain("> Generated from [Test Workflow](https://github.com/owner/repo/actions/runs/123456) · sonnet46 · \\~2 AIC · ⊞ 900");
+        expect(capturedIssueBody).toContain("> Generated from [Test Workflow](https://github.com/owner/repo/actions/runs/123456) · claude-sonnet-4.6 · \\~2 AIC · ⊞ 900");
       } finally {
         delete process.env.GH_AW_AIC;
         delete process.env.GH_AW_AMBIENT_CONTEXT;
@@ -1543,7 +1729,7 @@ describe("handle_agent_failure", () => {
     it("reuses terminal-output issues by workflow and classified cause instead of volatile categories", () => {
       const { isReusableFailureIssue } = require("./handle_agent_failure.cjs");
       const body = buildExistingIssueBody({
-        branch: "feature/old",
+        branch: "",
         categories: ["engine_driver_failure", "report_incomplete"],
         failureCause: "engine_outage",
       });
@@ -1551,6 +1737,7 @@ describe("handle_agent_failure", () => {
       expect(
         isReusableFailureIssue(body, {
           workflowId: "test-workflow",
+          branch: "",
           failureCategories: ["engine_driver_failure", "report_incomplete", "http_500_response_error"],
           failureCause: "engine_outage",
         })
@@ -1558,6 +1745,7 @@ describe("handle_agent_failure", () => {
       expect(
         isReusableFailureIssue(body, {
           workflowId: "test-workflow",
+          branch: "",
           failureCategories: ["engine_driver_failure", "report_incomplete"],
           failureCause: "request_rejection",
         })
@@ -1572,10 +1760,10 @@ describe("handle_agent_failure", () => {
     ])("reuses incomplete reports when supplemental diagnostics differ: %j", ({ existingCategories, currentCategories }) => {
       const { isReusableFailureIssue } = require("./handle_agent_failure.cjs");
       const body = buildExistingIssueBody({ categories: existingCategories });
-      expect(isReusableFailureIssue(body, { workflowId: "test-workflow", failureCategories: currentCategories })).toBe(true);
-      expect(isReusableFailureIssue(body, { workflowId: "other-workflow", failureCategories: currentCategories })).toBe(false);
-      expect(isReusableFailureIssue(body, { workflowId: "test-workflow", failureCategories: [...currentCategories, "mcp_policy_error"].sort() })).toBe(false);
-      expect(isReusableFailureIssue(body, { workflowId: "test-workflow", failureCategories: ["missing_tool"] })).toBe(false);
+      expect(isReusableFailureIssue(body, { workflowId: "test-workflow", branch: "", failureCategories: currentCategories })).toBe(true);
+      expect(isReusableFailureIssue(body, { workflowId: "other-workflow", branch: "", failureCategories: currentCategories })).toBe(false);
+      expect(isReusableFailureIssue(body, { workflowId: "test-workflow", branch: "", failureCategories: [...currentCategories, "mcp_policy_error"].sort() })).toBe(false);
+      expect(isReusableFailureIssue(body, { workflowId: "test-workflow", branch: "", failureCategories: ["missing_tool"] })).toBe(false);
     });
 
     beforeEach(() => {
@@ -1633,12 +1821,14 @@ describe("handle_agent_failure", () => {
                   collectorFailureCause: "driver_crash",
                   collectorDriverExitCode: 139,
                 }
-              : { items: [{ type: "noop", message: "Done" }] }
+              : { items: [{ type: "report_incomplete", reason: "Reason withheld after redaction failure" }] }
         )
       );
       if (crashed) fs.writeFileSync(path.join(tmpDir, "agent-session.jsonl"), JSON.stringify({ type: "agent.execution", data: { categories: [], errorCodes: [], errorTypes: [], exitCode: 139 } }));
       vi.stubEnv("GH_AW_AGENT_OUTPUT", output);
       vi.stubEnv("GH_AW_AGENT_CONCLUSION", "failure");
+      vi.stubEnv("GH_AW_DETECTION_ACCEPTED", "true");
+      vi.stubEnv("GH_AW_DETECTION_CONCLUSION", "success");
       vi.stubEnv("GH_AW_FAILURE_REPORT_AS_ISSUE", "true");
       vi.stubEnv("GH_AW_FAILURE_CATEGORIES_FILTER", JSON.stringify([cause]));
       vi.stubEnv("GH_AW_MODEL_NOT_SUPPORTED_ERROR", "true");
@@ -1674,13 +1864,15 @@ describe("handle_agent_failure", () => {
       const write = vi.spyOn(fs, "writeFileSync");
       try {
         await main();
-        expect(global.core.setFailed.mock.calls).toEqual(startup || crashed ? [[expect.stringContaining("Agent reported that it could not complete the task (report_incomplete)")]] : []);
+        const opening = startup || crashed ? /^The workflow recorded a report_incomplete signal; task completion was not confirmed\./ : /^Agent reported that it could not complete the task \(report_incomplete\)\./;
+        expect(global.core.setFailed.mock.calls).toEqual([[expect.stringMatching(opening)]]);
         expect(create).toHaveBeenCalledOnce();
         const issue = create.mock.calls[0][0];
         expect(issue.title).toBe(startup ? "[aw] Test Workflow: failed before agent execution started" : "[aw] Test Workflow: failed to redact secrets in logs");
         expect(issue.body).toContain(`failure_cause: ${cause}`);
         expect(issue.body).toMatch(new RegExp(`failure_categories: [^>]*${cause}`));
         expect(issue.body).toContain(`Failing step:** \`${startup ? "Start MCP gateway" : "Redact secrets in logs"}\``);
+        expect(issue.body).not.toContain("Reason withheld after redaction failure");
         if (startup) {
           expect(issue.body).not.toContain("secret_redaction_failure");
           expect(issue.body).not.toContain("input_bytes=12");
@@ -1692,7 +1884,6 @@ describe("handle_agent_failure", () => {
         }
         expect(write).toHaveBeenCalledWith(require("./handle_agent_failure.cjs").FAILURE_CATEGORIES_PATH, expect.stringContaining(`"${cause}"`));
         if (!startup) expect(global.core.summary.addRaw).not.toHaveBeenCalled();
-        if (!startup && !crashed) expect(global.core.setFailed).not.toHaveBeenCalled();
       } finally {
         write.mockRestore();
         vi.unstubAllEnvs();
@@ -1803,7 +1994,7 @@ describe("handle_agent_failure", () => {
         };
         try {
           await main();
-          expect(global.core.setFailed.mock.calls).toEqual([[expect.stringContaining("Agent reported that it could not complete the task (report_incomplete)")]]);
+          expect(global.core.setFailed.mock.calls).toEqual([[expect.stringMatching(/^The workflow recorded a report_incomplete signal; task completion was not confirmed\./)]]);
           expect(create).toHaveBeenCalledOnce();
           const { title, body } = create.mock.calls[0][0];
           expect(title).toBe("[aw] Test Workflow: engine driver crashed");
@@ -1988,6 +2179,130 @@ describe("handle_agent_failure", () => {
       expect(createCommentMock).toHaveBeenCalledOnce();
       expect(createIssueMock).not.toHaveBeenCalled();
     });
+
+    it.each([
+      { name: "legacy all_suspended receipt adds no hold notice", role: "serve", reason: "all_suspended" },
+      { name: "observe all_suspended receipt adds no hold notice", role: "observe", reuse: true, reason: "all_suspended" },
+      { name: "other reason", role: "serve", reason: "no_challenger" },
+      { name: "no receipt" },
+      { name: "unprotected receipt", role: "serve", receiptPath: "sandbox/firewall-audit-logs/api-proxy-logs/adaptive-selection.jsonl" },
+      {
+        name: "failed agent with environment YES",
+        agentConclusion: "failure",
+        evalEvents: [{ id: "routing_environment", answer: "YES" }],
+        judgeSentence: "The routing judge thinks this failure was outside the model's control, so the workflow itself probably needs a fix.",
+      },
+      {
+        name: "failed agent with environment NO despite access and prerequisite observations",
+        agentConclusion: "failure",
+        evalEvents: [{ id: "routing_environment", answer: "NO", observations: { access: "YES", prereq: "YES", policy: "NO", delivery: "NO", recovered: "NO", gap: "YES", progress: "NO", limit: "NO", noop: "NO" } }],
+        judgeSentence: "The routing judge thinks this failure came from the model, not the workflow.",
+      },
+      {
+        name: "last trusted environment answer wins",
+        agentConclusion: "failure",
+        evalEvents: [
+          { id: "routing_environment", answer: "YES" },
+          { id: "routing_environment", answer: "NO" },
+          { id: "routing_environment", answer: "YES", component: "agent" },
+        ],
+        judgeSentence: "The routing judge thinks this failure came from the model, not the workflow.",
+      },
+      {
+        name: "failed agent with environment UNKNOWN",
+        agentConclusion: "failure",
+        evalEvents: [{ id: "routing_environment", answer: "UNKNOWN" }],
+      },
+      {
+        name: "failed agent with no environment answer",
+        agentConclusion: "failure",
+        evalEvents: [],
+      },
+      {
+        name: "failed agent with untrusted provenance",
+        agentConclusion: "failure",
+        evalEvents: [
+          { id: "routing_environment", answer: "YES", component: "agent" },
+          { id: "routing_environment", answer: "NO", phase: "agent" },
+        ],
+      },
+      {
+        name: "successful agent whose later step failed",
+        agentConclusion: "success",
+        evalEvents: [{ id: "routing_environment", answer: "YES" }],
+      },
+      {
+        name: "legacy all_suspended receipt with environment YES reports only judge sentence",
+        role: "serve",
+        agentConclusion: "failure",
+        evalEvents: [{ id: "routing_environment", answer: "YES" }],
+        judgeSentence: "The routing judge thinks this failure was outside the model's control, so the workflow itself probably needs a fix.",
+      },
+    ])(
+      "reports adaptive routing judge views without hold notices ($name)",
+      async ({ role, reuse, reason = "all_suspended", receiptPath = "sandbox/firewall/logs/api-proxy-logs/adaptive-selection.jsonl", agentConclusion, evalEvents = [], judgeSentence }) => {
+        const session = path.join(tmpDir, "aw_session.jsonl");
+        /** @type {unknown[]} */
+        const events = [{ type: "session.format", data: { version: 1 }, provenance: { component: "collector", phase: "conclusion", path: "usage/aw_session.jsonl", index: 0 } }];
+        if (role) {
+          events.push({
+            type: "firewall.routing_learning",
+            data: { role, reason, selected: "github-copilot/model-a@low", would: role === "observe" ? "github-copilot/model-b@high" : null },
+            provenance: { component: "firewall", phase: "agent", path: receiptPath, index: 0 },
+          });
+        }
+        for (const [index, ev] of evalEvents.entries()) {
+          events.push({
+            type: "eval.result",
+            data: { id: ev.id, answer: ev.answer, observations: ev.observations },
+            provenance: { component: ev.component ?? "eval", phase: ev.phase ?? "evals", path: "evals/evals.jsonl", index },
+          });
+        }
+        fs.writeFileSync(session, events.map(event => JSON.stringify(event)).join("\n"));
+        vi.stubEnv("GH_AW_UNIFIED_SESSION", session);
+        if (agentConclusion !== undefined) vi.stubEnv("GH_AW_AGENT_CONCLUSION", agentConclusion);
+        if (agentConclusion === "success") {
+          // Trigger a post-agent failure so the failure issue is still created.
+          vi.stubEnv("GH_AW_CODE_PUSH_FAILURE_ERRORS", "failed to push branch");
+        }
+        for (const template of ["agent_failure_issue.md", "agent_failure_comment.md"]) {
+          fs.writeFileSync(path.join(promptsDir, template), fs.readFileSync(new URL(`../md/${template}`, import.meta.url), "utf8"));
+        }
+        const create = vi.fn().mockResolvedValue({ data: { number: 101, html_url: "https://github.com/owner/repo/issues/101", node_id: "I_101" } });
+        const createComment = vi.fn().mockResolvedValue({ data: { id: 1001 } });
+        global.github = {
+          rest: {
+            search: {
+              issuesAndPullRequests: vi.fn(async ({ q }) => ({
+                data: {
+                  items: reuse && q.includes("is:issue") ? [{ number: 42, html_url: "https://github.com/owner/repo/issues/42", body: buildExistingIssueBody({ branch: "feature/current", categories: ["missing_safe_outputs"] }) }] : [],
+                },
+              })),
+            },
+            issues: { create, createComment },
+            pulls: { get: vi.fn() },
+          },
+          graphql: vi.fn(),
+        };
+        try {
+          await main();
+          const publish = reuse ? createComment : create;
+          expect(publish).toHaveBeenCalledOnce();
+          const { body } = publish.mock.calls[0][0];
+          expect(body).not.toContain("gh aw routing status");
+          expect(body).not.toContain("Adaptive routing is holding");
+          expect(body).not.toMatch(/access: YES|prereq: YES|"observations"/);
+          if (judgeSentence) {
+            expect(body).toContain(`> [!NOTE]\n> ${judgeSentence}`);
+          } else {
+            expect(body).not.toContain("The routing judge thinks this failure");
+          }
+          expect(body).not.toContain("{adaptive_routing_context}");
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
 
     it.each([false, true])("publishes unified mismatch context and grouping in a failure report (reuse=%s)", async reuse => {
       const mismatch = {
@@ -2282,7 +2597,7 @@ describe("handle_agent_failure", () => {
         expect(body).toContain("The workflow recorded a `report_incomplete` signal");
         expect(body).not.toContain("# untrusted heading");
         expect(body).not.toContain("infrastructure_error");
-        expect(body).toContain("private-agent-reason");
+        expect(body).not.toContain("private-agent-reason");
         expect(body).not.toContain("private-data");
         expect(body).not.toContain("private-tool");
         expect(body).toContain("Completion signal: agent reported incomplete");
@@ -2292,17 +2607,14 @@ describe("handle_agent_failure", () => {
       }
     });
 
-    it("explains clean-exit incompletion and points to diagnostics without logging the agent payload", async () => {
+    function stubCleanExitOutput(item) {
       const outputPath = path.join(tmpDir, "agent_output.json");
-      fs.writeFileSync(
-        outputPath,
-        JSON.stringify({
-          items: [{ type: "report_incomplete", reason: "Required compilation and validation cannot run within the configured build-resource permissions.", details: "private-build-diagnostics" }],
-        })
-      );
+      fs.writeFileSync(outputPath, JSON.stringify({ items: [item] }));
       vi.stubEnv("GH_AW_AGENT_OUTPUT", outputPath);
       vi.stubEnv("GH_AW_AGENT_CONCLUSION", "success");
       vi.stubEnv("GH_AW_FAILURE_REPORT_AS_ISSUE", "false");
+      vi.stubEnv("GH_AW_DETECTION_ACCEPTED", undefined);
+      vi.stubEnv("GH_AW_DETECTION_CONCLUSION", undefined);
       global.context.runId = 123456;
       global.github = {
         rest: {
@@ -2311,24 +2623,118 @@ describe("handle_agent_failure", () => {
         },
         graphql: vi.fn(),
       };
+    }
 
+    const incompleteReport = { type: "report_incomplete", reason: "Required compilation and validation cannot run within the configured build-resource permissions.", details: "private-build-diagnostics" };
+    const gatewayDenial = { direction: "IN", event: "rpc_response", server_id: "github", payload: { error: { code: -32006, message: "private-gateway-error", data: { details: "private-pr-content" } } } };
+    function gatewayRpcPath() {
+      return path.join(tmpDir, "mcp-logs", "rpc-messages.jsonl");
+    }
+
+    function writeGatewayRpc(content) {
+      const file = gatewayRpcPath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, content);
+    }
+
+    function expectIncompleteFailure() {
+      expect(global.core.setFailed).toHaveBeenCalledExactlyOnceWith(
+        "Agent reported that it could not complete the task (report_incomplete). A successful agent job does not confirm task completion. Signal source: explicit agent report (not a collector fallback). The conclusion job summary withholds the agent-declared reason because detection did not approve it. Inspect agent_output.json in the agent artifact or run gh aw audit 123456 for runtime evidence."
+      );
+      expect(global.core.summary.write).toHaveBeenCalled();
+      expect(global.github.rest.issues.create).not.toHaveBeenCalled();
+      const summary = JSON.stringify(global.core.summary.addRaw.mock.calls);
+      expect(summary).toContain("Task Could Not Be Completed");
+      return summary;
+    }
+
+    it.each([
+      [1, "1 gateway denial"],
+      [2, "2 gateway denials"],
+      [1001, "at least 1000 gateway denials"],
+    ])("reports %s recorded integrity denials without exposing payloads", async (count, quantity) => {
+      writeGatewayRpc(`not JSON\n${`${JSON.stringify(gatewayDenial)}\n`.repeat(count)}`);
+      stubCleanExitOutput(incompleteReport);
       try {
         await main();
-        expect(global.core.setFailed).toHaveBeenCalledOnce();
-        const diagnostic = global.core.setFailed.mock.calls[0][0];
-        expect(diagnostic).toContain("report_incomplete");
-        expect(diagnostic).toContain("A successful agent job does not confirm task completion");
-        expect(diagnostic).toContain("conclusion job summary");
-        expect(diagnostic).toContain("agent_output.json in the agent artifact");
-        expect(diagnostic).toContain("gh aw audit 123456");
+        const summary = expectIncompleteFailure();
+        expect(summary).toContain("Gateway integrity denials");
+        expect(summary).toContain(`Recorded ${quantity} for content below the minimum integrity threshold.`);
+        expect(summary).toContain("This does not establish why the task was incomplete.");
+
         const logs = JSON.stringify([...global.core.info.mock.calls, ...global.core.warning.mock.calls, ...global.core.setFailed.mock.calls]);
-        expect(logs).not.toContain("build-resource permissions");
-        expect(logs).not.toContain("private-build-diagnostics");
-        const summary = JSON.stringify(global.core.summary.addRaw.mock.calls);
-        expect(summary).toContain("build-resource permissions");
-        expect(summary).not.toContain("private-build-diagnostics");
-        expect(global.core.summary.write).toHaveBeenCalled();
-        expect(global.github.rest.issues.create).not.toHaveBeenCalled();
+        for (const privateText of ["build-resource permissions", "private-build-diagnostics", "private-gateway-error", "private-pr-content"]) {
+          expect(logs).not.toContain(privateText);
+          expect(summary).not.toContain(privateText);
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it.each([
+      { name: "is missing", prepare: () => {} },
+      { name: "has no denials", prepare: () => writeGatewayRpc(`${JSON.stringify({ ...gatewayDenial, payload: { result: {} } })}\n`) },
+    ])("omits the gateway section without warning when the RPC log $name", async ({ prepare }) => {
+      prepare();
+      stubCleanExitOutput(incompleteReport);
+      try {
+        await main();
+        expect(expectIncompleteFailure()).not.toContain("Gateway integrity denials");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("does not fall back to raw gateway records when the unified session is unreadable", async () => {
+      writeGatewayRpc(`${JSON.stringify(gatewayDenial)}\n`);
+      stubCleanExitOutput(incompleteReport);
+      vi.stubEnv("GH_AW_UNIFIED_SESSION", tmpDir);
+      try {
+        await main();
+        expect(global.core.debug).toHaveBeenCalledWith("Unified session unavailable for failure classification");
+        expect(expectIncompleteFailure()).not.toContain("Gateway integrity denials");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("uses serialized unified session evidence rather than raw gateway records", async () => {
+      writeGatewayRpc(`${JSON.stringify(gatewayDenial)}\n`.repeat(3));
+      const session = path.join(tmpDir, "session.jsonl");
+      const header = { type: "session.format", data: { version: 1 }, provenance: { component: "collector", phase: "conclusion", path: "usage/aw_session.jsonl", index: 0 } };
+      const denial = { type: "mcp.rpc.response", data: { integrityBelowMinimum: true }, provenance: { component: "mcp", phase: "agent", path: "mcp-logs/rpc-messages.jsonl", index: 0 } };
+      fs.writeFileSync(
+        session,
+        [
+          header,
+          denial,
+          { ...denial, provenance: { ...denial.provenance, component: "agent" } },
+          { ...denial, provenance: { ...denial.provenance, phase: "detection" } },
+          { ...denial, provenance: { ...denial.provenance, path: "mcp-logs/gateway.jsonl" } },
+          { ...denial, data: null },
+          { ...denial, provenance: null },
+        ]
+          .map(event => JSON.stringify(event))
+          .join("\n")
+      );
+      stubCleanExitOutput(incompleteReport);
+      vi.stubEnv("GH_AW_UNIFIED_SESSION", session);
+      try {
+        await main();
+        expect(expectIncompleteFailure()).toContain("Recorded 1 gateway denial");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("does not summarize recorded gateway denials or fail a successful noop", async () => {
+      writeGatewayRpc(`${JSON.stringify(gatewayDenial)}\n`);
+      stubCleanExitOutput({ type: "noop" });
+      try {
+        await main();
+        expect(global.core.setFailed).not.toHaveBeenCalled();
+        expect(global.core.summary.addRaw).not.toHaveBeenCalled();
       } finally {
         vi.unstubAllEnvs();
       }
@@ -2411,7 +2817,7 @@ describe("handle_agent_failure", () => {
 
     it.each([false, true, "disabled"])("deduplicates missing-output notices by workflow and reports the cause (existing issue: %s)", async existingIssue => {
       const template = "{report_incomplete_context}{missing_data_context}{missing_tool_context}{permission_denied_context}{engine_failure_context}";
-      fs.writeFileSync(path.join(promptsDir, "agent_failure_issue.md"), template);
+      fs.writeFileSync(path.join(promptsDir, "agent_failure_issue.md"), "{agent_report_context}{runtime_diagnostics_context}" + template);
       fs.writeFileSync(path.join(promptsDir, "agent_failure_comment.md"), template);
       const outputPath = path.join(tmpDir, "agent_output.json");
       fs.writeFileSync(
@@ -2433,6 +2839,8 @@ describe("handle_agent_failure", () => {
         JSON.stringify({ type: "tool.execution_complete", data: { toolName: "private-tool", success: false, exitCode: 2, error: "private-tool-error", output: "private-tool-output" } })
       );
       vi.stubEnv("GH_AW_AGENT_OUTPUT", outputPath);
+      vi.stubEnv("GH_AW_DETECTION_ACCEPTED", "true");
+      vi.stubEnv("GH_AW_DETECTION_CONCLUSION", "success");
       if (existingIssue === "disabled") vi.stubEnv("GH_AW_FAILURE_REPORT_AS_ISSUE", "false");
       const create = vi.fn(async () => ({ data: { number: 99, html_url: "https://github.com/owner/repo/issues/99" } }));
       const createComment = vi.fn(async () => ({ data: { id: 1001 } }));
@@ -2486,11 +2894,20 @@ describe("handle_agent_failure", () => {
       }
     });
 
-    it("creates one report_incomplete issue across clean-exit runs with changing diagnostics", async () => {
+    it.each([
+      ["true", "success", true],
+      ["true", "warning", false],
+      ["true", "failure", false],
+      ["true", "skipped", false],
+      ["false", "success", false],
+      [undefined, undefined, false],
+    ])("deduplicates incomplete reports and gates the public reason (accepted: %s, verdict: %s)", async (accepted, conclusion, showReason) => {
       syncRuntimePromptTemplates(import.meta.url);
       fs.writeFileSync(path.join(tmpDir, "agent_execution_exit_code.txt"), "0");
       const outputPath = path.join(tmpDir, "agent_output.json");
       vi.stubEnv("GH_AW_AGENT_OUTPUT", outputPath);
+      vi.stubEnv("GH_AW_DETECTION_ACCEPTED", accepted);
+      vi.stubEnv("GH_AW_DETECTION_CONCLUSION", conclusion);
       let existingBody;
       const create = vi.fn(async ({ body }) => {
         existingBody = body;
@@ -2516,15 +2933,30 @@ describe("handle_agent_failure", () => {
         const incomplete = { type: "report_incomplete", reason: "Required data could not be read" };
         fs.writeFileSync(outputPath, JSON.stringify({ items: [diagnostic, incomplete] }));
         await main();
-        vi.stubEnv("GITHUB_HEAD_REF", "feature/another-run");
+        vi.stubEnv("GH_AW_RUN_URL", "https://github.com/owner/repo/actions/runs/123457");
       }
       expect(create).toHaveBeenCalledOnce();
       expect(createComment).toHaveBeenCalledOnce();
       expect(createComment).toHaveBeenCalledWith(expect.objectContaining({ issue_number: 99 }));
       expect(create.mock.calls[0][0].title).toContain("reported incomplete result");
-      for (const body of [create.mock.calls[0][0].body, createComment.mock.calls[0][0].body]) {
-        expect(body).toContain("Required data could not be read");
+      const issueBody = create.mock.calls[0][0].body;
+      const commentBody = createComment.mock.calls[0][0].body;
+      const reason = "Required data could not be read";
+      expect(global.core.setFailed).toHaveBeenCalledTimes(2);
+      for (const [annotation] of global.core.setFailed.mock.calls) {
+        expect(annotation).toContain(showReason ? "Check the conclusion job summary for the agent-declared, unverified reason" : "withholds the agent-declared reason");
+        expect(annotation).not.toContain(reason);
       }
+      expect(issueBody.includes(reason)).toBe(showReason);
+      expect(commentBody.includes(reason)).toBe(showReason);
+      expect(global.core.summary.addRaw).toHaveBeenCalledTimes(2);
+      for (const [summary] of global.core.summary.addRaw.mock.calls) {
+        expect(summary).toContain("Task Could Not Be Completed");
+        expect(summary.includes(reason)).toBe(showReason);
+      }
+      if (showReason) expect(issueBody.indexOf(reason)).toBeLessThan(issueBody.indexOf("### Next step"));
+      expect(issueBody).toMatch(/> \[!WARNING\]\n> \*\*Task Could Not Be Completed/);
+      expect(issueBody).toMatch(/<summary>Runtime evidence<\/summary>[\s\S]*Completion signal: agent reported incomplete/);
     });
 
     it("reuses the steering issue instead of searching for or creating a failure issue", async () => {
@@ -2554,6 +2986,7 @@ describe("handle_agent_failure", () => {
             })),
             create: createIssueMock,
             update: updateIssueMock,
+            addLabels: vi.fn().mockResolvedValue({}),
           },
           pulls: { get: vi.fn() },
         },
@@ -2566,14 +2999,50 @@ describe("handle_agent_failure", () => {
         expect.objectContaining({
           issue_number: 42,
           title: "[aw] Test Workflow: produced no safe outputs",
-          labels: ["agentic-workflows"],
           state: "open",
         })
       );
+      expect(updateIssueMock.mock.calls[0][0]).not.toHaveProperty("labels");
+      expect(global.github.rest.issues.addLabels).toHaveBeenCalledWith(expect.objectContaining({ issue_number: 42, labels: ["agentic-workflows"] }));
+      expect(global.github.rest.issues.addLabels.mock.invocationCallOrder[0]).toBeLessThan(updateIssueMock.mock.invocationCallOrder[0]);
       expect(createIssueMock).not.toHaveBeenCalled();
       expect(searchMock.mock.calls.some(([options]) => options.q.includes('"gh-aw-agentic-workflow:"'))).toBe(false);
       expect(global.core.setOutput).toHaveBeenCalledWith("failure_issue_number", "42");
       expect(global.core.setOutput).toHaveBeenCalledWith("failure_issue_url", "https://github.com/owner/repo/issues/42");
+    });
+
+    it("publishes the reused failure issue when adding its identifying label fails", async () => {
+      process.env.GH_AW_FAILURE_ISSUE_NUMBER = "42";
+      const updateIssueMock = vi.fn();
+      const addLabelsMock = vi.fn().mockRejectedValue(new Error("label update failed"));
+      global.github = {
+        rest: {
+          search: { issuesAndPullRequests: vi.fn(async () => ({ data: { total_count: 0, items: [] } })) },
+          issues: {
+            get: vi.fn(async () => ({
+              data: {
+                number: 42,
+                html_url: "https://github.com/owner/repo/issues/42",
+                node_id: "issue-node",
+                state: "open",
+                labels: [],
+              },
+            })),
+            update: updateIssueMock,
+            addLabels: addLabelsMock,
+          },
+          pulls: { get: vi.fn() },
+        },
+        graphql: vi.fn(),
+      };
+
+      await main();
+
+      expect(addLabelsMock).toHaveBeenCalledWith(expect.objectContaining({ issue_number: 42, labels: ["agentic-workflows"] }));
+      expect(updateIssueMock).not.toHaveBeenCalled();
+      expect(global.core.setOutput).toHaveBeenCalledWith("failure_issue_number", "42");
+      expect(global.core.setOutput).toHaveBeenCalledWith("failure_issue_url", "https://github.com/owner/repo/issues/42");
+      expect(global.core.warning).toHaveBeenCalledWith(expect.stringContaining("Could not add the identifying label to reused failure issue #42"));
     });
 
     it("skips failure issue creation when the runtime report flag resolves to false", async () => {
@@ -2659,7 +3128,7 @@ describe("handle_agent_failure", () => {
     ])("posts metadata-only generic diagnostics (missing job data: %s, existing issue: %s)", async (missingJobs, existingIssue) => {
       fs.copyFileSync(path.join(__dirname, "../md/engine_driver_failure.md"), path.join(promptsDir, "engine_driver_failure.md"));
       const template = "{failure_diagnostics_context}{report_incomplete_context}{engine_failure_context}";
-      fs.writeFileSync(path.join(promptsDir, "agent_failure_issue.md"), template);
+      fs.writeFileSync(path.join(promptsDir, "agent_failure_issue.md"), "{report_incomplete_context}{engine_failure_context}{runtime_alerts_context}{runtime_diagnostics_context}");
       fs.writeFileSync(path.join(promptsDir, "agent_failure_comment.md"), template);
       const outputPath = path.join(tmpDir, "agent_output.json");
       fs.writeFileSync(outputPath, JSON.stringify({ items: [{ type: "report_incomplete", reason: "infrastructure_error", details: "agent-generated diagnostic" }] }));
@@ -2716,7 +3185,7 @@ describe("handle_agent_failure", () => {
       expect(body).toContain("*Only runtime metadata is shown; agent-generated text is excluded.*");
       expect(body).toContain("The workflow recorded a `report_incomplete` signal");
       expect(body).not.toContain("agent-generated diagnostic");
-      expect(body).toContain("infrastructure_error");
+      expect(body).not.toContain("infrastructure_error");
       if (missingJobs) {
         expect(body).toContain("**Failing step:** Unavailable");
         expect(body).toContain("The Actions jobs API returned no agent job.");
@@ -2928,7 +3397,7 @@ describe("handle_agent_failure", () => {
       expect(createCommentMock).not.toHaveBeenCalled();
     });
 
-    it("escapes workflow IDs before searching for legacy XML marker matches", async () => {
+    it("matches workflow IDs literally without using them in a search query", async () => {
       const createCommentMock = vi.fn(async () => ({ data: { id: 1001 } }));
       const createIssueMock = vi.fn();
       const workflowId = 'test"workflow\\path\nnext-line';
@@ -2975,10 +3444,10 @@ describe("handle_agent_failure", () => {
 
       expect(createCommentMock).toHaveBeenCalledOnce();
       expect(createIssueMock).not.toHaveBeenCalled();
-      expect(searchMock).toHaveBeenCalledWith(expect.objectContaining({ q: expect.stringContaining('"workflow_id: test\\"workflow\\\\path next-line" in:body') }));
+      expect(global.github.rest.issues.listForRepo).toHaveBeenCalledWith(expect.objectContaining({ state: "open", labels: "agentic-workflows" }));
     });
 
-    it("adds a comment when branch differs but workflow/category markers match", async () => {
+    it("creates a distinct incident when branch differs but workflow/category markers match", async () => {
       const createCommentMock = vi.fn(async () => ({ data: { id: 1001 } }));
       const createIssueMock = vi.fn(async () => ({
         data: { number: 101, html_url: "https://github.com/owner/repo/issues/101", node_id: "I_123" },
@@ -3023,11 +3492,11 @@ describe("handle_agent_failure", () => {
 
       await main();
 
-      expect(createCommentMock).toHaveBeenCalledOnce();
-      expect(createIssueMock).not.toHaveBeenCalled();
+      expect(createCommentMock).not.toHaveBeenCalled();
+      expect(createIssueMock).toHaveBeenCalledOnce();
     });
 
-    it("creates a new issue instead of commenting on an expired issue", async () => {
+    it("reuses and refreshes an expired issue that remains open", async () => {
       const createCommentMock = vi.fn();
       const createIssueMock = vi.fn(async () => ({
         data: { number: 101, html_url: "https://github.com/owner/repo/issues/101", node_id: "I_123" },
@@ -3069,11 +3538,12 @@ describe("handle_agent_failure", () => {
 
       await main();
 
-      expect(createCommentMock).not.toHaveBeenCalled();
-      expect(createIssueMock).toHaveBeenCalledOnce();
+      expect(createCommentMock).toHaveBeenCalledOnce();
+      expect(createIssueMock).not.toHaveBeenCalled();
+      expect(global.github.rest.issues.update).toHaveBeenCalledWith(expect.objectContaining({ issue_number: 42, body: expect.not.stringContaining("2000-01-01T00:00:00.000Z") }));
     });
 
-    it("creates a new issue when the only matching issue is older than 24 hours", async () => {
+    it("reuses an open matching issue older than 24 hours", async () => {
       const createCommentMock = vi.fn();
       const createIssueMock = vi.fn(async () => ({
         data: { number: 101, html_url: "https://github.com/owner/repo/issues/101", node_id: "I_123" },
@@ -3116,8 +3586,8 @@ describe("handle_agent_failure", () => {
 
       await main();
 
-      expect(createCommentMock).not.toHaveBeenCalled();
-      expect(createIssueMock).toHaveBeenCalledOnce();
+      expect(createCommentMock).toHaveBeenCalledOnce();
+      expect(createIssueMock).not.toHaveBeenCalled();
     });
 
     it("uses a precise timeout title when the agent times out", async () => {
@@ -3730,12 +4200,12 @@ describe("handle_agent_failure", () => {
         expect(rendered).not.toContain(reportIncompleteMarker);
         expect(rendered).toContain("The workflow recorded a `report_incomplete` signal");
         expect(rendered).toContain("completion could not be confirmed");
-        expect(rendered).toContain("This run needs a follow-up");
         expect(rendered).toContain("A successful agent job only confirms a clean process exit");
-        expect(rendered).toContain("gh aw audit 123456");
+        expect(rendered).toContain("A successful memory save confirms persistence only, not task completion or data completeness");
         expect(rendered).not.toContain("due to an infrastructure or tool failure");
       }
       expect(reportIncompleteContext).toContain("infrastructure_error");
+      expect(reportIncompleteContext).toContain("gh aw audit 123456");
       expect(reportIncompleteContext).not.toContain(reportIncompleteMarker);
       expect(failureDiagnosticsContext).toContain("Failing step:** `Run agent`");
     });
@@ -5030,7 +5500,7 @@ describe("handle_agent_failure", () => {
       const result = buildEngineFailureContext();
 
       expect(result).toContain("Error details:");
-      expect(result).toContain("authentication failed with token ***");
+      expect(result).toContain("authentication failed with token [REDACTED]");
       expect(result).not.toContain("sup3rs3cr3t");
     });
 
@@ -5038,7 +5508,7 @@ describe("handle_agent_failure", () => {
       const secret = `sk-proj-${"a".repeat(64)}${"b".repeat(16)}`;
       fs.writeFileSync(stdioLogPath, `::add-mask::${secret}\nError: authentication failed with ${secret}\n`);
       const result = buildEngineFailureContext();
-      expect(result).toContain("authentication failed with ***");
+      expect(result).toContain("authentication failed with [REDACTED]");
       expect(result).not.toContain("b".repeat(16));
     });
 
@@ -5961,7 +6431,6 @@ describe("handle_agent_failure", () => {
       delete process.env.GH_AW_ENGINE_ID;
       delete process.env.GH_AW_PLUGIN_DIAGNOSTICS_FILE;
       delete process.env.GH_AW_AGENT_OUTPUT;
-      fs.rmSync("/tmp/gh-aw/sandbox/agent/logs/plugin-diagnostics.log", { force: true });
       fs.rmSync(tmpDir, { recursive: true, force: true });
     });
 
@@ -6035,10 +6504,11 @@ describe("handle_agent_failure", () => {
     });
 
     it("reads the declared plugin diagnostics path when agent output is elsewhere", () => {
-      const diagnosticsPath = "/tmp/gh-aw/sandbox/agent/logs/plugin-diagnostics.log";
+      const diagnosticsPath = path.join(tmpDir, "sandbox", "agent", "logs", "plugin-diagnostics.log");
       fs.mkdirSync(path.dirname(diagnosticsPath), { recursive: true });
       fs.writeFileSync(diagnosticsPath, "Markdown files found: 0");
-      process.env.GH_AW_AGENT_OUTPUT = "/tmp/gh-aw/agent_output.json";
+      process.env.GH_AW_PLUGIN_DIAGNOSTICS_FILE = diagnosticsPath;
+      process.env.GH_AW_AGENT_OUTPUT = path.join(tmpDir, "output", "agent_output.json");
       const result = buildCopilotAgentNotFoundContext({ requestedAgent: "foo:bar", availableAgents: [] });
       expect(result).toContain("Plugin installation diagnostics");
       expect(result).toContain("Markdown files found: 0");
@@ -7568,6 +8038,7 @@ describe("handle_agent_failure", () => {
     let tmpDir;
     /** @type {string} */
     let promptsDir;
+    let failureCategories;
 
     function mockCancelledAgentMetadata(annotations = []) {
       global.github.paginate = vi
@@ -7612,9 +8083,21 @@ describe("handle_agent_failure", () => {
       process.env.GH_AW_AGENT_CONCLUSION = "failure";
       process.env.GH_AW_AGENT_OUTPUT = path.join(tmpDir, "agent_output.json");
       process.env.GH_AW_CHECKOUT_PR_SUCCESS = "true";
+      failureCategories = undefined;
+      const { FAILURE_CATEGORIES_PATH } = require("./handle_agent_failure.cjs");
+      const mkdir = fs.mkdirSync;
+      const write = fs.writeFileSync;
+      vi.spyOn(fs, "mkdirSync").mockImplementation((target, options) => {
+        if (target !== path.dirname(FAILURE_CATEGORIES_PATH)) return mkdir(target, options);
+      });
+      vi.spyOn(fs, "writeFileSync").mockImplementation((target, data, options) => {
+        if (target === FAILURE_CATEGORIES_PATH) failureCategories = JSON.parse(data);
+        else write(target, data, options);
+      });
     });
 
     afterEach(() => {
+      vi.restoreAllMocks();
       vi.unstubAllEnvs();
       delete process.env.RUNNER_TEMP;
       delete process.env.GH_AW_WORKFLOW_NAME;
@@ -7630,7 +8113,15 @@ describe("handle_agent_failure", () => {
 
     it("skips failure issue creation when terminal_reason: completed and non-noop safe outputs present", async () => {
       // Agent produced a valid non-noop safe output
-      fs.writeFileSync(path.join(tmpDir, "agent_output.json"), JSON.stringify({ items: [{ type: "create_discussion", title: "Done", body: "All set." }] }));
+      fs.writeFileSync(
+        path.join(tmpDir, "agent_output.json"),
+        JSON.stringify({
+          items: [
+            { type: "create_discussion", title: "Done", body: "All set." },
+            { type: "request_continuation", message: "Follow-up work remains" },
+          ],
+        })
+      );
       // stdio log contains terminal_reason: completed
       fs.writeFileSync(path.join(tmpDir, "agent-stdio.log"), '{"type":"result","subtype":"success","terminal_reason":"completed","num_turns":10}\n');
 
@@ -7657,6 +8148,29 @@ describe("handle_agent_failure", () => {
 
       expect(createIssueMock).not.toHaveBeenCalled();
       expect(createCommentMock).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])("reports failure when continuation was requested without task output (terminal completion evidence: %s)", async completed => {
+      fs.writeFileSync(path.join(tmpDir, "agent_output.json"), JSON.stringify({ items: [{ type: "request_continuation", message: "Follow-up work remains" }] }));
+      if (completed) {
+        fs.writeFileSync(path.join(tmpDir, "agent-stdio.log"), '{"type":"result","subtype":"success","terminal_reason":"completed","num_turns":10}\n');
+      }
+      const createIssueMock = vi.fn(async () => ({ data: { number: 456, html_url: "https://github.com/owner/repo/issues/456" } }));
+      const createCommentMock = vi.fn();
+      global.github = {
+        rest: {
+          search: { issuesAndPullRequests: vi.fn(async () => ({ data: { total_count: 0, items: [] } })) },
+          issues: { create: createIssueMock, createComment: createCommentMock },
+          pulls: { get: vi.fn() },
+        },
+        graphql: vi.fn(),
+      };
+
+      vi.resetModules();
+      const { main: mainFn } = require("./handle_agent_failure.cjs");
+      await mainFn();
+
+      expect(createIssueMock).toHaveBeenCalled();
     });
 
     it.each(["missing_terminal_safe_output", "agent_startup_failure"])("skips cancelled agents with collector-reported %s", async reason => {
@@ -7723,7 +8237,7 @@ describe("handle_agent_failure", () => {
 
       expect(create).toHaveBeenCalledOnce();
       expect(create.mock.calls[0][0].title).toBe("[aw] Test Workflow: failed before agent execution started");
-      const categories = JSON.parse(fs.readFileSync("/tmp/gh-aw/failure_categories.json", "utf8"));
+      const categories = failureCategories;
       expect(categories).toContain("agent_startup_failure");
       if (evidence === "job-timeout" || evidence === "engine-timeout") expect(categories).toContain("timed_out");
       if (evidence === "job-timeout") {
@@ -7766,7 +8280,7 @@ describe("handle_agent_failure", () => {
       expect(create).toHaveBeenCalledOnce();
       expect(create.mock.calls[0][0].title).toBe("[aw] Test Workflow: failed before agent execution started");
       expect(create.mock.calls[0][0].body).toContain("Failure classification: agent_startup_failure");
-      const categories = JSON.parse(fs.readFileSync("/tmp/gh-aw/failure_categories.json", "utf8"));
+      const categories = failureCategories;
       expect(categories).toContain("agent_startup_failure");
       expect(categories).toContain(signal === "GH_AW_MODEL_ENDPOINT_MISMATCH_ERROR" ? "model_endpoint_mismatch" : "model_not_supported_error");
     });
@@ -7791,6 +8305,8 @@ describe("handle_agent_failure", () => {
       await mainFn();
 
       expect(global.core.setFailed).toHaveBeenCalledWith(expect.stringContaining("Agent reported that it could not complete the task (report_incomplete)"));
+      expect(global.core.setFailed).toHaveBeenCalledWith(expect.stringContaining("Signal source: explicit agent report"));
+      expect(global.core.setFailed.mock.calls[0][0]).not.toContain(reason);
       expect(createIssueMock).toHaveBeenCalled();
     });
 
@@ -7831,7 +8347,7 @@ describe("handle_agent_failure", () => {
       expect(body).toContain("private-tool");
       expect(body).not.toContain("private cancellation diagnostics");
       expect(body).not.toContain(`Failure classification: ${reason}`);
-      const categories = JSON.parse(fs.readFileSync("/tmp/gh-aw/failure_categories.json", "utf8"));
+      const categories = failureCategories;
       expect(categories).toContain("missing_tool");
       expect(categories).not.toContain(reason);
       expect(categories).not.toContain("report_incomplete");
@@ -7848,11 +8364,12 @@ describe("handle_agent_failure", () => {
     ])("preserves failure reporting for %s agents with %s", async (conclusion, reason) => {
       process.env.GH_AW_AGENT_CONCLUSION = conclusion;
       syncRuntimePromptTemplates(import.meta.url);
+      const collectorOnly = ["missing_terminal_safe_output", "agent_startup_failure"].includes(reason);
       fs.writeFileSync(
         path.join(tmpDir, "agent_output.json"),
         JSON.stringify({
           items: [{ type: "report_incomplete", reason }],
-          ...(["missing_terminal_safe_output", "agent_startup_failure"].includes(reason) ? { collectorEmptyOutputCause: reason } : {}),
+          ...(collectorOnly ? { collectorEmptyOutputCause: reason } : {}),
         })
       );
       const createIssueMock = vi.fn(async () => {
@@ -7870,7 +8387,13 @@ describe("handle_agent_failure", () => {
       const { main: mainFn } = require("./handle_agent_failure.cjs");
       await mainFn();
 
-      expect(global.core.setFailed).toHaveBeenCalledWith(expect.stringContaining("Agent reported that it could not complete the task (report_incomplete)"));
+      if (collectorOnly) {
+        expect(global.core.setFailed).toHaveBeenCalledWith(expect.stringMatching(/^The workflow recorded a report_incomplete signal; task completion was not confirmed\./));
+        expect(global.core.setFailed).toHaveBeenCalledWith(expect.stringContaining(`Collector classification: ${reason}.`));
+        expect(global.core.setFailed).toHaveBeenCalledWith(expect.stringContaining("Check the conclusion job summary for runtime evidence"));
+      } else {
+        expect(global.core.setFailed).toHaveBeenCalledWith(expect.stringMatching(/^Agent reported that it could not complete the task \(report_incomplete\)\./));
+      }
       expect(createIssueMock).toHaveBeenCalled();
     });
 
@@ -7910,7 +8433,7 @@ describe("handle_agent_failure", () => {
       const { main: mainFn } = require("./handle_agent_failure.cjs");
       await mainFn();
       expect(createIssueMock).toHaveBeenCalledWith(expect.objectContaining({ title: `[aw] Test Workflow: ${titleSuffix}` }));
-      const categories = JSON.parse(fs.readFileSync("/tmp/gh-aw/failure_categories.json", "utf8"));
+      const categories = failureCategories;
       expect(categories).toContain(reason);
       expect(categories).not.toContain("agent_failure");
       if (reason === "agent_startup_failure") {
@@ -7988,7 +8511,7 @@ describe("handle_agent_failure", () => {
       const { main: mainFn } = require("./handle_agent_failure.cjs");
       await mainFn();
       expect(createIssueMock).toHaveBeenCalledWith(expect.objectContaining({ title: "[aw] Test Workflow: reported incomplete result" }));
-      const categories = JSON.parse(fs.readFileSync("/tmp/gh-aw/failure_categories.json", "utf8"));
+      const categories = failureCategories;
       expect(categories).toContain("report_incomplete");
       expect(categories).not.toContain(reason);
     });
@@ -8326,10 +8849,12 @@ describe("handle_agent_failure", () => {
     beforeEach(() => {
       vi.resetModules();
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rt-usage-test-"));
+      vi.stubEnv("GH_AW_TMP_DIR", tmpDir);
       ({ readTokenUsageMarkdown } = require("./handle_agent_failure.cjs"));
     });
 
     afterEach(() => {
+      vi.unstubAllEnvs();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     });
 
@@ -8339,27 +8864,17 @@ describe("handle_agent_failure", () => {
     });
 
     it("returns markdown and model aliases when a valid token-usage.jsonl file is present", () => {
-      const { TOKEN_USAGE_PATH } = require("./parse_token_usage.cjs");
+      const { getTokenUsagePaths } = require("./parse_token_usage.cjs");
+      const TOKEN_USAGE_PATH = getTokenUsagePaths()[2];
       fs.mkdirSync(path.dirname(TOKEN_USAGE_PATH), { recursive: true });
       const entry = JSON.stringify({ model: "claude-sonnet-4.5", input_tokens: 1000, output_tokens: 500, cache_read_tokens: 0, cache_write_tokens: 0, duration_ms: 1000 });
-      const origContent = fs.existsSync(TOKEN_USAGE_PATH) ? fs.readFileSync(TOKEN_USAGE_PATH, "utf8") : null;
       fs.writeFileSync(TOKEN_USAGE_PATH, entry + "\n");
-      try {
-        vi.resetModules();
-        ({ readTokenUsageMarkdown } = require("./handle_agent_failure.cjs"));
-        const result = readTokenUsageMarkdown();
-        expect(result).not.toBeNull();
-        expect(result.markdown).toContain("sonnet45");
-        expect(result.markdown).toContain("1,000");
-        expect(result.markdown).toContain("Alias");
-        expect(result.modelNames).toEqual(["claude-sonnet-4.5"]);
-      } finally {
-        if (origContent !== null) {
-          fs.writeFileSync(TOKEN_USAGE_PATH, origContent);
-        } else if (fs.existsSync(TOKEN_USAGE_PATH)) {
-          fs.unlinkSync(TOKEN_USAGE_PATH);
-        }
-      }
+      const result = readTokenUsageMarkdown();
+      expect(result).not.toBeNull();
+      expect(result.markdown).toContain("sonnet45");
+      expect(result.markdown).toContain("1,000");
+      expect(result.markdown).toContain("Alias");
+      expect(result.modelNames).toEqual(["claude-sonnet-4.5"]);
     });
   });
 

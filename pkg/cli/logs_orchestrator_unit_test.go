@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -979,6 +980,7 @@ func TestDeriveGradersClusterValue(t *testing.T) {
 		{name: "all fail", statuses: []string{"fail", "fail"}, expected: "fail"},
 		{name: "all error", statuses: []string{"error"}, expected: "error"},
 		{name: "all unavailable", statuses: []string{"unavailable", "unavailable"}, expected: "unavailable"},
+		{name: "all observed", statuses: []string{"observed", "observed"}, expected: "observed"},
 		{name: "pass and fail", statuses: []string{"pass", "fail"}, expected: "mixed"},
 		{name: "every status", statuses: []string{"pass", "fail", "error", "unavailable"}, expected: "mixed"},
 	}
@@ -1460,7 +1462,8 @@ func TestDownloadWorkflowLogsFromStdinReportsCollectionStatsForJSONLAndDiskCache
 		RunID:       diskCachedRunID,
 		ProcessedAt: time.Now(),
 		RunAnalysis: RunAnalysis{
-			Run: WorkflowRun{DatabaseID: diskCachedRunID, WorkflowName: "Disk Cached", WorkflowPath: ".github/workflows/disk-cached.lock.yml", Status: "completed", Conclusion: "success"},
+			Run:        WorkflowRun{DatabaseID: diskCachedRunID, WorkflowName: "Disk Cached", WorkflowPath: ".github/workflows/disk-cached.lock.yml", Status: "completed", Conclusion: "success"},
+			TokenUsage: &TokenUsageSummary{AICFound: true},
 		},
 	}, false))
 	require.NoError(t, markArtifactDownloaded(diskRunDir, constants.UsageArtifactName.String()))
@@ -1473,15 +1476,25 @@ func TestDownloadWorkflowLogsFromStdinReportsCollectionStatsForJSONLAndDiskCache
 	)
 	require.NoError(t, os.WriteFile(cachedJSONLPath, []byte(cachedRecord), 0o600))
 
-	_, stderr := captureOutput(t, func() error {
+	stdout, stderr := captureOutput(t, func() error {
 		return DownloadWorkflowLogsFromStdin(context.Background(), StdinLogsOptions{
 			RunURLs:      []string{strconv.FormatInt(diskCachedRunID, 10), strconv.FormatInt(jsonlCachedRunID, 10)},
 			OutputDir:    outputDir,
 			RepoOverride: "owner/repo",
 			CachedJSONL:  cachedJSONLPath,
 			ArtifactSets: []string{"usage"},
+			JSONOutput:   true,
 		})
 	})
 
 	assert.Contains(t, stderr, "Runs: 2 discovered; reports: 0 downloaded, 2 skipped because cached analyses were reused")
+	var report LogsData
+	require.NoError(t, json.Unmarshal([]byte(stdout), &report))
+	assert.Equal(t, "partial", report.Summary.AICCoverage)
+	assert.Nil(t, report.Summary.TotalAIC)
+	coverageByRun := make(map[int64]string)
+	for _, run := range report.Runs {
+		coverageByRun[run.RunID] = run.AICCoverage
+	}
+	assert.Equal(t, map[int64]string{diskCachedRunID: "available", jsonlCachedRunID: "unavailable"}, coverageByRun)
 }

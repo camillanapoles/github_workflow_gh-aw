@@ -147,6 +147,8 @@ steps:
 description: Analyzes and enhances Go logging practices across the codebase for improved debugging and observability
 emoji: 📝
 model: router/balanced
+model-routing:
+  adaptive: true
 engine:
   id: claude
   model-provider: github

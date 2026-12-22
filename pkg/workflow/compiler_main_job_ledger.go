@@ -5,15 +5,15 @@ import (
 	"strings"
 )
 
-func (c *Compiler) generateLedgerProjectionStep(yaml *strings.Builder, data *WorkflowData) error {
-	if data.LedgerConfig == nil || !data.LedgerConfig.Enabled() {
+func (c *compilation) generateLedgerProjectionStep(yaml *strings.Builder, data *WorkflowData) error {
+	if data.EffectiveTools().Memory.Ledger == nil || !data.EffectiveTools().Memory.Ledger.Enabled() {
 		return nil
 	}
-	ledgerConfig, err := encodeLedgerConfigBase64(data.LedgerConfig)
+	ledgerConfig, err := encodeLedgerConfigBase64(data.EffectiveTools().Memory.Ledger)
 	if err != nil {
 		return fmt.Errorf("failed to encode ledger projection configuration: %w", err)
 	}
-	if data.LedgerConfig.hasCommentStorage() {
+	if data.EffectiveTools().Memory.Ledger.HasCommentStorage() {
 		c.generateCommentMemoryEarlyConfigStep(yaml, data)
 	}
 	yaml.WriteString("      - name: Create read-only ledger projections\n")
@@ -26,7 +26,7 @@ func (c *Compiler) generateLedgerProjectionStep(yaml *strings.Builder, data *Wor
 	if _, err := fmt.Fprintf(yaml, "          GH_AW_LEDGER_CONFIG_BASE64: %s\n", ledgerConfig); err != nil {
 		return err
 	}
-	for _, line := range ledgerCommentMemoryCredentialEnv(data) {
+	for _, line := range ledgerCommentMemoryCredentialEnv(data, commentMemoryAgentAppTokenStepID) {
 		yaml.WriteString(line)
 	}
 	yaml.WriteString("        with:\n")

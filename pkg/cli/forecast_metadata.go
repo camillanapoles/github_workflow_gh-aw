@@ -4,12 +4,13 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/parser"
-	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/engineconfig"
+	"github.com/github/gh-aw/pkg/workflow/feature/experiments"
+	"github.com/github/gh-aw/pkg/workflow/triggers"
 )
 
 // loadWorkflowMeta reads the workflow's Markdown file and extracts frontmatter metadata.
@@ -42,60 +43,23 @@ func loadWorkflowMeta(workflowName string, verbose bool) workflowMeta {
 		return meta
 	}
 
-	// Collect active trigger names.
-	meta.activeTriggers = extractTriggerNames(cfg)
+	experimentCfg, err := experiments.Decode(result.Frontmatter[experiments.FieldName])
+	if err != nil {
+		forecastRunLog.Printf("Failed to parse experiments for %q: %v", workflowName, err)
+		return meta
+	}
 
-	// Concurrency limit: read the `cancel-in-progress` or derive from the concurrency map.
-	meta.concurrencyLimit = extractConcurrencyLimit(cfg)
+	// Collect active trigger names.
+	meta.activeTriggers = triggers.Names(result.Frontmatter["on"])
+
+	// Concurrency limit: read the `cancel-in-progress` or derive from the concurrency value.
+	meta.concurrencyLimit = extractConcurrencyLimit(result.Frontmatter["concurrency"])
 
 	// Collect experiment variant names (counts come from run history later).
-	meta.variants = extractExperimentVariantStubs(cfg)
-	meta.engines = extractEngineNames(cfg)
+	meta.variants = extractExperimentVariantStubs(experimentCfg)
+	meta.engines = engineconfig.Names(result.Frontmatter)
 
 	return meta
-}
-
-func extractEngineNames(cfg *workflow.FrontmatterConfig) []string {
-	seen := make(map[string]struct{})
-	var names []string
-	var collect func(any)
-	collect = func(value any) {
-		switch typed := value.(type) {
-		case string:
-			name := strings.TrimSpace(typed)
-			if name == "" {
-				return
-			}
-			if _, exists := seen[name]; exists {
-				return
-			}
-			seen[name] = struct{}{}
-			names = append(names, name)
-		case []any:
-			for _, entry := range typed {
-				collect(entry)
-			}
-		case map[string]any:
-			if id, ok := typed["id"]; ok {
-				collect(id)
-			}
-			if engine, ok := typed["engine"]; ok {
-				collect(engine)
-			}
-			if fallback, ok := typed["fallback"]; ok {
-				collect(fallback)
-			}
-			if fallbacks, ok := typed["fallbacks"]; ok {
-				collect(fallbacks)
-			}
-			if engines, ok := typed["engines"]; ok {
-				collect(engines)
-			}
-		}
-	}
-	collect(cfg.Engine)
-	sort.Strings(names)
-	return names
 }
 
 // findMarkdownFileForWorkflow tries to locate the .md source file for a workflow.
@@ -122,45 +86,43 @@ func findMarkdownFileForWorkflow(workflowName string) string {
 	return ""
 }
 
-// extractTriggerNames returns the list of active trigger event names from a workflow config.
-func extractTriggerNames(cfg *workflow.FrontmatterConfig) []string {
-	if cfg.On == nil {
-		return nil
-	}
-	names := sliceutil.SortedKeys(cfg.On)
-	return names
-}
-
 // extractConcurrencyLimit returns the workflow-level concurrency limit.
 // Returns 0 when unlimited (no concurrency config) and 1 when concurrency is configured
-// (either via cancel-in-progress or a concurrency group, since GitHub Actions queues at
-// most one pending run when a concurrency group is set).
-func extractConcurrencyLimit(cfg *workflow.FrontmatterConfig) int {
-	if cfg.Concurrency == nil {
-		return 0
-	}
-	// When concurrency is configured with cancel-in-progress: true, effective concurrency = 1.
-	if v, ok := cfg.Concurrency["cancel-in-progress"]; ok {
-		if b, _ := v.(bool); b {
+// (either via string shorthand, cancel-in-progress, or a concurrency group, since GitHub Actions
+// queues at most one pending run when a concurrency group is set).
+func extractConcurrencyLimit(raw any) int {
+	switch concurrency := raw.(type) {
+	case string:
+		if strings.TrimSpace(concurrency) != "" {
 			return 1
 		}
+		return 0
+	case map[string]any:
+		// When concurrency is configured with cancel-in-progress: true, effective concurrency = 1.
+		if v, ok := concurrency["cancel-in-progress"]; ok {
+			if b, _ := v.(bool); b {
+				return 1
+			}
+		}
+		// When there's a concurrency group without cancel-in-progress, runs queue up; treat as 1
+		// active at a time by convention (GitHub Actions queues at most one pending run).
+		if _, hasGroup := concurrency["group"]; hasGroup {
+			return 1
+		}
+		return 0
+	default:
+		return 0
 	}
-	// When there's a concurrency group without cancel-in-progress, runs queue up; treat as 1
-	// active at a time by convention (GitHub Actions queues at most one pending run).
-	if _, hasGroup := cfg.Concurrency["group"]; hasGroup {
-		return 1
-	}
-	return 0
 }
 
 // extractExperimentVariantStubs extracts experiment variant metadata from frontmatter.
 // Run counts are not yet known at this stage; they are populated from run history later.
-func extractExperimentVariantStubs(cfg *workflow.FrontmatterConfig) []ForecastVariantResult {
-	if len(cfg.ExperimentConfigs) == 0 {
+func extractExperimentVariantStubs(cfg experiments.Config) []ForecastVariantResult {
+	if len(cfg.Experiments) == 0 {
 		return nil
 	}
 	stubs := make([]ForecastVariantResult, 0)
-	for expName, expCfg := range cfg.ExperimentConfigs {
+	for expName, expCfg := range cfg.Experiments {
 		if expCfg == nil {
 			continue
 		}

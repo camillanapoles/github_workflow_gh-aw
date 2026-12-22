@@ -21,6 +21,10 @@ set +o histexpand
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${RUNNER_ENVIRONMENT:-}" == "self-hosted" ]]; then
+  # shellcheck source=assert_docker_lease.sh
+  source "${SCRIPT_DIR}/assert_docker_lease.sh" awmg-cli-proxy
+fi
 
 # Do not inherit TMPDIR: it can point inside an uploaded artifact directory.
 if ! DIAGNOSTIC_DIR="$(mktemp -d /tmp/gh-aw-cli-proxy.XXXXXX 2>/dev/null)"; then
@@ -122,9 +126,29 @@ if [ -n "$POLICY" ]; then
   POLICY_ARGS=(--policy "$POLICY")
 fi
 
-DOCKER_NETWORK_ARGS=(--network host)
-if [ "${GH_AW_NETWORK_ISOLATION:-false}" = "true" ]; then
-  DOCKER_NETWORK_ARGS=(--network bridge -p 127.0.0.1:18443:18443)
+DOCKER_NETWORK_ARGS=(--network bridge -p 127.0.0.1:18443:18443)
+if [ "${GH_AW_NETWORK_ISOLATION:-false}" != "true" ]; then
+  # AWF's CLI sidecar reaches host.docker.internal through Docker's bridge
+  # gateway. Publish there too, never on the runner's LAN/public interfaces.
+  if ! DOCKER_GATEWAY="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"; then
+    echo "::error::CLI proxy could not resolve the Docker bridge gateway" >&4
+    exit 1
+  fi
+  valid_gateway=true
+  if [[ ! "$DOCKER_GATEWAY" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || "$DOCKER_GATEWAY" = "0.0.0.0" ]]; then
+    valid_gateway=false
+  else
+    IFS=. read -r -a gateway_octets <<< "$DOCKER_GATEWAY"
+    for octet in "${gateway_octets[@]}"; do
+      if [[ "$octet" =~ ^0[0-9] ]] || (( 10#$octet > 255 )); then valid_gateway=false; fi
+    done
+    if (( 10#${gateway_octets[0]} == 0 || 10#${gateway_octets[0]} == 127 || 10#${gateway_octets[0]} >= 224 )); then valid_gateway=false; fi
+  fi
+  if [ "$valid_gateway" = false ]; then
+    echo "::error::CLI proxy requires a concrete IPv4 Docker bridge gateway" >&4
+    exit 1
+  fi
+  DOCKER_NETWORK_ARGS+=(-p "$DOCKER_GATEWAY:18443:18443")
 fi
 
 PROXY_ENV_ARGS=()
@@ -135,6 +159,7 @@ for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy
 done
 
 docker run -d --name awmg-cli-proxy "${DOCKER_NETWORK_ARGS[@]}" \
+  --label "io.github.gh-aw.invocation=${GH_AW_DOCKER_OWNER:-}" \
   --user "$(id -u):$(id -g)" \
   -e GH_TOKEN \
   -e GH_HOST \

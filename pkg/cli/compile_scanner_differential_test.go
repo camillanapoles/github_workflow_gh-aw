@@ -601,7 +601,7 @@ Check the workflow.
 	require.NoError(t, err)
 	actual, err := compiler.ParseWorkflowFile(sources[1])
 	require.NoError(t, err)
-	assert.Equal(t, expected.On, actual.On, "the batch must not retain the first workflow's schedule seed")
+	assert.Equal(t, expected.Triggers.YAML, actual.Triggers.YAML, "the batch must not retain the first workflow's schedule seed")
 }
 
 func TestSetWorkflowFileContextUsesRemoteAndRespectsLockedSeed(t *testing.T) {
@@ -626,11 +626,9 @@ func TestSetWorkflowFileContextUsesRemoteAndRespectsLockedSeed(t *testing.T) {
 	require.NoError(t, err)
 	actualData, err := compiler.ParseWorkflowFile(file)
 	require.NoError(t, err)
-	assert.Equal(t, expectedData.On, actualData.On, "the workflow identifier and repository slug must come from this file")
+	assert.Equal(t, expectedData.Triggers.YAML, actualData.Triggers.YAML, "the workflow identifier and repository slug must come from this file")
 
-	lockedCompiler := workflow.NewCompiler()
-	lockedCompiler.SetRepositorySlug("explicit/seed")
-	lockedCompiler.LockRepositorySlug()
+	lockedCompiler := workflow.NewFileCompiler(workflow.CompilerOptions{RepositorySlug: "explicit/seed", RepositorySlugLocked: true})
 	setWorkflowFileContext(lockedCompiler, file)
 	assert.Equal(t, "explicit/seed", lockedCompiler.GetRepositorySlug())
 	expectedLockedCompiler := workflow.NewCompiler(workflow.WithWorkflowIdentifier(".github/workflows/daily.md"))
@@ -639,7 +637,7 @@ func TestSetWorkflowFileContextUsesRemoteAndRespectsLockedSeed(t *testing.T) {
 	require.NoError(t, err)
 	actualLockedData, err := lockedCompiler.ParseWorkflowFile(file)
 	require.NoError(t, err)
-	assert.Equal(t, expectedLockedData.On, actualLockedData.On, "an explicit seed must not be overridden by the file remote")
+	assert.Equal(t, expectedLockedData.Triggers.YAML, actualLockedData.Triggers.YAML, "an explicit seed must not be overridden by the file remote")
 }
 
 func TestPrepareDryRunScannerBaselineRejectsMalformedShellcheckLock(t *testing.T) {
@@ -746,7 +744,7 @@ func TestDryRunLowSeverityWorkflowWarnings(t *testing.T) {
 				Workflow: "low.md", Valid: true,
 				Warnings: []ValidationIssue{{Type: "low", Message: "advice", Severity: scanfindings.SeverityLow}},
 			}}
-			err := enforceDevelopmentDiagnostics(config, compiler, stats, &results)
+			err := enforceDevelopmentDiagnostics(config, compiler.BatchReport(), stats, &results)
 			assert.Equal(t, compilerWarning, err != nil, "low workflow warnings must not hide unclassified compiler warnings")
 			appendDryRunCompileReport(config, stats, &results)
 			assert.Equal(t, !compilerWarning, results[len(results)-1].Valid)
@@ -841,7 +839,7 @@ func TestShellcheckDifferentialNativeFindings(t *testing.T) {
 		Name: "Quote value", JobID: "agent", LockFile: "native.lock.yml",
 		Script: "#!/bin/bash\necho \"$missing\"\n",
 	}
-	output, err := runShellcheckOnScript(step, nil, false)
+	output, err := runShellcheckOnScript(context.Background(), step, nil, false)
 	require.Error(t, err, string(output))
 	var findings *scannerFindingsError
 	require.ErrorAs(t, err, &findings, string(output))
@@ -849,7 +847,7 @@ func TestShellcheckDifferentialNativeFindings(t *testing.T) {
 	assert.Equal(t, "SC2154", findings.diagnostics[0].Finding.RuleID)
 	baseline := &dryRunScannerBaseline{results: map[string]error{"shellcheck": err}}
 	step.Script = "#!/bin/bash\n# leading comment\necho \"$missing\"\n"
-	_, currentErr := runShellcheckOnScript(step, nil, false)
+	_, currentErr := runShellcheckOnScript(context.Background(), step, nil, false)
 	diff, err := baseline.filter("shellcheck", currentErr)
 	require.ErrorContains(t, err, "existing, 0 added")
 	assert.Equal(t, &DryRunScannerDifferential{

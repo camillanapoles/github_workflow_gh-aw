@@ -25,6 +25,10 @@ network:
     - github
     - node
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   cache-memory: true
   github:
     mode: gh-proxy
@@ -81,8 +85,6 @@ evals:
     question: Were test, fixture, and vendored dependency files excluded before heuristic scanning, with no SECRET_EXFIL or OBFUSCATION findings sourced only from those files?
   - id: repeated_findings_update_tracker
     question: When findings match prior scan signatures, did the agent update the existing stable security-red-team issue instead of creating a new daily issue?
-features:
-  gh-aw-detection: true
 ---
 
 ### Daily Security Red Team Agent
@@ -613,7 +615,7 @@ Before proceeding to Phase 5, perform a **second-pass validation** of every find
 4. Remove false positives from `FINDINGS[]` and log them to `$CACHE_DIR/dismissed-findings-${TIMESTAMP}.json`.
 5. For "needs more investigation" items, run one additional targeted check (e.g., trace data flow or check call graph).
 6. Update `$CURRENT_SCAN` with `"re_evaluation_complete": true` and `"dismissed_count": <N>`.
-{{else}}
+{{#else}}
 <!-- single_pass: skip re-evaluation, proceed directly to Phase 5 -->
 {{/if}}
 

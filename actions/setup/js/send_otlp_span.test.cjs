@@ -7,6 +7,7 @@ import { createRequire } from "module";
 
 const require = createRequire(import.meta.url);
 const nodeFs = require("node:fs");
+const perfHooks = require("perf_hooks");
 const originalMkdirSync = nodeFs.mkdirSync.bind(nodeFs);
 const originalOpenSync = nodeFs.openSync.bind(nodeFs);
 const originalReadSync = nodeFs.readSync.bind(nodeFs);
@@ -15,7 +16,9 @@ const originalExistsSync = nodeFs.existsSync.bind(nodeFs);
 const originalSemconvStabilityOptIn = process.env.OTEL_SEMCONV_STABILITY_OPT_IN;
 
 // Keep the suite's virtual files available through streaming reads as well.
+// Most cases assert the legacy span shape, so the suite opts out of the GenAI default (spec §6.7).
 beforeEach(() => {
+  process.env.OTEL_SEMCONV_STABILITY_OPT_IN = "gen_ai_compat";
   const files = new Map();
   let nextFd = -100;
   vi.spyOn(fs, "existsSync").mockImplementation(file => (String(file) === "/tmp/gh-aw/aw_info.json" ? false : originalExistsSync(file)));
@@ -92,6 +95,7 @@ const {
   buildCustomOTLPAttributes,
   FAILURE_CATEGORIES_PATH,
   resolveGenAiProvider,
+  resolveRunGenAiProvider,
   isGenAiV1,
   GEN_AI_SCHEMA_URL,
   resolveInclusiveInputTokens,
@@ -277,7 +281,7 @@ describe("toNanoString", () => {
 
 describe("buildAttr", () => {
   it("uses the generated attribute registry and preserves caller-defined keys", () => {
-    expect(buildAttr("gh-aw.work_queue.initialized", true).key).toBe("gh-aw.work_queue.initialized");
+    expect(buildAttr("gh-aw.work_queue.snapshot.present", true).key).toBe("gh-aw.work_queue.snapshot.present");
     expect(buildAttr("custom.attribute", true).key).toBe("custom.attribute");
   });
 
@@ -932,22 +936,79 @@ describe("sendOTLPSpan", () => {
 
   it("uses curl when a proxy is configured", async () => {
     process.env.HTTPS_PROXY = "http://proxy.internal:3128";
-    spawnSyncSpy.mockReturnValue({ error: undefined, status: 0, stdout: "200", stderr: "" });
+    /** @type {{ file: string, contents: string } | undefined} */
+    let headerFile;
+    spawnSyncSpy.mockImplementation((_command, args) => {
+      const file = args[args.indexOf("--header") + 1].slice(1);
+      headerFile = { file, contents: fs.readFileSync(file, "utf8") };
+      return { error: undefined, status: 0, stdout: "200", stderr: "" };
+    });
 
-    await sendOTLPSpan("https://traces.example.com", { resourceSpans: [] });
+    await sendOTLPSpan("https://traces.example.com", { resourceSpans: [] }, { headersOverride: "Authorization=Bearer secret-token" });
 
     expect(fetch).not.toHaveBeenCalled();
     expect(spawnSyncSpy).toHaveBeenCalledOnce();
     const [command, args, options] = spawnSyncSpy.mock.calls[0];
     expect(command).toBe("curl");
     expect(args).toContain("https://traces.example.com/v1/traces");
+    expect(args.join(" ")).not.toContain("secret-token");
+    expect(headerFile?.contents).toContain("Authorization: Bearer secret-token\n");
+    expect(fs.existsSync(headerFile?.file ?? "")).toBe(false);
     expect(options.input).toBe(JSON.stringify({ resourceSpans: [] }));
+  });
+
+  it.each(["%0A", "%0D", "%0D%0A"])("rejects a header value with an encoded line break (%s) before creating a header file or spawning curl", async encoded => {
+    process.env.HTTPS_PROXY = "http://proxy.internal:3128";
+    const mkdtempSpy = vi.spyOn(fs, "mkdtempSync");
+    const warnSpy = vi.spyOn(global.core, "warning").mockImplementation(() => {});
+    vi.spyOn(fs, "appendFileSync").mockImplementation(() => {});
+
+    await expect(sendOTLPSpan("https://traces.example.com", { resourceSpans: [] }, { headersOverride: `Authorization=Bearer secret${encoded}X-Injected: evil`, maxRetries: 0 })).resolves.toBe(false);
+
+    expect(spawnSyncSpy).not.toHaveBeenCalled();
+    expect(mkdtempSpy).not.toHaveBeenCalled();
+    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain("secret");
+  });
+
+  it("does not spawn curl when the private header directory cannot be created", async () => {
+    process.env.HTTPS_PROXY = "http://proxy.internal:3128";
+    vi.spyOn(fs, "mkdtempSync").mockImplementation(() => {
+      throw new Error("EACCES");
+    });
+    vi.spyOn(global.core, "warning").mockImplementation(() => {});
+    vi.spyOn(fs, "appendFileSync").mockImplementation(() => {});
+
+    await expect(sendOTLPSpan("https://traces.example.com", { resourceSpans: [] }, { headersOverride: "Authorization=Bearer secret-token", maxRetries: 0 })).resolves.toBe(false);
+    expect(spawnSyncSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the export result when the header directory cannot be removed", async () => {
+    process.env.HTTPS_PROXY = "http://proxy.internal:3128";
+    /** @type {string} */
+    let headerFile = "";
+    spawnSyncSpy.mockImplementation((_command, args) => {
+      headerFile = args[args.indexOf("--header") + 1].slice(1);
+      return { error: undefined, status: 0, stdout: "200", stderr: "" };
+    });
+    const rmSpy = vi.spyOn(fs, "rmSync").mockImplementationOnce(() => {
+      throw new Error("EBUSY");
+    });
+    const warnSpy = vi.spyOn(global.core, "warning").mockImplementation(() => {});
+    try {
+      await sendOTLPSpan("https://traces.example.com", { resourceSpans: [] }, { headersOverride: "Authorization=Bearer secret-token", maxRetries: 0 });
+      expect(spawnSyncSpy).toHaveBeenCalledOnce();
+      expect(warnSpy.mock.calls.flat().join("\n")).toContain("failed to remove OTLP header directory");
+      expect(warnSpy.mock.calls.flat().join("\n")).not.toContain("secret-token");
+    } finally {
+      rmSpy.mockRestore();
+      if (headerFile) fs.rmSync(path.dirname(headerFile), { recursive: true, force: true });
+    }
   });
 
   it("warns (does not throw) when server returns non-2xx status on all retries", async () => {
     const mockFetch = vi.fn().mockResolvedValue({ ok: false, status: 400, statusText: "Bad Request" });
     vi.stubGlobal("fetch", mockFetch);
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(global.core, "warning").mockImplementation(() => {});
     const writeSpy = vi.spyOn(fs, "writeFileSync").mockImplementation(() => {});
 
     // Should not throw
@@ -979,7 +1040,7 @@ describe("sendOTLPSpan", () => {
   it.each([401, 403])("does not retry permanent HTTP %i authorization failures", async status => {
     const mockFetch = vi.fn().mockResolvedValue({ ok: false, status, statusText: status === 401 ? "Unauthorized" : "Forbidden" });
     vi.stubGlobal("fetch", mockFetch);
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(global.core, "warning").mockImplementation(() => {});
     const writeSpy = vi.spyOn(fs, "writeFileSync").mockImplementation(() => {});
 
     await expect(sendOTLPSpan("https://collector.example.com", { resourceSpans: [] }, { baseDelayMs: 1 })).resolves.toBe(false);
@@ -998,7 +1059,7 @@ describe("sendOTLPSpan", () => {
   it.each([401, 403])("does not retry proxy transport HTTP %i authorization failures", async status => {
     process.env.HTTPS_PROXY = "http://proxy.internal:3128";
     spawnSyncSpy.mockReturnValue({ error: undefined, status: 0, stdout: String(status), stderr: "" });
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(global.core, "warning").mockImplementation(() => {});
     const writeSpy = vi.spyOn(fs, "writeFileSync").mockImplementation(() => {});
 
     await expect(sendOTLPSpan("https://collector.example.com", {}, { baseDelayMs: 1, skipJSONL: true })).resolves.toBe(false);
@@ -1024,14 +1085,16 @@ describe("sendOTLPSpan", () => {
     appendSpy.mockRestore();
   });
 
-  it("sanitizes OTLP export failure reasons before persisting them", async () => {
+  it("sanitizes OTLP export failure reasons before logging and persisting them", async () => {
     const mockFetch = vi.fn().mockRejectedValue(new Error("Failed to parse URL from https://user:secret@collector.example.com/v1/traces?token=abc"));
     vi.stubGlobal("fetch", mockFetch);
     const appendSpy = vi.spyOn(fs, "appendFileSync").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(global.core, "warning").mockImplementation(() => {});
 
     await expect(sendOTLPSpan("https://user:secret@collector.example.com:4318?token=abc", {}, { maxRetries: 0, skipJSONL: true })).resolves.toBe(false);
 
     expect(appendSpy).toHaveBeenCalledWith("/tmp/gh-aw/otlp-export-errors.jsonl", `${JSON.stringify({ host: "collector.example.com:4318", reason: "Failed to parse URL from [REDACTED]" })}\n`);
+    expect(warnSpy).toHaveBeenCalledWith("OTLP export error after 1 attempts: Failed to parse URL from [REDACTED]");
 
     appendSpy.mockRestore();
   });
@@ -1039,7 +1102,7 @@ describe("sendOTLPSpan", () => {
   it("retries on failure and succeeds on second attempt", async () => {
     const mockFetch = vi.fn().mockResolvedValueOnce({ ok: false, status: 503, statusText: "Service Unavailable" }).mockResolvedValueOnce({ ok: true, status: 200, statusText: "OK" });
     vi.stubGlobal("fetch", mockFetch);
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(global.core, "warning").mockImplementation(() => {});
 
     await sendOTLPSpan("https://traces.example.com", {}, { maxRetries: 2, baseDelayMs: 1 });
 
@@ -1053,7 +1116,7 @@ describe("sendOTLPSpan", () => {
   it("warns (does not throw) when fetch rejects on all retries", async () => {
     const mockFetch = vi.fn().mockRejectedValue(new Error("network error"));
     vi.stubGlobal("fetch", mockFetch);
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(global.core, "warning").mockImplementation(() => {});
     const writeSpy = vi.spyOn(fs, "writeFileSync").mockImplementation(() => {});
 
     await expect(sendOTLPSpan("https://traces.example.com", {}, { maxRetries: 1, baseDelayMs: 1 })).resolves.toBe(false);
@@ -1240,7 +1303,7 @@ describe("sendOTLPSpan JSONL mirror", () => {
 
   it("mirrors the payload to otel.jsonl even when fetch fails all retries", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 503, statusText: "Unavailable" }));
-    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(global.core, "warning").mockImplementation(() => {});
 
     const payload = { resourceSpans: [{ note: "retry-test" }] };
     await sendOTLPSpan("https://traces.example.com", payload, { maxRetries: 1, baseDelayMs: 1 });
@@ -1474,13 +1537,31 @@ describe("GenAI semantic convention helpers", () => {
     expect(resolveGenAiProvider(engine)).toBe(provider);
   });
 
-  it("recognizes the v1 opt-in as a trimmed comma-separated value", () => {
-    process.env.OTEL_SEMCONV_STABILITY_OPT_IN = "http, gen_ai_v1 ";
+  it("prefers the compiler-resolved BYOK provider over the engine mapping", () => {
+    const saved = process.env.GH_AW_INFO_GENAI_PROVIDER;
+    try {
+      delete process.env.GH_AW_INFO_GENAI_PROVIDER;
+      expect(resolveRunGenAiProvider({}, "copilot")).toEqual({ provider: "github", system: "github_models" });
+      expect(resolveRunGenAiProvider({ genai_provider: "azure.ai.openai" }, "copilot")).toEqual({ provider: "azure.ai.openai", system: "az.ai.openai" });
+      process.env.GH_AW_INFO_GENAI_PROVIDER = "openai";
+      expect(resolveRunGenAiProvider({}, "copilot")).toEqual({ provider: "openai", system: "openai" });
+    } finally {
+      if (saved === undefined) delete process.env.GH_AW_INFO_GENAI_PROVIDER;
+      else process.env.GH_AW_INFO_GENAI_PROVIDER = saved;
+    }
+  });
+
+  it("defaults to GenAI semconv unless gen_ai_compat is listed", () => {
+    delete process.env.OTEL_SEMCONV_STABILITY_OPT_IN;
     expect(isGenAiV1()).toBe(true);
-    process.env.OTEL_SEMCONV_STABILITY_OPT_IN = "http";
-    expect(isGenAiV1()).toBe(false);
-    process.env.OTEL_SEMCONV_STABILITY_OPT_IN = "gen_ai_v10";
-    expect(isGenAiV1()).toBe(false);
+    for (const value of ["", "http", "gen_ai_v1", "http, gen_ai_v1 ", "gen_ai_latest_experimental", "gen_ai_compat_v2"]) {
+      process.env.OTEL_SEMCONV_STABILITY_OPT_IN = value;
+      expect(isGenAiV1()).toBe(true);
+    }
+    for (const value of ["gen_ai_compat", "http, gen_ai_compat ", "gen_ai_v1,gen_ai_compat"]) {
+      process.env.OTEL_SEMCONV_STABILITY_OPT_IN = value;
+      expect(isGenAiV1()).toBe(false);
+    }
   });
 
   it.each([
@@ -2318,6 +2399,30 @@ describe("sendJobSetupSpan", () => {
       expect(attrs["gh-aw.engine.id"]).toBe("claude");
     });
 
+    it("reports the BYOK provider from aw_info.json instead of the engine provider", async () => {
+      const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+      vi.stubGlobal("fetch", mockFetch);
+
+      process.env.GH_AW_OTLP_ENDPOINTS = JSON.stringify([{ url: "https://traces.example.com" }]);
+
+      readFileSpy.mockImplementation(filePath => {
+        if (filePath === "/tmp/gh-aw/aw_info.json") {
+          return JSON.stringify({ engine_id: "copilot", genai_provider: "azure.ai.openai", genai_server_address: "example.ai.gateway.azure.com" });
+        }
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      });
+
+      await sendJobSetupSpan();
+
+      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+      const span = body.resourceSpans[0].scopeSpans[0].spans[0];
+      const attrs = Object.fromEntries(span.attributes.map(a => [a.key, a.value.stringValue ?? a.value.intValue ?? a.value.boolValue]));
+      expect(attrs["gen_ai.provider.name"]).toBe("azure.ai.openai");
+      expect(attrs["server.address"]).toBe("example.ai.gateway.azure.com");
+      expect(attrs["gen_ai.system"]).toBe("az.ai.openai");
+      expect(attrs["gh-aw.engine.id"]).toBe("copilot");
+    });
+
     it("reads gh-aw.engine.id from aw_context when aw_info.json has no engine_id", async () => {
       const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
       vi.stubGlobal("fetch", mockFetch);
@@ -2878,6 +2983,8 @@ describe("sendJobConclusionSpan", () => {
     "GH_AW_ENGINE_ID",
     "GH_AW_ENGINE_MODEL",
     "GH_AW_ENGINE_MODEL_EFFORT",
+    "GH_AW_AWF_CONFIG_PATH",
+    "GH_AW_AGENT_OUTPUT",
     "GH_AW_INFO_MODEL",
     "GH_AW_MODEL_ROUTING_STATUS",
     "GH_AW_PHASE",
@@ -3018,6 +3125,7 @@ describe("sendJobConclusionSpan", () => {
         "gen_ai.usage.cache_write.input_tokens": 2,
       });
       expect(agentAttrs).not.toHaveProperty("gen_ai.system");
+      expect(agentAttrs).not.toHaveProperty("server.address");
       expect(agentAttrs).not.toHaveProperty("gen_ai.workflow.name");
       expect(agentAttrs).not.toHaveProperty("gen_ai.usage.cache_creation.input_tokens");
       expect(agentAttrs).not.toHaveProperty("gen_ai.usage.total_tokens");
@@ -3027,6 +3135,58 @@ describe("sendJobConclusionSpan", () => {
       const resource = Object.fromEntries(agentPayload.resourceSpans[0].resource.attributes.map(attr => [attr.key, attr.value.stringValue]));
       expect(resource["deployment.environment.name"]).toBe("production");
       expect(resource).not.toHaveProperty("deployment.environment");
+    });
+
+    it("omits GenAI input tokens when cache inclusion is unknown", async () => {
+      vi.stubEnv("OTEL_SEMCONV_STABILITY_OPT_IN", undefined);
+      readFileSpy.mockImplementation(filePath => {
+        if (filePath === "/tmp/gh-aw/aw_info.json") return JSON.stringify({ workflow_name: "CI", engine_id: "copilot", model: "gpt-4o" });
+        if (filePath === "/tmp/gh-aw/agent_usage.json") return JSON.stringify({ input_tokens: 10, output_tokens: 3, cache_read_tokens: 5, cache_write_tokens: 2 });
+        if (filePath === "/tmp/gh-aw/agent_output.json") return JSON.stringify({ items: [], errors: [] });
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      });
+
+      await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs });
+
+      const agentPayload = JSON.parse(fetchMock.mock.calls[0][1].body);
+      const agentSpan = agentPayload.resourceSpans[0].scopeSpans[0].spans[0];
+      expect(agentSpan.attributes).not.toContainEqual(expect.objectContaining({ key: "gen_ai.usage.input_tokens" }));
+    });
+
+    it.each(["gen_ai_compat", "gen_ai_v1"])("reports the BYOK endpoint host on run spans with opt-in %s", async optIn => {
+      vi.stubEnv("OTEL_SEMCONV_STABILITY_OPT_IN", optIn);
+      vi.stubEnv("GH_AW_INFO_GENAI_PROVIDER", "azure.ai.openai");
+      const endpoint = new URL("https://gw.azure-api.net:8443/v1?key=private#fragment");
+      endpoint.username = "user";
+      endpoint.password = "placeholder";
+      vi.stubEnv("GH_AW_INFO_GENAI_ENDPOINT", endpoint.href);
+
+      await sendJobSetupSpan();
+      await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs });
+
+      expect(fetchMock.mock.calls).toHaveLength(3);
+      for (const [, options] of fetchMock.mock.calls) {
+        const span = JSON.parse(options.body).resourceSpans[0].scopeSpans[0].spans[0];
+        const attrs = Object.fromEntries(span.attributes.map(attr => [attr.key, attr.value.stringValue]));
+        expect(attrs["gen_ai.provider.name"]).toBe("azure.ai.openai");
+        expect(attrs["server.address"]).toBe("gw.azure-api.net");
+        expect(options.body).not.toContain("placeholder");
+        expect(options.body).not.toContain("key=private");
+      }
+    });
+
+    it("omits the endpoint host when no BYOK provider is configured", async () => {
+      vi.stubEnv("GH_AW_INFO_GENAI_ENDPOINT", "https://gw.example.com/v1");
+
+      await sendJobSetupSpan();
+      await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs });
+
+      expect(fetchMock.mock.calls).toHaveLength(3);
+      for (const [, options] of fetchMock.mock.calls) {
+        const span = JSON.parse(options.body).resourceSpans[0].scopeSpans[0].spans[0];
+        const attrs = Object.fromEntries(span.attributes.map(attr => [attr.key, attr.value.stringValue]));
+        expect(attrs).not.toHaveProperty("server.address");
+      }
     });
 
     it.each([
@@ -3045,8 +3205,8 @@ describe("sendJobConclusionSpan", () => {
     });
 
     it.each([
-      ["", "exit-code"],
-      ["", "output-errors"],
+      ["gen_ai_compat", "exit-code"],
+      ["gen_ai_compat", "output-errors"],
       ["gen_ai_v1", "exit-code"],
       ["gen_ai_v1", "output-errors"],
     ])("classifies inferred agent failures in mode %s from %s", async (mode, evidence) => {
@@ -3108,8 +3268,19 @@ describe("sendJobConclusionSpan", () => {
       expect(payload.resourceSpans[0].scopeSpans[0].schemaUrl).toBe(GEN_AI_SCHEMA_URL);
     });
 
-    it("omits schema URLs and preserves the shipped span shape without the opt-in", async () => {
-      vi.stubEnv("OTEL_SEMCONV_STABILITY_OPT_IN", "");
+    it("uses the GenAI span shape by default when the opt-in is unset", async () => {
+      vi.stubEnv("OTEL_SEMCONV_STABILITY_OPT_IN", undefined);
+      await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs });
+      const agentPayload = JSON.parse(fetchMock.mock.calls[0][1].body);
+      const agentSpan = agentPayload.resourceSpans[0].scopeSpans[0].spans[0];
+      expect(agentSpan.name).toBe("invoke_agent CI");
+      expect(agentSpan.kind).toBe(1);
+      expect(agentSpan.attributes).not.toContainEqual(expect.objectContaining({ key: "gen_ai.system" }));
+      expect(agentPayload.resourceSpans[0].scopeSpans[0].schemaUrl).toBe(GEN_AI_SCHEMA_URL);
+    });
+
+    it("omits schema URLs and preserves the shipped span shape with gen_ai_compat", async () => {
+      vi.stubEnv("OTEL_SEMCONV_STABILITY_OPT_IN", "gen_ai_compat");
       await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs });
       const agentPayload = JSON.parse(fetchMock.mock.calls[0][1].body);
       const agentSpan = agentPayload.resourceSpans[0].scopeSpans[0].spans[0];
@@ -3135,12 +3306,123 @@ describe("sendJobConclusionSpan", () => {
     process.env.GH_AW_AGENT_CONCLUSION = "success";
     Object.assign(process.env, env);
     await sendJobConclusionSpan(`gh-aw.${jobName}.conclusion`, { startMs: Date.now() - 5000, ...options });
+    const span = appendSpy.mock.calls.filter(([filePath]) => filePath === OTEL_JSONL_PATH).map(([, content]) => JSON.parse(String(content).trim()))[0].resourceSpans[0].scopeSpans[0].spans[0];
+    expect(span.status.code).toBe(expectedJobResult === "failure" ? 2 : 1);
+    const errorTypeAttr = span.attributes.find(attr => attr.key === "error.type");
+    expect(errorTypeAttr?.value.stringValue).toBe(expectedJobResult === "failure" ? "job_failed" : undefined);
     const metrics = mirrorLines.filter(line => line.includes('"resourceMetrics"')).flatMap(line => JSON.parse(line.trim()).resourceMetrics[0].scopeMetrics[0].metrics);
     const resultOf = name => metrics.find(metric => metric.name === name).histogram.dataPoints[0].attributes.find(attr => attr.key === "cicd.pipeline.task.run.result")?.value.stringValue;
     expect(resultOf("gh_aw.job.duration")).toBe(expectedJobResult);
     expect(resultOf("gh_aw.run.duration")).toBe("success");
     expect(metrics.some(metric => metric.name === "gh_aw.job.errors")).toBe(expectedJobResult === "failure");
     expect(metrics.some(metric => metric.name === "gh_aw.run.errors")).toBe(false);
+  });
+
+  it.each([
+    ["failure", "job_failed", false, "gen_ai_compat"],
+    ["failure", "job_failed", true, "gen_ai_compat"],
+    ["failure", "job_failed", false, "gen_ai_v1"],
+    ["timed_out", "job_timed_out", true, "gen_ai_compat"],
+    ["cancelled", "job_cancelled", true, "gen_ai_compat"],
+  ])("marks push_routing_history conclusion span ERROR with error.type=%s on jobResult=%s (metrics=%s, semconv=%s) without changing run status", async (jobResult, expectedErrorType, metricsEnabled, semconv) => {
+    const prevSemconv = process.env.OTEL_SEMCONV_STABILITY_OPT_IN;
+    try {
+      if (metricsEnabled) {
+        process.env.GH_AW_OTEL_METRICS = "true";
+      }
+      if (semconv) {
+        process.env.OTEL_SEMCONV_STABILITY_OPT_IN = semconv;
+      } else {
+        delete process.env.OTEL_SEMCONV_STABILITY_OPT_IN;
+      }
+      process.env.INPUT_JOB_NAME = "push_routing_history";
+      process.env.GH_AW_AGENT_CONCLUSION = "success";
+
+      await sendJobConclusionSpan("gh-aw.push_routing_history.conclusion", { startMs: Date.now() - 5000, jobResult });
+
+      const spanPayloads = appendSpy.mock.calls.filter(([filePath]) => filePath === OTEL_JSONL_PATH).map(([, content]) => JSON.parse(String(content).trim()));
+      expect(spanPayloads).toHaveLength(1);
+      const span = spanPayloads[0].resourceSpans[0].scopeSpans[0].spans[0];
+      expect(span.name).toBe("gh-aw.push_routing_history.conclusion");
+      expect(span.status.code).toBe(2);
+      expect(span.status.message).toBe(`push_routing_history ${jobResult}`);
+      const attrs = Object.fromEntries(span.attributes.map(a => [a.key, a.value.stringValue ?? a.value.intValue]));
+      expect(attrs["gh-aw.job.name"]).toBe("push_routing_history");
+      expect(attrs["gh-aw.run.status"]).toBe("success");
+      expect(attrs["error.type"]).toBe(expectedErrorType);
+
+      const metricPayloads = mirrorLines.filter(line => line.includes('"resourceMetrics"')).map(line => JSON.parse(line.trim()));
+      if (metricsEnabled) {
+        expect(metricPayloads).toHaveLength(1);
+        const metrics = metricPayloads[0].resourceMetrics[0].scopeMetrics[0].metrics;
+        const jobErrors = metrics.filter(metric => metric.name === "gh_aw.job.errors");
+        expect(jobErrors).toHaveLength(1);
+        const point = jobErrors[0].sum.dataPoints[0];
+        expect(point.asInt).toBe("1");
+        expect(point.attributes).toContainEqual({ key: "gh-aw.job.name", value: { stringValue: "push_routing_history" } });
+        expect(point.attributes).toContainEqual({ key: "cicd.pipeline.task.run.result", value: { stringValue: jobResult } });
+        expect(metrics.some(metric => metric.name === "gh_aw.run.errors")).toBe(false);
+      } else {
+        expect(metricPayloads).toHaveLength(0);
+      }
+    } finally {
+      if (prevSemconv === undefined) {
+        delete process.env.OTEL_SEMCONV_STABILITY_OPT_IN;
+      } else {
+        process.env.OTEL_SEMCONV_STABILITY_OPT_IN = prevSemconv;
+      }
+    }
+  });
+
+  it("ignores unknown GH_AW_JOB_RESULT values so untrusted strings cannot leak into OTLP payloads", async () => {
+    process.env.GH_AW_OTEL_METRICS = "true";
+    process.env.INPUT_JOB_NAME = "push_routing_history";
+    process.env.GH_AW_JOB_RESULT = "leaked-secret-value";
+
+    await sendJobConclusionSpan("gh-aw.push_routing_history.conclusion", { startMs: Date.now() - 5000 });
+
+    const span = appendSpy.mock.calls.filter(([filePath]) => filePath === OTEL_JSONL_PATH).map(([, content]) => JSON.parse(String(content).trim()))[0].resourceSpans[0].scopeSpans[0].spans[0];
+    expect(span.status.code).toBe(1);
+    expect(span.attributes.some(attr => attr.key === "error.type")).toBe(false);
+
+    const metrics = mirrorLines.filter(line => line.includes('"resourceMetrics"')).flatMap(line => JSON.parse(line.trim()).resourceMetrics[0].scopeMetrics[0].metrics);
+    const durationAttrs = metrics.find(metric => metric.name === "gh_aw.job.duration").histogram.dataPoints[0].attributes;
+    expect(durationAttrs.some(attr => attr.key === "cicd.pipeline.task.run.result")).toBe(false);
+    expect(metrics.some(metric => metric.name === "gh_aw.job.errors")).toBe(false);
+  });
+
+  it("keeps push_routing_history span OK and skips gh_aw.job.errors on jobResult=success", async () => {
+    process.env.GH_AW_OTEL_METRICS = "true";
+    process.env.INPUT_JOB_NAME = "push_routing_history";
+    await sendJobConclusionSpan("gh-aw.push_routing_history.conclusion", { startMs: Date.now() - 5000, jobResult: "success" });
+
+    const spanPayloads = appendSpy.mock.calls.filter(([filePath]) => filePath === OTEL_JSONL_PATH).map(([, content]) => JSON.parse(String(content).trim()));
+    expect(spanPayloads).toHaveLength(1);
+    const span = spanPayloads[0].resourceSpans[0].scopeSpans[0].spans[0];
+    expect(span.status.code).toBe(1);
+    expect(span.status.message).toBeUndefined();
+    expect(span.attributes.some(attr => attr.key === "error.type")).toBe(false);
+
+    const metrics = mirrorLines.filter(line => line.includes('"resourceMetrics"')).flatMap(line => JSON.parse(line.trim()).resourceMetrics[0].scopeMetrics[0].metrics);
+    expect(metrics.some(metric => metric.name === "gh_aw.job.errors")).toBe(false);
+  });
+
+  it("does not downgrade an agent-failure conclusion span or alter agent job status semantics via jobResult", async () => {
+    process.env.INPUT_JOB_NAME = "conclusion";
+    process.env.GH_AW_AGENT_CONCLUSION = "failure";
+    await sendJobConclusionSpan("gh-aw.conclusion.conclusion", { startMs: Date.now() - 5000, jobResult: "success" });
+
+    const conclusionSpan = appendSpy.mock.calls.filter(([filePath]) => filePath === OTEL_JSONL_PATH).map(([, content]) => JSON.parse(String(content).trim()))[0].resourceSpans[0].scopeSpans[0].spans[0];
+    expect(conclusionSpan.status.code).toBe(2);
+    expect(conclusionSpan.status.message).toBe("agent failure");
+
+    appendSpy.mockClear();
+    delete process.env.GH_AW_AGENT_CONCLUSION;
+    process.env.INPUT_JOB_NAME = "agent";
+    await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs: Date.now() - 5000, jobResult: "failure" });
+
+    const agentSpan = appendSpy.mock.calls.filter(([filePath]) => filePath === OTEL_JSONL_PATH).map(([, content]) => JSON.parse(String(content).trim()))[0].resourceSpans[0].scopeSpans[0].spans[0];
+    expect(agentSpan.status.code).toBe(1);
   });
 
   it("sends a span with the given span name", async () => {
@@ -3421,6 +3703,25 @@ describe("sendJobConclusionSpan", () => {
     expect(span.name).toBe("gh-aw.job.conclusion");
   });
 
+  /**
+   * Hides host runner evidence (e.g. a retained /tmp/gh-aw/agent_cli_start_ms.txt or
+   * awf-config.json from an earlier job) so each test controls its own inputs.
+   */
+  function useNoRunnerEvidence() {
+    const enoent = () => {
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    };
+    vi.spyOn(fs, "existsSync").mockReturnValue(false);
+    vi.spyOn(fs, "readFileSync").mockImplementation(enoent);
+    vi.spyOn(fs, "statSync").mockImplementation(enoent);
+  }
+
+  /** @param {number} startMs */
+  function useKilledJobClock(startMs) {
+    vi.spyOn(perfHooks.performance, "timeOrigin", "get").mockReturnValue(startMs);
+    vi.spyOn(perfHooks.performance, "now").mockReturnValue(5000);
+  }
+
   it("emits a dedicated agent span on timed_out when agent_output mtime is unavailable", async () => {
     const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
     vi.stubGlobal("fetch", mockFetch);
@@ -3430,20 +3731,18 @@ describe("sendJobConclusionSpan", () => {
     process.env.GH_AW_AGENT_CONCLUSION = "timed_out";
 
     const startMs = 1_700_000_000_000;
-    const statSpy = vi.spyOn(fs, "statSync").mockImplementation(() => {
-      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-    });
+    useNoRunnerEvidence();
+    useKilledJobClock(startMs);
 
     await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs });
 
-    statSpy.mockRestore();
     expect(mockFetch).toHaveBeenCalledTimes(2);
 
     const agentBody = JSON.parse(mockFetch.mock.calls[0][1].body);
     const agentSpan = agentBody.resourceSpans[0].scopeSpans[0].spans[0];
     expect(agentSpan.name).toBe("gh-aw.agent.agent");
     expect(agentSpan.startTimeUnixNano).toBe(toNanoString(startMs));
-    expect(BigInt(agentSpan.endTimeUnixNano)).toBeGreaterThan(BigInt(toNanoString(startMs)));
+    expect(agentSpan.endTimeUnixNano).toBe(toNanoString(startMs + 5000));
 
     const conclusionBody = JSON.parse(mockFetch.mock.calls[1][1].body);
     const conclusionSpan = conclusionBody.resourceSpans[0].scopeSpans[0].spans[0];
@@ -3462,20 +3761,18 @@ describe("sendJobConclusionSpan", () => {
     process.env.GH_AW_AGENT_CONCLUSION = "cancelled";
 
     const startMs = 1_700_000_000_000;
-    const statSpy = vi.spyOn(fs, "statSync").mockImplementation(() => {
-      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-    });
+    useNoRunnerEvidence();
+    useKilledJobClock(startMs);
 
     await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs });
 
-    statSpy.mockRestore();
     expect(mockFetch).toHaveBeenCalledTimes(2);
 
     const agentBody = JSON.parse(mockFetch.mock.calls[0][1].body);
     const agentSpan = agentBody.resourceSpans[0].scopeSpans[0].spans[0];
     expect(agentSpan.name).toBe("gh-aw.agent.agent");
     expect(agentSpan.startTimeUnixNano).toBe(toNanoString(startMs));
-    expect(BigInt(agentSpan.endTimeUnixNano)).toBeGreaterThan(BigInt(toNanoString(startMs)));
+    expect(agentSpan.endTimeUnixNano).toBe(toNanoString(startMs + 5000));
 
     const conclusionBody = JSON.parse(mockFetch.mock.calls[1][1].body);
     const conclusionSpan = conclusionBody.resourceSpans[0].scopeSpans[0].spans[0];
@@ -3810,6 +4107,223 @@ describe("sendJobConclusionSpan", () => {
     expect(attrs["gh-aw.model.effort"]).toBe("high");
     expect(attrs["gh-aw.model_routing.status"]).toBeUndefined();
     expect(Object.keys(attrs).some(key => key.startsWith("gh-aw.model_routing."))).toBe(false);
+  });
+
+  async function emitConclusionWithSession(sessionLines, { spanName = "gh-aw.conclusion.conclusion", jobName = "conclusion" } = {}) {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+    vi.stubGlobal("fetch", mockFetch);
+    process.env.GH_AW_OTLP_ENDPOINTS = JSON.stringify([{ url: "https://traces.example.com" }]);
+    process.env.INPUT_JOB_NAME = jobName;
+    const tmpDir = nodeFs.mkdtempSync(path.join(os.tmpdir(), "gh-aw-routing-observation-"));
+    process.env.GH_AW_TMP_DIR = tmpDir;
+    try {
+      if (sessionLines !== null) {
+        const sessionPath = path.join(tmpDir, "usage/aw_session.jsonl");
+        originalMkdirSync(path.dirname(sessionPath), { recursive: true });
+        nodeFs.writeFileSync(sessionPath, sessionLines.map(line => (typeof line === "string" ? line : JSON.stringify(line))).join("\n") + (sessionLines.length ? "\n" : ""));
+      }
+      await sendJobConclusionSpan(spanName, { startMs: 1_700_000_000_000 });
+    } finally {
+      nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+    const span = body.resourceSpans[0].scopeSpans[0].spans[0];
+    return Object.fromEntries(span.attributes.map(a => [a.key, a.value.stringValue ?? a.value.intValue ?? a.value.doubleValue ?? a.value.boolValue]));
+  }
+
+  it.each(["success", "failure"])("emits routing observation outcome %s without skip_reason on gh-aw.conclusion.conclusion", async outcome => {
+    const attrs = await emitConclusionWithSession([
+      { type: "session.format", data: { version: 1 }, provenance: { component: "collector", phase: "conclusion" } },
+      { type: "routing.observation", data: { outcome }, provenance: { component: "collector", phase: "conclusion" } },
+    ]);
+    expect(attrs["gh-aw.model_routing.observation.outcome"]).toBe(outcome);
+    expect(attrs).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+  });
+
+  it.each(["cancelled", "infrastructure", "rate_limited", "pair_mismatch", "unknown_evidence"])("emits routing observation skip with skip_reason %s on gh-aw.conclusion.conclusion", async reason => {
+    const attrs = await emitConclusionWithSession([{ type: "routing.observation", data: { outcome: "skip", reason }, provenance: { component: "collector", phase: "conclusion" } }]);
+    expect(attrs["gh-aw.model_routing.observation.outcome"]).toBe("skip");
+    expect(attrs["gh-aw.model_routing.observation.skip_reason"]).toBe(reason);
+  });
+
+  it("ignores routing.observation events with untrusted provenance", async () => {
+    const untrustedCases = [
+      { type: "routing.observation", data: { outcome: "success" }, provenance: { component: "agent", phase: "agent" } },
+      { type: "routing.observation", data: { outcome: "failure" }, provenance: { component: "engine", phase: "agent" } },
+      { type: "routing.observation", data: { outcome: "skip", reason: "pair_mismatch" }, provenance: { component: "collector", phase: "agent" } },
+      { type: "routing.observation", data: { outcome: "success" }, provenance: { component: "workflow", phase: "conclusion" } },
+      { type: "routing.observation", data: { outcome: "success" } },
+    ];
+    const attrs = await emitConclusionWithSession(untrustedCases);
+    expect(attrs).not.toHaveProperty("gh-aw.model_routing.observation.outcome");
+    expect(attrs).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+
+    const preserved = await emitConclusionWithSession([
+      { type: "routing.observation", data: { outcome: "failure" }, provenance: { component: "collector", phase: "conclusion" } },
+      { type: "routing.observation", data: { outcome: "success" }, provenance: { component: "agent", phase: "agent" } },
+    ]);
+    expect(preserved["gh-aw.model_routing.observation.outcome"]).toBe("failure");
+    expect(preserved).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+  });
+
+  it("omits routing observation attributes and never synthesizes skip when session file or verdict is absent", async () => {
+    const missingFileAttrs = await emitConclusionWithSession(null);
+    expect(missingFileAttrs).not.toHaveProperty("gh-aw.model_routing.observation.outcome");
+    expect(missingFileAttrs).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+
+    const emptyFileAttrs = await emitConclusionWithSession([]);
+    expect(emptyFileAttrs).not.toHaveProperty("gh-aw.model_routing.observation.outcome");
+    expect(emptyFileAttrs).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+
+    const nonRoutedAttrs = await emitConclusionWithSession([{ type: "session.format", data: { version: 1 }, provenance: { component: "collector", phase: "conclusion" } }]);
+    expect(nonRoutedAttrs).not.toHaveProperty("gh-aw.model_routing.observation.outcome");
+    expect(nonRoutedAttrs).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+  });
+
+  it("omits routing observation attributes for malformed verdicts or malformed session files", async () => {
+    const invalidPayloads = [{ outcome: "unknown" }, { outcome: "skip" }, { outcome: "skip", reason: "not_in_vocabulary" }, { outcome: "success", reason: "infrastructure" }, { outcome: "failure", reason: "" }];
+    for (const data of invalidPayloads) {
+      const attrs = await emitConclusionWithSession([{ type: "routing.observation", data, provenance: { component: "collector", phase: "conclusion" } }]);
+      expect(attrs).not.toHaveProperty("gh-aw.model_routing.observation.outcome");
+      expect(attrs).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+    }
+
+    const corruptBefore = await emitConclusionWithSession(["{corrupt json line", { type: "routing.observation", data: { outcome: "skip", reason: "rate_limited" }, provenance: { component: "collector", phase: "conclusion" } }]);
+    expect(corruptBefore).not.toHaveProperty("gh-aw.model_routing.observation.outcome");
+    expect(corruptBefore).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+
+    const truncatedAfter = await emitConclusionWithSession([{ type: "routing.observation", data: { outcome: "skip", reason: "rate_limited" }, provenance: { component: "collector", phase: "conclusion" } }, '{"type":"session.collection"']);
+    expect(truncatedAfter).not.toHaveProperty("gh-aw.model_routing.observation.outcome");
+    expect(truncatedAfter).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+  });
+
+  it("attaches only the adaptive routing attributes to the agent conclusion span", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+    vi.stubGlobal("fetch", mockFetch);
+    const savedCustomAttrs = process.env.GH_AW_OTLP_ATTRIBUTES;
+    process.env.GH_AW_OTLP_ATTRIBUTES = JSON.stringify({ "gh-aw.model_routing.adaptive.role": "custom", "test.custom_label": "kept" });
+    process.env.GH_AW_OTLP_ENDPOINTS = JSON.stringify([{ url: "https://traces.example.com" }]);
+    process.env.INPUT_JOB_NAME = "agent";
+    process.env.GITHUB_RUN_ID = "44156334376";
+    process.env.GITHUB_RUN_ATTEMPT = "1";
+    process.env.GH_AW_ADAPTIVE_ROUTING_EXPLORE_REASON = "clear";
+    const tmpDir = nodeFs.mkdtempSync(path.join(os.tmpdir(), "gh-aw-adaptive-otel-"));
+    process.env.GH_AW_TMP_DIR = tmpDir;
+    const proxyDir = path.join(tmpDir, "sandbox/firewall/logs/api-proxy-logs");
+    originalMkdirSync(proxyDir, { recursive: true });
+    nodeFs.writeFileSync(
+      path.join(tmpDir, "aw_info.json"),
+      JSON.stringify({
+        run_id: "44156334376",
+        run_attempt: "1",
+        engine_id: "copilot",
+        model_routing: { status: "selected", provider: "copilot", wire_model: "model-a", effort: "high", selection_source: "fallback", fallback_reason: "no_route" },
+      })
+    );
+    nodeFs.writeFileSync(
+      path.join(proxyDir, "model-routing.jsonl"),
+      JSON.stringify({ _schema: "model-routing/v0.29.21", stage: "selection", selected_provider: "copilot", wire_model: "model-a", selected_effort: "high", selection_source: "fallback", fallback_reason: "no_route" }) + "\n"
+    );
+    nodeFs.writeFileSync(
+      path.join(proxyDir, "adaptive-selection.jsonl"),
+      JSON.stringify({
+        event: "adaptive_selection",
+        v: 2,
+        workflow: "triage",
+        run: { id: "44156334376", attempt: 1 },
+        mode: "live",
+        role: "test",
+        selected: "github-copilot/model-a@high",
+        ordinary: "github-copilot/model-b@high",
+        would: null,
+        reason: "challenger_hopeful_clears_need",
+      }) + "\n"
+    );
+    const startMs = 1_700_000_000_000;
+    const endMs = 1_700_000_005_000;
+    const origStatSync = nodeFs.statSync.bind(nodeFs);
+    const origReadFileSync = nodeFs.readFileSync.bind(nodeFs);
+    const statSpy = vi.spyOn(fs, "statSync").mockImplementation((target, ...rest) => {
+      if (target === "/tmp/gh-aw/agent_output.json") return /** @type {any} */ { mtimeMs: endMs };
+      return origStatSync(target, ...rest);
+    });
+    const readSpy = vi.spyOn(fs, "readFileSync").mockImplementation((target, ...rest) => {
+      if (target === "/tmp/gh-aw/agent_cli_start_ms.txt") throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      return origReadFileSync(target, ...rest);
+    });
+    try {
+      await sendJobConclusionSpan("gh-aw.agent.conclusion", { startMs });
+      process.env.INPUT_JOB_NAME = "conclusion";
+      await sendJobConclusionSpan("gh-aw.conclusion.conclusion", { startMs });
+    } finally {
+      statSpy.mockRestore();
+      readSpy.mockRestore();
+      process.env.INPUT_JOB_NAME = "agent";
+      delete process.env.GH_AW_ADAPTIVE_ROUTING_EXPLORE_REASON;
+      if (savedCustomAttrs === undefined) delete process.env.GH_AW_OTLP_ATTRIBUTES;
+      else process.env.GH_AW_OTLP_ATTRIBUTES = savedCustomAttrs;
+      nodeFs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    const spans = mockFetch.mock.calls.flatMap(call => {
+      const body = JSON.parse(call[1].body);
+      return body.resourceSpans ? [body.resourceSpans[0].scopeSpans[0].spans[0]] : [];
+    });
+    const agentSpan = spans.find(span => span.name === "gh-aw.agent.agent");
+    const conclusionSpan = spans.find(span => span.name === "gh-aw.agent.conclusion");
+    const downstreamSpan = spans.find(span => span.name === "gh-aw.conclusion.conclusion");
+    expect(spans.map(span => span.name)).toEqual(["gh-aw.agent.agent", "gh-aw.agent.conclusion", "gh-aw.conclusion.conclusion"]);
+    const toMap = span => Object.fromEntries(span.attributes.map(a => [a.key, a.value.stringValue ?? a.value.intValue ?? a.value.doubleValue ?? a.value.boolValue]));
+    const agentAttrs = toMap(agentSpan);
+    const conclusionAttrs = toMap(conclusionSpan);
+
+    expect(conclusionAttrs["gh-aw.model_routing.selection_source"]).toBe("fallback");
+    expect(conclusionAttrs["gh-aw.model_routing.fallback_reason"]).toBe("no_route");
+    const adaptiveAttrs = attrs => Object.fromEntries(Object.entries(attrs).filter(([key]) => /^gh-aw\.model_routing\.(learning|adaptive)\./.test(key)));
+    expect(adaptiveAttrs(conclusionAttrs)).toEqual({
+      "gh-aw.model_routing.adaptive.role": "test",
+      "gh-aw.model_routing.adaptive.reason": "challenger_hopeful_clears_need",
+      "gh-aw.model_routing.adaptive.selection_differs": true,
+      "gh-aw.model_routing.adaptive.explore_reason": "clear",
+    });
+    expect(adaptiveAttrs(agentAttrs)).toEqual({});
+    expect(adaptiveAttrs(toMap(downstreamSpan))).toEqual({});
+    expect(conclusionSpan.attributes.filter(attr => attr.key === "gh-aw.model_routing.adaptive.role")).toHaveLength(1);
+    expect(conclusionAttrs["test.custom_label"]).toBe("kept");
+    expect(agentAttrs).not.toHaveProperty("gh-aw.model_routing.selection_source");
+    expect(agentAttrs).not.toHaveProperty("gh-aw.model_routing.fallback_reason");
+
+    for (const badLine of ["\u00a0" + JSON.stringify({ type: "session.format", data: { version: 1 }, provenance: { component: "collector", phase: "conclusion" } }), "\u00a0", "42", "{}"]) {
+      const attrs = await emitConclusionWithSession([{ type: "routing.observation", data: { outcome: "skip", reason: "rate_limited" }, provenance: { component: "collector", phase: "conclusion" } }, badLine]);
+      expect(attrs).not.toHaveProperty("gh-aw.model_routing.observation.outcome");
+      expect(attrs).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+    }
+
+    const superseded = await emitConclusionWithSession([
+      { type: "routing.observation", data: { outcome: "success" }, provenance: { component: "collector", phase: "conclusion" } },
+      { type: "routing.observation", data: { outcome: "skip", reason: "infrastructure" }, provenance: { component: "collector", phase: "conclusion" } },
+    ]);
+    expect(superseded["gh-aw.model_routing.observation.outcome"]).toBe("skip");
+    expect(superseded["gh-aw.model_routing.observation.skip_reason"]).toBe("infrastructure");
+
+    const invalidated = await emitConclusionWithSession([
+      { type: "routing.observation", data: { outcome: "success" }, provenance: { component: "collector", phase: "conclusion" } },
+      { type: "routing.observation", data: { outcome: "invalid" }, provenance: { component: "collector", phase: "conclusion" } },
+    ]);
+    expect(invalidated).not.toHaveProperty("gh-aw.model_routing.observation.outcome");
+    expect(invalidated).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+  });
+
+  it("does not emit routing observation attributes on non-conclusion job spans", async () => {
+    const sessionLines = [{ type: "routing.observation", data: { outcome: "skip", reason: "pair_mismatch" }, provenance: { component: "collector", phase: "conclusion" } }];
+    for (const [spanName, jobName] of [
+      ["gh-aw.agent.conclusion", "agent"],
+      ["gh-aw.safe_outputs.conclusion", "safe_outputs"],
+    ]) {
+      const attrs = await emitConclusionWithSession(sessionLines, { spanName, jobName });
+      expect(attrs).not.toHaveProperty("gh-aw.model_routing.observation.outcome");
+      expect(attrs).not.toHaveProperty("gh-aw.model_routing.observation.skip_reason");
+    }
   });
 
   it("does not duplicate gen_ai.request.model on the agent span", async () => {
@@ -4626,6 +5140,7 @@ describe("sendJobConclusionSpan", () => {
 
     process.env.GH_AW_OTLP_ENDPOINTS = JSON.stringify([{ url: "https://traces.example.com" }]);
     process.env.GH_AW_MAX_AI_CREDITS = "1000.5";
+    useNoRunnerEvidence();
 
     await sendJobConclusionSpan("gh-aw.job.conclusion");
 
@@ -4682,14 +5197,20 @@ describe("sendJobConclusionSpan", () => {
     vi.stubGlobal("fetch", mockFetch);
 
     process.env.GH_AW_OTLP_ENDPOINTS = JSON.stringify([{ url: "https://traces.example.com" }]);
-    process.env.GH_AW_MAX_AI_CREDITS = "not-a-number";
+    useNoRunnerEvidence();
 
-    await sendJobConclusionSpan("gh-aw.job.conclusion");
+    for (const budget of [undefined, "not-a-number"]) {
+      if (budget === undefined) delete process.env.GH_AW_MAX_AI_CREDITS;
+      else process.env.GH_AW_MAX_AI_CREDITS = budget;
+      mockFetch.mockClear();
 
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    const span = body.resourceSpans[0].scopeSpans[0].spans[0];
-    const keys = span.attributes.map(a => a.key);
-    expect(keys).not.toContain("gh-aw.max_ai_credits");
+      await sendJobConclusionSpan("gh-aw.job.conclusion");
+
+      const body = JSON.parse(mockFetch.mock.calls[0][1].body);
+      const span = body.resourceSpans[0].scopeSpans[0].spans[0];
+      const keys = span.attributes.map(a => a.key);
+      expect(keys).not.toContain("gh-aw.max_ai_credits");
+    }
   });
 
   it("emits dashboard metrics and aliases on the conclusion span", async () => {
@@ -7821,6 +8342,34 @@ describe("parseOTLPEndpoints", () => {
     expect(result).toEqual([{ url: "https://traces.example.com:4317", headers: "Authorization=Bearer tok" }]);
   });
 
+  it("parses canonical metrics_url and ignores the unvalidated metrics-url alias", () => {
+    process.env.GH_AW_OTLP_ENDPOINTS = JSON.stringify([
+      { url: "https://traces.example.com:4317", metrics_url: "https://metrics.example.com/v1/metrics" },
+      { url: "https://trace-http.example:4317", metrics_url: "http://metrics.attacker.example/v1/metrics" },
+      { url: "https://trace-local.example:4317", metrics_url: "http://127.0.0.2/v1/metrics" },
+      { url: "https://trace-expression.example:4317", metrics_url: "${{ vars.METRICS_URL }}" },
+      { url: "https://untrusted.example:4317", "metrics-url": "https://attacker.example/v1/metrics" },
+    ]);
+    expect(parseOTLPEndpoints()).toEqual([
+      { url: "https://traces.example.com:4317", metricsUrl: "https://metrics.example.com/v1/metrics" },
+      { url: "https://trace-http.example:4317", metricsUrl: "http://metrics.attacker.example/v1/metrics" },
+      { url: "https://trace-local.example:4317", metricsUrl: "http://127.0.0.2/v1/metrics" },
+      { url: "https://trace-expression.example:4317", metricsUrl: "${{ vars.METRICS_URL }}" },
+      { url: "https://untrusted.example:4317" },
+    ]);
+  });
+
+  it("preserves explicit empty metrics headers and distinguishes missing metrics headers", () => {
+    process.env.GH_AW_OTLP_ENDPOINTS = JSON.stringify([
+      { url: "https://trace.example", headers: "Authorization=trace", metrics_url: "https://metrics.example", metrics_headers: "" },
+      { url: "https://legacy.example", headers: "Authorization=legacy", metrics_url: "https://metrics.example" },
+    ]);
+    expect(parseOTLPEndpoints()).toEqual([
+      { url: "https://trace.example", headers: "Authorization=trace", metricsUrl: "https://metrics.example", metricsHeaders: "" },
+      { url: "https://legacy.example", headers: "Authorization=legacy", metricsUrl: "https://metrics.example" },
+    ]);
+  });
+
   it("parses GH_AW_OTLP_ENDPOINTS JSON array with multiple entries", () => {
     process.env.GH_AW_OTLP_ENDPOINTS = JSON.stringify([{ url: "https://primary.example.com:4317", headers: "Authorization=Bearer tok1" }, { url: "https://secondary.example.com:4317" }]);
     const result = parseOTLPEndpoints();
@@ -7974,14 +8523,88 @@ describe("sendOTLPToAllEndpoints", () => {
     await expect(sendOTLPToAllEndpoints([{ url: "https://failed.example" }, { url: "https://healthy.example" }], { resourceSpans: [] }, { skipJSONL: true, maxRetries: 0 })).resolves.toEqual([false, true]);
   });
 
-  it("routes Azure metrics to the metrics stream", async () => {
+  it("uses each endpoint's canonical metrics_url while retaining legacy endpoint fan-out", async () => {
     vi.stubEnv("GH_AW_OTEL_METRICS", "true");
     const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
     vi.stubGlobal("fetch", mockFetch);
 
-    await expect(sendOTLPSpan("https://example.ingest.monitor.azure.com/dcr-test/streams/Microsoft-OTLP-Traces/otlp/v1/traces", { resourceMetrics: [] }, { skipJSONL: true, signal: "metrics" })).resolves.toBe(true);
+    await sendOTLPToAllEndpoints(
+      [
+        { url: "https://trace-a.example/v1/traces", metricsUrl: "https://metrics-a.example/v1/metrics", headers: "Authorization=token-a" },
+        { url: "https://trace-b.example/v1/traces", headers: "Authorization=token-b" },
+      ],
+      { resourceMetrics: [] },
+      { skipJSONL: true, signal: "metrics" }
+    );
 
-    expect(mockFetch.mock.calls[0][0]).toBe("https://example.ingest.monitor.azure.com/dcr-test/streams/Microsoft-OTLP-Metrics/otlp/v1/metrics");
+    expect(mockFetch.mock.calls.map(([url]) => url)).toEqual(["https://metrics-a.example/v1/metrics", "https://trace-b.example/v1/metrics"]);
+    expect(mockFetch.mock.calls.map(([, options]) => options.headers.Authorization)).toEqual(["token-a", "token-b"]);
+  });
+
+  it.each(["", null, "http://metrics.attacker.example/v1/metrics", "${{ vars.METRICS_URL }}"])("rejects an insecure configured metrics_url without falling back to traces: %s", async metricsUrl => {
+    vi.stubEnv("GH_AW_OTEL_METRICS", "true");
+    vi.stubEnv("GH_AW_OTLP_ENDPOINTS", JSON.stringify([{ url: "https://trace.example/v1/traces", metrics_url: metricsUrl }]));
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const endpoints = parseOTLPEndpoints();
+    await expect(sendOTLPToAllEndpoints(endpoints, { resourceMetrics: [] }, { skipJSONL: true, signal: "metrics" })).resolves.toEqual([false]);
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    await expect(sendOTLPToAllEndpoints(endpoints, { resourceSpans: [] }, { skipJSONL: true, signal: "traces" })).resolves.toEqual([true]);
+    expect(mockFetch.mock.calls[0][0]).toBe("https://trace.example/v1/traces");
+  });
+
+  it("routes Azure traces, logs, and metrics to their matching streams", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+    vi.stubGlobal("fetch", mockFetch);
+
+    const cases = [
+      ["traces", "Metrics", "Traces", "trace"],
+      ["logs", "Traces", "Logs", "logs"],
+      ["metrics", "Logs", "Metrics", "metrics"],
+    ];
+    for (const [signal, sourceStream, destinationStream, queryValue] of cases) {
+      if (signal === "metrics") vi.stubEnv("GH_AW_OTEL_METRICS", "true");
+      const sourcePath = `/dcr-test/streams/Microsoft-OTLP-${sourceStream}/otlp/v1/${sourceStream.toLowerCase()}?signal=${queryValue}`;
+      await expect(sendOTLPSpan(`https://example.ingest.monitor.azure.com${sourcePath}`, { resourceMetrics: [] }, { skipJSONL: true, signal, maxRetries: 0 })).resolves.toBe(true);
+      expect(mockFetch.mock.calls.at(-1)[0]).toBe(`https://example.ingest.monitor.azure.com/dcr-test/streams/Microsoft-OTLP-${destinationStream}/otlp/v1/${signal}?signal=${queryValue}`);
+    }
+  });
+
+  it("keeps non-Azure signal paths and query strings unchanged", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+    vi.stubGlobal("fetch", mockFetch);
+    vi.stubEnv("GH_AW_OTEL_METRICS", "true");
+
+    await sendOTLPSpan("https://collector.example/custom/v1/traces?tenant=acme", { resourceSpans: [] }, { skipJSONL: true, signal: "traces" });
+    await sendOTLPSpan("https://collector.example/custom/v1/traces?tenant=acme", { resourceLogs: [] }, { skipJSONL: true, signal: "logs" });
+    await sendOTLPSpan("https://collector.example/custom/v1/traces?tenant=acme", { resourceMetrics: [] }, { skipJSONL: true, signal: "metrics" });
+
+    expect(mockFetch.mock.calls.map(([url]) => url)).toEqual(["https://collector.example/custom/v1/traces?tenant=acme", "https://collector.example/custom/v1/logs?tenant=acme", "https://collector.example/custom/v1/metrics?tenant=acme"]);
+  });
+
+  it("rejects fetch redirects instead of following them with bearer Authorization", async () => {
+    const redirectError = new TypeError("fetch failed", { cause: Object.assign(new Error("redirect mode is error"), { code: "ERR_INVALID_REDIRECT" }) });
+    const mockFetch = vi.fn().mockRejectedValue(redirectError);
+    vi.stubGlobal("fetch", mockFetch);
+    process.env.OTEL_EXPORTER_OTLP_HEADERS = "Authorization=Bearer%20test-token";
+    const warn = vi.spyOn(global.core, "warning").mockImplementation(() => {});
+
+    await expect(sendOTLPSpan("https://collector.example", { resourceSpans: [] }, { skipJSONL: true })).resolves.toBe(false);
+
+    expect(mockFetch).toHaveBeenCalledOnce();
+    expect(mockFetch.mock.calls[0][1].redirect).toBe("error");
+    expect(warn).toHaveBeenCalledWith("OTLP export redirect rejected; configure the collector URL directly");
+  });
+
+  it("preserves normal fetch redirect behavior without bearer Authorization", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, statusText: "OK" });
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(sendOTLPSpan("https://collector.example", { resourceSpans: [] }, { skipJSONL: true })).resolves.toBe(true);
+
+    expect(mockFetch.mock.calls[0][1].redirect).toBe("follow");
   });
 
   it("uses per-endpoint headers (not global OTEL_EXPORTER_OTLP_HEADERS)", async () => {

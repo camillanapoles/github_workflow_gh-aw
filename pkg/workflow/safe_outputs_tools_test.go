@@ -4,11 +4,9 @@ package workflow
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
-	"runtime"
 	"testing"
 
+	"github.com/github/gh-aw/actions/setup"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -218,7 +216,7 @@ func TestEnhanceToolDescription(t *testing.T) {
 			},
 			wantContains: []string{
 				"CONSTRAINTS:",
-				`Default project URL: "https://github.com/orgs/myorg/projects/99"`,
+				`Configured project URL for project/token setup; each status update still requires its own project field: "https://github.com/orgs/myorg/projects/99"`,
 			},
 		},
 		{
@@ -234,7 +232,7 @@ func TestEnhanceToolDescription(t *testing.T) {
 			wantContains: []string{
 				"CONSTRAINTS:",
 				"Maximum 8 status update(s)",
-				`Default project URL: "https://github.com/orgs/example/projects/50"`,
+				`Configured project URL for project/token setup; each status update still requires its own project field: "https://github.com/orgs/example/projects/50"`,
 			},
 		},
 		{
@@ -399,34 +397,10 @@ func TestEnhanceToolDescription(t *testing.T) {
 	}
 }
 
-// TestSafeOutputsToolsJSONInSync verifies that the compiler-embedded copy of
-// safe_outputs_tools.json (pkg/workflow/js/) and the runtime copy
-// (actions/setup/js/) define the same tools in the same order.
-// If this test fails, update both files together.
-func TestSafeOutputsToolsJSONInSync(t *testing.T) {
-	// Parse the embedded compiler copy (already loaded as safeOutputsToolsJSONContent).
-	var compilerTools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(safeOutputsToolsJSONContent), &compilerTools), "failed to parse compiler copy of safe_outputs_tools.json")
-
-	// Locate the runtime copy relative to this file's position in the repo.
-	_, thisFile, _, ok := runtime.Caller(0)
-	require.True(t, ok, "could not determine source file path")
-	repoRoot := filepath.Join(filepath.Dir(thisFile), "..", "..")
-	runtimePath := filepath.Join(repoRoot, "actions", "setup", "js", "safe_outputs_tools.json")
-
-	runtimeBytes, err := os.ReadFile(runtimePath)
-	require.NoError(t, err, "failed to read runtime copy of safe_outputs_tools.json at %s", runtimePath)
-
-	var runtimeTools []map[string]any
-	require.NoError(t, json.Unmarshal(runtimeBytes, &runtimeTools), "failed to parse runtime copy of safe_outputs_tools.json")
-
-	assert.Equal(t, compilerTools, runtimeTools,
-		"pkg/workflow/js/safe_outputs_tools.json and actions/setup/js/safe_outputs_tools.json must define identical tool objects in the same order; update both files together")
-}
-
 func TestPushToPullRequestBranchMessageGuidance(t *testing.T) {
 	var tools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(safeOutputsToolsJSONContent), &tools))
+	require.NoError(t, json.Unmarshal([]byte(setup.SafeOutputsTools), &tools))
+
 	for _, tool := range tools {
 		if tool["name"] != "push_to_pull_request_branch" {
 			continue
@@ -441,9 +415,29 @@ func TestPushToPullRequestBranchMessageGuidance(t *testing.T) {
 	t.Fatal("push_to_pull_request_branch tool not found")
 }
 
+// TestTerminalSignalToolsAcceptMetadataFields guards against agents copying
+// secrecy/integrity from noop onto report_incomplete and being rejected with
+// "unknown field" (additionalProperties: false).
+func TestTerminalSignalToolsAcceptMetadataFields(t *testing.T) {
+	var tools []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(setup.SafeOutputsTools), &tools))
+	found := map[string]bool{}
+	for _, tool := range tools {
+		name, _ := tool["name"].(string)
+		if name != "noop" && name != "report_incomplete" {
+			continue
+		}
+		found[name] = true
+		properties := tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
+		assert.Contains(t, properties, "secrecy", "%s should accept secrecy metadata", name)
+		assert.Contains(t, properties, "integrity", "%s should accept integrity metadata", name)
+	}
+	assert.Len(t, found, 2, "noop and report_incomplete tools must both be present")
+}
+
 func TestLedgerAppendToolGuidance(t *testing.T) {
 	var tools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(safeOutputsToolsJSONContent), &tools))
+	require.NoError(t, json.Unmarshal([]byte(setup.SafeOutputsTools), &tools))
 	for _, tool := range tools {
 		if tool["name"] != "ledger_append" {
 			continue
@@ -463,7 +457,7 @@ func TestLedgerAppendToolGuidance(t *testing.T) {
 
 func TestLargeContentFieldsHaveExpectedMaxLength(t *testing.T) {
 	var tools []map[string]any
-	require.NoError(t, json.Unmarshal([]byte(safeOutputsToolsJSONContent), &tools), "failed to parse compiler copy of safe_outputs_tools.json")
+	require.NoError(t, json.Unmarshal([]byte(setup.SafeOutputsTools), &tools), "failed to parse compiler copy of safe_outputs_tools.json")
 
 	findTool := func(toolName string) map[string]any {
 		for _, tool := range tools {

@@ -17,6 +17,7 @@ import (
 	"github.com/github/gh-aw/pkg/repoutil"
 	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/github/gh-aw/pkg/workflow/compilerenv"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 	"github.com/goccy/go-yaml"
 	"github.com/spf13/cobra"
 )
@@ -135,13 +136,13 @@ var defaultsBindings = []defaultsBinding{
 	{envName: compilerenv.DefaultModelCodex, fieldName: "default_model_codex", get: func(f *defaultsFile) **string { return &f.DefaultModelCodex }},
 }
 
-var defaultsExecGH = workflow.ExecGH
+var defaultsExecGH = ghcli.ExecGH
 var defaultsGetCurrentRepoSlug = GetCurrentRepoSlug
 
 func NewEnvCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "env",
-		Short: "Manage compiler defaults as GitHub Actions variables",
+		Short: "Manage compiler defaults as GitHub Actions variables and secrets",
 		Long: `Manage compiler default variables in bulk for a repository, organization, or enterprise scope.
 
 The YAML file is flat and uses default_-prefixed lowercase keys (e.g., default_max_turns).
@@ -167,7 +168,7 @@ func newDefaultsGetCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "get [file]",
 		Short: "Download default compiler variables into a YAML file",
-		Long: `Download compiler defaults into a YAML file.
+		Long: `Download default compiler variables into a YAML file.
 
 When [file] is omitted, the command writes to file.yml in the current directory.
 
@@ -191,7 +192,7 @@ Scope resolution:
 	}
 
 	cmd.Flags().StringVar(&scope, "scope", "", "Variable scope (repo|org|ent). Defaults to repo")
-	cmd.Flags().StringVarP(&repo, "repo", "r", "", "Target repository (owner/repo format only; GHES host prefixes are not supported). Defaults to current repository")
+	cmd.Flags().StringVarP(&repo, "repo", "r", "", repoNoHostUsage+". Defaults to current repository")
 	cmd.Flags().StringVar(&org, "org", "", "Target organization (required for --scope org unless inferable from --repo/current repo)")
 	cmd.Flags().StringVar(&enterprise, "enterprise", "", "Target enterprise slug (required for --scope ent)")
 	return cmd
@@ -204,7 +205,7 @@ func newDefaultsUpdateCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "update [file]",
 		Short: "Upload default compiler variables from a YAML file",
-		Long: `Upload compiler defaults from a YAML file.
+		Long: `Upload default compiler variables from a YAML file.
 
 When [file] is omitted, the command reads from file.yml in the current directory.
 
@@ -234,7 +235,7 @@ Scope and flag behavior:
 	}
 
 	cmd.Flags().StringVar(&scope, "scope", "", "Variable scope (repo|org|ent)")
-	cmd.Flags().StringVarP(&repo, "repo", "r", "", "Target repository (owner/repo format only; GHES host prefixes are not supported). Defaults to current repository")
+	cmd.Flags().StringVarP(&repo, "repo", "r", "", repoNoHostUsage+". Defaults to current repository")
 	cmd.Flags().StringVar(&org, "org", "", "Target organization (required for --scope org unless inferable from --repo/current repo)")
 	cmd.Flags().StringVar(&enterprise, "enterprise", "", "Target enterprise slug (required for --scope ent)")
 	cmd.Flags().StringVar(&visibility, "visibility", defaultsVisibilityAll, "Visibility for newly created org or ent variables (all|private|selected)")
@@ -501,7 +502,7 @@ func confirmDefaultsUpdate(
 }
 
 func renderDefaultsUpdatePreview(target defaultsTarget, inputFile string, changes []defaultsUpdateChange) {
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Defaults update preview:"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Defaults update preview:"))
 	fmt.Fprint(os.Stderr, console.RenderStruct(defaultsUpdatePreview{
 		Scope:  target.scope,
 		Target: target.displayName(),
@@ -624,8 +625,9 @@ func (t defaultsTarget) displayName() string {
 func runDefaultsGH(args ...string) ([]byte, error) {
 	envCmdLog.Printf("Running gh command: %v", args)
 	cmd := defaultsExecGH(args...)
-	out, err := cmd.CombinedOutput()
+	stdout, stderr, err := runCommandSeparateStreams(cmd)
 	if err != nil {
+		out := combineDiagnostics(stdout, stderr)
 		command := "gh " + strings.Join(args, " ")
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -638,7 +640,9 @@ func runDefaultsGH(args ...string) ([]byte, error) {
 		}
 		return out, fmt.Errorf("%s: %w", command, err)
 	}
-	return out, nil
+	// On success return stdout only: callers use it as the variable value, and gh
+	// may write warnings to stderr that must not be stored as part of that value.
+	return stdout, nil
 }
 
 func fetchDefaultsVariable(target defaultsTarget, name string) (string, error) {

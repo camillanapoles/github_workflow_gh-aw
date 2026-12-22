@@ -41,7 +41,7 @@ The user requested support for guard policies in the MCP gateway configuration, 
 
 ### 1. Type Hierarchy
 
-```
+```text
 GitHubToolConfig (GitHub-specific)
   ├── Repos: GitHubReposScope (string or []any)
   └── MinIntegrity: GitHubIntegrityLevel (enum)
@@ -108,7 +108,7 @@ tools:
     min-integrity: none
 ```
 
-> **Note**: The field was originally named `repos` and renamed to `allowed-repos` in PR #22331. The old name is retained as a deprecated alias; run `gh aw fix` to migrate automatically.
+> **Note**: The field was originally named `repos` and renamed to `allowed-repos` in PR #22331. The old name is no longer supported; run `gh aw fix` to migrate automatically.
 
 Runtime precedence is defined by the canonical [Evaluation Order](#41-evaluation-order) in Operations.
 
@@ -156,7 +156,8 @@ When GitHub guard policies are configured, the compiler automatically derives a 
 - **MUST derive a `write-sink` guard policy** for the safe-outputs MCP server whenever a GitHub guard policy (`allowed-repos` or `min-integrity`) is present in the workflow frontmatter. The derived policy MUST be applied before the workflow is executed.
 - **MUST map `allowed-repos: "all"` or `allowed-repos: "public"` to `accept: ["*"]`**, allowing all safe output operations. Implementations MUST NOT restrict the write-sink scope when the GitHub guard policy already permits all repositories.
 - **MUST transform each repository pattern** in an `allowed-repos` array to a `private:`-prefixed accept entry. Owner-wildcard patterns (`owner/*`) MUST be transformed to `private:owner` (the trailing `/*` is stripped). Prefix-wildcard patterns (`owner/prefix*`) MUST be transformed to `private:owner/prefix*` (the prefix is preserved). Exact repository patterns (`owner/repo`) MUST be transformed to `private:owner/repo`.
-- **MUST NOT include duplicate accept entries** in the derived `write-sink` policy. If multiple input patterns resolve to the same `private:` value, the implementation MUST deduplicate before emitting the accept list.
+- **MUST NOT include duplicate accept entries** in the derived `write-sink` policy. If multiple input patterns resolve to the same `private:` value, the implementation MUST deduplicate before emitting the accept list, preserving first-seen order.
+- **MUST emit `sink-visibility: "${GH_AW_SINK_VISIBILITY}"`** in the derived `write-sink` policy. The environment variable supplies the destination repository visibility at runtime.
 - **SHOULD log a debug-level message** when a guard policy is derived, identifying the source GitHub `allowed-repos` value and the resulting accept list. This assists operators in diagnosing unexpected policy behavior.
 - **MUST return `nil`** (no derived policy) when no GitHub guard policy fields are present on the tool configuration. The absence of a guard policy MUST NOT be treated as an implicit `accept: ["*"]` — the decision to omit the policy is intentional and MUST be preserved.
 
@@ -181,7 +182,8 @@ Generates safeoutputs guard-policy:
 ```json
 {
   "write-sink": {
-    "accept": ["*"]
+    "accept": ["*"],
+    "sink-visibility": "${GH_AW_SINK_VISIBILITY}"
   }
 }
 ```
@@ -204,7 +206,8 @@ Generates safeoutputs guard-policy:
     "accept": [
       "private:github",
       "private:microsoft/copilot"
-    ]
+    ],
+    "sink-visibility": "${GH_AW_SINK_VISIBILITY}"
   }
 }
 ```
@@ -302,7 +305,7 @@ Workflow frontmatter is parsed into `GitHubToolConfig`, validated in `pkg/workfl
 
 The implementation returns error messages that identify the invalid field, the invalid value, and the expected format:
 
-```
+```text
 invalid guard policy: repository pattern 'Owner/Repo' must be lowercase
 
 invalid guard policy: repository pattern 'owner/re*po' has wildcard in the middle.
@@ -456,7 +459,7 @@ This section defines the normative data entities of the guard policies framework
 
 Implementations MUST reject any other type (e.g., integers, booleans, nested maps) with a descriptive compilation error.
 
-**Deprecated alias**: The YAML field `repos` is a deprecated alias for `allowed-repos` with identical semantics. Implementations MUST accept `repos` for backwards compatibility and SHOULD emit a deprecation warning when `repos` is used. New authoring MUST use `allowed-repos`. See [Deprecation: `repos` Field](#deprecation-repos-field).
+**Removed alias**: Implementations MUST reject the YAML field `repos` and recommend `allowed-repos`. See [Deprecation: `repos` Field](#deprecation-repos-field).
 
 ### Entity: `GitHubIntegrityLevel`
 
@@ -480,18 +483,17 @@ Any value outside the four literals above MUST be rejected with a compilation er
 | Field | YAML Key | Type | Required | Description |
 |---|---|---|---|---|
 | `AllowedRepos` | `allowed-repos` | `GitHubReposScope` | No | Repository access scope. Defaults to `"all"` when `min-integrity` is present. |
-| `Repos` | `repos` | `GitHubReposScope` | No | **Deprecated** alias for `allowed-repos`. |
 | `MinIntegrity` | `min-integrity` | `GitHubIntegrityLevel` | Conditionally | Required when `allowed-repos` is explicitly configured, including `allowed-repos: "all"`; also required by `blocked-users`, `trusted-users`, and `approval-labels`. |
 
-Implementations MUST ensure `AllowedRepos` and `Repos` are not both set simultaneously; if both are present, implementations SHOULD error or use `AllowedRepos` and warn.
+Implementations MUST reject `repos`, whether or not `allowed-repos` is present.
 
 ### Deprecation: `repos` Field
 
 The YAML key `repos` under `tools.github` is **deprecated** as of guard-policy specification version 0.2.0. It was renamed to `allowed-repos` to avoid collision with the `repos` toolset name.
 
-**Migration path**: Use `gh aw fix` to automatically migrate `repos:` to `allowed-repos:` in workflow frontmatter.
+**Migration path**: Use `gh aw fix` to migrate `repos:` to `allowed-repos:` when the latter is absent. If both are present, review their values and remove `repos` manually.
 
-**Retention decision (2026-11-16)**: Retain the `repos` alias for backward compatibility; no removal version is scheduled. Any future removal requires an explicit versioned migration decision and an update to issue [#44357](https://github.com/github/gh-aw/issues/44357). Until then, implementations MUST accept the alias and SHOULD emit a deprecation warning.
+**Removal decision (2026-12-04)**: The alias is no longer supported; compilation errors direct authors to `allowed-repos`.
 
 ---
 
@@ -549,9 +551,7 @@ Implementations MUST reject the combination `{ allowed-repos: <any explicit scop
 
 ### GP-S004: Legacy Field Isolation
 
-When the deprecated `repos` field is used alongside `allowed-repos` in the same `tools.github` block, implementations MUST NOT silently merge the two values. Implementations MUST either: (a) reject the combination with an error explaining that `repos` and `allowed-repos` cannot both be set, or (b) use `allowed-repos` and emit a warning that `repos` is ignored when `allowed-repos` is present.
-
-In no case MUST the deprecated `repos` field silently override or supplement the normative `allowed-repos` field.
+Implementations MUST reject the removed `repos` field, whether used alone or alongside `allowed-repos`, with an error recommending `allowed-repos`.
 
 ### GP-S005: Absent Policy is Not Permissive
 
@@ -584,25 +584,32 @@ This section maps normative sections of this specification to the implementation
 and default-scope behavior are enforced by `validateGitHubGuardPolicy()` and
 covered by `pkg/workflow/tools_validation_test.go`.
 
+**2026-12-04 sync note**: GP-S004 is enforced by `parseGitHubTool()`: setting
+the removed `repos` field fails configuration parsing and
+guard-policy validation. `pkg/workflow/tools_validation_test.go` covers both paths.
+The package and published `mcp-gateway-config.schema.json` copies differ:
+the published copy has custom server schemas, while the package copy has
+server `required` and `delegationControllers` fields that the published copy
+does not. Conversely, the published copy includes `customSchemas` and
+`customServerConfig`, which the package copy does not. These differences are
+not evidence of equivalent validation; reconcile them only after checking the
+gateway's supported configuration. Their stdio and HTTP `guard-policies`
+properties and `writeSinkGuardPolicyConfig` definitions match.
+
 ### Safe-Outputs Guard Policy Derivation
 
 | Spec Requirement | Description | Implementation File(s) |
 |---|---|---|
 | GP-05 through GP-08 | Deriving the safe-outputs `write-sink` policy from GitHub guard policy | `pkg/workflow/mcp_github_config.go` (`deriveSafeOutputsGuardPolicyFromGitHub`) |
 | GP-06 scalar mapping | `"all"` / `"public"` → `accept: ["*"]` mapping | `pkg/workflow/mcp_github_config.go` (`deriveSafeOutputsGuardPolicyFromGitHub`) |
-| GP-07 pattern transformation | Array patterns → `private:`-prefixed accept entries | `pkg/workflow/mcp_github_config.go` (`normalizeGitHubRepositoryInReposScope`) |
+| GP-07 pattern transformation | Array patterns → deduplicated `private:`-prefixed accept entries | `pkg/workflow/mcp_github_config.go` (`deriveSafeOutputsGuardPolicyFromGitHub`) |
 | GP-05 through GP-08 tests | Derivation tests including nil-return, scalar, and array cases | `pkg/workflow/safeoutputs_guard_policy_test.go` (`TestDeriveSafeOutputsGuardPolicyFromGitHub`) |
 
 ### Legacy `repos` Field Migration
 
-The deprecated `repos` field (YAML key: `repos`) is handled alongside `allowed-repos` in:
+The removed `repos` field (YAML key: `repos`) is rejected by `parseGitHubTool()`.
 
-- **`pkg/workflow/mcp_github_config.go`** — The `deriveSafeOutputsGuardPolicyFromGitHub()` function reads `"allowed-repos"` first and falls back to `"repos"` when `"allowed-repos"` is absent (lines: `repos, hasRepos := githubTool["allowed-repos"]` then `repos, hasRepos = githubTool["repos"]`).
-- **`pkg/workflow/tools_types.go`** — `GitHubToolConfig` declares both `AllowedRepos` (`yaml:"allowed-repos,omitempty"`) and the deprecated `Repos` (`yaml:"repos,omitempty"`) fields.
-
-**Migration command**: `gh aw fix` applies a codemod that replaces `repos:` with `allowed-repos:` in workflow frontmatter. The codemod is idempotent and safe to run multiple times.
-
-**Removal tracking**: The `repos` alias is tracked for removal. When it is removed, update `pkg/workflow/tools_types.go` (delete the `Repos` field), `pkg/workflow/mcp_github_config.go` (remove the fallback lookup), and `pkg/workflow/tools_validation_github.go` (adjust any `repos`-specific validation paths). Update doc-comments in `pkg/workflow/tools_types.go` to reference this spec version after the removal.
+**Migration command**: `gh aw fix` replaces `repos:` with `allowed-repos:` when the latter is absent. The codemod leaves configurations containing both fields unchanged for manual review.
 
 ---
 
@@ -652,7 +659,7 @@ When the extensibility model for future MCP servers (Jira, WorkIQ) changes:
 
 ### Version 0.2.0
 
-- Records `repos` as a deprecated alias for `allowed-repos`. A dedicated removal tracker has not been opened, so removal is not scheduled.
+- Originally recorded `repos` as a deprecated alias for `allowed-repos`; the alias was subsequently removed.
 
 ### 2026-11-04
 

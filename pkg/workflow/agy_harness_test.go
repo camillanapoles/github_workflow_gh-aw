@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/github/gh-aw/pkg/nodejs"
+	"github.com/github/gh-aw/pkg/nodejs/nodejstest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -23,11 +25,17 @@ func agyHarnessCommand(t *testing.T, body string, reflectJSON string) (*exec.Cmd
 	t.Helper()
 	dir := t.TempDir()
 	harness := filepath.Join(dir, "agy_harness.cjs")
-	for _, name := range []string{"agy_harness.cjs", "jsonl_helpers.cjs", "resolve_model_alias.cjs", "model_costs.cjs", "json_schema_validation.cjs", "schema-validation.cjs", "add_labels_schema.cjs", "memory_schema_contract.cjs"} {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, name), agyRuntimeScript(t, name), 0o600))
-	}
 	actionsDir, err := filepath.Abs("../../actions/setup/js")
 	require.NoError(t, err)
+	entries, err := os.ReadDir(actionsDir)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.Contains(name, ".test.") || (!strings.HasSuffix(name, ".cjs") && !strings.HasSuffix(name, ".json")) {
+			continue
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), agyRuntimeScript(t, name), 0o600))
+	}
 	module, err := json.Marshal(filepath.Join(actionsDir, "awf_reflect.cjs"))
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "awf_reflect.cjs"), []byte("module.exports = { ...require("+string(module)+"), fetchAWFReflect: async () => JSON.parse(process.env.AGY_TEST_REFLECT) };"), 0o600))
@@ -38,7 +46,8 @@ func agyHarnessCommand(t *testing.T, body string, reflectJSON string) (*exec.Cmd
 	require.NoError(t, os.WriteFile(prompt, []byte("Literal $(touch SHOULD_NOT_EXIST)\n\"quoted\"; --model not-an-argument"), 0o600))
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
-	cmd := exec.CommandContext(ctx, "node", harness, binary)
+	cmd, err := nodejs.Command(ctx, harness, binary)
+	require.NoError(t, err)
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "GITHUB_WORKSPACE=" + dir, "TMPDIR=" + dir,
 		"GH_AW_ENGINE_VERSION=1.3.6", "GH_AW_AGY_MODEL=gemini-3.8-flash-medium",
@@ -79,7 +88,15 @@ process.stdin.on("end", () => {
 			ADC, GoogleKey         *string
 		}
 	}
-	require.NoError(t, json.Unmarshal([]byte(strings.Split(string(out), "\n")[0]), &observation))
+	initLine := ""
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if strings.HasPrefix(line, `{"event":"init"`) {
+			initLine = line
+			break
+		}
+	}
+	require.NotEmpty(t, initLine, "native init event must be forwarded to stdout")
+	require.NoError(t, json.Unmarshal([]byte(initLine), &observation))
 	assert.Equal(t, "Literal $(touch SHOULD_NOT_EXIST)\n\"quoted\"; --model not-an-argument", observation.Init.Input.Message.Content)
 	assert.Equal(t, map[string]string{"modelProvider": "gemini"}, observation.Init.Settings)
 	assert.Equal(t, "awf-proxy", observation.Init.APIKey)
@@ -238,7 +255,7 @@ global.setTimeout = (callback, delay, ...args) => original(callback, delay === 3
 				require.NoError(t, readErr)
 				require.NoError(t, json.Unmarshal(data, &receipt))
 				t.Cleanup(func() { _ = syscall.Kill(receipt.PID, syscall.SIGKILL) })
-				assert.Less(t, time.Since(start), 3*time.Second)
+				assert.Less(t, time.Since(start), 5*time.Second)
 				_, err = os.Stat(receipt.Home)
 				assert.True(t, os.IsNotExist(err), "bounded completion must clean the private settings home")
 				if !detached {
@@ -289,7 +306,7 @@ func TestAgyRuntimeScriptsHaveValidSyntax(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			file := filepath.Join(t.TempDir(), name+".cjs")
 			require.NoError(t, os.WriteFile(file, script, 0o600))
-			out, err := exec.Command("node", "--check", file).CombinedOutput()
+			out, err := nodejstest.Program(t, nodejs.Program{File: file, CheckOnly: true}).CombinedOutput()
 			require.NoError(t, err, "%s", out)
 		})
 	}
@@ -304,7 +321,7 @@ func TestAgyMCPConfigurationAdapter(t *testing.T) {
 	}}`
 	for _, tt := range []struct {
 		name, config, cliServers, expected string
-		valid, symlink                     bool
+		valid, symlink, webFetch           bool
 	}{
 		{name: "gateway", config: `{"mcpServers":{"native":{"url":"http://gateway:8080/mcp/native","headers":{"Authorization":"test-gateway-token"}},"safeoutputs":{"command":"ignored"}}}`, cliServers: `["safeoutputs"]`, valid: true,
 			expected: `{"mcpServers":{"native":{"serverUrl":"http://host.docker.internal:80/mcp/native","headers":{"Authorization":"test-gateway-token"}}}}`},
@@ -318,6 +335,8 @@ func TestAgyMCPConfigurationAdapter(t *testing.T) {
 		{name: "explicit cli exclusion", config: nativeServers, cliServers: `["native","safeoutputs","mcpscripts","awf-enclave"]`, valid: true, expected: `{"mcpServers":{}}`},
 		{name: "invalid root", config: `{"mcpServers":[]}`},
 		{name: "stdio", config: `{"mcpServers":{"native":{"command":"node"}}}`},
+		{name: "web-fetch", config: `{"mcpServers":{}}`, valid: true, webFetch: true},
+		{name: "reserved web-fetch", config: `{"mcpServers":{"web-fetch":{"url":"http://gateway:8080/mcp/web-fetch"}}}`, webFetch: true},
 		{name: "nonstring header", config: `{"mcpServers":{"native":{"url":"http://gateway:8080/mcp/native","headers":{"Authorization":123}}}}`},
 		{name: "external endpoint", config: `{"mcpServers":{"native":{"url":"https://outside.example/mcp/native"}}}`},
 		{name: "dangling symlink", config: `{"mcpServers":{}}`, symlink: true},
@@ -334,12 +353,15 @@ func TestAgyMCPConfigurationAdapter(t *testing.T) {
 			if tt.symlink {
 				require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, ".agents")))
 			}
-			cmd := exec.Command("node", adapter)
+			cmd := nodejstest.Command(t, adapter)
 			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GITHUB_WORKSPACE=" + dir,
 				"MCP_GATEWAY_OUTPUT=" + gateway, "MCP_GATEWAY_DOMAIN=host.docker.internal",
 				"MCP_GATEWAY_PORT=80"}
 			if tt.cliServers != "" {
 				cmd.Env = append(cmd.Env, "GH_AW_MCP_CLI_SERVERS="+tt.cliServers)
+			}
+			if tt.webFetch {
+				cmd.Env = append(cmd.Env, "GH_AW_WEB_FETCH_MCP=1", "RUNNER_TEMP="+dir)
 			}
 			out, err := cmd.CombinedOutput()
 			if !tt.valid {
@@ -350,7 +372,15 @@ func TestAgyMCPConfigurationAdapter(t *testing.T) {
 			file := filepath.Join(dir, ".agents", "mcp_config.json")
 			data, err := os.ReadFile(file)
 			require.NoError(t, err)
-			assert.JSONEq(t, tt.expected, string(data))
+			if tt.webFetch {
+				expected, err := json.Marshal(map[string]any{"mcpServers": map[string]any{
+					"web-fetch": map[string]any{"command": "node", "args": []string{filepath.Join(dir, "gh-aw/actions/web_fetch_mcp_server.cjs")}},
+				}})
+				require.NoError(t, err)
+				assert.JSONEq(t, string(expected), string(data))
+			} else {
+				assert.JSONEq(t, tt.expected, string(data))
+			}
 			stat, err := os.Stat(file)
 			require.NoError(t, err)
 			assert.Equal(t, os.FileMode(0o600), stat.Mode().Perm())

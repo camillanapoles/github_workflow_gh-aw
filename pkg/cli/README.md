@@ -4,11 +4,19 @@
 
 ## Overview
 
+Use `pkg/workflow/ghcli` directly to run GitHub CLI commands and select the host. The CLI registers the Git origin detector with `ghcli`; commands do not need to import the workflow compiler for GitHub access.
+
+The workflow downloader decodes base64 content from stdout. The logs readers parse and cache JSON from stdout, including paginated run evidence. Warnings on stderr are not part of either payload.
+
+Use `engineconfig.Read` for local declarations. Workflow and secret discovery default to Copilot, but `engineconfig.Names` reports no forecast names for an absent engine. Codemods can locate an authored model with `engineconfig.AutoModelPathFromFrontmatter`; when eligibility depends on includes or imports, resolve the file with the caller's read-only setting and skip edits if resolution fails.
+
 The `cli` package implements all commands exposed through the `gh aw` CLI extension. Each command is implemented as a Cobra command with a dedicated `New*Command()` constructor and a `Run*()` function that encapsulates the testable business logic.
 
 The package is intentionally decomposed into many small files grouped by feature domain (e.g., `compile_*.go`, `audit_*.go`, `run_*.go`, `mcp_*.go`). This structure keeps individual files under 300 lines and promotes independent testing of each sub-domain.
 
 Besides Cobra entry points, the package also exposes reusable helpers for workflow resolution, dependency analysis, PR creation, and run auditing so multiple commands can share the same business logic and tests.
+
+When a command needs both GitHub access and workflow processing, use `pkg/workflow/ghcli` for host selection and requests. For example, audit fetches historical inventory with `ghcli` and uses `workflow` to build the SBOM from the lock file.
 
 All diagnostic output MUST go to `stderr` using `console` formatting helpers. Structured output (JSON, hashes, graphs) goes to `stdout`.
 
@@ -20,11 +28,11 @@ All diagnostic output MUST go to `stderr` using `console` formatting helpers. St
 |---------|-------------|-------------|
 | `gh aw add` | `NewAddCommand` | Add remote or local workflows to the repository |
 | `gh aw add-wizard` | `NewAddWizardCommand` | Interactive wizard for adding workflows |
-| `gh aw new` | `newCmd` (main.go) | Create a new workflow file (supports `--force`, `--interactive`, `--engine`) |
+| `gh aw new` | `newCmd` (`cmd/gh-aw/main.go`) | Create a new workflow file (supports `--force`, `--interactive`, `--engine`) |
 | `gh aw compile` | Cobra `compileCmd` (`cmd/gh-aw/main.go`); orchestration via `CompileWorkflows` (`compile_orchestrator.go`) | Compile `.md` workflow files into GitHub Actions `.lock.yml` |
-| `gh aw enable` | `enableCmd` (main.go) | Enable a workflow |
-| `gh aw disable` | `disableCmd` (main.go) | Disable a workflow |
-| `gh aw run` | `RunWorkflowOnGitHub` (main.go) | Dispatch and monitor workflow runs |
+| `gh aw enable` | `enableCmd` (`cmd/gh-aw/main.go`) | Enable a workflow |
+| `gh aw disable` | `disableCmd` (`cmd/gh-aw/main.go`) | Disable a workflow |
+| `gh aw run` | `RunWorkflowOnGitHub` (`cmd/gh-aw/main.go`) | Dispatch and monitor workflow runs |
 | `gh aw audit` | `NewAuditCommand` | Audit a specific workflow run by run ID |
 | `gh aw audit diff` | `NewAuditDiffSubcommand` | Diff audit data between multiple runs |
 | `gh aw logs` | `NewLogsCommand` | Download and analyze workflow run logs |
@@ -49,7 +57,7 @@ All diagnostic output MUST go to `stderr` using `console` formatting helpers. St
 | `gh aw pr transfer` | `NewPRTransferSubcommand` | Transfer a pull request to another repository |
 | `gh aw project` | `NewProjectCommand` | Project management helpers |
 | `gh aw project new` | `NewProjectNewCommand` | Create a new GitHub Project V2 board |
-| `gh aw remove` | `RemoveWorkflows` (main.go) | Remove workflow files from the repository |
+| `gh aw remove` | `RemoveWorkflows` (`cmd/gh-aw/main.go`) | Remove workflow files from the repository |
 | `gh aw secrets` | `NewSecretsCommand` | Manage workflow secrets |
 | `gh aw secrets set` | (secret_set_command.go) | Create or update a repository secret |
 | `gh aw secrets bootstrap` | (secret_set_command.go) | Validate and configure all required secrets for workflows |
@@ -67,7 +75,7 @@ All diagnostic output MUST go to `stderr` using `console` formatting helpers. St
 | `gh aw logs --adoption` | `NewLogsCommand` | Check what happened to selected runs' safe outputs |
 | _No `gh aw deps` command_ | `deps_*.go` (internal utilities) | Dependency reporting/advisory helpers used by other commands |
 | `gh aw doctor` | `NewDoctorCommand` | Run diagnostics to verify CLI authentication and repository setup |
-| `gh aw version` | `versionCmd` (main.go) | Show version information |
+| `gh aw version` | `versionCmd` (`cmd/gh-aw/main.go`) | Show version information |
 | `gh aw completion` | `NewCompletionCommand` | Generate shell completion scripts |
 
 ## Public API
@@ -93,6 +101,7 @@ The `cli` package is intentionally large and command-oriented. The tables below 
 | `ChecksConfig` | struct | Inputs for normalizing CI check state for a pull request. |
 | `ChecksResult` | struct | Normalized check-rollup result returned by `FetchChecksResult`. |
 | `OutcomesData` | struct | Structured outcomes report for JSON output. |
+| `IncompleteReport` | struct | Report that an agent could not finish because of an infrastructure or tool failure. |
 | `UpdateWorkflowsOptions` | struct | Options controlling `gh aw update` behavior for sourced workflows. |
 | `WorkflowStatus` | struct | Status view for a workflow, combining list metadata with latest run state. |
 | `MCPRegistryClient` | struct | Client for the MCP registry used by MCP subcommands. |
@@ -114,6 +123,12 @@ The `cli` package is intentionally large and command-oriented. The tables below 
 | `Metadata` | struct | Pagination metadata for MCP registry list responses. |
 | `OutdatedDependency` | struct | A Go module dependency with a newer version available, including current/latest versions and age. |
 | `SecurityAdvisory` | struct | A security vulnerability (GHSA/CVE) affecting a dependency, with severity and patched versions. |
+| `RoutingHistoryListEntry` | struct | Summary of one workflow's adaptive-routing history in an unfiltered routing-status response. |
+| `RoutingObservation` | struct | Unified-session verdict and optional reason indicating whether a routed run counts as evidence. |
+| `RoutingPairStatus` | struct | Evidence and evaluation metrics for one model/effort pair within a routing scope. |
+| `RoutingRecentRuns` | struct | Summary of recent routing-history entries, including counted and excluded runs. |
+| `RoutingScopeStatus` | struct | Incumbent, last role, and pair evidence for one routing scope. |
+| `RoutingStatus` | struct | JSON response for `gh aw routing status`, containing workflow, history, scope, and recent-run state. |
 | `SetupAuthOptions` | struct | Options for checking `gh` authentication status during repository setup. |
 | `SetupRepositoryCheckOptions` | struct | Options for validating repository access and ownership during setup. |
 | `TrialOptions` | struct | Configuration for running workflow trials, including repo context, timeout, and repeat count. |
@@ -123,6 +138,8 @@ The `cli` package is intentionally large and command-oriented. The tables below 
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `NewAddCommand` | `func NewAddCommand(validateEngine func(string) error) *cobra.Command` | Constructs the `gh aw add` command. |
+| `NewAdvisoryCommand` | `func NewAdvisoryCommand() *cobra.Command` | Constructs the experimental local security advisory handoff commands. |
+| `NewParseCommand` | `func NewParseCommand() *cobra.Command` | Constructs the local, parse-only frontmatter JSON command. |
 | `AddWorkflows` | `func AddWorkflows(ctx context.Context, workflows []string, opts AddOptions) (*AddWorkflowsResult, error)` | Resolves and installs one or more workflows. |
 | `AddResolvedWorkflows` | `func AddResolvedWorkflows(ctx context.Context, workflowStrings []string, resolved *ResolvedWorkflows, opts AddOptions) (*AddWorkflowsResult, error)` | Installs workflows from a pre-resolved batch. |
 | `ResolveWorkflows` | `func ResolveWorkflows(ctx context.Context, workflows []string, verbose bool) (*ResolvedWorkflows, error)` | Parses workflow specs and fetches their source content. |
@@ -132,7 +149,7 @@ The `cli` package is intentionally large and command-oriented. The tables below 
 | `RunWorkflowOnGitHub` | `func RunWorkflowOnGitHub(ctx context.Context, workflowIdOrName string, opts RunOptions) error` | Validates, optionally compiles and pushes, and dispatches one workflow run. |
 | `RunWorkflowsOnGitHub` | `func RunWorkflowsOnGitHub(ctx context.Context, workflowNames []string, opts RunOptions) error` | Dispatches multiple workflows sequentially. |
 | `WaitForWorkflowCompletion` | `func WaitForWorkflowCompletion(ctx context.Context, repoSlug, runID string, timeoutMinutes int, verbose bool) error` | Polls GitHub until a workflow run completes or times out. |
-| `AuditWorkflowRun` | `func AuditWorkflowRun(ctx context.Context, runID int64, opts AuditOptions) error` | Downloads artifacts and renders an audit report for a run. |
+| `AuditWorkflowRun` | `func AuditWorkflowRun(ctx context.Context, runID int64, opts AuditOptions) (skipped bool, resultErr error)` | Downloads artifacts and renders an audit report for a run; `skipped` reports whether the run was excluded by `--experiment`, `--runtime`, or `--evals` filtering. |
 | `RunAuditDiff` | `func RunAuditDiff(ctx context.Context, baseRunID int64, compareRunIDs []int64, opts AuditOptions) error` | Diffs multiple audit reports. |
 | `DownloadWorkflowLogs` | `func DownloadWorkflowLogs(ctx context.Context, opts LogsDownloadOptions) error` | Downloads and parses workflow logs and artifacts. |
 | `NewHealthCommand` | `func NewHealthCommand() *cobra.Command` | Constructs the `gh aw health` command. |
@@ -174,7 +191,6 @@ The `cli` package is intentionally large and command-oriented. The tables below 
 | `DisplaySecurityAdvisories` | `func DisplaySecurityAdvisories(advisories []SecurityAdvisory)` | Renders advisory results. |
 | `RunForecast` | `func RunForecast(config ForecastConfig) error` | Runs token and AIC forecast analysis. |
 | `RunExperimentsList` | `func RunExperimentsList(config ExperimentsListConfig) error` | Lists experiment branches and summary statistics. |
-| `RunExperimentsAnalyze` | `func RunExperimentsAnalyze(config ExperimentsAnalyzeConfig) error` | Produces detailed statistical analysis for one experiment workflow. |
 | `ExecuteWithRepeat` | `func ExecuteWithRepeat(options RepeatOptions) error` | Repeats an operation with delay and retry controls. |
 | `PollWithSignalHandling` | `func PollWithSignalHandling(options PollOptions) error` | Polls while honoring interruption signals. |
 | `InstallShellCompletion` | `func InstallShellCompletion(verbose bool, rootCmd CommandProvider) error` | Installs shell completion scripts for the CLI. |
@@ -186,9 +202,10 @@ The `cli` package is intentionally large and command-oriented. The tables below 
 | `CheckAndPrepareDockerImagesWithDetachedDownloads` | `func(ctx context.Context, opts DockerImagesOptions) error` | Checks requested scanner images and starts bounded downloads where needed. |
 | `DryRunRequiredBoolFlags` | `func() []string` | Lists development-compile checks that cannot be disabled. |
 | `NewSkillCommand` | `func() *cobra.Command` | Constructs the skill command. |
-| `NewWorkCommandWithNativeDeliveryHost` | `func(host *workqueue.NativeDeliveryHost) *cobra.Command` | Constructs the protected native work command using a host-supplied delivery boundary. |
 | `NewConnectorsCommand` | `func() *cobra.Command` | Constructs commands for validating and inspecting connector definitions and hosting frozen plans. |
 | `NewConnectorCommand` | `func() *cobra.Command` | Constructs the id-first setup and local-test interface for AW Markdown connectors. |
+| `NewValueCommand` | `func() *cobra.Command` | Constructs the longitudinal value report command. |
+| `NewRoutingCommand` | `func() *cobra.Command` | Constructs the adaptive-routing status and reset commands. |
 | `RetrieveEpisodeLogs` | `func(ctx context.Context, opts EpisodeRetrievalOptions) (LogsData, error)` | Collects canonical workflow-run members using compact artifacts and the standard log report builder. |
 | `ValidateDevelopmentCompileFlags` | `func(dev bool, flags map[string]bool) error` | Rejects explicit development-compile opt-outs while allowing omitted defaults. |
 
@@ -330,7 +347,7 @@ The `cli` package exports many types used across its command implementations. Th
 | `OverviewData` | struct | High-level overview data for a workflow run |
 | `OutcomeEvaluation` | struct | Evaluation state embedded in `OutcomeReport` (status, merge/close metadata) |
 | `OutcomeReport` | struct | Result of evaluating one safe output item — outcome, timing, human engagement, and objective value |
-| `OutcomeStatus` | string alias | Outcome classification: `accepted`, `rejected`, `ignored`, `pending`, `skipped`, `unknown`, `lifecycle`, `lifecycle_close`, `error` |
+| `OutcomeStatus` | string alias | Outcome classification: `accepted`, `rejected`, `ignored`, `pending`, `skipped`, `unknown`, `lifecycle`, `lifecycle_close`, `error`, `not_applicable` (`OutcomeStatusNotApplicable`) |
 | `OutcomeSummary` | struct | Aggregated outcome statistics across multiple safe output items |
 | `PRCheckRun` | struct | A single CI check run attached to a pull request |
 | `PRCommitStatus` | struct | A commit status context for a pull request |
@@ -376,7 +393,7 @@ The `cli` package exports many types used across its command implementations. Th
 | `TokenUsageEntry` | struct | Per-request token usage from the agent |
 | `TokenUsageSummary` | struct | Aggregated token usage for a workflow run |
 | `ToolCallDiffEntry` | struct | Per-tool-call diff entry between two audit runs |
-| `ToolCallInfo` | type alias | Alias for `workflow.ToolCallInfo` — a single tool call record |
+| `ToolCallInfo` | type alias | Alias for `agentlogs.ToolCallInfo` — a single tool call record |
 | `ToolCallsDiff` | struct | Full diff of tool calls between two audit runs |
 | `ToolCallsDiffSummary` | struct | Summary statistics for a tool calls diff |
 | `ToolTransition` | struct | A transition between tool calls in an agent episode |
@@ -403,7 +420,7 @@ The `cli` package exports many types used across its command implementations. Th
 | `WorkflowRunInfo` | struct | Summary of a workflow run from the GitHub API |
 | `WorkflowSpec` | struct | A fully resolved workflow specification with source metadata |
 | `WorkflowStats` | struct | Aggregate statistics for a workflow |
-| `LogMetrics` | type alias | Alias for `workflow.LogMetrics` — log parsing metrics |
+| `LogMetrics` | type alias | Alias for `agentlogs.LogMetrics` — log parsing metrics |
 | `LogParser[T]` | generic func type | Generic log-parser function type parameterized on analysis result |
 | `ExperimentState` | struct | State stored in `experiments/*` git branches (counts and run history) |
 | `ExperimentRunRecord` | struct | A single workflow run record in experiment state history |
@@ -413,6 +430,15 @@ The `cli` package exports many types used across its command implementations. Th
 | `ForecastWorkflowResult` | struct | Per-workflow forecast result including Monte Carlo projections |
 | `ForecastMonteCarloSummary` | struct | Monte Carlo simulation summary (P10/P50/P90 confidence intervals) |
 | `ForecastEvaluation` | struct | Backtesting evaluation comparing forecast against actual runs |
+| `AdoptionErrorData` | struct | Identifies a run whose lifecycle evidence could not be evaluated; its coverage remains unavailable. |
+| `AuthorizationFinding` | struct | A policy verification finding with an optional workflow route and expected policy fingerprint. |
+| `AuthorizationPolicy` | struct | Versioned repository authorization policy binding eligible outputs to a literal authority. |
+| `AuthorizationPolicyResult` | struct | Verification result and policy fingerprints for a candidate commit. |
+| `AuthorizationRouteResult` | struct | A compiler-resolved authorization route and its observed binding. |
+| `AuthorizationWorkflowResult` | struct | Source, lock, import, and route evidence for one workflow in policy verification. |
+| `ContinuationRequestReport` | struct | Records a continuation request as intent, not as dispatch or successful continuation. |
+| `HealthContinuationRequestRun` | struct | Per-run continuation request count and evidence status in a health report. |
+| `HealthContinuationRequests` | struct | Aggregate continuation request counts, including unavailable run evidence. |
 
 ### Constants and Sentinel Errors
 
@@ -437,10 +463,10 @@ The `cli` package exports many types used across its command implementations. Th
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `ZizmorImage` | `"ghcr.io/zizmorcore/zizmor:1.32.0@sha256:3014cc8f68f663935f69b3c3e0e41f5ce102b268d97db13db0f62208747f860d"` | Default image for Zizmor security scanner. |
-| `PoutineImage` | `"ghcr.io/boostsecurityio/poutine:1.1.6@sha256:722a8e0999b583c1540fe2974e691032b2d9d21b9256a17965132b6bfd0081b0"` | Default image for Poutine supply-chain scanner. |
+| `ZizmorImage` | `"ghcr.io/zizmorcore/zizmor:1.33.1@sha256:9c2563b5fb56e9f5e9cb5b6cf10b9ab0dc6a6d1c1b1e24165bcdf9c8c85a9584"` | Default image for Zizmor security scanner. |
+| `PoutineImage` | `"ghcr.io/boostsecurityio/poutine:1.1.7@sha256:14eeef60f4af81a0216c06814904d22ab559ab43634b9fd1c31d922987e05fba"` | Default image for Poutine supply-chain scanner. |
 | `ActionlintImage` | `"rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"` | Default image for Actionlint workflow linter. |
-| `RunnerGuardImage` | `"ghcr.io/vigilant-llc/runner-guard:3.1.5@sha256:2df426ef96d21f1622e05b21329f26bd263fc46110609cefb6afe43457613ac0"` | Default image for Runner Guard sandbox. |
+| `RunnerGuardImage` | `"ghcr.io/vigilant-llc/runner-guard:3.1.5@sha256:35ae194da08cac6113a21387846092a7cd9ad4183abb5d901087fb95cb459e9c"` | Default image for Runner Guard sandbox. |
 
 #### Timeline Event Constants
 
@@ -537,7 +563,7 @@ and runtime behavior are unchanged; CLI users do not need to migrate.
 ### Auditing a run
 
 ```go
-err := cli.AuditWorkflowRun(ctx, runID, cli.AuditOptions{
+skipped, err := cli.AuditWorkflowRun(ctx, runID, cli.AuditOptions{
     Owner:     "owner",
     Repo:      "repo",
     Hostname:  "github.com",
@@ -558,6 +584,7 @@ err := cli.AuditWorkflowRun(ctx, runID, cli.AuditOptions{
 ## Dependencies
 
 **Internal**:
+- `github.com/github/gh-aw/pkg/detector` — numerical observation and threshold detection
 - `github.com/github/gh-aw/pkg/lifecycle` — provider-independent safe-output delivery, adoption, and survival records and rules
 - `github.com/github/gh-aw/pkg/workflow` — workflow compilation and data types
 - `github.com/github/gh-aw/pkg/parser` — markdown frontmatter parsing
@@ -568,7 +595,13 @@ err := cli.AuditWorkflowRun(ctx, runID, cli.AuditOptions{
 - `github.com/github/gh-aw/pkg/envutil` — environment variable reading with bounds validation
 - `github.com/github/gh-aw/pkg/errorutil` — shared error classification helpers for GitHub and gh CLI responses
 - `github.com/github/gh-aw/pkg/semverutil` — semantic version comparison for dependency checks
+- `github.com/github/gh-aw/pkg/workflow/actions` — native GitHub Actions workflow AST
+- `github.com/github/gh-aw/pkg/workflow/actionslanguageservice` — Actions expression parsing
+- `github.com/github/gh-aw/pkg/workflow/aw` — agentic workflow source AST
+- `github.com/github/gh-aw/pkg/workflow/codemod` — source-preserving workflow transformations
 - `github.com/github/gh-aw/pkg/workflow/compilerenv` — enterprise compiler-default and timezone override helpers
+- `github.com/github/gh-aw/pkg/workflow/lint` — workflow AST linting
+- `github.com/github/gh-aw/pkg/workflow/taint` — workflow source-to-sink analysis
 - `github.com/github/gh-aw/pkg/sliceutil` — slice utilities
 - `github.com/github/gh-aw/pkg/stats` — incremental statistics for health metrics
 - `github.com/github/gh-aw/pkg/styles` — terminal color styles and lipgloss configuration
@@ -588,6 +621,20 @@ err := cli.AuditWorkflowRun(ctx, runID, cli.AuditOptions{
 - `github.com/github/gh-aw/pkg/colorwriter` — color-profile-aware writers and ANSI degradation for terminal output
 - `github.com/github/gh-aw/pkg/ctxutil` — non-nil `context.Context` fallback for optional context options
 - `github.com/github/gh-aw/pkg/githubapi` — go-gh REST client options with repository-standard defaults
+- `github.com/github/gh-aw/pkg/scanfindings` — security scanner finding data and severity types
+- `github.com/github/gh-aw/pkg/workqueue` — work queue state and run inspection
+- `github.com/github/gh-aw/pkg/connectors` — connector declarations and capability resolution
+- `github.com/github/gh-aw/pkg/bom` — software bill of materials models and validation
+- `github.com/github/gh-aw/pkg/atif` — Agent Telemetry Interchange Format log parsing
+- `github.com/github/gh-aw/pkg/actionpins` — action pin data and lookup helpers
+- `github.com/github/gh-aw/pkg/jsonutil` — compact JSON serialization helpers
+- `github.com/github/gh-aw/pkg/agentlogs` — agent log decoding
+- `github.com/github/gh-aw/pkg/nodejs` — Node.js execution
+- `github.com/github/gh-aw/pkg/wireshape` — wire-shape schema definitions
+- `github.com/github/gh-aw/pkg/workflow/feature/evals` — evaluation configuration
+- `github.com/github/gh-aw/pkg/workflow/feature/experiments` — experiment configuration
+- `github.com/github/gh-aw/pkg/workflow/feature/lsp` — language server configuration
+- `github.com/github/gh-aw/pkg/workflow/permissions` — workflow permission handling
 
 **Test-only**:
 - `github.com/github/gh-aw/pkg/testutil` — shared test fixtures and assertion helpers used by CLI package tests
@@ -617,7 +664,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | Constants | 77 |
 | Variables | 2 |
 | Functions and methods | 214 |
-| Additional symbols documented in this appendix | 195 |
+| Additional symbols documented in this appendix | 198 |
 
 ### Additional types
 
@@ -640,7 +687,10 @@ This appendix is generated from the current non-test Go source files in this pac
 | `experiments_analyze_statistics.go` | `ExperimentAnalysis` | `type ExperimentAnalysis struct { // ExperimentName is the name of the A/B experiment (key in state.counts). ExperimentName string `json:"experiment_name"` // Hypothesis is the null/alternative hypothesis text (from experiment config). Hypothesis string `json:"hypothesis,omitempty"` // AnalysisType is the statistical test declared in the experiment config // (t_test, mann_whitney, proportion_test, bayesian_ab). AnalysisType string `json:"analysis_type,omitempty"` // MinSamples is the minimum runs per variant required before analysis is reliable. // Defaults to 20 when not declared in the experiment config (R-STAT-007). MinSamples int `json:"min_samples"` // TotalRuns is the total number of observed runs across all variants. TotalRuns int `json:"total_runs"` // Variants holds per-variant statistics in alphabetical order. Variants []VariantAnalysis `json:"variants"` // Balance test (chi-square goodness-of-fit against expected allocation, §11.1). ChiSquare float64 `json:"chi_square"` DegreesOfFreedom int `json:"degrees_of_freedom"` PValue float64 `json:"p_value"` IsBalanced bool `json:"is_balanced"` // BonferroniAlpha is the Bonferroni-corrected significance threshold for experiments // with K ≥ 3 variants (§11.3: α_adjusted = 0.05 / (K − 1)). // Zero when fewer than 3 variants are declared. BonferroniAlpha float64 `json:"bonferroni_alpha,omitempty"` // Guardrails lists the declared metric thresholds. // Pass/fail evaluation requires per-run outcome data not stored in state.json (R-STAT-009). Guardrails []GuardrailStatus `json:"guardrails,omitempty"` // Recommendation is the analysis recommendation: EXTEND or READY_FOR_ANALYSIS. // EXTEND is issued when any variant is below min_samples (R-STAT-007). Recommendation string `json:"recommendation"` // Rationale is a one-sentence explanation of the recommendation. Rationale string `json:"rationale"` }` | ExperimentAnalysis holds statistical analysis results for one named A/B experiment. |
 | `experiments_analyze_statistics.go` | `GuardrailStatus` | `type GuardrailStatus struct { Name string `json:"name"` Threshold string `json:"threshold"` }` | GuardrailStatus represents a declared guardrail metric threshold (R-STAT-009). |
 | `experiments_analyze_statistics.go` | `VariantAnalysis` | `type VariantAnalysis struct { // Name is the variant identifier (e.g., "concise", "detailed"). Name string `json:"name"` // Count is the number of times this variant was selected (from state.counts). Count int `json:"count"` // ObservedPct is the observed percentage share of total runs (0–100). ObservedPct float64 `json:"observed_pct"` // ExpectedPct is the expected percentage share based on declared weights or equal split (0–100). ExpectedPct float64 `json:"expected_pct"` // MinSamples is the minimum required count for this variant. MinSamples int `json:"min_samples"` // BelowMinSamples is true when Count < MinSamples. BelowMinSamples bool `json:"below_min_samples"` }` | VariantAnalysis holds per-variant statistics for one experiment. |
-| `experiments_command.go` | `ExperimentDetails` | `type ExperimentDetails struct { WorkflowID string `json:"workflow_id"` Branch string `json:"branch"` TotalRuns int `json:"total_runs"` Experiments []ExperimentVariantStats `json:"experiments"` RecentRuns []ExperimentRunRecord `json:"recent_runs,omitempty"` // Analyses holds the statistical analysis for each named experiment. // Populated by RunExperimentsAnalyze; absent in list output. Analyses []ExperimentAnalysis `json:"analyses,omitempty"` }` | ExperimentDetails represents detailed information about a specific experiment workflow. |
+| `experiments_command.go` | `ExperimentDetails` | `type ExperimentDetails struct { WorkflowID string `json:"workflow_id"` Branch string `json:"branch"` TotalRuns int `json:"total_runs"` Experiments []ExperimentVariantStats `json:"experiments"` RecentRuns []ExperimentRunRecord `json:"recent_runs,omitempty"` // Analyses holds the statistical analysis for each named experiment. // Populated by the analysis command; absent in list output. Analyses []ExperimentAnalysis `json:"analyses,omitempty"` }` | ExperimentDetails represents detailed information about a specific experiment workflow. |
+| `experiments_interactions.go` | `ExperimentInteraction` | `type ExperimentInteraction struct { ExperimentA string ExperimentB string MinSamples int Cells []ExperimentInteractionCell InteractionPValue *float64 RiskStatus string }` | Pairwise factorial assignment coverage for two experiments. `ExperimentA` and `ExperimentB` identify the pair; `MinSamples` is the minimum cell count; `Cells` contains their joint assignment counts; `InteractionPValue` is the optional interaction test result; `RiskStatus` summarizes sparse-cell risk. |
+| `experiments_interactions.go` | `ExperimentInteractionCell` | `type ExperimentInteractionCell struct { VariantA string VariantB string Count int Sparse bool UsablePrimaryObservationsA int UsablePrimaryObservationsB int PrimarySparseA bool PrimarySparseB bool }` | One joint assignment cell in an interaction analysis. `VariantA` and `VariantB` identify the assigned variants; `Count` is the assignment count; `Sparse` flags a cell below the sample threshold; the usable-primary-observation counts and `PrimarySparseA`/`PrimarySparseB` flags describe primary evidence for each experiment. |
+| `experiments_state.go` | `ExperimentInteractionCount` | `type ExperimentInteractionCount struct { Date string ExperimentA string ExperimentB string VariantA string VariantB string Count int }` | Dated joint assignment count retained across run-ledger compaction. The experiment and variant fields identify the pair and cell; `Count` is the recorded count for `Date`. |
 | `firewall_log.go` | `DomainRequestStats` | `type DomainRequestStats struct { Allowed int `json:"allowed"` Blocked int `json:"blocked"` }` | DomainRequestStats tracks request statistics per domain |
 | `firewall_policy.go` | `EnrichedRequest` | `type EnrichedRequest struct { Timestamp float64 `json:"ts"` Host string `json:"host"` Status int `json:"status"` RuleID string `json:"rule_id"` Action string `json:"action"` // "allow" or "deny" Reason string `json:"reason,omitempty"` }` | EnrichedRequest represents a firewall request enriched with policy rule attribution. |
 | `fix_codemods.go` | `GuidedError` | `type GuidedError struct { Cause error }` | GuidedError is returned when a codemod with Guided: true emits an error. |
@@ -648,7 +698,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `forecast_types.go` | `ForecastVariantResult` | `type ForecastVariantResult struct { ExperimentName string `json:"experiment_name"` Variant string `json:"variant"` RunCount int `json:"run_count"` Fraction float64 `json:"fraction"` }` | ForecastVariantResult contains projected metrics split by A/B experiment variant. |
 | `gateway_logs_timeline.go` | `TimelineEventKind` | `type TimelineEventKind string` | TimelineEventKind classifies the type of a unified timeline event. |
 | `gateway_logs_timeline.go` | `TimelineEventSource` | `type TimelineEventSource string` | TimelineEventSource identifies which system produced a timeline event. |
-| `gateway_logs_timeline.go` | `UnifiedTimelineEvent` | `type UnifiedTimelineEvent struct { Time time.Time // Normalised wall-clock time used for sorting Source TimelineEventSource // Which system produced this event Kind TimelineEventKind // Event classification // Gateway-specific fields (tool_call, difc_filtered, guard_blocked) ServerName string // MCP server name or server ID ToolName string // Tool name invoked Method string // JSON-RPC method (may duplicate ToolName) Status string // "success" or "error" Error string // Non-empty when Status == "error" Duration float64 // Round-trip time in milliseconds (0 when unknown) AuthorLogin string // GitHub login of the content author (DIFC events) // Firewall-specific fields (net_allowed, net_blocked) Host string // Target host (domain:port) HTTPMethod string // HTTP method (GET, CONNECT, …) HTTPStatus int // HTTP response status code Decision string // Proxy decision string (e.g. TCP_TUNNEL:HIER_DIRECT) // Agent-specific fields (agent_turn, agent_tool_start, agent_tool_done) TurnIndex int // 1-based conversation turn number (agent_turn events) ToolCallID string // Opaque call ID that pairs start/done events Success bool // True when tool execution succeeded (agent_tool_done events) // Message content fields (agent_turn, assistant_message, reasoning) // MessageContent holds the first portion of the message text for display. MessageContent string // Shared fields Reason string // Human-readable reason or description }` | UnifiedTimelineEvent represents a single event from the MCP Gateway, the AWF firewall, or the agent session, normalised to a common structure for merged timeline rendering. |
+| `gateway_logs_timeline.go` | `UnifiedTimelineEvent` | `type UnifiedTimelineEvent struct { Time time.Time // Normalised wall-clock time used for sorting Source TimelineEventSource // Which system produced this event Kind TimelineEventKind // Event classification // Gateway-specific fields (tool_call, difc_filtered, guard_blocked) ServerName string // MCP server name or server ID ToolName string // Tool name invoked Method string // JSON-RPC method (may duplicate ToolName) Status string // "success" or "error" Error string // Non-empty when Status == "error" Duration float64 // Round-trip time in milliseconds (0 when unknown) AuthorLogin string // GitHub login of the content author (DIFC events) // Firewall-specific fields (net_allowed, net_blocked) Host string // Target host (domain:port) HTTPMethod string // HTTP method (GET, CONNECT, …) HTTPStatus int // HTTP response status code Decision string // Proxy decision string (e.g. TCP_TUNNEL:HIER_DIRECT) // Agent-specific fields (agent_turn, agent_tool_start, agent_tool_done) TurnIndex int // 1-based conversation turn number (agent_turn events) ToolCallID string // Opaque call ID that pairs start/done events Success bool // True when tool execution succeeded (agent_tool_done events) // Message content fields (agent_turn, assistant_message, reasoning) // MessageContent holds the first portion of the message text for display. MessageContent string // Shared fields Reason string // Human-readable reason or description }` | UnifiedTimelineEvent represents a single event from the MCP gateway, the AWF firewall, or the agent session, normalised to a common structure for merged timeline rendering. |
 | `import_url_fetcher.go` | `FetchOptions` | `type FetchOptions struct { // HTTPClient overrides the default http.Client. When nil, a client with // importURLTimeout is used. Callers that supply their own client are // responsible for configuring an appropriate timeout. HTTPClient *http.Client }` | FetchOptions configures FetchImportURL. |
 | `import_url_fetcher.go` | `FetchedResource` | `type FetchedResource struct { URL string // the original URL ContentType string // canonicalized media type without parameters (e.g. "application/json") Body []byte }` | FetchedResource is the result of fetching a URL for workflow import. |
 | `interactive.go` | `InteractiveWorkflowBuilder` | `type InteractiveWorkflowBuilder struct { ctx context.Context nonTTYScanner *bufio.Scanner WorkflowName string Trigger string Engine string Tools []string SafeOutputs []string Intent string NetworkAccess string CustomDomains []string }` | InteractiveWorkflowBuilder collects user input to build an agentic workflow |
@@ -818,13 +868,16 @@ This appendix is generated from the current non-test Go source files in this pac
 | `file_tracker.go` | `(*FileTracker).RollbackModifiedFiles` | `func (*FileTracker).RollbackModifiedFiles(verbose bool) error` | RollbackModifiedFiles restores all modified files to their original state |
 | `file_tracker.go` | `(*FileTracker).StageAllFiles` | `func (*FileTracker).StageAllFiles(verbose bool) error` | StageAllFiles stages all tracked files using git add |
 | `file_tracker.go` | `(*FileTracker).TrackCreated` | `func (*FileTracker).TrackCreated(filePath string)` | TrackCreated adds a file to the created files list |
+| `file_tracker.go` | `(*FileTracker).TrackCreatedAtRoot` | `func (*FileTracker).TrackCreatedAtRoot(filePath, rootRelativePath string) error` | Tracks a created file with a repository-relative rollback path, rejecting non-local paths |
+| `file_tracker.go` | `(*FileTracker).TrackDeleted` | `func (*FileTracker).TrackDeleted(filePath string)` | TrackDeleted tracks a removed file as modified so rollback can restore its original contents, and marks it so `StageAllFiles` stages the deletion |
 | `file_tracker.go` | `(*FileTracker).TrackModified` | `func (*FileTracker).TrackModified(filePath string)` | TrackModified adds a file to the modified files list and stores its original content |
+| `file_tracker.go` | `(*FileTracker).TrackModifiedAtRoot` | `func (*FileTracker).TrackModifiedAtRoot(filePath string, root *os.Root, rootRelativePath string) error` | Reads original content and permissions through the root and tracks a repository-relative rollback path |
 | `file_tracker.go` | `NewFileTracker` | `func NewFileTracker() *FileTracker` | NewFileTracker creates a new file tracker |
 | `firewall_log.go` | `(*FirewallAnalysis).AddMetrics` | `func (*FirewallAnalysis).AddMetrics(other LogAnalysis)` | AddMetrics adds metrics from another analysis |
 | `fix_codemods.go` | `(*GuidedError).Unwrap` | `func (*GuidedError).Unwrap() error` | Returns the underlying cause for error-chain inspection with `errors.Is` and `errors.As`. |
 | `fix_codemods.go` | `GetCodemods` | `func GetCodemods(disabledIDs []string) ([]Codemod, error)` | GetCodemods returns all codemods except any explicitly disabled by ID. |
 | `frontmatter_editor.go` | `RemoveTopLevelFieldFromFrontmatter` | `func RemoveTopLevelFieldFromFrontmatter(content, fieldName string) (string, error)` | RemoveTopLevelFieldFromFrontmatter removes a root-level frontmatter key while preserving YAML structure. |
-| `gateway_logs_timeline.go` | `BuildUnifiedTimeline` | `func BuildUnifiedTimeline(logDir string, verbose bool) ([]UnifiedTimelineEvent, error)` | BuildUnifiedTimeline collects all JSONL events from the MCP Gateway, the AWF firewall, the agent session, and the AWF API proxy in logDir, merges them into a single slice, and sorts the slice in ascending wall-clock ord… |
+| `gateway_logs_timeline.go` | `BuildUnifiedTimeline` | `func BuildUnifiedTimeline(logDir string, verbose bool) ([]UnifiedTimelineEvent, error)` | BuildUnifiedTimeline collects all JSONL events from the MCP gateway, the AWF firewall, the agent session, and the AWF API proxy in logDir, merges them into a single slice, and sorts the slice in ascending wall-clock ord… |
 | `import_url_fetcher.go` | `FetchImportURL` | `func FetchImportURL(ctx context.Context, rawURL string, opts FetchOptions) (*FetchedResource, error)` | FetchImportURL fetches rawURL and returns its content and canonicalized Content-Type. |
 | `interactive.go` | `CreateWorkflowInteractively` | `func CreateWorkflowInteractively(ctx context.Context, workflowName string, verbose bool, force bool) error` | CreateWorkflowInteractively prompts the user to build a workflow interactively |
 | `jsonworkflow_to_markdown.go` | `(*JSONWorkflow).UnmarshalJSON` | `func (*JSONWorkflow).UnmarshalJSON(data []byte) error` | UnmarshalJSON implements json. |
@@ -842,7 +895,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `outcome_domain_breakdown.go` | `ComputeDomainBreakdowns` | `func ComputeDomainBreakdowns(reports []OutcomeReport) []DomainBreakdown` | ComputeDomainBreakdowns aggregates outcome metrics by label/domain. |
 | `packages.go` | `ExtractWorkflowPrivateSetting` | `func ExtractWorkflowPrivateSetting(content string) (bool, bool)` | ExtractWorkflowPrivateSetting extracts the private field from workflow content string. |
 | `pr_automerge.go` | `AutoMergePullRequestsLegacy` | `func AutoMergePullRequestsLegacy(repoSlug string, verbose bool) error` | AutoMergePullRequestsLegacy is the legacy function that auto-merges all open PRs (used by trial command for backward compatibility) |
-| `project_timezone.go` | `ConfigureProjectTimezone` | `func ConfigureProjectTimezone()` | ConfigureProjectTimezone applies the configured project timezone to CLI time rendering. |
+| `project_timezone.go` | `ConfigureProject` | `func ConfigureProject(ignoreVersion bool) error` | Configures project settings, including the project timezone. |
 | `token_usage_analyze.go` | `(*TokenUsageSummary).AvgDurationMs` | `func (*TokenUsageSummary).AvgDurationMs() int` | AvgDurationMs returns the average request duration in milliseconds |
 | `token_usage_analyze.go` | `(*TokenUsageSummary).ModelRows` | `func (*TokenUsageSummary).ModelRows() []ModelTokenUsageRow` | ModelRows returns the by-model data as sorted rows for console rendering |
 | `token_usage_analyze.go` | `(*TokenUsageSummary).TotalTokens` | `func (*TokenUsageSummary).TotalTokens() int` | TotalTokens returns the sum of all token types |
@@ -871,7 +924,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `compile_external_tools.go` | `RunSyftOnLockFiles` | `func RunSyftOnLockFiles(lockFiles []string, verbose bool, strict bool) error` | Generates SBOMs with Syft from images referenced by lock file manifests. |
 | `compile_external_tools.go` | `RunYamllintOnFiles` | `func RunYamllintOnFiles(lockFiles []string, verbose bool, strict bool) error` | Runs yamllint once across all provided lock files. |
 | `compile_external_tools.go` | `RunZizmorOnFiles` | `func RunZizmorOnFiles(lockFiles []string, verbose bool, strict bool) error` | Runs zizmor once across all provided lock files. |
-| `copilot_agent_logs.go` | `ParseCopilotCodingAgentLogMetrics` | `func ParseCopilotCodingAgentLogMetrics(logContent string, verbose bool) workflow.LogMetrics` | Parses GitHub Copilot coding agent logs, which use a different format than Copilot CLI logs. |
+| `copilot_agent_logs.go` | `ParseCopilotCodingAgentLogMetrics` | `func ParseCopilotCodingAgentLogMetrics(logContent string, verbose bool) LogMetrics` | Parses GitHub Copilot coding agent logs, which use a different format than Copilot CLI logs. |
 | `docker_images.go` | `IsDockerAvailable` | `func IsDockerAvailable(ctx context.Context) bool` | Checks if the Docker daemon is running and accessible. |
 | `docker_images.go` | `IsDockerImageAvailable` | `func IsDockerImageAvailable(ctx context.Context, image string) bool` | Checks if a Docker image is available locally. |
 | `docker_images.go` | `IsDockerImageDownloading` | `func IsDockerImageDownloading(image string) bool` | Checks if a Docker image is currently being downloaded. |
@@ -889,7 +942,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `logs_artifact_set.go` | `ResolveArtifactFilter` | `func ResolveArtifactFilter(sets []string) []string` | Resolves named artifact sets to a filter list; returns nil for `ArtifactSetAll`. |
 | `logs_artifact_set.go` | `ValidArtifactSetNames` | `func ValidArtifactSetNames() []string` | Returns the valid artifact set names, derived dynamically from the artifact-set map. |
 | `logs_artifact_set.go` | `ValidateArtifactSets` | `func ValidateArtifactSets(sets []string) error` | Validates artifact set names, returning an error listing any unrecognized names. |
-| `logs_metrics.go` | `ExtractLogMetricsFromRun` | `func ExtractLogMetricsFromRun(processedRun ProcessedRun) workflow.LogMetrics` | Extracts log metrics from a processed run's log directory. |
+| `logs_metrics.go` | `ExtractLogMetricsFromRun` | `func ExtractLogMetricsFromRun(processedRun ProcessedRun) LogMetrics` | Extracts log metrics from a processed run's log directory. |
 | `mcp_safe_update_cache.go` | `CollectLockFileManifests` | `func CollectLockFileManifests(workflowsDir string) map[string]*workflow.GHAWManifest` | Collects manifests from lock files so they cannot be tampered with by the agent. |
 | `mcp_safe_update_cache.go` | `WritePriorManifestFile` | `func WritePriorManifestFile(cache map[string]*workflow.GHAWManifest) (string, error)` | Writes a prior-manifest cache file and returns its path; caller must remove it when done. |
 | `project_command.go` | `RunProjectNew` | `func RunProjectNew(ctx context.Context, config ProjectConfig) error` | Executes the project creation logic. |
@@ -904,7 +957,7 @@ This appendix is generated from the current non-test Go source files in this pac
 | `update_actions_workflow_files.go` | `UpdateActionsInWorkflowFiles` | `func UpdateActionsInWorkflowFiles(ctx context.Context, workflowsDir, engineOverride string, verbose, disableReleaseBump bool, noCompile bool, coolDown time.Duration, approve bool) error` | Scans workflow files and updates `actions/*` references. |
 | `validators.go` | `ValidateWorkflowName` | `func ValidateWorkflowName(s string) error` | Ensures a workflow name is non-empty and contains only alphanumeric characters, hyphens, and underscores. |
 
-Method-form symbols on exported types (e.g. `(*FileTracker).TrackCreated`, `(*DomainBuckets).SetAllowedDomains`, `(*ToolGraph).AddSequence`) are already documented in the "Additional functions and methods" table above; the entries here cover only package-level functions that were not yet listed.
+Method-form symbols on exported types (e.g. `(*FileTracker).TrackCreated`, `(*DomainBuckets).SetAllowedDomains`, `(*ToolGraph).AddSequence`) are documented in the "Additional functions and methods" table above; the preceding and following top-level-function tables list additional package-level functions.
 
 ### Additional exported top-level functions (verified 2026-09-26)
 
@@ -934,21 +987,21 @@ Method-form symbols on exported types (e.g. `(*FileTracker).TrackCreated`, `(*Do
 | `experiments_analyze_statistics.go` | `ExperimentReadiness` | `type ExperimentReadiness string` | Whether normal analysis requirements have enough usable data. |
 | `experiments_analyze_statistics.go` | `GuardrailStatusCode` | `type GuardrailStatusCode string` | Stable machine-readable outcome of a guardrail evaluation. |
 | `friction_cost.go` | `FrictionCostSummary`, `FrictionCost`, `FrictionTokens`, `FrictionUncertain`, `FrictionDriverSummary`, `FrictionGroup`, `FrictionEvent`, `FrictionUnmeasuredDriver` | structs | Precomputed estimated avoidable marginal cost of execution-friction events in a run (AIC is the canonical unit). |
-| `logs_work_queue.go` | `WorkQueueReport`, `WorkQueueSnapshot`, `WorkQueueWorker`, `WorkQueueTransaction`, `WorkQueueOperation` | structs | Activation-time queue facts, agent intent, and operations observed in a run's job logs (runtime queue protocol). |
+| `logs_work_queue.go` | `WorkQueueReport`, `WorkQueueSnapshot`, `WorkQueueOperation` | structs | Activation-time queue facts and operations observed in a run's job logs. |
 | `logs_usage_activity.go` | `LedgerActivity`, `LedgerCompactionActivity` | structs | Ledger mutations and repo-memory compaction statistics. |
 
-Methods on unexported types (e.g. `cachedLogsJSONLWriter.Append*`, `githubGraderRunArtifactSource.Load`) are not part of the public API.
+Methods on unexported types are not part of the public API. This excludes `cachedLogsJSONLWriter.AppendLifecycle`, the private `routingAPI` methods `BranchHead`, `ReadFile`, `HistoryBranches`, `CommitState`, and `LatestRunNumber`, `auditBOMHTTPError.HTTPStatusCode`, and `episodeTimeoutValue.Set` / `minuteTimeoutValue.Set`.
 
 ### Additional exported report and analysis symbols
 
 | Area | Exported symbols | Description |
 |------|------------------|-------------|
 | Audit and detection | `AuditComparisonRoute`, `AuditComparisonRouteDelta`, `AuditDecision`, `AuditDecisionQuestion`, `AuditHarnessRoutingOutcome`, `AuditModelCatalog`, `AuditModelCatalogEndpoint`, `AuditCatalogModel`, `AuditRetrySummary`, `AuditEngineRetry`, `AuditRetryAttempt`, `AuditEvidenceSearch`, `AuditEvidenceMatch`, `AuditEvidenceExcerpt`, `AuditEvidenceRef`, `AuditEvidenceNativeRef`, `DetectionModelUsage`, `EvalsSummary`, `ObsoletePREvidence` | Structured audit comparisons, advisory decisions, model and retry observations, query-specific evidence, detection traffic, and PR lifecycle evidence. These records do not establish completeness, authorization, or root cause. |
-| Doctor and health | `DoctorAgentAssignmentCheck`, `DoctorAssignmentRunHistory`, `DoctorAssignmentRunEvidence`, `DoctorTokenValidation`, `DoctorReleaseCheck`, `DoctorCompiledWorkflowCheck`, `HealthApprovalEvidence`, `HealthCacheEvidence`, `HealthCollection`, `HealthDetectionFailure`, `HealthDurableRun`, `HealthDurableSessions`, `HealthPotentialIssue`, `HealthJobEvidence`, `HealthPRLifecycleEvidence`, `HealthRevisionCohort`, `HealthRevisionStatus`, `HealthSubagentFailure`, `HealthWorkQueue` | Bounded repository, run, cache, revision, durable-session, and work-queue observations used by doctor and health reports. |
+| Doctor and health | `DoctorAgentAssignmentCheck`, `DoctorAssignmentRunHistory`, `DoctorAssignmentRunEvidence`, `DoctorTokenValidation`, `DoctorReleaseCheck`, `DoctorCompiledWorkflowCheck`, `HealthApprovalEvidence`, `HealthCacheEvidence`, `HealthCollection`, `HealthDetectionFailure`, `HealthDurableRun`, `HealthDurableSessions`, `HealthPotentialIssue`, `HealthJobEvidence`, `HealthPRLifecycleEvidence`, `HealthRevisionCohort`, `HealthRevisionStatus`, `HealthSubagentFailure`, `HealthWorkQueue` | Bounded repository, run, cache, revision, durable-session, and work queue observations used by doctor and health reports. |
 | Dry-run, durable sessions, and graders | `DryRunCompileReport`, `DryRunScannerCheck`, `DryRunScannerDifferential`, `DurableSessionReport`, `ValidationScriptLocation`, `RegradedRun`, `RegradeDefinition`, `RegradeOriginalEvidence`, `SecondaryMetricAnalysis`, `SecondaryMetricVariantAnalysis`, `OutcomeMetricCoverage`, `OutcomeWindowInfo` | Compilation and scanner-gate results, validated session restoration, grader evidence, secondary metrics, and outcome maturity coverage. |
 | Episodes and failures | `EpisodeRoot`, `EpisodeCoverage`, `EpisodeHop`, `EpisodeHopEdge`, `EpisodeRunCost`, `EpisodeExplanation`, `EpisodeRetrievalIssue`, `EpisodeOutcomeObservation`, `EpisodeOutcomesData`, `EpisodeOutcomeMembershipCoverage`, `EpisodeOutcomeData`, `FailureSignal`, `FailureCluster`, `FailureRunIdentity`, `FailureClusterTarget`, `FailureInvestigation`, `FailureInvestigationTarget`, `FailureClusterStatistics` | Bounded workflow-invocation and failure-sample evidence; shared symptoms are not diagnoses, and selected runs are not presumed to exhaust an episode. |
 | Model routing and usage | `AwInfoModelConfig`, `AwInfoModelConfigRouting`, `AwInfoModelSelection`, `AwInfoModelRouting`, `ModelEndpointMismatch`, `ModelRoutingLogsSummary`, `ModelRoutingRouteSummary`, `ModelRoutingLabels`, `ModelRoutingChoice`, `ModelRoutingFailure`, `ModelRoutingCost`, `ModelRoutingDeviation`, `ModelRoutingAgentCost`, `ModelRoutingSummary`, `AgentUsageBreakdown`, `AgentModelUsage`, `TokenUsageSteering`, `SteeringNotice` | Configured and observed model routes, endpoint compatibility, costs, failures, agent attribution, and steering notices. Detection traffic remains separate from agent usage. |
-| Work-queue and cached-log reports | `WorkQueueCurrentSnapshot`, `WorkQueueAssignmentReceipt`, `WorkQueueClaimReceipt`, `WorkQueueFinishReceipt`, `WorkQueueDiagnostics`, `WorkQueueAssignedClaimDiagnostics` | Snapshot-based queue diagnostics; receipts describe validated facts. |
+| Work queue and cached-log reports | `WorkQueueCurrentSnapshot`, `WorkQueueAssignmentReceipt`, `WorkQueueClaimReceipt`, `WorkQueueFinishReceipt`, `WorkQueueDiagnostics`, `WorkQueueAssignedClaimDiagnostics` | Snapshot-based queue diagnostics; receipts describe validated facts. |
 
 ### Additional exported status and event identifiers
 
@@ -964,7 +1017,7 @@ collections: `AppendAudit`, `AppendRateLimit`, and `AppendWorkflowRuns`.
 `AuditFindingEngineStepFailed`, `AuditFindingHighTokenUsage`,
 `AuditFindingMCPServerFailures`, `AuditFindingManyIterations`,
 `AuditFindingModelAvailabilityUnknown`, `AuditFindingModelEndpointUnsupported`,
-`AuditFindingModelResolutionFailed`, `AuditFindingModelUnavailable`,
+`AuditFindingNoEligibleModelCandidate`, `AuditFindingModelResolutionFailed`, `AuditFindingModelUnavailable`,
 `AuditFindingMultipleErrors`, `AuditFindingSafeOutputsBlocked`,
 `AuditFindingSubagentFailed`, `AuditFindingSubagentModelNotObserved`,
 `AuditFindingSubagentModelUnavailable`, `AuditFindingThreatDetected`,
@@ -1006,7 +1059,7 @@ related workflow runs. The TUI hooks `Init` and `View` and the report writer's
 
 Re-verified on 2026-10-06: the exported symbols listed above were previously undocumented and are now covered.
 
-Verified against source on 2026-11-13: added grouped coverage for the audit, doctor, health, episode, failure, model-routing, grader, and work-queue report types above.
+Verified against source on 2026-11-13: added grouped coverage for the audit, doctor, health, episode, failure, model-routing, grader, and work queue report types above. Re-verified on 2026-12-03: removed the obsolete `RunExperimentsAnalyze` API entry; experiment analysis is implemented by an unexported context-aware helper.
 
 Reviewed against recent source updates on 2026-08-08; the "Additional exported top-level functions" table above was added after diffing the full exported-symbol list against this README. Re-verified on 2026-09-26: diffed the full exported top-level function list against all documented tables and added the "Additional exported top-level functions (verified 2026-09-26)" table above for 10 previously undocumented functions. No other public-contract deltas were identified beyond the sections above.
 

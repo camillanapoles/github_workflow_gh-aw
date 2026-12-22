@@ -3,6 +3,10 @@ set +o histexpand
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${RUNNER_ENVIRONMENT:-}" == "self-hosted" ]]; then
+  # shellcheck source=assert_docker_lease.sh
+  source "${SCRIPT_DIR}/assert_docker_lease.sh" "" || exit 1
+fi
 
 # Runs an AWF command and retries startup/configuration failures that occur
 # before the engine harness writes its first marker line.
@@ -24,6 +28,66 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 usage() {
   echo "Usage: $0 -- <awf-command> [args...]" >&2
 }
+
+prepare_live_log() {
+  # Legacy workflow commands can be recognized anywhere in a line, including
+  # inside agent JSONL. Pause parsing without changing the captured stream.
+  # Keep the resume token host-only even if the environment exported this name.
+  unset gh_aw_stop_token
+  if ! gh_aw_stop_token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" ||
+    ! [[ "$gh_aw_stop_token" =~ ^[[:xdigit:]]{32}$ ]]; then
+    echo "Could not generate a workflow command stop token" >&2
+    return 1
+  fi
+  if [ "$GH_AW_AWF_ENGINE_NAME" = "copilot" ]; then
+    # Register the SDK credential on the trusted host before commands are paused.
+    # AWF forwards it via --env-all to the harness and its SDK subprocesses.
+    if ! COPILOT_CONNECTION_TOKEN="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" ||
+      ! [[ "$COPILOT_CONNECTION_TOKEN" =~ ^[[:xdigit:]]{64}$ ]]; then
+      echo "Could not generate a Copilot SDK connection token" >&2
+      return 1
+    fi
+    export COPILOT_CONNECTION_TOKEN
+    printf '::add-mask::%s\n' "$COPILOT_CONNECTION_TOKEN"
+  fi
+}
+
+stream_live_log() {
+  printf '::stop-commands::%s\n' "$gh_aw_stop_token"
+  "$@" 2>&1 | tee -a "${gh_aw_log_files[@]}"
+  gh_aw_stream_status=("${PIPESTATUS[@]}")
+  # The subprocess may not have terminated its last line.
+  printf '\n::%s::\n' "$gh_aw_stop_token"
+}
+
+# Bundled detection owns its own attempt lifecycle and startup evidence.
+if [[ "${1:-}" == "--stream-only" ]]; then
+  GH_AW_AWF_ENGINE_NAME="${2:?expected engine name}"
+  gh_aw_detection_log="${3:?expected detection log file}"
+  shift 3
+  prepare_live_log || exit 1
+  if [[ "$GH_AW_AWF_ENGINE_NAME" == "copilot" && -n "${GITHUB_ENV:-}" ]]; then
+    # This token is generated and masked by the host. Later file redaction
+    # consumes dynamic secrets from GITHUB_ENV, outside the transcript.
+    printf 'GH_AW_DYNAMIC_SECRET_VALUE_DETECTION_SDK=%s\n' "$COPILOT_CONNECTION_TOKEN" >> "$GITHUB_ENV" || exit 1
+  fi
+  collector="$SCRIPT_DIR/detection_transcript.cjs"
+  [[ -f "$collector" ]] || collector="$SCRIPT_DIR/../js/detection_transcript.cjs"
+  # Keep the tee consumer and its output outside the sandbox mounts. Wait for
+  # EOF before publishing any annotations with workflow commands enabled.
+  capture_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/gh-aw-detection.XXXXXX")" || exit 1
+  trap 'rm -rf -- "$capture_dir"' EXIT
+  mkfifo "$capture_dir/stream" || exit 1
+  "${GH_AW_NODE:-node}" "$collector" "$capture_dir/status" < "$capture_dir/stream" > "$capture_dir/annotations" &
+  collector_pid=$!
+  gh_aw_log_files=("$capture_dir/stream")
+  stream_live_log "$@"
+  wait "$collector_pid" || exit 1
+  mv -f -- "$capture_dir/status" "$gh_aw_detection_log" || exit 1
+  cat "$capture_dir/annotations" || exit 1
+  if (( gh_aw_stream_status[0] != 0 )); then exit "${gh_aw_stream_status[0]}"; fi
+  exit "${gh_aw_stream_status[1]}"
+fi
 
 if [ "${1:-}" = "--" ]; then
   shift
@@ -103,19 +167,35 @@ gh_aw_awf_record_execution_not_started() {
 }
 
 while true; do
-  gh_aw_awf_attempt_log="$(mktemp "${RUNNER_TEMP:-/tmp}/gh-aw-awf-${gh_aw_awf_attempt_log_name}.XXXXXX")"
   node "$gh_aw_preflight_script" --startup-attempt start "$((gh_aw_awf_attempt + 1))" "$gh_aw_awf_backoff_ms" || true
-  "$@" 2>&1 | tee -a "$GH_AW_AWF_LOG_FILE" "$gh_aw_awf_attempt_log"
-  gh_aw_awf_status=${PIPESTATUS[0]}
+  if ! prepare_live_log; then
+    node "$gh_aw_preflight_script" --startup-attempt finish "$((gh_aw_awf_attempt + 1))" 1 startup_error || true
+    gh_aw_awf_record_execution_not_started
+    exit 1
+  fi
+  gh_aw_awf_attempt_log="$(mktemp "${RUNNER_TEMP:-/tmp}/gh-aw-awf-${gh_aw_awf_attempt_log_name}.XXXXXX")"
+  gh_aw_log_files=("$GH_AW_AWF_LOG_FILE" "$gh_aw_awf_attempt_log")
+  gh_aw_env_offset="$(node "$gh_aw_preflight_script" --prepare-host-outcome 2>/dev/null || true)"
+  stream_live_log "$@"
+  gh_aw_awf_status=${gh_aw_stream_status[0]}
   if [ "$gh_aw_awf_status" -eq 0 ]; then
     node "$gh_aw_preflight_script" --startup-attempt finish "$((gh_aw_awf_attempt + 1))" "$gh_aw_awf_status" || true
     rm -f "$gh_aw_awf_attempt_log"
     exit 0
   fi
+  gh_aw_host_outcome=""
+  if [ -n "$gh_aw_env_offset" ]; then
+    gh_aw_host_outcome="$(node "$gh_aw_preflight_script" --host-runtime-outcome "$gh_aw_env_offset" 2>/dev/null || true)"
+  fi
+  gh_aw_has_trusted_termination=0
+  if [ "$gh_aw_host_outcome" = "timed_out" ] || [ "$gh_aw_host_outcome" = "cancelled" ]; then
+    gh_aw_has_trusted_termination=1
+  fi
   if [ "$gh_aw_awf_status" -eq 78 ] && [ "${GH_AW_MODEL_ROUTING:-}" = "1" ]; then
     echo "[ERROR] Fatal error: AWF model routing failed (exit code 78); check router diagnostics for no_route or router errors" | tee -a "$GH_AW_AWF_LOG_FILE"
   fi
-  if { [ "$gh_aw_awf_status" -ne 78 ] || [ "${GH_AW_MODEL_ROUTING:-}" != "1" ]; } &&
+  if [ "$gh_aw_has_trusted_termination" -eq 0 ] &&
+    { [ "$gh_aw_awf_status" -ne 78 ] || [ "${GH_AW_MODEL_ROUTING:-}" != "1" ]; } &&
     ! grep -Fq "$GH_AW_AWF_HARNESS_MARKER" "$gh_aw_awf_attempt_log" &&
     grep -Eqi '(Fatal error:|Process exiting with code:|Refusing to use symlink as bind mountpoint|mcp gateway[^[:cntrl:]]{0,80}(startup failed|failed to start|startup error))' "$gh_aw_awf_attempt_log" &&
     [ "$gh_aw_awf_attempt" -lt "$gh_aw_awf_startup_retries" ]; then
@@ -127,8 +207,12 @@ while true; do
     gh_aw_awf_backoff_ms=$((gh_aw_awf_delay_s * 1000))
     continue
   fi
-  node "$gh_aw_preflight_script" --startup-attempt finish "$((gh_aw_awf_attempt + 1))" "$gh_aw_awf_status" || true
-  if ! grep -Fq "$GH_AW_AWF_HARNESS_MARKER" "$gh_aw_awf_attempt_log"; then
+  gh_aw_startup_finish_arg=""
+  if [ "$gh_aw_host_outcome" = "cancelled" ]; then
+    gh_aw_startup_finish_arg="cancelled"
+  fi
+  node "$gh_aw_preflight_script" --startup-attempt finish "$((gh_aw_awf_attempt + 1))" "$gh_aw_awf_status" "$gh_aw_startup_finish_arg" || true
+  if [ "$gh_aw_has_trusted_termination" -eq 0 ] && ! grep -Fq "$GH_AW_AWF_HARNESS_MARKER" "$gh_aw_awf_attempt_log"; then
     gh_aw_awf_record_execution_not_started
   fi
   rm -f "$gh_aw_awf_attempt_log"

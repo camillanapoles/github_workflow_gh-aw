@@ -8,12 +8,15 @@ import vm from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   applyBuiltinMCPRunnerIdentity,
+  isRootlessDockerDaemon,
+  addInvocationLabel,
   applyOTLPIgnoreIfMissing,
   clearGatewayStartupMarker,
   createGatewayStderrPath,
   getGatewayStartupMarkerPath,
   redactGatewayDiagnostics,
   writeGatewayStartupMarker,
+  recordGatewayContainerEvidence,
   customGatewayEnvNamesVar,
   customGatewayReservedEnvPrefix,
   customGatewayEnvTransportPrefix,
@@ -35,12 +38,234 @@ import {
   resolveCopilotConfigPaths,
   validateGatewayAgentIdentifiers,
   waitForSafeOutputsReadiness,
+  reportBackendStartupErrors,
   retryGatewayStartup,
   startGatewayWithRetry,
   httpGet,
 } from "./start_mcp_gateway.cjs";
 import { writeMcpConfiguration } from "./mcp_configuration.cjs";
 import { applyGatewayRuntimeTimeouts } from "./tool_timeouts.cjs";
+
+describe("MCP backend startup reporting", () => {
+  it("reports only documented error statuses without exposing health details", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-startup-report-"));
+    try {
+      const summary = path.join(dir, "summary.md");
+      const core = { error: vi.fn(), warning: vi.fn() };
+      const health = JSON.stringify({
+        status: "unhealthy",
+        servers: { azure: { status: "error", detail: "private token" }, nonstandard: { status: "unhealthy" }, empty: { status: "running" }, stopped: { status: "stopped" }, "has-tools": { status: "error" } },
+      });
+      reportBackendStartupErrors(["azure", "azure", "nonstandard", "empty", "stopped", "bad\nname"], health, core, summary);
+      expect(core.error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("MCP server 'azure'"));
+      expect(fs.readFileSync(summary, "utf8")).toMatch(/^\n### MCP server startup errors\n\n- `azure` /);
+      expect(fs.readFileSync(summary, "utf8")).not.toContain("private token");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores malformed health and warns when the summary is unwritable", () => {
+    const core = { error: vi.fn(), warning: vi.fn() };
+    reportBackendStartupErrors(["azure"], "not JSON", core, undefined);
+    expect(core.error).not.toHaveBeenCalled();
+    reportBackendStartupErrors(["azure"], '{"servers":{"azure":{"status":"error"}}}', core, process.cwd());
+    expect(core.error).toHaveBeenCalledOnce();
+    expect(core.warning).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["", "1"],
+    ["0", "1"],
+    ["123", ""],
+    ["123", "invalid"],
+  ])("does not probe or write inventory for invalid run identity (%s, %s)", async (runId, runAttempt) => {
+    const require = createRequire(import.meta.url);
+    const source = fs.readFileSync(new URL("./start_mcp_gateway.cjs", import.meta.url), "utf8");
+    const fetch = vi.fn();
+    const write = vi.fn();
+    await vm.runInNewContext(`${source}\nrecordGatewayInventory({mcpServers: {azure: {}}}, "8080", "agent", "logs");`, {
+      require: id => (id === "./mount_mcp_as_cli.cjs" ? { fetchMCPToolsResult: fetch } : id === "./session_artifact.cjs" ? { writeSessionArtifact: write } : require(id)),
+      module: { exports: {} },
+      process: { env: { GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: runAttempt } },
+      core: { warning: vi.fn() },
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, '["failed"]'])("rechecks ordinary backends independently of CLI mounting (%s)", async cliServers => {
+    const require = createRequire(import.meta.url);
+    const source = fs.readFileSync(new URL("./start_mcp_gateway.cjs", import.meta.url), "utf8");
+    const counts = {};
+    const events = [];
+    const core = { error: vi.fn(), warning: vi.fn(), info: vi.fn() };
+    const fetch = vi.fn(async url => {
+      const name = url.split("/").pop();
+      counts[name] = (counts[name] || 0) + 1;
+      events.push(`${name}:${counts[name]}`);
+      if (name === "recovered" && counts[name] > 1) return { emptyWasSuccessful: true, retryable: false, complete: true, tools: [{ name: "ready" }] };
+      if (name === "permanent") return { emptyWasSuccessful: false, retryable: false, tools: [] };
+      if (name === "transient" && counts[name] === 1) return { emptyWasSuccessful: false, retryable: true, tools: [] };
+      return { emptyWasSuccessful: true, retryable: false, complete: true, tools: [] };
+    });
+    const write = vi.fn(() => {
+      throw new Error("write failed");
+    });
+    const health = vi.fn(async () => {
+      events.push("health");
+      return { statusCode: 503, body: JSON.stringify({ servers: { failed: { status: "error" }, recovered: { status: "error" }, empty: { status: "running" }, permanent: { status: "error" }, transient: { status: "running" } } }) };
+    });
+    const env = { GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", ...(cliServers === undefined ? {} : { GH_AW_MCP_CLI_SERVERS: cliServers }) };
+    await vm.runInNewContext(
+      `${source}\nsleep = async () => {}; httpGet = health; recordGatewayInventory({mcpServers: {failed: {}, recovered: {}, empty: {}, permanent: {}, transient: {}, safeoutputs: {}}}, "8080", "agent", "logs", safeOutputs);`,
+      {
+        require: id => (id === "./mount_mcp_as_cli.cjs" ? { ...require(id), fetchMCPToolsResult: fetch } : id === "./session_artifact.cjs" ? { writeSessionArtifact: write } : require(id)),
+        module: { exports: {} },
+        process: { env },
+        core,
+        health,
+        safeOutputs: { emptyWasSuccessful: true, retryable: false, complete: true, tools: [{ name: "noop" }] },
+      }
+    );
+    expect(counts).toEqual({ empty: 6, failed: 6, permanent: 1, recovered: 2, transient: 6 });
+    expect(events.at(-1)).toBe("health");
+    expect(health).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenCalledOnce();
+    expect(core.warning).toHaveBeenCalledWith("Gateway tool availability evidence is unavailable");
+    expect(core.error).toHaveBeenCalledTimes(2);
+    expect(core.error).toHaveBeenCalledWith(expect.stringContaining("MCP server 'failed'"));
+    expect(core.error).toHaveBeenCalledWith(expect.stringContaining("MCP server 'permanent'"));
+
+    if (cliServers !== undefined) {
+      const { fetchMCPToolsWithRetry } = require("./mount_mcp_as_cli.cjs");
+      await fetchMCPToolsWithRetry("http://localhost/mcp/failed", "agent", "failed", core, { fetchFn: async () => [], sleep: async () => {} });
+      expect(core.error).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("rechecks starting health at the end of the window after a permanent tools failure", async () => {
+    const require = createRequire(import.meta.url);
+    const source = fs.readFileSync(new URL("./start_mcp_gateway.cjs", import.meta.url), "utf8");
+    const core = { error: vi.fn(), warning: vi.fn() };
+    const fetch = vi.fn(async () => ({ emptyWasSuccessful: false, retryable: false, tools: [] }));
+    const sleep = vi.fn(async ms => {
+      clock += ms;
+    });
+    const health = vi.fn().mockResolvedValueOnce({ statusCode: 200, body: '{"servers":{"azure":{"status":"starting"}}}' }).mockResolvedValueOnce({ statusCode: 503, body: '{"servers":{"azure":{"status":"error"}}}' });
+    let clock = 100;
+    await vm.runInNewContext(`${source}\nsleep = wait; nowMs = now; httpGet = health; recordGatewayInventory({mcpServers: {azure: {}}}, "8080", "agent", "logs");`, {
+      require: id => (id === "./mount_mcp_as_cli.cjs" ? { ...require(id), fetchMCPToolsResult: fetch } : id === "./session_artifact.cjs" ? { writeSessionArtifact: vi.fn() } : require(id)),
+      module: { exports: {} },
+      process: { env: { GITHUB_RUN_ID: "1", GITHUB_RUN_ATTEMPT: "1" } },
+      core,
+      wait: sleep,
+      now: () => clock,
+      health,
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(sleep).toHaveBeenCalledExactlyOnceWith(5000);
+    expect(health).toHaveBeenCalledTimes(2);
+    expect(core.error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("MCP server 'azure'"));
+  });
+
+  it.each([200, 503, 500])("uses only HTTP 200 or 503 health responses (%s)", async statusCode => {
+    const require = createRequire(import.meta.url);
+    const source = fs.readFileSync(new URL("./start_mcp_gateway.cjs", import.meta.url), "utf8");
+    const core = { error: vi.fn(), warning: vi.fn() };
+    const fetch = vi.fn(async () => ({ emptyWasSuccessful: false, retryable: false, tools: [] }));
+    await vm.runInNewContext(`${source}\nsleep = async () => {}; httpGet = async () => ({statusCode: code, body: '{"servers":{"azure":{"status":"error"}}}'}); recordGatewayInventory({mcpServers: {azure: {}}}, "8080", "agent", "logs");`, {
+      require: id => (id === "./mount_mcp_as_cli.cjs" ? { ...require(id), fetchMCPToolsResult: fetch } : id === "./session_artifact.cjs" ? { writeSessionArtifact: vi.fn() } : require(id)),
+      module: { exports: {} },
+      process: { env: { GITHUB_RUN_ID: "1", GITHUB_RUN_ATTEMPT: "1" } },
+      core,
+      code: statusCode,
+    });
+    expect(core.error).toHaveBeenCalledTimes(statusCode === 500 ? 0 : 1);
+  });
+
+  it("collects inventory only after the gateway startup retry succeeds", () => {
+    const source = fs.readFileSync(new URL("./start_mcp_gateway.cjs", import.meta.url), "utf8");
+    const endOfRetry = source.indexOf("return { gatewayPid, stderrPath, safeOutputs };");
+    const inventory = source.indexOf("await recordGatewayInventory(configObj, gatewayPort, agentId, logDir, safeOutputs);");
+    expect(endOfRetry).toBeGreaterThan(0);
+    expect(inventory).toBeGreaterThan(endOfRetry);
+  });
+});
+
+describe("MCP gateway Docker ownership", () => {
+  const imageId = `sha256:${"a".repeat(64)}`;
+  const digest = `ghcr.io/github/gh-aw-mcpg@sha256:${"b".repeat(64)}`;
+  const env = { GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", RUNNER_ENVIRONMENT: "github-hosted" };
+
+  it("observes only the running gateway image with separate configuration and manifest digests", () => {
+    const inspect = vi
+      .fn()
+      .mockReturnValueOnce(JSON.stringify({ running: true, imageId }))
+      .mockReturnValueOnce(JSON.stringify([digest, "private-token", digest]));
+    const write = vi.fn();
+    recordGatewayContainerEvidence("fixture/mcp-logs", env, inspect, write);
+    expect(inspect.mock.calls.map(call => call[0])).toEqual([
+      ["container", "inspect", "--format", expect.stringContaining('"imageId":{{json .Image}}'), "awmg-mcpg"],
+      ["image", "inspect", "--format", "{{json .RepoDigests}}", imageId],
+    ]);
+    expect(inspect.mock.calls[0][0][3]).not.toContain("json .Config}}");
+    expect(JSON.parse(write.mock.calls[0][1].toString())).toEqual({ component: "mcp-gateway", imageId, repoDigests: [digest], runId: "123", runAttempt: "2", evidenceIntegrity: "unverified" });
+  });
+
+  it.each([
+    { running: false, imageId },
+    { running: true, imageId: "invalid" },
+    { running: true, imageId: `sha256:${"A".repeat(64)}` },
+  ])("omits unobserved or malformed container evidence (%j)", container => {
+    const write = vi.fn();
+    recordGatewayContainerEvidence(
+      "fixture/mcp-logs",
+      env,
+      vi.fn(() => JSON.stringify(container)),
+      write
+    );
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("requires the current invocation owner on shared runners", () => {
+    const inspect = vi.fn().mockReturnValue(JSON.stringify({ running: true, imageId, owner: "b".repeat(64) }));
+    const write = vi.fn();
+    recordGatewayContainerEvidence("fixture/mcp-logs", { ...env, RUNNER_ENVIRONMENT: "self-hosted", GH_AW_DOCKER_OWNER: "a".repeat(64) }, inspect, write);
+    expect(write).not.toHaveBeenCalled();
+    inspect
+      .mockReset()
+      .mockReturnValueOnce(JSON.stringify({ running: true, imageId, owner: "a".repeat(64) }))
+      .mockReturnValueOnce("[]");
+    recordGatewayContainerEvidence("fixture/mcp-logs", { ...env, RUNNER_ENVIRONMENT: "self-hosted", GH_AW_DOCKER_OWNER: "a".repeat(64) }, inspect, write);
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("keeps image-config evidence when registry digest inspection is unavailable", () => {
+    const inspect = vi
+      .fn()
+      .mockReturnValueOnce(JSON.stringify({ running: true, imageId }))
+      .mockImplementationOnce(() => {
+        throw new Error("private diagnostic");
+      });
+    const write = vi.fn();
+    recordGatewayContainerEvidence("fixture/mcp-logs", env, inspect, write);
+    expect(JSON.parse(write.mock.calls[0][1].toString()).repoDigests).toEqual([]);
+  });
+
+  it("does not inspect containers without execution identity", () => {
+    const inspect = vi.fn();
+    recordGatewayContainerEvidence("fixture/mcp-logs", {}, inspect, vi.fn());
+    expect(inspect).not.toHaveBeenCalled();
+  });
+
+  it("adds the current lease label only for self-hosted runs", () => {
+    const args = ["run", "--name", "awmg-mcpg", "image"];
+    expect(addInvocationLabel(args, { RUNNER_ENVIRONMENT: "self-hosted", GH_AW_DOCKER_OWNER: "a".repeat(64) })).toEqual(["run", "--label", `io.github.gh-aw.invocation=${"a".repeat(64)}`, "--name", "awmg-mcpg", "image"]);
+    expect(addInvocationLabel(args, {})).toBe(args);
+    expect(() => addInvocationLabel(args, { RUNNER_ENVIRONMENT: "self-hosted" })).toThrow("validated shared-daemon lease");
+  });
+});
 
 describe("MCP gateway container startup retry", () => {
   afterEach(() => {
@@ -347,7 +572,46 @@ describe("MCP transported-data startup rejection", () => {
   });
 });
 
+describe("Docker daemon rootless detection", () => {
+  it.each([
+    { output: '["name=seccomp,profile=builtin","name=rootless","name=cgroupns"]', expected: true },
+    { output: '["name=rootless,option=value"]', expected: true },
+    { output: '["name=seccomp,profile=rootless","name=rootless-other"]', expected: false },
+    { output: '["name=userns",null,42]', expected: false },
+    { output: "[]", expected: false },
+    { output: "null", expected: false },
+    { output: '"name=rootless"', expected: false },
+    { output: '{"name":"rootless"}', expected: false },
+    { output: "not JSON", expected: false },
+  ])("returns $expected for SecurityOptions $output", ({ output, expected }) => {
+    expect(isRootlessDockerDaemon(() => output)).toBe(expected);
+  });
+
+  it("falls back to rootful behavior and warns when docker info fails", () => {
+    const warning = vi.spyOn(global.core, "warning").mockImplementation(() => {});
+    expect(
+      isRootlessDockerDaemon(() => {
+        throw Object.assign(new Error("Docker daemon unavailable"), { code: "EACCES" });
+      })
+    ).toBe(false);
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("EACCES"));
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining("assuming rootful Docker behavior"));
+  });
+
+  it("uses the resolved backend endpoint for daemon detection", () => {
+    let resolvedHost;
+    expect(
+      isRootlessDockerDaemon(host => {
+        resolvedHost = host;
+        return '["name=rootless"]';
+      }, "unix:///resolved/backend.sock")
+    ).toBe(true);
+    expect(resolvedHost).toBe("unix:///resolved/backend.sock");
+  });
+});
+
 describe.each(["agenticworkflows", "safeoutputs"])("%s backend ownership", name => {
+  const reportEnv = name === "agenticworkflows" ? { GH_AW_MCP_LOGS_REPORT_DIR: "/tmp/gh-aw" } : {};
   it.each([0, 31, 123, 1001])("preserves the numeric primary GID %s and configured supplementary group access", gid => {
     const backend = { container: "example/server", args: ["--group-add", "1005"] };
     applyBuiltinMCPRunnerIdentity({ mcpServers: { [name]: backend } }, 2001, gid);
@@ -361,40 +625,60 @@ describe.each(["agenticworkflows", "safeoutputs"])("%s backend ownership", name 
     const config = { mcpServers: { [name]: backend, other } };
     applyBuiltinMCPRunnerIdentity(config, 1001, 123);
     expect(backend.args).toEqual(["--network", "host", "-w", "/workspace", "--user", "1001:123"]);
-    expect(backend.env).toEqual({ HOME: "/tmp", ...env });
+    expect(backend.env).toEqual({ HOME: "/tmp", ...env, ...reportEnv });
     expect(other).toEqual({ container: "example/server", args: [] });
     applyBuiltinMCPRunnerIdentity(config, 1001, 123);
     expect(backend.args.filter(arg => arg === "--user")).toHaveLength(1);
   });
 
-  it.each([["--user", "42:43"], ["--user=42:43"], ["-u", "42:43"], ["-u42:43"], ["--user", "app:staff"], ["--user=app:staff"], ["-u", "app:staff"], ["-uroot"], ["-uapp:staff"], ["-u=app:staff"]])(
+  it.each([["--user", "1001:123"], ["--user", "42:43"], ["--user=42:43"], ["-u", "42:43"], ["-u42:43"], ["--user", "app:staff"], ["--user=app:staff"], ["-u", "app:staff"], ["-uroot"], ["-uapp:staff"], ["-u=app:staff"]])(
     "preserves an explicitly configured container user: %j",
     (...args) => {
       const backend = { container: "example/server", args, env: { HOME: "/custom" } };
       const original = structuredClone(backend);
       applyBuiltinMCPRunnerIdentity({ mcpServers: { [name]: backend } }, 1001, 123);
       applyBuiltinMCPRunnerIdentity({ mcpServers: { [name]: backend } }, 1001, 123);
-      expect(backend).toEqual(original);
+      expect(backend).toEqual({ ...original, env: { ...original.env, ...reportEnv } });
     }
   );
+
+  it.each([
+    [1001, 123],
+    [NaN, NaN],
+  ])("uses capability-free container root under rootless Docker (runner identity %s:%s)", (uid, gid) => {
+    const backend = { container: "alpine:3.24", args: ["--network", "none"], env: { HOME: "/custom" } };
+    const other = { container: "example/server", args: [] };
+    const config = { mcpServers: { [name]: backend, other } };
+    applyBuiltinMCPRunnerIdentity(config, uid, gid, true);
+    applyBuiltinMCPRunnerIdentity(config, uid, gid, true);
+    expect(backend.args).toEqual(["--network", "none", "--user", "0:0", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]);
+    expect(backend.env).toEqual({ HOME: "/custom", ...reportEnv });
+    expect(other.args).toEqual([]);
+  });
+
+  it("preserves an explicit user under rootless Docker", () => {
+    const backend = { container: "alpine:3.24", args: ["--user", "42:43"], env: { HOME: "/custom" } };
+    applyBuiltinMCPRunnerIdentity({ mcpServers: { [name]: backend } }, NaN, NaN, true);
+    expect(backend).toEqual({ container: "alpine:3.24", args: ["--user", "42:43"], env: { HOME: "/custom", ...reportEnv } });
+  });
 
   it.each(["-update", "-unshare"])("preserves %s as Docker's attached -u username, not an unrelated flag", arg => {
     const backend = { container: "example/server", args: [arg], env: { HOME: "/custom" } };
     const original = structuredClone(backend);
     applyBuiltinMCPRunnerIdentity({ mcpServers: { [name]: backend } }, 1001, 123);
-    expect(backend).toEqual(original);
+    expect(backend).toEqual({ ...original, env: { ...original.env, ...reportEnv } });
   });
 
   it("does not confuse --userns with an explicit container user", () => {
     const backend = { container: "example/server", args: ["--userns=host"], env: { HOME: "/custom" } };
     applyBuiltinMCPRunnerIdentity({ mcpServers: { [name]: backend } }, 1001, 123);
-    expect(backend).toEqual({ container: "example/server", args: ["--userns=host", "--user", "1001:123"], env: { HOME: "/custom" } });
+    expect(backend).toEqual({ container: "example/server", args: ["--userns=host", "--user", "1001:123"], env: { HOME: "/custom", ...reportEnv } });
   });
 
   it("preserves a configured HOME and supports default container arguments", () => {
     const backend = { container: "alpine:3.24", env: { HOME: "/custom" } };
     applyBuiltinMCPRunnerIdentity({ mcpServers: { [name]: backend } }, 1001, 123);
-    expect(backend).toEqual({ container: "alpine:3.24", args: ["--user", "1001:123"], env: { HOME: "/custom" } });
+    expect(backend).toEqual({ container: "alpine:3.24", args: ["--user", "1001:123"], env: { HOME: "/custom", ...reportEnv } });
   });
 
   it.each([{}, { mcpServers: {} }, { mcpServers: { [name]: { url: "https://example.com/mcp" } } }])("leaves absent and HTTP backends unchanged", config => {
@@ -421,7 +705,7 @@ describe.each(["agenticworkflows", "safeoutputs"])("%s backend ownership", name 
 
   it("applies identity before serializing the configuration sent to the gateway", () => {
     const source = fs.readFileSync(new URL("./start_mcp_gateway.cjs", import.meta.url), "utf8");
-    const identityIndex = source.indexOf("applyBuiltinMCPRunnerIdentity(configObj)");
+    const identityIndex = source.indexOf("applyBuiltinMCPRunnerIdentity(configObj,");
     expect(identityIndex).toBeGreaterThan(-1);
     expect(identityIndex).toBeLessThan(source.indexOf("mcpConfig = JSON.stringify(configObj)"));
   });
@@ -547,7 +831,15 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     90000
   );
 
-  it.each(["copilot", "codex", "claude", "gemini", "pi"])("publishes the runner identity before launching the gateway for %s", async engine => {
+  it.each([
+    ["copilot", false],
+    ["codex", false],
+    ["claude", false],
+    ["gemini", false],
+    ["pi", false],
+    ["copilot", true],
+    ["copilot", "failure"],
+  ])("publishes the runner identity before launching the gateway for %s (rootless: %s)", async (engine, rootless) => {
     const require = createRequire(import.meta.url);
     const core = { info: vi.fn(), warning: vi.fn(), error: vi.fn(), setFailed: vi.fn() };
     const spawn = vi.fn();
@@ -556,6 +848,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
       gateway: { port: 8080, domain: "localhost", agentId: "test-agent" },
       mcpServers: {
         safeoutputs: { container: "ghcr.io/github/gh-aw-node@sha256:test", args: ["-w", "${GITHUB_WORKSPACE}"], env: { RUNNER_TEMP: "${RUNNER_TEMP}" } },
+        agenticworkflows: { container: "example/server" },
       },
     };
     const mocks = {
@@ -570,7 +863,12 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
       child_process: {
         spawn,
         execSync: vi.fn(),
-        execFileSync: vi.fn(() => {
+        execFileSync: vi.fn((command, args) => {
+          if (command === "docker") {
+            if (rootless === "failure") throw Object.assign(new Error("unavailable"), { code: "EACCES" });
+            const backendRootless = args[1] === "unix:///resolved/backend.sock" ? rootless : !rootless;
+            return backendRootless ? '["name=rootless"]' : "[]";
+          }
           throw new Error("converter reached");
         }),
       },
@@ -596,6 +894,10 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
           GH_AW_ENGINE: engine,
           RUNNER_TEMP: "/tmp/test-runner",
           GITHUB_WORKSPACE: "/workspace",
+          DOCKER_HOST: "unix:///runner/docker.sock",
+          DOCKER_SOCK_PATH: "/resolved/backend.sock",
+          GH_AW_DOCKER_SOCK_PATH: "/resolved/backend.sock",
+          DOCKER_CONTEXT: "launcher-context",
           MCP_GATEWAY_AGENT_ID: "test-agent",
           MCP_GATEWAY_PORT: "8080",
           MCP_GATEWAY_DOMAIN: "localhost",
@@ -611,11 +913,21 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     });
     expect(writeMcpConfiguration).toHaveBeenCalledOnce();
     expect(writeMcpConfiguration.mock.calls[0][1].mcpServers.safeoutputs).toMatchObject({
-      args: ["-w", "${GITHUB_WORKSPACE}", "--user", "2001:31"],
+      args: ["-w", "${GITHUB_WORKSPACE}", ...(rootless === true ? ["--user", "0:0", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"] : ["--user", "2001:31"])],
       env: { HOME: "/tmp", RUNNER_TEMP: "${RUNNER_TEMP}" },
     });
+    expect(writeMcpConfiguration.mock.calls[0][1].mcpServers.agenticworkflows.args).toEqual(rootless === true ? ["--user", "0:0", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"] : ["--user", "2001:31"]);
     expect(core.info).toHaveBeenCalledWith(`Detected engine type: ${engine}`);
-    expect(mocks.child_process.execFileSync).toHaveBeenCalledWith("node", [expect.stringContaining(`convert_gateway_config_${engine}.cjs`)], expect.any(Object));
+    const dockerCalls = mocks.child_process.execFileSync.mock.calls.filter(([command]) => command === "docker");
+    expect(dockerCalls).toEqual([["docker", ["--host", "unix:///resolved/backend.sock", "info", "--format", "{{json .SecurityOptions}}"], expect.any(Object)]]);
+    const rootlessMessage = "Rootless Docker daemon detected; built-in MCP backends run as container root with all capabilities dropped";
+    if (rootless === true) {
+      expect(core.info).toHaveBeenCalledWith(rootlessMessage);
+    } else {
+      expect(core.info).not.toHaveBeenCalledWith(rootlessMessage);
+    }
+    if (rootless === "failure") expect(core.warning).toHaveBeenCalledWith(expect.stringContaining("EACCES"));
+    expect(mocks.child_process.execFileSync).toHaveBeenCalledWith(expect.any(String), [expect.stringContaining(`convert_gateway_config_${engine}.cjs`)], expect.any(Object));
     expect(core.setFailed).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("converter reached"));
     expect(spawn).not.toHaveBeenCalled();
   });
@@ -624,7 +936,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     const agenticworkflows = { container: "alpine:3.24", args: ["--user", "42:43"] };
     const safeoutputs = { container: "ghcr.io/github/gh-aw-node@sha256:test", args: ["-w", "/workspace"] };
     applyBuiltinMCPRunnerIdentity({ mcpServers: { agenticworkflows, safeoutputs } }, 1001, 123);
-    expect(agenticworkflows.args).toEqual(["--user", "42:43"]);
+    expect(agenticworkflows).toEqual({ container: "alpine:3.24", args: ["--user", "42:43"], env: { GH_AW_MCP_LOGS_REPORT_DIR: "/tmp/gh-aw" } });
     expect(safeoutputs.args).toEqual(["-w", "/workspace", "--user", "1001:123"]);
     expect(safeoutputs.env).toEqual({ HOME: "/tmp" });
   });
@@ -764,9 +1076,9 @@ describe("start_mcp_gateway logging", () => {
     const end = source.indexOf("\n    } else {", start);
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     const runSuccessBlock = new AsyncFunction(
-      "{ nowMs, printTiming, waitForSafeOutputsReadiness, core, writeGatewayStartupMarker }",
+      "{ nowMs, printTiming, waitForSafeOutputsReadiness, core, writeGatewayStartupMarker, recordGatewayContainerEvidence }",
       `const succeeded = true, healthCheckStart = 10, gatewayStartupStartedAt = 0;
-       const configObj = {}, gatewayPort = 8080, agentId = "test", healthRetryConfig = {}, gatewayStartupMarker = "marker";
+       const configObj = {}, gatewayPort = 8080, agentId = "test", healthRetryConfig = {}, gatewayStartupMarker = "marker", logDir = "fixture/mcp-logs"; let safeOutputs;
        ${source.slice(start, end)}
        }`
     );
@@ -778,20 +1090,24 @@ describe("start_mcp_gateway logging", () => {
       if (fails) throw failure;
     });
     const marker = vi.fn();
+    const record = vi.fn();
     const result = runSuccessBlock({
       nowMs: () => clock,
       printTiming: (startMs, label) => timings.push([label, clock - startMs]),
       waitForSafeOutputsReadiness: readiness,
       core: { info: vi.fn() },
       writeGatewayStartupMarker: marker,
+      recordGatewayContainerEvidence: record,
     });
     if (fails) {
       const rejection = expect(result).rejects.toBe(failure);
       await rejection;
       expect(marker).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
     } else {
       await result;
       expect(marker).toHaveBeenCalledWith("marker");
+      expect(record).toHaveBeenCalledWith("fixture/mcp-logs");
     }
     expect(timings).toEqual([
       ["Health check wait", 20],
@@ -1363,10 +1679,15 @@ describe("start_mcp_gateway startup diagnostics", () => {
     expect(redacted).not.toContain("beta@proxy.example");
   });
 
-  it("preserves credential keys when an environment value overlaps the key", () => {
-    const redacted = redactGatewayDiagnostics("token=credential-value", { HTTP_PROXY: "token" });
+  it.each([
+    ["token=credential-value", "token", "***=[REDACTED]"],
+    ["token=credential-value", "token=credential", "[REDACTED]"],
+    ['{"token":"credential-value"}', "token", '{"***":"[REDACTED]"}'],
+  ])("redacts masks overlapping gateway credential keys in %s", (message, mask, expected) => {
+    const redacted = redactGatewayDiagnostics(message, { GH_TOKEN: mask });
 
-    expect(redacted).toBe("token=[REDACTED]");
+    expect(redacted).toBe(expected);
+    expect(redacted).not.toContain(mask);
     expect(redacted).not.toContain("credential-value");
   });
 
@@ -1725,7 +2046,7 @@ describe("start_mcp_gateway normalizeSinkVisibilityEncoding", () => {
 
 describe("start_mcp_gateway extractOptionalServerNames", () => {
   it("writes explicit required settings before extracting them for gateway startup", () => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gh-aw-mcp-required-"));
+    const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gh-aw-mcp-required-")));
     try {
       const configObj = { mcpServers: { optional: { type: "http", required: false } } };
       writeMcpConfiguration(directory, configObj);

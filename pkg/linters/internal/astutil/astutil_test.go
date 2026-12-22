@@ -1559,3 +1559,65 @@ func f() {}
 		})
 	}
 }
+
+func TestIsContextWithCancelCall(t *testing.T) {
+	t.Parallel()
+
+	pass, file := typecheckSnippet(t, `package p
+
+import (
+	"context"
+	"time"
+)
+
+type fake struct{}
+
+func (fake) WithCancel(context.Context) {}
+
+func f(ctx context.Context) {
+	context.WithCancel(ctx)
+	context.WithTimeout(ctx, time.Second)
+	context.WithDeadline(ctx, time.Time{})
+	(context.WithCancel)(ctx)
+	context.WithValue(ctx, "k", "v")
+	fake{}.WithCancel(ctx)
+}
+`)
+
+	var got []bool
+	ast.Inspect(file, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok {
+			got = append(got, IsContextWithCancelCall(pass, call))
+		}
+		return true
+	})
+
+	want := []bool{true, true, true, true, false, false}
+	if !slices.Equal(got, want) {
+		t.Fatalf("IsContextWithCancelCall results = %v, want %v", got, want)
+	}
+}
+
+func TestIsCommandPackage(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		path    string
+		pkgName string
+		want    bool
+	}{
+		{"package main", "example.com/tool", "main", true},
+		{"path ending in main", "example.com/tool/main", "tool", true},
+		{"under cmd", "example.com/cmd/tool", "tool", true},
+		{"library", "example.com/pkg/lib", "lib", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			pass := &analysis.Pass{Pkg: types.NewPackage(tt.path, tt.pkgName)}
+			if got := IsCommandPackage(pass); got != tt.want {
+				t.Errorf("IsCommandPackage(%q, %q) = %v, want %v", tt.path, tt.pkgName, got, tt.want)
+			}
+		})
+	}
+}

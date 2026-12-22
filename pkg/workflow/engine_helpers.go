@@ -74,32 +74,31 @@ type EngineInstallConfig struct {
 // getEngineEnvOverrides returns the engine.env map from workflowData, or nil if not set.
 // This is used to pass user-provided env overrides to steps such as secret validation,
 // so that overridden token expressions are used instead of the default "${{ secrets.KEY }}".
-func getEngineEnvOverrides(workflowData *WorkflowData) map[string]string {
-	if workflowData == nil || workflowData.EngineConfig == nil {
+func getEngineEnvOverrides(input engineInput) map[string]string {
+	workflowData := engineSettings(input)
+	if workflowData == nil || workflowData.EngineConfig() == nil {
 		return nil
 	}
-	return workflowData.EngineConfig.Env
+	return workflowData.EngineConfig().Env
 }
 
-// ResolveEngineID returns the workflow engine ID, preferring engine.id over the legacy AI field.
-// It returns an empty string when no engine ID is available.
-func ResolveEngineID(workflowData *WorkflowData) string {
-	if workflowData == nil {
+// ResolveEngineID returns the resolved engine ID, or an empty string if absent.
+func ResolveEngineID(input engineInput) string {
+	workflowData := engineSettings(input)
+	if workflowData == nil || workflowData.EngineConfig() == nil {
 		return ""
 	}
-	if workflowData.EngineConfig != nil && workflowData.EngineConfig.ID != "" {
-		return workflowData.EngineConfig.ID
-	}
-	return workflowData.AI
+	return workflowData.EngineConfig().ID
 }
 
 // engineEnvHasNonEmptyValue reports whether the given env var key is present in
 // engine.env and has a non-empty (after trimming whitespace) value.
-func engineEnvHasNonEmptyValue(workflowData *WorkflowData, key string) bool {
-	if workflowData == nil || workflowData.EngineConfig == nil {
+func engineEnvHasNonEmptyValue(input engineInput, key string) bool {
+	workflowData := engineSettings(input)
+	if workflowData == nil || workflowData.EngineConfig() == nil {
 		return false
 	}
-	value, ok := workflowData.EngineConfig.Env[key]
+	value, ok := workflowData.EngineConfig().Env[key]
 	return ok && strings.TrimSpace(value) != ""
 }
 
@@ -107,42 +106,45 @@ func engineEnvHasNonEmptyValue(workflowData *WorkflowData, key string) bool {
 // when engine.cwd is configured. This variable is consumed by JS harness processes (via
 // process_runner.cjs) and by shell-based engine command prefixes so the engine spawns in
 // the user-specified working directory rather than the default GITHUB_WORKSPACE.
-func applyEngineCwdEnv(env map[string]string, workflowData *WorkflowData) {
+func applyEngineCwdEnv(env map[string]string, input engineInput) {
+	workflowData := engineSettings(input)
 	applySkipIfDecisionEnv(env, workflowData)
-	if workflowData == nil || workflowData.EngineConfig == nil || workflowData.EngineConfig.Cwd == "" {
+	if workflowData == nil || workflowData.EngineConfig() == nil || workflowData.EngineConfig().Cwd == "" {
 		return
 	}
-	env["GH_AW_ENGINE_CWD"] = workflowData.EngineConfig.Cwd
+	env["GH_AW_ENGINE_CWD"] = workflowData.EngineConfig().Cwd
 }
 
 // applyEngineVersionEnv sets the GH_AW_ENGINE_VERSION environment variable in the given
 // env map when engine.version is configured. This allows scripts and install helpers to
 // read the user-specified engine version at runtime without parsing frontmatter directly.
 // It is also useful for traceability when auditing which version of a custom engine ran.
-func applyEngineVersionEnv(env map[string]string, workflowData *WorkflowData) {
-	if workflowData == nil || workflowData.EngineConfig == nil || workflowData.EngineConfig.Version == "" {
+func applyEngineVersionEnv(env map[string]string, workflowData *EngineRun) {
+	if workflowData == nil || workflowData.EngineConfig() == nil || workflowData.EngineConfig().Version == "" {
 		return
 	}
-	env["GH_AW_ENGINE_VERSION"] = workflowData.EngineConfig.Version
+	env["GH_AW_ENGINE_VERSION"] = workflowData.EngineConfig().Version
 }
 
 // applyOptionalEngineToolTimeouts adds optional tool timeout environment variables.
-func applyOptionalEngineToolTimeouts(env map[string]string, workflowData *WorkflowData) {
+func applyOptionalEngineToolTimeouts(env map[string]string, input engineInput) {
+	workflowData := engineSettings(input)
 	if workflowData == nil {
 		return
 	}
-	if workflowData.ToolsStartupTimeout != "" {
-		env["GH_AW_STARTUP_TIMEOUT"] = workflowData.ToolsStartupTimeout
+	if workflowData.ToolsStartupTimeout() != "" {
+		env["GH_AW_STARTUP_TIMEOUT"] = workflowData.ToolsStartupTimeout()
 	}
-	if workflowData.ToolsTimeout != "" {
-		env["GH_AW_TOOL_TIMEOUT"] = workflowData.ToolsTimeout
+	if workflowData.ToolsTimeout() != "" {
+		env["GH_AW_TOOL_TIMEOUT"] = workflowData.ToolsTimeout()
 	}
 }
 
-// applyEngineMaxTurnsEnv sets GH_AW_MAX_TURNS from engine.max-turns or the default expression.
-func applyEngineMaxTurnsEnv(env map[string]string, workflowData *WorkflowData) {
-	if workflowData != nil && workflowData.EngineConfig != nil && workflowData.EngineConfig.MaxTurns != "" {
-		env["GH_AW_MAX_TURNS"] = workflowData.EngineConfig.MaxTurns
+// applyEngineMaxTurnsEnv sets GH_AW_MAX_TURNS from the budgets slice or the default expression.
+func applyEngineMaxTurnsEnv(env map[string]string, input engineInput) {
+	workflowData := engineSettings(input)
+	if workflowData != nil && workflowData.Budgets().MaxTurns != "" {
+		env["GH_AW_MAX_TURNS"] = workflowData.Budgets().MaxTurns
 		return
 	}
 	env["GH_AW_MAX_TURNS"] = compilerenv.BuildDefaultMaxTurnsExpression()
@@ -153,13 +155,24 @@ func applyEngineMaxTurnsEnv(env map[string]string, workflowData *WorkflowData) {
 // Only fields that are explicitly set are injected; absent fields let the harness
 // fall back to its built-in defaults. Must be called before applyEngineAndAgentEnv
 // so that explicit engine.env overrides take precedence.
-func applyEngineHarnessRetryEnv(env map[string]string, workflowData *WorkflowData) {
-	if workflowData == nil || workflowData.EngineConfig == nil {
+func applyEngineHarnessRetryEnv(env map[string]string, workflowData *EngineRun) {
+	if workflowData == nil || workflowData.EngineConfig() == nil {
 		return
 	}
 
-	cfg := workflowData.EngineConfig
 	applyFallbackProviderEnv(env, workflowData)
+	applyHarnessRetryPolicyEnv(env, workflowData)
+}
+
+// applyHarnessRetryPolicyEnv injects only the GH_AW_HARNESS_* retry policy fields.
+// Engines that run through the generic shell harness use it without inheriting
+// fallback-provider credential wiring. Call it before engine.env overrides.
+func applyHarnessRetryPolicyEnv(env map[string]string, workflowData *EngineRun) {
+	if workflowData == nil || workflowData.EngineConfig() == nil {
+		return
+	}
+
+	cfg := workflowData.EngineConfig()
 	if cfg.HarnessMaxRetries != "" {
 		env["GH_AW_HARNESS_MAX_RETRIES"] = cfg.HarnessMaxRetries
 	}
@@ -191,13 +204,14 @@ func buildShellHarnessCommand(engineName, command string) string {
 }
 
 // applyEngineAndAgentEnv merges custom environment variables from engine and agent configs.
-func applyEngineAndAgentEnv(env map[string]string, workflowData *WorkflowData, log *logger.Logger) {
+func applyEngineAndAgentEnv(env map[string]string, input engineInput, log *logger.Logger) {
+	workflowData := engineSettings(input)
 	if workflowData == nil {
 		return
 	}
 	applyPlaywrightBrowserEnv(env, workflowData)
-	if workflowData.EngineConfig != nil && len(workflowData.EngineConfig.Env) > 0 {
-		maps.Copy(env, workflowData.EngineConfig.Env)
+	if workflowData.EngineConfig() != nil && len(workflowData.EngineConfig().Env) > 0 {
+		maps.Copy(env, workflowData.EngineConfig().Env)
 	}
 	agentConfig := getAgentConfig(workflowData)
 	if agentConfig != nil && len(agentConfig.Env) > 0 {
@@ -207,10 +221,21 @@ func applyEngineAndAgentEnv(env map[string]string, workflowData *WorkflowData, l
 		}
 	}
 	applySkipIfDecisionEnv(env, workflowData)
+	if workflowData != nil && workflowData.ModelPolicy().AdaptiveSetting.Enabled {
+		// Remove any case-insensitive collision (e.g. gh_aw_routing_summary_file from engine.env)
+		// before binding the canonical trusted prepare output so actionlint never sees duplicates.
+		for k := range env {
+			if strings.EqualFold(k, "GH_AW_ROUTING_SUMMARY_FILE") {
+				delete(env, k)
+			}
+		}
+		env["GH_AW_ROUTING_SUMMARY_FILE"] = "${{ steps." + prepareRoutingHistoryStepID + ".outputs.adaptive_routing_summary_file }}"
+	}
 }
 
-func applyPlaywrightBrowserEnv(env map[string]string, workflowData *WorkflowData) {
-	if isPlaywrightCLIMode(workflowData.Tools) {
+func applyPlaywrightBrowserEnv(env map[string]string, input engineInput) {
+	workflowData := engineSettings(input)
+	if hasPlaywrightTool(workflowData.EffectiveTools()) {
 		env["PLAYWRIGHT_BROWSERS_PATH"] = playwrightBrowsersPath
 	}
 }
@@ -303,8 +328,8 @@ func BuildEngineSecretValidationStep(workflowData *WorkflowData, config EngineSe
 // Returns:
 //   - GitHubActionStep: The validation step, or an empty step if a custom command is set
 func BuildDefaultSecretValidationStep(workflowData *WorkflowData, secrets []string, name, docsURL string) GitHubActionStep {
-	if workflowData != nil && workflowData.EngineConfig != nil && workflowData.EngineConfig.Command != "" {
-		engineHelpersLog.Printf("Skipping secret validation step: custom command specified (%s)", workflowData.EngineConfig.Command)
+	if workflowData != nil && workflowData.Engine != nil && workflowData.Engine.Command != "" {
+		engineHelpersLog.Printf("Skipping secret validation step: custom command specified (%s)", workflowData.Engine.Command)
 		return GitHubActionStep{}
 	}
 	if workflowData != nil && strings.TrimSpace(workflowData.Environment) != "" {
@@ -322,7 +347,7 @@ func BuildDefaultSecretValidationStep(workflowData *WorkflowData, secrets []stri
 //
 // Returns:
 //   - []string: Common MCP secret names (may be empty)
-func collectCommonMCPSecrets(workflowData *WorkflowData) []string {
+func collectCommonMCPSecrets(workflowData *EngineRun) []string {
 	var secrets []string
 
 	if HasMCPServers(workflowData) {
@@ -344,6 +369,10 @@ func collectCommonMCPSecrets(workflowData *WorkflowData) []string {
 // Returns:
 //   - []string: Complete step lines including run command and env section
 func FormatStepWithCommandAndEnv(stepLines []string, command string, env map[string]string) []string {
+	return formatExecutionStep(stepLines, command, env, nil)
+}
+
+func formatExecutionStep(stepLines []string, command string, env map[string]string, first []launchBinding) []string {
 	engineHelpersLog.Printf("Formatting step with command and %d environment variables", len(env))
 	// Add the run section
 	stepLines = append(stepLines, "        run: |")
@@ -360,8 +389,11 @@ func FormatStepWithCommandAndEnv(stepLines []string, command string, env map[str
 	}
 
 	// Add environment variables
-	if len(env) > 0 {
+	if len(env) > 0 || len(first) > 0 {
 		stepLines = append(stepLines, "        env:")
+		for _, binding := range first {
+			stepLines = append(stepLines, binding.line())
+		}
 		for _, key := range sliceutil.SortedKeys(env) {
 			value := env[key]
 			stepLines = appendEnvVarLine(stepLines, key, value)
@@ -369,6 +401,14 @@ func FormatStepWithCommandAndEnv(stepLines []string, command string, env map[str
 	}
 
 	return stepLines
+}
+
+func filteredExecutionEnv(data *EngineRun, env map[string]string, allowedSecrets []string) map[string]string {
+	filtered := FilterEnvForSecrets(env, allowedSecrets)
+	// Compiler-owned gateway and proxy expressions are added only after filtering.
+	addEnclaveGatewayKeyToEnv(filtered, data)
+	addCliProxyGHTokenToEnv(filtered, data)
+	return filtered
 }
 
 const agentExecutionExitCodePath = "/tmp/gh-aw/agent_execution_exit_code.txt"
@@ -411,6 +451,9 @@ func appendEnvVarLine(lines []string, key, value string) []string {
 	value = strings.TrimSuffix(value, "\n")
 
 	if !strings.Contains(value, "\n") {
+		if key == "COPILOT_PROVIDER_WIRE_MODEL" {
+			return append(lines, fmt.Sprintf("          %s: %s", key, strconv.Quote(value)))
+		}
 		// Single-line: emit inline with YAML-safe quoting
 		return append(lines, fmt.Sprintf("          %s: %s", key, yamlStringValue(value)))
 	}

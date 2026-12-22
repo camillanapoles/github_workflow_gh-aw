@@ -1,16 +1,51 @@
 package workflow
 
 import (
-	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/github/gh-aw/pkg/workqueue"
+	"github.com/github/gh-aw/pkg/workflow/feature/activationfeedback"
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
+	workqueueslice "github.com/github/gh-aw/pkg/workflow/feature/workqueue"
+	"github.com/github/gh-aw/pkg/workflow/triggers"
 	"github.com/stretchr/testify/require"
 )
+
+func workQueueObserverSlice() workqueueslice.Resolved {
+	return workqueueslice.FromConfig(workqueueslice.Config{Enabled: true}, workqueueslice.ParseFacts{})
+}
+
+func decodeWorkQueue(frontmatter, tools map[string]any) (workqueueslice.Resolved, error) {
+	resolved := captureWorkQueue(frontmatter, tools, triggers.Summarize(frontmatter))
+	return resolved, resolved.DecodeError()
+}
+
+func workQueueWorkerSlice() workqueueslice.Resolved {
+	return workqueueslice.FromConfig(workqueueslice.Config{Enabled: true, Worker: true}, workqueueslice.ParseFacts{})
+}
+
+func workQueuePolicySlice() workqueueslice.Resolved {
+	return workqueueslice.Resolved{
+		Config:         workqueueslice.Config{Enabled: true},
+		PolicyResolved: true,
+	}
+}
+
+func workQueueWorkerPolicySlice() workqueueslice.Resolved {
+	return workqueueslice.Resolved{
+		Config:         workqueueslice.Config{Enabled: true, Worker: true},
+		PolicyResolved: true,
+	}
+}
+
+func mustDecodeWorkQueueTest(t *testing.T, raw any) workqueueslice.Resolved {
+	t.Helper()
+	wq, err := decodeWorkQueue(nil, map[string]any{"work-queue": raw})
+	require.NoError(t, err)
+	return wq
+}
 
 func TestResolveWorkQueueWorkerSource(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), ".github", "workflows")
@@ -24,324 +59,86 @@ func TestResolveWorkQueueWorkerSource(t *testing.T) {
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "generated.lock.yml"), nil, 0o600))
 
-	sourcePath, err := resolveWorkQueueWorkerSource("worker", markdownPath)
+	sourcePath, err := resolveWorkQueueWorkerSource(new(workflowReadRecorder), "worker", markdownPath)
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(dir, "worker.md"), sourcePath)
 
-	sourcePath, err = resolveWorkQueueWorkerSource("ordinary", markdownPath)
+	sourcePath, err = resolveWorkQueueWorkerSource(new(workflowReadRecorder), "ordinary", markdownPath)
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(dir, "ordinary.md"), sourcePath)
 
-	sourcePath, err = resolveWorkQueueWorkerSource("generated", markdownPath)
+	sourcePath, err = resolveWorkQueueWorkerSource(new(workflowReadRecorder), "generated", markdownPath)
 	require.ErrorIs(t, err, errNotCompilerManagedWorkQueueTarget)
 	require.Empty(t, sourcePath)
 
-	sourcePath, err = resolveWorkQueueWorkerSource("../outside", markdownPath)
+	sourcePath, err = resolveWorkQueueWorkerSource(new(workflowReadRecorder), "../outside", markdownPath)
 	require.ErrorContains(t, err, "path traversal not allowed")
 	require.Empty(t, sourcePath)
 }
 
-func TestWorkQueueTargetCallersPreserveWorkerPolicies(t *testing.T) {
+func TestWorkQueueDispatchTargetsMustBeCompilerManagedWorkers(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), ".github", "workflows")
 	require.NoError(t, os.MkdirAll(dir, 0o755))
 	markdownPath := filepath.Join(dir, "dispatcher.md")
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "ordinary.md"), []byte("---\ntools:\n  work-queue: true\n---\n"), 0o600))
-
-	dispatch := &SafeOutputsConfig{DispatchWorkflow: &DispatchWorkflowConfig{Workflows: []string{"ordinary"}}}
-	require.EqualError(t, validateApprovedWorkQueueTargets(&WorkflowData{SafeOutputs: dispatch}, markdownPath),
-		"work-queue: approved target \"ordinary\" must declare tools.work-queue.worker: true; ordinary delegated workflows have no Claim-scoped delivery adapter")
-
-	policy := workqueue.DefaultPolicy("1", "owner/repo")
-	data := &WorkflowData{WorkQueuePolicy: &WorkQueuePolicyConfig{Policy: policy}, SafeOutputs: dispatch}
-	require.EqualError(t, populateDefaultWorkQueueProfiles(data, markdownPath),
-		"work-queue: dispatcher must approve at least one compiler-managed queue worker")
-
-	dispatch = &SafeOutputsConfig{DispatchWorkflow: &DispatchWorkflowConfig{Workflows: []string{"../outside"}}}
-	require.EqualError(t, validateApprovedWorkQueueTargets(&WorkflowData{SafeOutputs: dispatch}, markdownPath),
-		"work-queue: approved worker \"../outside\": invalid workflow name '../outside' (path traversal not allowed)")
-
-	policy = workqueue.DefaultPolicy("1", "owner/repo")
-	data = &WorkflowData{WorkQueuePolicy: &WorkQueuePolicyConfig{Policy: policy}, SafeOutputs: dispatch}
-	require.EqualError(t, populateDefaultWorkQueueProfiles(data, markdownPath),
-		"work-queue: worker profile \"../outside\": invalid workflow name '../outside' (path traversal not allowed)")
-
-	policy = workqueue.DefaultPolicy("1", "owner/repo")
-	pool := policy.Pools["default"]
-	pool.Profiles = map[string]workqueue.WorkerProfile{"ordinary": {Workflow: ".github/workflows/ordinary.lock.yml"}}
-	policy.Pools["default"] = pool
-	data = &WorkflowData{WorkQueuePolicy: &WorkQueuePolicyConfig{Policy: policy}}
-	require.EqualError(t, validateWorkQueueProfileTargets(data, markdownPath),
-		"work-queue: profile default/ordinary target must declare tools.work-queue.worker: true")
-
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "worker.md"), []byte("---\ntools:\n  work-queue:\n    worker: true\n---\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "generated.lock.yml"), nil, 0o600))
-	dispatch = &SafeOutputsConfig{DispatchWorkflow: &DispatchWorkflowConfig{Workflows: []string{"generated"}}}
-	require.EqualError(t, validateApprovedWorkQueueTargets(&WorkflowData{SafeOutputs: dispatch}, markdownPath),
-		"work-queue: approved worker \"generated\" requires compiler-managed workflow source")
-
-	policy = workqueue.DefaultPolicy("1", "owner/repo")
-	data = &WorkflowData{WorkQueuePolicy: &WorkQueuePolicyConfig{Policy: policy}, SafeOutputs: dispatch}
-	require.EqualError(t, populateDefaultWorkQueueProfiles(data, markdownPath),
-		"work-queue: worker profile \"generated\" requires compiler-managed workflow source")
-
-	policy = workqueue.DefaultPolicy("1", "owner/repo")
-	pool = policy.Pools["default"]
-	pool.Profiles = map[string]workqueue.WorkerProfile{"generated": {Workflow: ".github/workflows/generated.lock.yml"}}
-	policy.Pools["default"] = pool
-	data = &WorkflowData{WorkQueuePolicy: &WorkQueuePolicyConfig{Policy: policy}}
-	require.EqualError(t, validateWorkQueueProfileTargets(data, markdownPath),
-		"work-queue: profile default/generated requires compiler-managed worker source")
-}
-
-func TestWorkQueueProposalValidationPreservesTemplatesAndNativePrincipalKeys(t *testing.T) {
-	policy := workqueue.DefaultPolicy("${{ github.actor_id }}", "${{ github.repository }}")
-	policy.Producers["1"] = policy.Producers["${{ github.actor_id }}"]
-	before := policy.Pools["default"]
-	validated := bindWorkQueuePolicyValidationTemplates(policy)
-	require.Contains(t, policy.Producers, "${{ github.actor_id }}")
-	require.Contains(t, policy.Producers, "1")
-	require.NotContains(t, validated.Producers, "${{ github.actor_id }}")
-	require.Contains(t, validated.Producers, "1")
-	require.Contains(t, validated.Producers, "2")
-	require.Equal(t, "${{ github.actor_id }}", policy.Pools["default"].Profiles["default"].Principal)
-	require.Equal(t, "${{ github.repository }}", policy.Pools["default"].Profiles["default"].EffectScope)
-	require.Equal(t, before.AllowedRepositories, policy.Pools["default"].AllowedRepositories)
-	require.Equal(t, "2", validated.Pools["default"].Profiles["default"].Principal)
-	require.Error(t, workqueue.ValidatePolicy(policy))
-	require.NoError(t, workqueue.ValidatePolicy(validated))
-}
-
-func TestWorkQueuePolicyCompilationAcceptsEnterpriseProjectorIssue(t *testing.T) {
-	t.Setenv("GITHUB_SERVER_URL", "https://contoso.example")
-	data := &WorkflowData{
-		Tools: map[string]any{"work-queue": true},
-		RawFrontmatter: map[string]any{"work-queue-policy": map[string]any{
-			"producers": map[string]any{"1001": map[string]any{
-				"pools": []any{"default"}, "priorities": []any{1, 2, 3, 4, 5}, "fairness-keys": []any{""},
-			}},
-			"worker-profiles": map[string]any{"default": map[string]any{
-				"workflow": ".github/workflows/worker.lock.yml", "ref": strings.Repeat("a", 40),
-				"principal": "1001", "trust-domain": "default", "credential-scope": "repository",
-				"effect-scope": "owner/repo", "max-claims-per-dispatch": 1,
-			}},
-			"projectors": []any{map[string]any{
-				"principal": "1001", "workflow": ".github/workflows/projector.lock.yml", "ref": strings.Repeat("a", 40),
-				"pools": []any{"default"}, "repositories": []any{"owner/repo"},
-				"backing-issues": []any{map[string]any{
-					"kind": "issue", "host": "contoso.example", "repository": "owner/repo",
-					"repository_id": "1", "resource_id": "2", "number": "3",
-				}},
-			}},
-		}},
-	}
-	require.NoError(t, validateWorkQueueConfiguration(data))
-	require.NotNil(t, data.WorkQueuePolicy)
-
-	data.RawFrontmatter["work-queue-policy"].(map[string]any)["projectors"].([]any)[0].(map[string]any)["backing-issues"].([]any)[0].(map[string]any)["host"] = "github.com"
-	require.ErrorContains(t, validateWorkQueueConfiguration(data), "invalid backing Issue target")
-}
-
-func TestWorkQueueConfiguredProducerPrincipalsAreNativeDecimalIDs(t *testing.T) {
-	configuration := func(principal string) *WorkflowData {
+	dispatcher := func(target string) *WorkflowData {
 		return &WorkflowData{
-			Tools: map[string]any{"work-queue": map[string]any{"worker": true}},
-			RawFrontmatter: map[string]any{"work-queue-policy": map[string]any{
-				"producers": map[string]any{principal: map[string]any{
-					"pools": []string{"default"}, "priorities": []int{1, 2, 3, 4, 5}, "fairness-keys": []string{""},
-				}},
-				"worker-profiles": map[string]any{"default": map[string]any{
-					"workflow": ".github/workflows/worker.lock.yml", "ref": strings.Repeat("a", 40),
-					"principal": "888", "trust-domain": "team", "credential-scope": "repository",
-					"effect-scope": "owner/repo", "max-claims-per-dispatch": 1,
-				}},
-			}},
+			Tools:       &ToolsConfig{WorkQueue: workQueuePolicySlice()},
+			SafeOutputs: &SafeOutputsConfig{DispatchWorkflow: &DispatchWorkflowConfig{Workflows: []string{target}}},
 		}
 	}
-	for _, principal := range []string{"compiler", "bot", "0", "01", "-1", "+1", "12.3", "${{ github.actor }}", "${{ github.actor_id }}", strings.Repeat("1", 257)} {
-		t.Run(principal, func(t *testing.T) {
-			err := validateWorkQueueConfiguration(configuration(principal))
-			require.ErrorContains(t, err, "work-queue-policy.producers")
-			require.ErrorContains(t, err, "stable positive decimal GitHub actor IDs")
-			require.ErrorContains(t, err, "Example:")
-		})
-	}
-	for _, principal := range []string{"1", "777", strings.Repeat("1", 129), strings.Repeat("1", 256)} {
-		t.Run(principal, func(t *testing.T) {
-			data := configuration(principal)
-			require.NoError(t, validateWorkQueueConfiguration(data))
-			require.Contains(t, data.WorkQueuePolicy.Policy.Producers, principal)
-			require.NotContains(t, data.WorkQueuePolicy.Policy.Producers, "${{ github.actor_id }}")
-			environment := strings.Join(workQueuePolicyEnvironment(data), "")
-			require.Contains(t, environment, fmt.Sprintf(`\"%s\":`, principal))
-			require.NotContains(t, environment, "compiler/validation")
-			require.NotContains(t, environment, "github.actor_id")
-		})
-	}
+	compiler := NewCompiler()
+	require.NoError(t, compiler.validateWorkQueueTargets(dispatcher("worker"), markdownPath))
+	require.True(t, compiler.ReadOtherWorkflow())
+	require.EqualError(t, compiler.validateWorkQueueTargets(dispatcher("ordinary"), markdownPath),
+		"work-queue: approved target \"ordinary\" must declare tools.work-queue.worker: true; ordinary delegated workflows have no Claim-scoped delivery adapter")
+	require.EqualError(t, compiler.validateWorkQueueTargets(dispatcher("../outside"), markdownPath),
+		"work-queue: approved worker \"../outside\": invalid workflow name '../outside' (path traversal not allowed)")
+	require.EqualError(t, compiler.validateWorkQueueTargets(dispatcher("generated"), markdownPath),
+		"work-queue: approved worker \"generated\" requires compiler-managed workflow source")
 }
 
-func TestWorkQueueImplicitPolicyDoesNotAssertCallerDependentWorkerIdentity(t *testing.T) {
-	for _, worker := range []bool{false, true} {
-		data := &WorkflowData{
-			Tools:          map[string]any{"work-queue": map[string]any{"worker": worker}},
-			RawFrontmatter: map[string]any{},
-		}
-		require.NoError(t, validateWorkQueueConfiguration(data))
-		environment := strings.Join(workQueuePolicyEnvironment(data), "")
-		require.Contains(t, environment, `GH_AW_WORK_QUEUE_ENABLED: "true"`)
-		require.NotContains(t, environment, "GH_AW_WORK_QUEUE_POLICY:")
-		require.NotContains(t, environment, "github.actor_id")
-	}
-}
-
-func TestWorkQueueExplicitPolicyKeepsDistinctImmutableSenderAndWorkerPrincipals(t *testing.T) {
-	data := &WorkflowData{
-		Tools: map[string]any{"work-queue": map[string]any{"worker": true}},
-		RawFrontmatter: map[string]any{"work-queue-policy": map[string]any{
-			"producers": map[string]any{"777": map[string]any{
-				"pools": []string{"default"}, "priorities": []int{1, 2, 3, 4, 5}, "fairness-keys": []string{""},
-			}},
-			"worker-profiles": map[string]any{"default": map[string]any{
-				"workflow": ".github/workflows/worker.lock.yml", "ref": strings.Repeat("a", 40),
-				"principal": "888", "trust-domain": "team", "credential-scope": "repository",
-				"effect-scope": "owner/repo", "max-claims-per-dispatch": 1,
-			}},
-		}},
-	}
-	require.NoError(t, validateWorkQueueConfiguration(data))
-	require.Contains(t, data.WorkQueuePolicy.Policy.Producers, "777")
-	require.NotContains(t, data.WorkQueuePolicy.Policy.Producers, "888")
-	require.Equal(t, "888", data.WorkQueuePolicy.Policy.Pools["default"].Profiles["default"].Principal)
-	environment := strings.Join(workQueuePolicyEnvironment(data), "")
-	require.Contains(t, environment, "GH_AW_WORK_QUEUE_POLICY:")
-	require.Contains(t, environment, `\"principal\":\"888\"`)
-	require.NotContains(t, environment, "github.actor_id")
-	require.NotContains(t, environment, "github.actor }}")
-}
-
-func TestWorkQueuePartialProfileProposalCannotPinCallerRelativeProducer(t *testing.T) {
-	data := &WorkflowData{
-		Tools: map[string]any{"work-queue": map[string]any{"worker": true}},
-		RawFrontmatter: map[string]any{"work-queue-policy": map[string]any{
-			"worker-profiles": map[string]any{"default": map[string]any{
-				"workflow": ".github/workflows/worker.lock.yml", "ref": strings.Repeat("a", 40),
-				"principal": "22", "trust-domain": "team", "credential-scope": "repository", "effect-scope": "owner/repo",
-			}},
-		}},
-	}
-	require.ErrorContains(t, validateWorkQueueConfiguration(data), "explicit producers table")
-	require.NotContains(t, strings.Join(workQueuePolicyEnvironment(data), ""), "GH_AW_WORK_QUEUE_POLICY:")
-	data.RawFrontmatter["work-queue-policy"].(map[string]any)["producers"] = workQueueTestProducerRules()
-	require.NoError(t, validateWorkQueueConfiguration(data))
-	environment := strings.Join(workQueuePolicyEnvironment(data), "")
-	require.Contains(t, environment, `\"777\":`)
-	require.Contains(t, environment, `\"principal\":\"22\"`)
-	require.NotContains(t, environment, "github.actor_id")
-}
-
-func workQueueTestProducerRules() map[string]any {
-	return map[string]any{"777": map[string]any{
-		"pools": []string{"default"}, "priorities": []int{1, 2, 3, 4, 5}, "fairness-keys": []string{""},
-	}}
-}
-
-func TestWorkQueuePolicyProposalCannotInferLaunchPrincipalFromDispatcher(t *testing.T) {
-	for _, block := range []map[string]any{
-		{"mode": "weighted-priority"},
-		{"class-weights": []int{8, 4, 2, 1, 1}},
-		{"dependencies": map[string]any{"max-observation-age": "60s"}},
-	} {
-		for _, worker := range []bool{false, true} {
-			data := &WorkflowData{
-				Tools:          map[string]any{"work-queue": map[string]any{"worker": worker}},
-				RawFrontmatter: map[string]any{"work-queue-policy": block},
-			}
-			if !worker {
-				data.SafeOutputs = &SafeOutputsConfig{DispatchWorkflow: &DispatchWorkflowConfig{Workflows: []string{"worker"}}}
-			}
-			err := validateWorkQueueConfiguration(data)
-			require.ErrorContains(t, err, "approved dispatch credential's numeric GitHub principal")
-			require.ErrorContains(t, err, "Example:")
-			require.NotContains(t, strings.Join(workQueuePolicyEnvironment(data), ""), "GH_AW_WORK_QUEUE_POLICY:")
-		}
-	}
-	for _, block := range []map[string]any{{}, {"dependencies": map[string]any{"read-credentials": map[string]any{"foreign/design": "${{ secrets.DESIGN_READ_TOKEN }}"}}}} {
-		data := &WorkflowData{
-			Tools:          map[string]any{"work-queue": map[string]any{"worker": true}},
-			RawFrontmatter: map[string]any{"work-queue-policy": block},
-		}
-		require.NoError(t, validateWorkQueueConfiguration(data))
-		require.NotContains(t, strings.Join(workQueuePolicyEnvironment(data), ""), "GH_AW_WORK_QUEUE_POLICY:")
-	}
-}
-
-func TestWorkQueueReconciliationPropagatesPreviewWithoutGlobalAuthority(t *testing.T) {
-	for _, value := range []TemplatableBool{"true", "${{ inputs.preview }}"} {
-		data := &WorkflowData{
-			Tools:       map[string]any{"work-queue": map[string]any{"worker": true}},
-			SafeOutputs: &SafeOutputsConfig{Staged: &value},
-		}
-		require.NoError(t, validateWorkQueueConfiguration(data))
-		step := strings.Join(NewCompiler().buildWorkQueueClaimReconciliationStep(data), "")
-		require.Contains(t, step, "GH_AW_SAFE_OUTPUTS_STAGED:")
-		require.Contains(t, step, "requireAssignment: true")
-		require.NotContains(t, step, "claim_authorized")
-	}
-	literalFalse := TemplatableBool("false")
-	for _, value := range []*TemplatableBool{nil, &literalFalse} {
-		data := &WorkflowData{
-			Tools:       map[string]any{"work-queue": map[string]any{"worker": true}},
-			SafeOutputs: &SafeOutputsConfig{Staged: value},
-		}
-		require.NoError(t, validateWorkQueueConfiguration(data))
-		compiler := NewCompiler()
-		controls, err := compiler.buildWorkQueueControlProcessingStep(data)
-		require.NoError(t, err)
-		for _, step := range [][]string{compiler.buildWorkQueueClaimReconciliationStep(data), controls} {
-			require.NotContains(t, strings.Join(step, ""), "GH_AW_SAFE_OUTPUTS_STAGED:", "unset/literal false must not shadow an inherited global preview")
-		}
-		compiler.trialMode = true
-		controls, err = compiler.buildWorkQueueControlProcessingStep(data)
-		require.NoError(t, err)
-		for _, step := range [][]string{compiler.buildWorkQueueClaimReconciliationStep(data), controls} {
-			text := strings.Join(step, "")
-			require.Contains(t, text, `GH_AW_SAFE_OUTPUTS_STAGED: "true"`, "global trial mode must reach both reconciliation and controls")
-			require.NotContains(t, text, "claim_authorized")
-		}
-	}
-}
-
-func TestWorkQueueMandatoryPolicy(t *testing.T) {
-	ordinary := &WorkflowData{Tools: map[string]any{}, RawFrontmatter: map[string]any{}}
+func TestWorkQueueConfigurationIsMandatoryAndCannotBeDisabled(t *testing.T) {
+	ordinary := &WorkflowData{}
 	require.NoError(t, validateWorkQueueConfiguration(ordinary))
-	require.Nil(t, ordinary.WorkQueuePolicy)
-	worker := &WorkflowData{Tools: map[string]any{"work-queue": map[string]any{"worker": true}}, RawFrontmatter: map[string]any{}}
+	require.False(t, ordinary.EffectiveTools().WorkQueue.HasPolicy())
+	worker := &WorkflowData{Tools: &ToolsConfig{WorkQueue: workQueueWorkerSlice()}}
 	require.NoError(t, validateWorkQueueConfiguration(worker))
 	require.True(t, workQueueRequiresAssignment(worker))
-	require.Equal(t, "weighted-priority", worker.WorkQueuePolicy.Policy.Mode)
-	require.Equal(t, 1, worker.WorkQueuePolicy.Policy.Pools["default"].Profiles["default"].MaxClaims)
-	require.Equal(t, 1, worker.WorkQueuePolicy.Policy.AccountingWeights[""])
-	require.Equal(t, "${{ github.actor_id }}", worker.WorkQueuePolicy.Policy.Pools["default"].Profiles["default"].Principal)
-	for _, value := range []any{false, map[string]any{"worker": true, "require-assignment": false}} {
-		require.Error(t, validateWorkQueueConfiguration(&WorkflowData{Tools: map[string]any{"work-queue": value}}))
-	}
-
-	for _, mode := range []any{false, "disabled", "fifo", ""} {
-		require.Error(t, validateWorkQueueConfiguration(&WorkflowData{
-			Tools: map[string]any{"work-queue": true}, RawFrontmatter: map[string]any{"work-queue-policy": map[string]any{"mode": mode}},
-		}))
-	}
+	require.True(t, worker.EffectiveTools().WorkQueue.HasPolicy())
+	_, err := decodeWorkQueue(nil, map[string]any{"work-queue": false})
+	require.Error(t, err)
+	require.Error(t, validateWorkQueueConfiguration(&WorkflowData{
+		Tools: &ToolsConfig{
+			WorkQueue: workqueueslice.FromConfig(workqueueslice.Config{
+				Enabled:                        true,
+				Worker:                         true,
+				RequireAssignmentExplicitFalse: true,
+			}, workqueueslice.ParseFacts{}),
+		},
+	}))
+	missingDispatch, err := decodeWorkQueue(
+		map[string]any{"on": map[string]any{"push": map[string]any{}}},
+		map[string]any{"work-queue": map[string]any{"worker": true}},
+	)
+	require.NoError(t, err)
+	require.ErrorContains(t, validateWorkQueueConfiguration(&WorkflowData{
+		Tools: &ToolsConfig{WorkQueue: missingDispatch},
+	}), "workers require workflow_dispatch")
 }
 
 func TestWorkQueueObserverPreservesOrdinaryOutputsAndProtectedRuntimeRoles(t *testing.T) {
 	observer := &WorkflowData{
-		Tools:          map[string]any{"work-queue": true},
-		SafeOutputs:    &SafeOutputsConfig{CreateIssues: &CreateIssuesConfig{}, Steps: []any{map[string]any{"run": "echo ordinary"}}},
-		RawFrontmatter: map[string]any{},
+		Tools:       &ToolsConfig{WorkQueue: workQueueObserverSlice()},
+		SafeOutputs: &SafeOutputsConfig{CreateIssues: &CreateIssuesConfig{}, Steps: []any{map[string]any{"run": "echo ordinary"}}},
 	}
 	require.NoError(t, validateWorkQueueConfiguration(observer))
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	require.NoError(t, compiler.validateWorkQueueTargets(observer, "observer.md"))
 	require.Equal(t, "observer", workQueueRuntimeRole(observer))
-	require.Empty(t, compiler.buildWorkQueueClaimReconciliationStep(observer))
+	require.Empty(t, compiler.buildWorkQueueFinishStep(compiler.engineBinding, observer))
 	controlSteps, err := compiler.buildWorkQueueControlProcessingStep(observer)
 	require.NoError(t, err)
 	require.Empty(t, controlSteps)
@@ -351,266 +148,120 @@ func TestWorkQueueObserverPreservesOrdinaryOutputsAndProtectedRuntimeRoles(t *te
 	steps, err := compiler.buildSafeOutputsUserProvidedSteps(observer)
 	require.NoError(t, err)
 	require.Contains(t, strings.Join(steps, ""), "echo ordinary")
-	require.Contains(t, strings.Join(workQueuePolicyEnvironment(observer), ""), `GH_AW_WORK_QUEUE_ROLE: "observer"`)
-	require.NotContains(t, strings.Join(workQueuePolicyEnvironment(observer), ""), "GH_AW_WORK_QUEUE_POLICY:")
+	require.Contains(t, strings.Join(compiler.workQueuePolicyEnvironment(observer), ""), `GH_AW_WORK_QUEUE_ROLE: "observer"`)
+	require.NotContains(t, strings.Join(compiler.workQueuePolicyEnvironment(observer), ""), "GH_AW_WORK_QUEUE_POLICY")
 	for _, env := range []map[string]string{compiler.buildMainJobEnv(observer), compiler.buildJobLevelSafeOutputEnvVars(observer, "observer")} {
 		require.Equal(t, `"observer"`, env["GH_AW_WORK_QUEUE_ROLE"])
-		require.NotContains(t, env, "GH_AW_WORK_QUEUE_INTENT_ORIGIN")
 	}
-	worker := &WorkflowData{Tools: map[string]any{"work-queue": map[string]any{"worker": true}}}
+	worker := &WorkflowData{Tools: &ToolsConfig{WorkQueue: workQueueWorkerSlice()}}
 	require.Equal(t, `"worker"`, compiler.buildMainJobEnv(worker)["GH_AW_WORK_QUEUE_ROLE"])
-	require.Equal(t, `"${{ needs.activation.outputs.work_queue_origin }}"`, compiler.buildMainJobEnv(worker)["GH_AW_WORK_QUEUE_INTENT_ORIGIN"])
 	require.Equal(t, `"worker"`, compiler.buildJobLevelSafeOutputEnvVars(worker, "worker")["GH_AW_WORK_QUEUE_ROLE"])
-	require.Equal(t, `"${{ needs.agent.outputs.work_queue_origin }}"`, compiler.buildJobLevelSafeOutputEnvVars(worker, "worker")["GH_AW_WORK_QUEUE_INTENT_ORIGIN"])
-	require.Equal(t, "${{ steps.work_queue_intent_origin.outputs.work_queue_origin }}", compiler.buildMainJobOutputs(worker)["work_queue_origin"])
-	require.NotContains(t, compiler.buildMainJobOutputs(observer), "work_queue_origin")
+	require.NotContains(t, compiler.buildMainJobOutputs(compiler.engineBinding, worker), "work_queue_origin")
 	for _, role := range []*WorkflowData{observer, worker} {
-		permissions, err := compiler.buildMainJobPermissions(role)
+		permissions, err := compiler.buildMainJobPermissions(role, false)
 		require.NoError(t, err)
 		if role == worker {
-			require.Contains(t, permissions, "actions: read")
+			require.Contains(t, permissions.RenderToYAML(), "actions: read")
 		} else {
-			require.NotContains(t, permissions, "actions: read")
-		}
-		var originStep strings.Builder
-		compiler.generateWorkQueueIntentOriginStep(&originStep, role)
-		if role == worker {
-			require.Contains(t, originStep.String(), "id: work_queue_intent_origin")
-			require.Contains(t, originStep.String(), "capture_work_queue_intent_origin.cjs")
-		} else {
-			require.Empty(t, originStep.String())
+			require.NotContains(t, permissions.RenderToYAML(), "actions: read")
 		}
 	}
 }
 
-func TestWorkQueueNativePrincipalIsNotMutableLogin(t *testing.T) {
-	for _, principal := range []string{"bot", "0", "01", "12.3", "${{ github.actor }}"} {
-		data := &WorkflowData{Tools: map[string]any{"work-queue": true}, RawFrontmatter: map[string]any{
-			"work-queue-policy": map[string]any{"worker-profiles": map[string]any{"default": map[string]any{
-				"workflow": ".github/workflows/worker.lock.yml", "ref": strings.Repeat("a", 40),
-				"principal": principal, "trust-domain": "team", "credential-scope": "repository",
-				"effect-scope": "owner/repo", "max-claims-per-dispatch": 1,
-			}}},
-		}}
-		require.ErrorContains(t, validateWorkQueueConfiguration(data), "GitHub actor ID")
+func TestWorkQueueWorkerAllowSubmit(t *testing.T) {
+	config := map[string]any{"allow-submit": false}
+	data := &WorkflowData{Tools: &ToolsConfig{WorkQueue: mustDecodeWorkQueueTest(t, config)}}
+	require.ErrorContains(t, validateWorkQueueConfiguration(data), "worker: true")
+	config["worker"] = true
+	data.Tools.WorkQueue = mustDecodeWorkQueueTest(t, config)
+	require.NoError(t, validateWorkQueueConfiguration(data))
+	require.Equal(t, []string{"work_queue_read", "work_queue_claim_finish"}, workQueueMCPToolNames(data))
+	steps, err := newJobBuilderCompiler().buildWorkQueueControlProcessingStep(data)
+	require.NoError(t, err)
+	require.Contains(t, strings.Join(steps, ""), `GH_AW_WORK_QUEUE_ALLOW_SUBMIT: "false"`)
+	for _, format := range []string{"json", "toml"} {
+		var output strings.Builder
+		renderer := NewMCPConfigRenderer(MCPRendererOptions{Format: format, IncludeCopilotFields: true})
+		renderer.RenderWorkQueueMCP(&output, data)
+		require.Contains(t, output.String(), "GH_AW_WORK_QUEUE_ALLOW_SUBMIT")
+		require.NotContains(t, output.String(), "work_queue_submit")
 	}
+	config["allow-submit"] = true
+	data.Tools.WorkQueue = mustDecodeWorkQueueTest(t, config)
+	require.NoError(t, validateWorkQueueConfiguration(data))
+	require.Contains(t, workQueueMCPToolNames(data), "work_queue_submit")
+	require.NotContains(t, strings.Join(newJobBuilderCompiler().workQueuePolicyEnvironment(data), ""), "GH_AW_WORK_QUEUE_ALLOW_SUBMIT")
 }
 
-func TestWorkQueueWorkerRunNameUsesImmutableDispatchCorrelation(t *testing.T) {
+func TestWorkQueueWorkerRunNameUsesDispatchCorrelation(t *testing.T) {
+	wq, err := decodeWorkQueue(
+		map[string]any{"on": map[string]any{"workflow_dispatch": map[string]any{}, "push": map[string]any{}}},
+		map[string]any{"work-queue": map[string]any{"worker": true}},
+	)
+	require.NoError(t, err)
 	data := &WorkflowData{
-		Tools:          map[string]any{"work-queue": map[string]any{"worker": true}},
-		RawFrontmatter: map[string]any{"on": map[string]any{"workflow_dispatch": map[string]any{}, "push": map[string]any{}}},
-		RunName:        `run-name: "Existing generated default"`,
+		Tools:   &ToolsConfig{WorkQueue: wq},
+		RunName: `run-name: "Existing generated default"`,
 	}
 	require.NoError(t, validateWorkQueueConfiguration(data))
 	require.Equal(t, workQueueWorkerRunName, data.RunName)
 	require.Contains(t, data.RunName, "github.event_name == 'workflow_dispatch' && inputs.work_queue_assignment != ''")
 	require.Contains(t, data.RunName, "format('gh-aw work-queue {0}', fromJSON(inputs.work_queue_assignment).dispatch_id)")
-	data.RawFrontmatter["run-name"] = "arbitrary correlation"
+	data.Tools.WorkQueue.ParseFacts.HasRunName = true
 	require.ErrorContains(t, validateWorkQueueConfiguration(data), "worker run-name is reserved")
-	ordinary := &WorkflowData{Tools: map[string]any{}, RunName: `run-name: "Ordinary"`}
+	ordinary := &WorkflowData{RunName: `run-name: "Ordinary"`}
 	require.NoError(t, validateWorkQueueConfiguration(ordinary))
 	require.Equal(t, `run-name: "Ordinary"`, ordinary.RunName)
-	dispatcher := &WorkflowData{Tools: map[string]any{"work-queue": true}, RunName: `run-name: "Dispatcher"`}
+	dispatcher := &WorkflowData{Tools: &ToolsConfig{WorkQueue: workQueueObserverSlice()}, RunName: `run-name: "Dispatcher"`}
 	require.NoError(t, validateWorkQueueConfiguration(dispatcher))
 	require.Equal(t, `run-name: "Dispatcher"`, dispatcher.RunName)
 }
 
-func TestWorkQueueControlsRunAfterCompletionWithBoundedCompilerConfiguration(t *testing.T) {
-	data := &WorkflowData{Tools: map[string]any{"work-queue": map[string]any{"worker": true}}, SafeOutputs: &SafeOutputsConfig{}}
+func TestWorkQueueControlsAndFinishStepPlacement(t *testing.T) {
+	data := &WorkflowData{Tools: &ToolsConfig{WorkQueue: workQueueWorkerSlice()}, SafeOutputs: &SafeOutputsConfig{}}
 	require.NoError(t, validateWorkQueueConfiguration(data))
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	controlSteps, err := compiler.buildWorkQueueControlProcessingStep(data)
 	require.NoError(t, err)
 	step := strings.Join(controlSteps, "")
 	require.Contains(t, step, "GH_AW_WORK_QUEUE_CONTROL_CONFIG")
-	require.Contains(t, step, "JSON.parse(process.env.GH_AW_WORK_QUEUE_CONTROL_CONFIG)")
-	require.Contains(t, step, "work_queue_control_adapter.cjs")
-	require.Contains(t, step, "requireAssignment: true")
-	require.NotContains(t, step, "authorized")
-	require.Equal(t, 1, strings.Count(step, "const { setupGlobals }"))
-	require.Equal(t, 1, strings.Count(step, "setupGlobals(core, github, context, exec, io, getOctokit, process.env.GH_AW_GITHUB_TOKEN_SOURCE);"))
-	steps, err := compiler.buildSafeOutputsSetupAndDownloadSteps(data, "")
+	require.Contains(t, step, `await main("controls", { requireAssignment: true });`)
+	require.Contains(t, step, "GH_AW_WORK_QUEUE_TOKEN: ")
+	require.NotContains(t, step, "work_queue_dispatch_credential")
+	require.NotContains(t, step, "GH_AW_WORK_QUEUE_DISPATCH_TOKEN")
+	require.Contains(t, step, "uses: actions/github-script@")
+
+	setup := &Job{}
+	require.NoError(t, compiler.buildSafeOutputsSetupAndDownloadSteps(compiler.engineBinding, setup, data, ""))
+	require.NotContains(t, strings.Join(setup.stepFragments(), ""), "work_queue_finish")
+	handler, outputs, _, err := compiler.buildSafeOutputsHandlerOutputsAndActionSteps(compiler.outputInputs("worker.md"), data, "")
 	require.NoError(t, err)
-	all := strings.Join(steps, "")
-	require.Less(t, strings.Index(all, "work_queue_claim_reconciliation"), strings.Index(all, "work_queue_controls"))
-	require.Contains(t, all, "GH_AW_WORK_QUEUE_FINISH_INTENT:")
-	dispatcher := &WorkflowData{Tools: map[string]any{"work-queue": true}, SafeOutputs: &SafeOutputsConfig{DispatchWorkflow: &DispatchWorkflowConfig{Workflows: []string{"worker"}}}}
+	all := strings.Join(handler, "")
+	require.Less(t, strings.Index(all, "id: process_safe_outputs"), strings.Index(all, "- name: Finish work queue claim"))
+	require.Contains(t, all, "id: work_queue_finish")
+	require.Contains(t, all, `await main("finish", { requireAssignment: true });`)
+	intentEnv := "GH_AW_WORK_QUEUE_FINISH_INTENT: /tmp/gh-aw/work-queue.finish.jsonl"
+	require.Equal(t, 2, strings.Count(all, intentEnv))
+	manager := all[strings.Index(all, "id: process_safe_outputs"):strings.Index(all, "- name: Finish work queue claim")]
+	require.Contains(t, manager, intentEnv, "Process Safe Outputs authorizes a Claim against the finish intent the finish step commits")
+	require.Equal(t, 2, strings.Count(all, "GH_AW_WORK_QUEUE_EFFECTS: /tmp/gh-aw/work-queue.effects.jsonl"))
+	require.Equal(t, "${{ steps.work_queue_finish.outputs.work_queue_outcome }}", outputs["work_queue_outcome"])
+
+	dispatcher := &WorkflowData{
+		Tools: &ToolsConfig{WorkQueue: workQueueObserverSlice()},
+		SafeOutputs: &SafeOutputsConfig{DispatchWorkflow: &DispatchWorkflowConfig{
+			BaseSafeOutputConfig: BaseSafeOutputConfig{GitHubToken: "${{ secrets.LAUNCH_TOKEN }}"}, Workflows: []string{"worker"},
+		}},
+	}
 	require.NoError(t, validateWorkQueueConfiguration(dispatcher))
 	controlSteps, err = compiler.buildWorkQueueControlProcessingStep(dispatcher)
 	require.NoError(t, err)
-	require.NotContains(t, strings.Join(controlSteps, ""), "requireAssignment:")
-}
-
-func TestWorkQueueForeignReadsBindSeparateEnvironmentCredentials(t *testing.T) {
-	data := &WorkflowData{Tools: map[string]any{"work-queue": map[string]any{"worker": true}}, RawFrontmatter: map[string]any{
-		"work-queue-policy": map[string]any{"dependencies": map[string]any{
-			"read-credentials": map[string]any{
-				"foreign/design": "${{ secrets.DESIGN_READ_TOKEN }}",
-				"foreign/code":   "${{ secrets.CODE_READ_TOKEN }}",
-			},
-		}},
-	}}
-	require.NoError(t, validateWorkQueueConfiguration(data))
-	env := workQueuePolicyEnvironment(data)
-	all := strings.Join(env, "")
-	require.NotContains(t, all, "GH_AW_WORK_QUEUE_POLICY:")
-	require.NotContains(t, all, "github.actor_id")
-	require.Contains(t, all, "GH_AW_WORK_QUEUE_DEPENDENCY_READ_TOKEN_0: ${{ secrets.CODE_READ_TOKEN }}")
-	require.Contains(t, all, "GH_AW_WORK_QUEUE_DEPENDENCY_READ_TOKEN_1: ${{ secrets.DESIGN_READ_TOKEN }}")
-	for _, line := range env {
-		if strings.Contains(line, "GH_AW_WORK_QUEUE_DEPENDENCY_READ_CREDENTIALS:") {
-			require.Contains(t, line, `\"foreign/code\":\"GH_AW_WORK_QUEUE_DEPENDENCY_READ_TOKEN_0\"`)
-			require.Contains(t, line, `\"foreign/design\":\"GH_AW_WORK_QUEUE_DEPENDENCY_READ_TOKEN_1\"`)
-			require.NotContains(t, line, "secrets.")
-		}
-	}
-	readCredentials := data.RawFrontmatter["work-queue-policy"].(map[string]any)["dependencies"].(map[string]any)["read-credentials"].(map[string]any)
-	readCredentials["foreign/design"] = "${{ secrets.DESIGN_READ_TOKEN || github.token }}"
-	require.ErrorContains(t, validateWorkQueueConfiguration(data), "separate secrets expression")
-	readCredentials["foreign/design"] = "${{ secrets.DESIGN_READ_TOKEN }}"
-	readCredentials["FOREIGN/design"] = "${{ secrets.OTHER_READ_TOKEN }}"
-	require.ErrorContains(t, validateWorkQueueConfiguration(data), "conflicting case-insensitive")
-	for i := range 65 {
-		readCredentials[fmt.Sprintf("foreign/repo%d", i)] = "${{ secrets.OTHER_READ_TOKEN }}"
-	}
-	require.ErrorContains(t, validateWorkQueueConfiguration(data), "at most 64")
-}
-
-func TestWorkQueueProfileBoundsAndImmutableRevision(t *testing.T) {
-	for _, max := range []int{0, 1, 16, 17, -1} {
-		profile := map[string]any{
-			"workflow": ".github/workflows/worker.lock.yml", "ref": "0123456789012345678901234567890123456789",
-			"principal": "123", "trust-domain": "team", "credential-scope": "repository", "effect-scope": "owner/repo",
-			"max-claims-per-dispatch": max,
-		}
-		data := &WorkflowData{
-			Tools:          map[string]any{"work-queue": true},
-			RawFrontmatter: map[string]any{"work-queue-policy": map[string]any{"worker-profiles": map[string]any{"default": profile}}},
-		}
-		err := validateWorkQueueConfiguration(data)
-		if max < 1 || max > 16 {
-			require.Error(t, err)
-		} else {
-			require.NoError(t, err)
-			require.Equal(t, max, data.WorkQueuePolicy.Policy.Pools["default"].Profiles["default"].MaxClaims)
-			profile["ref"] = strings.Repeat("a", 64)
-			require.NoError(t, validateWorkQueueConfiguration(data))
-			profile["ref"] = strings.Repeat("A", 64)
-			require.Error(t, validateWorkQueueConfiguration(data))
-		}
-		profile["ref"] = "refs/heads/main"
-		require.Error(t, validateWorkQueueConfiguration(data))
-	}
-}
-
-func TestWorkQueueExplicitProfilesReplaceSynthesizedDefaults(t *testing.T) {
-	profile := func(principal string) map[string]any {
-		return map[string]any{
-			"workflow": ".github/workflows/worker.lock.yml", "ref": strings.Repeat("a", 40),
-			"principal": principal, "trust-domain": "trusted", "credential-scope": "repository", "effect-scope": "owner/repo",
-		}
-	}
-	profiles := map[string]any{"zeta": profile("888"), "alpha": profile("777")}
-	data := &WorkflowData{
-		Tools:          map[string]any{"work-queue": map[string]any{"worker": true}},
-		RawFrontmatter: map[string]any{"work-queue-policy": map[string]any{"worker-profiles": profiles, "producers": workQueueTestProducerRules()}},
-	}
-	require.NoError(t, validateWorkQueueConfiguration(data))
-	pool := data.WorkQueuePolicy.Policy.Pools["default"]
-	require.Len(t, pool.Profiles, 2)
-	require.NotContains(t, pool.Profiles, "default")
-	require.Equal(t, "alpha", pool.DefaultProfile)
-	require.Equal(t, "777", pool.Profiles["alpha"].Principal)
-	require.Equal(t, "888", pool.Profiles["zeta"].Principal)
-	require.Equal(t, 1, pool.Profiles["alpha"].MaxClaims)
-	profiles["default"] = profile("999")
-	require.NoError(t, validateWorkQueueConfiguration(data))
-	require.Equal(t, "default", data.WorkQueuePolicy.Policy.Pools["default"].DefaultProfile)
-	data.RawFrontmatter["work-queue-policy"] = map[string]any{"worker-profiles": map[string]any{}}
-	require.ErrorContains(t, validateWorkQueueConfiguration(data), "at least one approved profile")
-}
-
-func TestWorkQueuePolicySharedIdentityFixtures(t *testing.T) {
-	data, err := os.ReadFile("../../specs/work-queue/fixtures/identity-validation.json")
-	require.NoError(t, err)
-	var fixture struct {
-		Version              int `json:"version"`
-		IdentityMaxUTF8Bytes int `json:"identity_max_utf8_bytes"`
-		DecimalMaxDigits     int `json:"decimal_max_digits"`
-		Identity             []struct {
-			Name              string `json:"name"`
-			Text              string `json:"text"`
-			Repeat            int    `json:"repeat"`
-			ExpectedUTF8Bytes int    `json:"expected_utf8_bytes"`
-			Valid             bool   `json:"valid"`
-		} `json:"identity"`
-		Decimal []struct {
-			Name   string `json:"name"`
-			Digits int    `json:"digits"`
-			Valid  bool   `json:"valid"`
-		} `json:"decimal"`
-	}
-	require.NoError(t, json.Unmarshal(data, &fixture))
-	require.Equal(t, 3, fixture.Version)
-	require.Equal(t, 256, fixture.IdentityMaxUTF8Bytes)
-	require.Equal(t, 256, fixture.DecimalMaxDigits)
-	validate := func(principal, profileName, trustDomain string) error {
-		profile := map[string]any{
-			"workflow": ".github/workflows/worker.lock.yml", "ref": strings.Repeat("a", 40),
-			"principal": principal, "trust-domain": trustDomain, "credential-scope": "repository", "effect-scope": "owner/repo",
-		}
-		workflow := &WorkflowData{
-			Tools:          map[string]any{"work-queue": map[string]any{"worker": true}},
-			RawFrontmatter: map[string]any{"work-queue-policy": map[string]any{"worker-profiles": map[string]any{profileName: profile}, "producers": workQueueTestProducerRules()}},
-		}
-		return validateWorkQueueConfiguration(workflow)
-	}
-	for _, entry := range fixture.Decimal {
-		t.Run(entry.Name, func(t *testing.T) {
-			err := validate(strings.Repeat("1", entry.Digits), "default", "trusted")
-			if entry.Valid {
-				require.NoError(t, err)
-			} else {
-				require.Error(t, err)
-			}
-		})
-	}
-	for _, entry := range fixture.Identity {
-		id := strings.Repeat(entry.Text, entry.Repeat)
-		require.Len(t, id, entry.ExpectedUTF8Bytes, entry.Name)
-		for _, field := range []string{"profile", "trust-domain"} {
-			t.Run(field+"/"+entry.Name, func(t *testing.T) {
-				profile, trust := "default", "trusted"
-				if field == "profile" {
-					profile = id
-				} else {
-					trust = id
-				}
-				err := validate("123", profile, trust)
-				if entry.Valid {
-					require.NoError(t, err)
-				} else {
-					require.Error(t, err)
-				}
-			})
-		}
-	}
-}
-
-func TestWorkQueueForeignReadsRequireSeparateCredential(t *testing.T) {
-	data := &WorkflowData{
-		Tools: map[string]any{"work-queue": true},
-		RawFrontmatter: map[string]any{"work-queue-policy": map[string]any{
-			"dependencies": map[string]any{"repositories": []any{"other/repo"}, "max-observation-age": "60s"},
-		}},
-	}
-	require.ErrorContains(t, validateWorkQueueConfiguration(data), "separately bound")
-	dependencies := data.RawFrontmatter["work-queue-policy"].(map[string]any)["dependencies"].(map[string]any)
-	dependencies["read-credentials"] = map[string]any{"other/repo": "${{ secrets.DEPENDENCY_READ }}"}
-	require.NoError(t, validateWorkQueueConfiguration(data))
-	require.Equal(t, "${{ secrets.DEPENDENCY_READ }}", data.WorkQueuePolicy.ForeignReadCredentials["other/repo"])
-	require.EqualValues(t, 60000, data.WorkQueuePolicy.Policy.Pools["default"].MaxObservationAgeMS)
+	step = strings.Join(controlSteps, "")
+	require.Contains(t, step, `await main("controls");`+"\n")
+	// The worker-launch credential is its own variable, never part of the control config.
+	require.Contains(t, step, "GH_AW_WORK_QUEUE_DISPATCH_TOKEN: ${{ secrets.LAUNCH_TOKEN }}\n")
+	require.Equal(t, 1, strings.Count(step, "secrets.LAUNCH_TOKEN"))
+	require.Empty(t, compiler.buildWorkQueueFinishStep(compiler.engineBinding, dispatcher))
 }
 
 func TestWorkQueueRejectsUnscopedDelegation(t *testing.T) {
@@ -624,45 +275,217 @@ func TestWorkQueueRejectsUnscopedDelegation(t *testing.T) {
 		{UploadCodeCoverage: &UploadCodeCoverageConfig{}},
 		{CreateCodeScanningAlerts: &CreateCodeScanningAlertsConfig{}},
 	} {
-		data := &WorkflowData{Tools: map[string]any{"work-queue": map[string]any{"worker": true}}, SafeOutputs: safe}
+		data := &WorkflowData{Tools: &ToolsConfig{WorkQueue: workQueueWorkerSlice()}, SafeOutputs: safe}
 		require.ErrorContains(t, validateWorkQueueConfiguration(data), "trusted per-Claim delivery adapter")
 	}
+}
+
+func TestWorkQueueDispatcherAllowsOnlyRepoMemory(t *testing.T) {
+	data := awQueueDispatcherFixture()
+	data.Tools.Memory.Repo = &RepoMemoryConfig{}
+	require.NoError(t, validateWorkQueueConfiguration(data))
+
+	data.Tools.Memory.Ledger = &LedgerToolConfig{}
+	require.ErrorContains(t, validateWorkQueueConfiguration(data), "trusted per-Claim delivery adapter")
+	data.Tools.Memory.Ledger = nil
+	data.Tools.Memory.Drive = &DriveMemoryConfig{}
+	require.ErrorContains(t, validateWorkQueueConfiguration(data), "trusted per-Claim delivery adapter")
 }
 
 func TestWorkQueueRejectsPersistentStandaloneWrites(t *testing.T) {
 	for _, data := range []*WorkflowData{
-		{LedgerConfig: &LedgerToolConfig{}},
-		{RepoMemoryConfig: &RepoMemoryConfig{}},
-		{DriveMemoryConfig: &DriveMemoryConfig{}},
+		{Tools: &ToolsConfig{Memory: memory.Config{Ledger: &LedgerToolConfig{}}}},
+		{Tools: &ToolsConfig{Memory: memory.Config{Repo: &RepoMemoryConfig{}}}},
+		{Tools: &ToolsConfig{Memory: memory.Config{Drive: &DriveMemoryConfig{}}}},
 	} {
-		data.Tools = map[string]any{"work-queue": map[string]any{"worker": true}}
+		data.Tools.WorkQueue = workQueueWorkerSlice()
 		require.ErrorContains(t, validateWorkQueueConfiguration(data), "trusted per-Claim delivery adapter")
 	}
 }
 
-func TestWorkQueuePolicyDictionaryKeysAreNotRewritten(t *testing.T) {
-	actual := normalizeWorkQueuePolicyKeys(map[string]any{
-		"accounting-weights": map[string]any{"project-a": 2},
-		"pools":              map[string]any{"pool-a": map[string]any{"default-profile": "profile-a", "profiles": map[string]any{"profile-a": map[string]any{"max-claims-per-dispatch": 3}}}},
-	}).(map[string]any)
-	require.Contains(t, actual["accounting_weights"], "project-a")
-	pool := actual["pools"].(map[string]any)["pool-a"].(map[string]any)
-	require.Equal(t, "profile-a", pool["default_profile"])
-	require.Equal(t, 3, pool["profiles"].(map[string]any)["profile-a"].(map[string]any)["max_claims"])
+func TestWorkQueueRejectsStatusCommentModes(t *testing.T) {
+	for _, mode := range []activationfeedback.StatusCommentMode{
+		activationfeedback.StatusCommentEnabled,
+		activationfeedback.StatusCommentFailureOnly,
+	} {
+		data := &WorkflowData{
+			Tools: &ToolsConfig{WorkQueue: workQueueWorkerSlice()},
+			Triggers: TriggerSummary{
+				ActivationFeedback: activationfeedback.Config{
+					StatusComment: activationfeedback.StatusCommentConfig{Mode: mode},
+				},
+			},
+		}
+		require.ErrorContains(t, validateWorkQueueConfiguration(data), "work-queue: status-comment writes are unscoped")
+	}
+
+	disabled := &WorkflowData{
+		Tools: &ToolsConfig{WorkQueue: workQueueWorkerSlice()},
+		Triggers: TriggerSummary{
+			ActivationFeedback: activationfeedback.Config{
+				StatusComment: activationfeedback.StatusCommentConfig{Mode: activationfeedback.StatusCommentDisabled},
+			},
+		},
+	}
+	require.NoError(t, validateWorkQueueConfiguration(disabled))
 }
 
-func TestWorkQueuePolicyProposalUsesCanonicalLimitsAndEntitlements(t *testing.T) {
-	for _, block := range []map[string]any{
-		{"limits": map[string]any{"operations": 0}},
-		{"limits": map[string]any{"assignment-bytes": 49 * 1024}},
-		{"outstanding": map[string]any{"claims": 0}},
-		{"outstanding": map[string]any{"dispatches": 0}},
-		{"outstanding": map[string]any{"per-account-claims": 0}},
-		{"producers": map[string]any{"bot": map[string]any{"pools": []string{"foreign"}, "priorities": []int{3}, "fairness-keys": []string{""}}}},
-		{"producers": map[string]any{"bot": map[string]any{"pools": []string{"default"}, "priorities": []int{0}, "fairness-keys": []string{""}}}},
-		{"limits": map[string]any{"unknown": 1}},
-	} {
-		data := &WorkflowData{Tools: map[string]any{"work-queue": true}, RawFrontmatter: map[string]any{"work-queue-policy": block}}
-		require.Error(t, validateWorkQueueConfiguration(data), "%v", block)
+func TestWorkQueueParseBoundaryFactsIndependentOfSourceDocument(t *testing.T) {
+	tests := []struct {
+		name      string
+		source    string
+		wantError string
+	}{
+		{
+			name:      "custom run-name on worker rejected without reading raw frontmatter",
+			source:    "---\nrun-name: Custom worker\non:\n  workflow_dispatch:\nengine: copilot\ntools:\n  work-queue:\n    worker: true\n---\nRun.\n",
+			wantError: "worker run-name is reserved",
+		},
+		{
+			name:      "scheduled worker github.event_name condition rejected without reading raw frontmatter",
+			source:    "---\non:\n  schedule: daily\n  workflow_dispatch:\nif: github.event_name == 'schedule'\nengine: copilot\ntools:\n  work-queue:\n    worker: true\n---\nRun.\n",
+			wantError: "scheduled work-queue workers run their queued Work as workflow_dispatch",
+		},
+		{
+			name:      "worker with on present without workflow_dispatch rejected without reading raw frontmatter",
+			source:    "---\non: push\nengine: copilot\ntools:\n  work-queue:\n    worker: true\n---\nRun.\n",
+			wantError: "workers require workflow_dispatch",
+		},
+		{
+			name:   "valid worker with workflow_dispatch succeeds without reading raw frontmatter",
+			source: "---\non:\n  workflow_dispatch:\nengine: copilot\ntools:\n  work-queue:\n    worker: true\n---\nRun.\n",
+		},
 	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "worker.md")
+			require.NoError(t, os.WriteFile(path, []byte(tc.source), 0o600))
+
+			compiler := NewCompiler()
+			compiler.SetWorkflowIdentifier("worker.md")
+			data, err := compiler.ParseWorkflowFile(path)
+			require.NoError(t, err)
+
+			data.Document.Source = nil
+
+			err = validateWorkQueueConfiguration(data)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, workQueueWorkerRunName, data.RunName)
+		})
+	}
+
+	// Absent on: vs present-without-workflow_dispatch is distinguished at the parse boundary.
+	absentOn, err := decodeWorkQueue(map[string]any{}, map[string]any{"work-queue": map[string]any{"worker": true}})
+	require.NoError(t, err)
+	require.False(t, absentOn.ParseFacts.HasOnWithoutDispatch)
+	require.NoError(t, validateWorkQueueConfiguration(&WorkflowData{Tools: &ToolsConfig{WorkQueue: absentOn}}))
+
+	presentWithoutDispatch, err := decodeWorkQueue(map[string]any{"on": "push"}, map[string]any{"work-queue": map[string]any{"worker": true}})
+	require.NoError(t, err)
+	require.True(t, presentWithoutDispatch.ParseFacts.HasOnWithoutDispatch)
+	require.ErrorContains(t, validateWorkQueueConfiguration(&WorkflowData{Tools: &ToolsConfig{WorkQueue: presentWithoutDispatch}}), "workers require workflow_dispatch")
+}
+
+func TestWorkQueueFalseRejectedBySliceDecoder(t *testing.T) {
+	_, err := decodeWorkQueue(map[string]any{"on": "workflow_dispatch"}, map[string]any{"work-queue": false})
+	require.ErrorContains(t, err, "tools.work-queue: scheduling cannot be disabled")
+}
+
+func TestWorkQueueDryRunSuppressesClaudeAllowedToolsWithoutMutatingSource(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "claude-observer.md")
+	source := "---\non: workflow_dispatch\nengine: claude\ntools:\n  work-queue: true\n---\nInspect queue.\n"
+	require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
+
+	compiler := NewFileCompiler(CompilerOptions{Approve: true})
+	compiler.gitRoot = dir
+
+	data, err := compiler.ParseWorkflowFile(path)
+	require.NoError(t, err)
+	require.True(t, isWorkQueueEnabled(data))
+	require.NotContains(t, data.Tools.ToMap(), "work-queue")
+
+	compiler.dryRun = true
+	dryData := compiler.dryRunWorkflowData(data)
+	require.False(t, isWorkQueueEnabled(dryData))
+	require.True(t, isWorkQueueEnabled(data), "dry-run must not mutate the source queue")
+	require.NotContains(t, gatewaySetupServers(dryData).names, "work-queue")
+
+	_, _, allowedTools := NewClaudeEngine().buildClaudeCliArgs(NewMainEngineRun(dryData), "/tmp/claude.log")
+	require.NotContains(t, allowedTools, "mcp__work-queue")
+}
+
+func TestWorkQueueWorkerDiscoveryWithSplitImportedBackoff(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".github", "workflows")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "shared"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "shared", "backoff.md"), []byte("---\ntools:\n  work-queue:\n    backoff-size: 2\n---\n"), 0o600))
+	workerSource := "---\nimports:\n  - shared/backoff.md\non:\n  schedule: daily\n  workflow_dispatch:\ntools:\n  work-queue:\n    worker: true\n    backoff-step: 1\n---\nRun.\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "worker.md"), []byte(workerSource), 0o600))
+
+	dispatcherPath := filepath.Join(dir, "dispatcher.md")
+	workers, err := discoverWorkQueueWorkers(new(workflowReadRecorder), dispatcherPath, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"worker"}, workers)
+
+	compiler := NewCompiler()
+	dispatcher := &WorkflowData{
+		Tools:       &ToolsConfig{WorkQueue: workQueuePolicySlice()},
+		SafeOutputs: &SafeOutputsConfig{DispatchWorkflow: &DispatchWorkflowConfig{Workflows: []string{"worker"}}},
+	}
+	require.NoError(t, compiler.validateWorkQueueTargets(dispatcher, dispatcherPath))
+}
+
+func TestWorkQueueDecodeErrorSurvivesInterleavedParse(t *testing.T) {
+	compiler := NewCompiler(WithNoEmit(true))
+	path := filepath.Join(t.TempDir(), "worker.md")
+	source := "---\non: workflow_dispatch\ntools:\n  work-queue:\n    issues:\n      label: " + strings.Repeat("é", 17) + "\n---\nRun.\n"
+	data, err := compiler.ParseWorkflowString(source, path)
+	require.NoError(t, err)
+	require.True(t, data.EffectiveTools().WorkQueue.RequiresMaintenance())
+	_, err = compiler.ParseWorkflowString("---\non: workflow_dispatch\n---\nOther.\n", "other.md")
+	require.NoError(t, err)
+
+	_, err = compiler.PrepareWorkQueuePolicy(data, path)
+	require.ErrorContains(t, err, "tools.work-queue.issues: work_queue.issues.label")
+	_, err = compiler.CompileToYAML(data, path)
+	require.ErrorContains(t, err, "tools.work-queue.issues: work_queue.issues.label")
+}
+
+func TestWorkQueueCrossFieldBackoffErrorDeferredToPreparePolicy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "worker.md")
+	source := "---\non:\n  schedule: daily\n  workflow_dispatch:\nengine: copilot\ntools:\n  work-queue:\n    worker: true\n    backoff-step: 1\nsafe-outputs:\n  create-issue:\n    expires: 24h\n---\nRun.\n"
+	require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
+
+	compiler := NewCompiler()
+	compiler.SetWorkflowIdentifier("worker.md")
+	data, err := compiler.ParseWorkflowFile(path)
+	require.NoError(t, err, "cross-field backoff validation must not block ParseWorkflowFile so init retains maintenance metadata")
+	require.NotNil(t, data.SafeOutputs)
+	require.NotNil(t, data.SafeOutputs.CreateIssues)
+	_, err = compiler.PrepareWorkQueuePolicy(data, path)
+	require.EqualError(t, err, "tools.work-queue.backoff-step: requires backoff-size")
+}
+
+func TestDurableValidationAllowsUnresolvedWorkQueueObserver(t *testing.T) {
+	compiler := NewCompiler()
+	data := &WorkflowData{
+		Engine: &EngineConfig{ID: "copilot", Durable: &DurableConfig{RetentionDays: 7}},
+		Tools:  &ToolsConfig{WorkQueue: workQueueObserverSlice()},
+	}
+	// Should not fail with the work-queue worker rejection while policy is unresolved.
+	resolution := compiler.newEngineResolution()
+	err := resolution.validateEngineDurable(data)
+	if err != nil {
+		require.NotContains(t, err.Error(), "does not support workflow_call or work-queue workers")
+	}
+
+	data.Tools.WorkQueue.PolicyResolved = true
+	require.EqualError(t, resolution.validateEngineDurable(data), "engine.durable does not support workflow_call or work-queue workers; use a single workflow invocation")
 }

@@ -62,6 +62,9 @@ func TestSmokeAndCoverageFailureContracts(t *testing.T) {
 		{
 			name: "smoke-pydantic",
 			required: []string{
+				"model: copilot/claude-haiku-5.5",
+				"Run each check once.",
+				"do not repeat it or create extra report files",
 				"run: mkdir -p generated_reports",
 				"generated_reports/smoke-pydantic-${{ github.run_id }}.txt",
 				"Wait for success, then use `read_file`",
@@ -72,6 +75,30 @@ func TestSmokeAndCoverageFailureContracts(t *testing.T) {
 			name: "daily-workflow-security-model",
 			required: []string{
 				"  - shared/tla-plus.md",
+			},
+		},
+		{
+			name: "audit-workflows",
+			required: []string{
+				"audit the returned runs and disclose the coverage limits",
+				"without requiring 30 days of history or further pagination",
+				"Label the actual covered date range and run count",
+				"Do not treat missing days as zero",
+				"missing history alone is not a reason to report the audit incomplete",
+			},
+			rejected: []string{"Generate 2 charts from past 30 days workflow data"},
+		},
+		{
+			name: "daily-tlc-test-expert",
+			required: []string{
+				"  - shared/tla-plus.md",
+				"JAVA_BIN=/tmp/gh-aw/agent/tla-tools/jre/bin/java",
+				"TLA2TOOLS_JAR=/tmp/gh-aw/agent/tla-tools/tla2tools.jar",
+				"Check that Java is executable and the jar exists",
+				"$RUNNER_TEMP/gh-aw/safeoutputs/upload-artifacts/tlc-test-expert-evidence/",
+				"staging-relative path",
+				"`tlc-test-expert-evidence`",
+				"Leave the staged files for the safe-outputs job",
 			},
 		},
 		{
@@ -172,6 +199,7 @@ func TestTLARuntimeWorkflowContracts(t *testing.T) {
 		"daily-tlc-test-expert",
 		"daily-workflow-security-model",
 		"daily-work-queue-formal-verification",
+		"spec-triangulation",
 	} {
 		t.Run(name, func(t *testing.T) {
 			content, err := os.ReadFile(filepath.Join(workflowsDir, name+".lock.yml"))
@@ -281,7 +309,7 @@ func parseSafeOutputsForLockFileTest(mdPath string) (*SafeOutputsConfig, string,
 	if err != nil {
 		return nil, "", err
 	}
-	return data.SafeOutputs, data.On, nil
+	return data.SafeOutputs, data.Triggers.YAML, nil
 }
 
 // TestCompiledLockFiles_SafeOutputsJobOutputs validates that every compiled lock file exposes
@@ -337,7 +365,7 @@ func TestSmokeClaudeAllowsRequiredChromeServiceDomains(t *testing.T) {
 	compiler.SetWorkflowIdentifier("smoke-claude.md")
 	data, err := compiler.ParseWorkflowFile(filepath.Join(workflowsDir, "smoke-claude.md"))
 	require.NoError(t, err, "should parse smoke-claude workflow")
-	require.NotNil(t, data.NetworkPermissions, "smoke-claude should configure network permissions")
+	require.True(t, data.Network.ExplicitlyDefined, "smoke-claude should configure network permissions")
 
 	for _, domain := range []string{
 		"content-autofill.googleapis.com",
@@ -346,10 +374,10 @@ func TestSmokeClaudeAllowsRequiredChromeServiceDomains(t *testing.T) {
 		"android.clients.google.com",
 		"www.gstatic.com",
 	} {
-		assert.Contains(t, data.NetworkPermissions.Allowed, domain,
+		assert.Contains(t, data.Network.Allowed, domain,
 			"smoke-claude should allow the Chrome service domain %s", domain)
 	}
-	assert.NotContains(t, data.NetworkPermissions.Allowed, "chrome",
+	assert.NotContains(t, data.Network.Allowed, "chrome",
 		"smoke-claude should not allow the broad chrome network ecosystem")
 }
 

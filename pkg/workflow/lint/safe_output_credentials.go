@@ -147,7 +147,7 @@ func referencesMintedToken(value any, declared map[string]struct{}) bool {
 			} else {
 				id = v[match[4]:match[5]]
 			}
-			if !safeOutputTokenStepIDRE.MatchString(id) || safeOutputStatusCheckRE.MatchString(v[match[1]:]) {
+			if (!safeOutputTokenStepIDRE.MatchString(id) && !strings.EqualFold(id, "work-queue-projector-token")) || safeOutputStatusCheckRE.MatchString(v[match[1]:]) {
 				continue
 			}
 			if _, ok := declared[strings.ToLower(id)]; !ok {
@@ -231,6 +231,9 @@ func safeOutputRedirectsToInput(ctx context.Context, script, path string) bool {
 	}
 	found := false
 	syntax.Walk(tree, func(node syntax.Node) bool {
+		if found {
+			return false
+		}
 		redirect, ok := node.(*syntax.Redirect)
 		if !ok || (redirect.Op != syntax.RdrOut && redirect.Op != syntax.AppOut &&
 			redirect.Op != syntax.RdrClob && redirect.Op != syntax.AppClob &&

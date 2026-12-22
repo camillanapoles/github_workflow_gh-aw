@@ -93,6 +93,16 @@
       "description": "Host filesystem write-boundary configuration for the agent sandbox.",
       "additionalProperties": false,
       "properties": {
+        "privateHostSocketDirs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^/"
+          },
+          "description": "Existing trusted host socket directories that must not overlap any final agent mount, including read-only binds and aliases. Maps to repeated --private-host-socket-dir. Supported only by local Linux Docker/runc without Docker-in-Docker or host-path translation; other topologies fail closed. Protects the AWF agent boundary, not other same-UID host processes."
+        },
         "allowWrite": {
           "type": "array",
           "items": {
@@ -108,7 +118,7 @@
               }
             ]
           },
-          "description": "Guest-visible absolute paths that may be writable. When present, existing writable host bind mounts are made read-only outside these paths. An empty array makes all non-internal host bind mounts read-only. Paths must exist and cannot use glob patterns. This option is supported by the Docker and Cloud Hypervisor runtimes; it is rejected with Docker-in-Docker agent execution."
+          "description": "Guest-visible absolute paths that may be writable. When present, existing writable host bind mounts are made read-only outside these paths. An empty array makes all non-internal host bind mounts read-only. Paths must exist and cannot use glob patterns. This option is supported by the Docker, gVisor, Cloud Hypervisor, and NVX runtimes; it is rejected with Docker-in-Docker agent execution."
         }
       }
     },
@@ -152,6 +162,7 @@
         },
         "hostedWeb": {
           "type": "object",
+          "description": "AWF v0.30.0 disables hosted retrieval for omitted providers. Network allowlists do not authorize provider-hosted web tools.",
           "additionalProperties": false,
           "properties": {
             "claude": {
@@ -333,24 +344,25 @@
         },
         "modelFallback": {
           "type": "object",
-          "description": "Model fallback policy for unresolved model selections. Enabled by default as a safety net.",
+          "description": "Automatic same-provider coding-tier runtime recovery policy when no explicit fallbackModels chain is configured. Enabled by default.",
           "additionalProperties": false,
           "properties": {
             "enabled": {
               "type": "boolean",
-              "description": "Enable or disable middle-power fallback when model resolution fails."
+              "description": "Enable or disable automatic same-provider coding-tier runtime recovery when a requested model is retired or unavailable."
             },
             "strategy": {
               "type": "string",
               "enum": ["middle_power"],
-              "description": "Fallback selection strategy. Currently only 'middle_power' is supported."
+              "deprecated": true,
+              "description": "Deprecated no-op accepted for backward compatibility with existing compiled lockfiles. Legacy middle_power fallback has been removed; automatic runtime recovery always uses coding-tier ordering."
             },
             "excludeEngines": {
               "type": "array",
               "items": {
                 "type": "string"
               },
-              "description": "List of engine/provider names for which middle-power fallback is suppressed. Use this to let specific providers handle model-unavailable errors natively instead of rewriting to a fallback model."
+              "description": "List of engine/provider names for which automatic runtime recovery is suppressed. Excluded providers fail closed on unavailable models instead of recovering automatically."
             }
           }
         },
@@ -380,20 +392,65 @@
         },
         "routing": {
           "type": "object",
-          "description": "Opt-in task-level model routing configuration prepared by a trusted workflow compiler.",
+          "description": "Task-level and/or sub-agent startup model routing request prepared by a trusted workflow compiler. Requires experimental.modelRouting: true.",
           "additionalProperties": false,
-          "required": ["objective", "task"],
+          "anyOf": [{ "required": ["task"] }, { "required": ["subagentsFile"] }],
+          "dependentRequired": {
+            "task": ["objective"],
+            "objective": ["task"],
+            "provider": ["task"],
+            "candidateModels": ["task"],
+            "endpoints": ["task"],
+            "supportedEfforts": ["task"],
+            "allowNoEffort": ["task"],
+            "adaptiveSummaryFile": ["task"]
+          },
           "properties": {
             "provider": {
               "type": "string",
               "enum": ["copilot", "openai", "anthropic"],
               "default": "copilot",
-              "description": "Provider slot whose native model catalogue is routed. Defaults to Copilot."
+              "description": "Provider slot whose native model catalogue is routed for the main agent. Defaults to Copilot when task is configured; sub-agent roles specify their own provider in subagentsFile."
             },
             "candidateModels": {
               "type": "array",
               "items": { "type": "string" },
               "minItems": 1
+            },
+            "endpoints": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": ["/responses", "/chat/completions", "/v1/messages"]
+              },
+              "description": "Optional unordered list of inference endpoints the workflow's engine speaks. When set, AWF keeps only choices served on one of these endpoints in the candidate pool and chooses each candidate's protocol from this list. Omit to keep the default provider protocol behavior."
+            },
+            "supportedEfforts": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+              },
+              "description": "Optional unordered list of reasoning effort values the workflow's engine driver supports. When set, AWF keeps only reasoning choices whose effort is in this list while still permitting naturally effort-free models unless allowNoEffort is false. Omit to keep all provider-supported efforts."
+            },
+            "allowNoEffort": {
+              "type": "boolean",
+              "default": true,
+              "description": "Whether naturally effort-free models remain eligible in the routing candidate pool. Defaults to true; set to false when the engine driver cannot omit reasoning effort."
+            },
+            "adaptiveSummaryFile": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Host path to gh-aw's evidence summary for adaptive selection, read once before the agent starts. It must not be in an agent-visible path. Omit to route ordinarily without a selection receipt."
+            },
+            "subagentsFile": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Host path to a private JSON file mapping routed sub-agent role names (1 to 16 entries, excluding reserved 'main') to each role's static prompt conversation and explicit provider binding (copilot, openai, or anthropic). Must not be in an agent-visible path."
             },
             "objective": {
               "type": "object",
@@ -402,7 +459,7 @@
               "properties": {
                 "goal": {
                   "type": "string",
-                  "enum": ["cost", "cost-speed"]
+                  "enum": ["cost"]
                 },
                 "mode": {
                   "type": "string",
@@ -433,7 +490,7 @@
               "description": "OpenAI API target override."
             },
             "anthropic": {
-              "$ref": "#/$defs/providerTarget",
+              "$ref": "#/$defs/anthropicTarget",
               "description": "Anthropic API target override."
             },
             "copilot": {
@@ -480,7 +537,7 @@
         },
         "auth": {
           "type": "object",
-          "description": "Authentication configuration for the API proxy sidecar. Enables OIDC-based credential exchange (e.g., GitHub OIDC \u2192 Azure AD, AWS STS, GCP Workload Identity, or Anthropic Workload Identity Federation). See docs/awf-config-spec.md \u00a79.5.",
+          "description": "Authentication configuration for the API proxy sidecar. Enables OIDC-based credential exchange (e.g., GitHub OIDC \u2192 Azure AD, AWS STS, GCP Workload Identity, Anthropic Workload Identity Federation, or Databricks). See docs/awf-config-spec.md \u00a79.5.",
           "additionalProperties": false,
           "properties": {
             "type": {
@@ -490,13 +547,13 @@
             },
             "provider": {
               "type": "string",
-              "enum": ["azure", "aws", "gcp", "anthropic"],
+              "enum": ["azure", "aws", "gcp", "anthropic", "databricks"],
               "description": "Cloud provider for OIDC token exchange. Determines which token exchange protocol is used. Maps to AWF_AUTH_PROVIDER.",
               "default": "azure"
             },
             "oidcAudience": {
               "type": "string",
-              "description": "Audience claim for the GitHub OIDC token. Provider-specific defaults apply when omitted: Azure='api://AzureADTokenExchange', AWS='sts.amazonaws.com', GCP=workloadIdentityProvider value, Anthropic='https://api.anthropic.com'. Maps to AWF_AUTH_OIDC_AUDIENCE."
+              "description": "Audience claim for the GitHub OIDC token. Provider-specific defaults apply when omitted: Azure='api://AzureADTokenExchange', AWS='sts.amazonaws.com', GCP='https://iam.googleapis.com/' followed by the workloadIdentityProvider value, Anthropic='https://api.anthropic.com'. Required explicitly for Databricks. Maps to AWF_AUTH_OIDC_AUDIENCE."
             },
             "azureTenantId": {
               "type": "string",
@@ -542,6 +599,24 @@
               "type": "string",
               "description": "OAuth2 scope for GCP token. Maps to AWF_AUTH_GCP_SCOPE.",
               "default": "https://www.googleapis.com/auth/cloud-platform"
+            },
+            "databricksHost": {
+              "type": "string",
+              "allOf": [
+                {
+                  "pattern": "^https://[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*(?::(?:[0-5]?[0-9]{1,4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?/?$"
+                },
+                {
+                  "not": {
+                    "pattern": ":0{1,5}/?$"
+                  }
+                }
+              ],
+              "description": "HTTPS Databricks workspace origin without credentials, path, query or fragment. Required for Databricks OIDC. Maps to AWF_AUTH_DATABRICKS_HOST."
+            },
+            "databricksClientId": {
+              "type": "string",
+              "description": "Optional Databricks service principal client ID. Maps to AWF_AUTH_DATABRICKS_CLIENT_ID."
             },
             "anthropicFederationRuleId": {
               "type": "string",
@@ -602,7 +677,26 @@
                 "required": ["anthropicFederationRuleId", "anthropicOrganizationId", "anthropicServiceAccountId"]
               },
               "else": {
-                "required": ["azureTenantId", "azureClientId"]
+                "if": {
+                  "properties": {
+                    "provider": {
+                      "const": "databricks"
+                    }
+                  },
+                  "required": ["provider"]
+                },
+                "then": {
+                  "required": ["databricksHost", "oidcAudience"],
+                  "properties": {
+                    "oidcAudience": {
+                      "type": "string",
+                      "pattern": "[^\\s\u000b\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]"
+                    }
+                  }
+                },
+                "else": {
+                  "required": ["azureTenantId", "azureClientId"]
+                }
               }
             }
           }
@@ -733,7 +827,7 @@
         "containerRuntime": {
           "type": "string",
           "enum": ["docker", "gvisor", "sbx", "cloud-hypervisor", "nvx"],
-          "description": "Runtime for the primary agent, independent of enclave executor runtimes. The nvx runtime selects the explicit Linux x86_64 KVM one-shot microVM preview."
+          "description": "Runtime for the primary agent. \"gvisor\" uses runsc in Docker Compose. \"sbx\" uses a Docker sbx microVM. \"cloud-hypervisor\" selects the explicit Ubuntu x86_64 KVM Cloud Hypervisor v53.0 workload preview. \"nvx\" selects the explicit Linux x86_64 KVM NVX one-shot microVM preview. Infrastructure containers always use the default runc runtime."
         },
         "memoryLimit": {
           "type": "string",
@@ -875,13 +969,18 @@
     },
     "cloudHypervisor": {
       "type": "object",
-      "description": "Cloud Hypervisor v53.0 microVM preview configuration. Requires the --container-runtime cloud-hypervisor CLI flag (or enclaves[].runtime: \"cloud-hypervisor\"), plus previewEnabled, to execute workloads; supported only on GitHub-hosted Ubuntu x86_64 KVM runners.",
+      "description": "Cloud Hypervisor v53.0 microVM preview configuration. Requires either container.containerRuntime: \"cloud-hypervisor\" or enclaves[].runtime: \"cloud-hypervisor\", plus previewEnabled, to execute workloads.",
       "additionalProperties": false,
       "properties": {
         "previewEnabled": {
           "type": "boolean",
           "default": false,
-          "description": "Enable the Cloud Hypervisor v53.0 workload-execution preview. Requires the --container-runtime cloud-hypervisor CLI flag (or enclaves[].runtime: \"cloud-hypervisor\"), plus a GitHub-hosted Ubuntu x86_64 KVM runner."
+          "description": "Enable the Cloud Hypervisor v53.0 workload-execution preview. Runs on GitHub-hosted Ubuntu x86_64 KVM runners; self-hosted Actions runners automatically use the strict self-hosted profile."
+        },
+        "selfHosted": {
+          "type": "boolean",
+          "default": false,
+          "description": "Require a self-hosted Ubuntu 24.04 x86_64 GitHub Actions runner with KVM. The same profile is selected automatically on self-hosted runners. Primary agent only, without enclaves or unattested artifacts. Never falls back to Docker."
         },
         "mountPolicy": {
           "type": "string",
@@ -1220,9 +1319,11 @@
     },
     "enclaves": {
       "type": "array",
-      "description": "Unified private-repository enclaves, expressed as the same keyed array the gh-aw compiler emits. Every entry declares exactly one \"script\" or \"agent\" executor, its shared \"repos\" list, and an optional entry-level \"timeout\". Repositories and sensitivities are shared by both executors, every invocation debits one live per-repository information budget regardless of executor kind, and AWF exposes configured executors only through an AWF-owned MCP server plus the compiler-launched trusted mcpg gateway.",
+      "description": "Private-repository script or agent enclaves, or one standalone HTTP server enclave.",
       "minItems": 1,
       "maxItems": 2,
+      "if": { "contains": { "required": ["server"] } },
+      "then": { "maxItems": 1 },
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -1233,14 +1334,20 @@
           },
           {
             "required": ["agent"]
-          }
-        ],
-        "anyOf": [
-          {
-            "required": ["repos"]
           },
           {
-            "required": ["dynamic"]
+            "required": ["server"]
+          }
+        ],
+        "allOf": [
+          {
+            "if": { "required": ["server"] },
+            "then": {
+              "propertyNames": { "enum": ["server", "timeout"] }
+            },
+            "else": {
+              "anyOf": [{ "required": ["repos"] }, { "required": ["dynamic"] }]
+            }
           }
         ],
         "not": {
@@ -1253,6 +1360,138 @@
           "required": ["agent"]
         },
         "properties": {
+          "server": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["image", "port", "healthcheck"],
+            "properties": {
+              "image": {
+                "type": "string",
+                "maxLength": 500,
+                "pattern": "^([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+(:[0-9]{1,5})?|[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?:[0-9]{1,5}|localhost)/[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*(/[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[a-f0-9]{64}$"
+              },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "healthcheck": {
+                "type": "string",
+                "maxLength": 8192,
+                "pattern": "^/[!-~]*$",
+                "not": { "pattern": "^//|[#\\\\\"`]|\\$\\{" }
+              },
+              "runtime": {
+                "type": "string",
+                "enum": ["cloud-hypervisor", "docker"],
+                "default": "cloud-hypervisor",
+                "description": "Must match the primary sandbox backend. Cloud Hypervisor runs the server and primary in separate microVMs. For a Docker primary, explicitly select docker."
+              },
+              "readiness_timeout": { "type": "integer", "minimum": 1, "maximum": 300 },
+              "writable_paths": {
+                "type": "array",
+                "maxItems": 8,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "maxLength": 256,
+                  "pattern": "^(/[A-Za-z0-9._-]+)+$",
+                  "not": { "pattern": "^/(proc|sys|dev|etc|usr|bin|sbin|lib|lib64|boot|root|tmp|busybox)(/|$)|/\\.\\.?(/|$)" }
+                }
+              },
+              "receipts": { "type": "boolean" },
+              "browser": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["image"],
+                "description": "Optional Cloud Hypervisor browser enclave microVM paired with this server enclave. Runs headless Chromium in a zero-NIC microVM whose HTTP/WS traffic is forced exclusively through a host-side origin-pinned, receipt-signing forward proxy over vsock.",
+                "properties": {
+                  "image": {
+                    "$ref": "#/properties/enclaves/items/properties/server/properties/image",
+                    "description": "Registry-qualified OCI image pinned by SHA-256 digest containing headless Chromium and the minimal guest runner."
+                  },
+                  "runtime": {
+                    "enum": ["cloud-hypervisor"],
+                    "default": "cloud-hypervisor",
+                    "description": "Browser enclaves require the Cloud Hypervisor microVM backend and fail closed with no Docker fallback."
+                  },
+                  "readiness_timeout": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 300,
+                    "default": 60,
+                    "description": "Maximum seconds to wait for the browser runner control plane to return 2xx on /health during startup (capped by enclave timeout)."
+                  },
+                  "writable_paths": {
+                    "$ref": "#/properties/enclaves/items/properties/server/properties/writable_paths",
+                    "description": "Additional container paths mounted as private, ephemeral, noexec tmpfs volumes sized by limits.tmpfs_limit."
+                  },
+                  "receipts": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Sign proxied HTTP/WS exchanges with Ed25519 awf-enclave-http-receipt-v1 receipts correlated to active browser steps."
+                  },
+                  "redact_headers": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "uniqueItems": true,
+                    "default": ["authorization", "cookie", "set-cookie", "proxy-authorization"],
+                    "items": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-z0-9-]+$" },
+                    "description": "Lowercase HTTP header names whose values are redacted in the host-side JSONL audit log."
+                  },
+                  "limits": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "memory_limit": { "type": "string", "pattern": "^[1-9][0-9]{0,8}[bkmgBKMG]$", "default": "2g" },
+                      "cpu_limit": {
+                        "type": "string",
+                        "pattern": "^[0-9]{1,2}(\\.[0-9]{1,3})?$",
+                        "not": { "pattern": "^0{1,2}(\\.0+)?$" },
+                        "default": "2"
+                      },
+                      "pids_limit": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 512 },
+                      "tmpfs_limit": { "type": "string", "pattern": "^[1-9][0-9]{0,8}[bkmgBKMG]$", "default": "256m" },
+                      "shm_limit": {
+                        "type": "string",
+                        "pattern": "^[1-9][0-9]{0,8}[bkmgBKMG]$",
+                        "default": "256m",
+                        "description": "Size limit for the ephemeral /dev/shm tmpfs required by Chromium."
+                      },
+                      "max_requests": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000,
+                        "default": 512,
+                        "description": "Maximum proxied requests (or document/XHR/fetch requests when max_static_asset_requests is set)."
+                      },
+                      "max_static_asset_requests": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000,
+                        "description": "Optional separate request budget for static assets (JS, CSS, images, fonts, sourcemaps) so SPA page loads do not starve document/XHR/fetch quotas."
+                      },
+                      "max_request_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576, "default": 131072 },
+                      "max_response_bytes": { "type": "integer", "minimum": 1, "maximum": 16777216, "default": 4194304 },
+                      "requests_per_second": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+                      "request_timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000, "default": 15000 }
+                    }
+                  }
+                }
+              },
+              "limits": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "memory_limit": { "type": "string", "pattern": "^[1-9][0-9]{0,8}[bkmgBKMG]$" },
+                  "cpu_limit": { "type": "string", "pattern": "^[0-9]{1,2}(\\.[0-9]{1,3})?$", "not": { "pattern": "^0{1,2}(\\.0+)?$" } },
+                  "pids_limit": { "type": "integer", "minimum": 1, "maximum": 4096 },
+                  "tmpfs_limit": { "type": "string", "pattern": "^[1-9][0-9]{0,8}[bkmgBKMG]$" },
+                  "max_requests": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                  "max_request_bytes": { "type": "integer", "minimum": 1, "maximum": 131072 },
+                  "max_response_bytes": { "type": "integer", "minimum": 1, "maximum": 262144 },
+                  "requests_per_second": { "type": "integer", "minimum": 1, "maximum": 100 },
+                  "request_timeout_ms": { "type": "integer", "minimum": 1, "maximum": 60000 }
+                }
+              }
+            }
+          },
           "script": {
             "type": "object",
             "additionalProperties": false,
@@ -1590,7 +1829,7 @@
             "type": "string",
             "enum": ["docker", "cloud-hypervisor"],
             "default": "docker",
-            "description": "Trusted enclave executor runtime. cloud-hypervisor is reserved behind the ADR 0002 implementation gates and currently fails closed before execution."
+            "description": "Trusted enclave executor runtime. Omission inherits the primary sandbox backend (Docker when container.containerRuntime is absent). Explicit selections must match the primary backend; mixed-backend runs are rejected without fallback. Cloud Hypervisor repository executors remain gated, and NVX enclaves are not implemented."
           },
           "image": {
             "type": "string",
@@ -1759,12 +1998,39 @@
           "type": "string",
           "description": "Override the auth header name used for API requests. Replaces 'Authorization: ******' with '<authHeader>: <key>'."
         },
+        "authScheme": {
+          "$ref": "#/$defs/httpAuthScheme"
+        },
         "baseUrlEnv": {
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
           "description": "Name of a runner environment variable (typically bound to a secret) holding the OpenAI-compatible base URL. AWF resolves and validates it before containers start, derives the host for network policy, keeps it out of the agent environment, and redacts it from logs and artifacts. Takes precedence over host/basePath."
         }
       }
+    },
+    "anthropicTarget": {
+      "type": "object",
+      "description": "Anthropic API target override.",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "basePath": {
+          "type": "string"
+        },
+        "authHeader": {
+          "type": "string"
+        },
+        "authScheme": {
+          "$ref": "#/$defs/httpAuthScheme"
+        }
+      }
+    },
+    "httpAuthScheme": {
+      "type": "string",
+      "pattern": "^[!#$%&'*+.^_`|~A-Za-z0-9-]+$",
+      "description": "Optional HTTP authentication scheme token, e.g. Bearer, prepended to the credential. Omission preserves the adapter's existing header behavior."
     },
     "providerHostOnlyTarget": {
       "type": "object",

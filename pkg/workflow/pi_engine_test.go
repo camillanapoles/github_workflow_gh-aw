@@ -4,13 +4,56 @@ package workflow
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/feature/modelpolicy"
+	"github.com/github/gh-aw/pkg/workflow/feature/workflowpolicy"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPiSystemPromptSetupFailsClosed(t *testing.T) {
+	data := &WorkflowData{
+		Engine:         &EngineConfig{ID: "pi", Bare: true},
+		Network:        NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		WorkflowPolicy: workflowpolicy.Resolved{Features: map[string]any{"system-prompt": "lazy"}},
+	}
+	require.True(t, lazySystemPromptSupported(data))
+	for _, tc := range []struct {
+		name, setup, runtime string
+		launched             bool
+	}{
+		{"model failure", "false && ", "true", false},
+		{"runtime failure", "true && ", "false", false},
+		{"success", "true && ", "true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			command := NewPiEngine().buildPiCommand(NewMainEngineRun(data), "pi", nil, tc.setup, false)
+			_, command, found := strings.Cut(command, tc.setup)
+			require.True(t, found)
+			runtime := fmt.Sprintf(`%s "%s/pi_runtime.cjs"`, nodeRuntimeResolutionCommand, SetupActionDestinationShell)
+			require.Contains(t, command, runtime)
+			command = strings.Replace(command, runtime, tc.runtime, 1)
+			command, _, found = strings.Cut(command, "cat /tmp/gh-aw/aw-prompts/user.txt")
+			require.True(t, found)
+			cmd := exec.Command("bash", "-c", tc.setup+command+`printf launched`)
+			cmd.Env = append(os.Environ(), "GH_AW_SYSTEM_PROMPT_MODE=lazy", "RUNNER_TEMP=/runner")
+			output, err := cmd.CombinedOutput()
+			if tc.launched {
+				require.NoError(t, err, string(output))
+				assert.Equal(t, "launched", string(output))
+			} else {
+				require.Error(t, err)
+				assert.NotContains(t, string(output), "launched")
+			}
+		})
+	}
+}
 
 func TestNewPiEngine(t *testing.T) {
 	engine := NewPiEngine()
@@ -32,20 +75,177 @@ func TestPiEngine_GetModelEnvVarName(t *testing.T) {
 	assert.Equal(t, "PI_MODEL", engine.GetModelEnvVarName(), "Model env var should be PI_MODEL")
 }
 
+func TestPiEngine_SystemPromptSetupGatesLaunch(t *testing.T) {
+	e := NewPiEngine()
+	data := &WorkflowData{
+		Engine:  &EngineConfig{ID: "pi", Bare: true},
+		Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+	}
+	legacy := e.buildPiCommand(NewMainEngineRun(data), "stub_pi", nil, "", false)
+	assert.Contains(t, legacy, "--append-system-prompt /tmp/gh-aw/aw-prompts/system.txt")
+	assert.NotContains(t, legacy, "GH_AW_SYSTEM_PROMPT_MODE")
+	data.WorkflowPolicy.Features = map[string]any{systemPromptFeature: "lazy"}
+	modelSetup, _ := e.buildPiModelsJSONSetup(NewMainEngineRun(data), universalLLMBackendProfile{}, UniversalLLMBackendCopilot, nil, true, true, false)
+	require.NotEmpty(t, modelSetup)
+	command := e.buildPiCommand(NewMainEngineRun(data), "stub_pi", nil, modelSetup, false)
+	command = strings.ReplaceAll(command, `"$GH_AW_NODE_EXEC"`, "stub_node")
+	const stubs = `
+mkdir() { :; }
+cat() {
+    case "$1" in
+        */workflow-skill-args) printf '%s\n' --skill /from-eager/SKILL.md ;;
+    esac
+}
+tee() { command cat; }
+npm() { :; }
+stub_pi() {
+    while [ "$#" -gt 1 ]; do
+        case "$1" in
+            --skill) printf '%s\n' "$1" "$2"; shift ;;
+            --append-system-prompt) printf '%s\n' "$2"; return ;;
+        esac
+        shift
+    done
+    return 99
+}
+stub_node() {
+    case "$1" in
+        */pi_models_json.cjs) return "$MODEL_STATUS" ;;
+        */pi_runtime.cjs)
+            if [ "$GH_AW_SYSTEM_PROMPT_MODE" = lazy ]; then printf '%s\n' --skill /from-runtime/SKILL.md; fi
+            return "$RUNTIME_STATUS" ;;
+        *) return 99 ;;
+    esac
+}
+`
+	for _, tc := range []struct {
+		name, mode             string
+		modelStatus, runStatus int
+		wantCode               int
+		wantOutput             string
+		readOnlyPrompt         bool
+	}{
+		{name: "model setup failed", mode: "lazy", modelStatus: 23, wantCode: 23},
+		{name: "runtime validation failed", mode: "lazy", runStatus: 24, wantCode: 24},
+		{name: "missing validated mode", wantCode: 1, wantOutput: "Missing validated system prompt mode in sandbox\n"},
+		{name: "prompt export failed", mode: "lazy", wantCode: 1, readOnlyPrompt: true},
+		{name: "verified lazy mode", mode: "lazy", wantOutput: "--skill\n/from-runtime/SKILL.md\n/runner/gh-aw/trusted-system-prompt/system-prompt.md\n"},
+		{name: "verified eager mode", mode: "eager", wantOutput: "--skill\n/from-eager/SKILL.md\n/tmp/gh-aw/aw-prompts/system.txt\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := stubs + command
+			if tc.readOnlyPrompt {
+				script = "readonly GH_AW_PI_SYSTEM_PROMPT\n" + script
+			}
+			cmd := exec.CommandContext(t.Context(), "bash", "--noprofile", "--norc", "-o", "pipefail", "-c", script)
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "GITHUB_WORKSPACE=.", "RUNNER_TEMP=/runner", "GH_AW_NODE_BIN=/bin/bash",
+				"GH_AW_PI_SYSTEM_PROMPT=/tmp/gh-aw/aw-prompts/system.txt", "GH_AW_SYSTEM_PROMPT_MODE=" + tc.mode,
+				fmt.Sprintf("MODEL_STATUS=%d", tc.modelStatus), fmt.Sprintf("RUNTIME_STATUS=%d", tc.runStatus)}
+			output, err := cmd.CombinedOutput()
+			if tc.wantCode == 0 {
+				require.NoError(t, err, "%s", output)
+			} else {
+				var exitErr *exec.ExitError
+				require.ErrorAs(t, err, &exitErr)
+				assert.Equal(t, tc.wantCode, exitErr.ExitCode(), "%s", output)
+			}
+			if tc.readOnlyPrompt {
+				assert.Contains(t, string(output), "readonly variable")
+				assert.NotContains(t, string(output), "/tmp/gh-aw/aw-prompts/system.txt")
+			} else {
+				assert.Equal(t, tc.wantOutput, string(output))
+			}
+		})
+	}
+}
+
+func TestPiNativeSkillsSystemPromptLaunch(t *testing.T) {
+	data := &WorkflowData{
+		Engine:  &EngineConfig{ID: "pi"},
+		Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+	}
+	engine := NewPiEngine()
+	const stubs = `
+mkdir() { :; }
+cat() {
+    case "$1" in
+        */workflow-skill-args) printf '%s\n' --skill /workflow/eager/SKILL.md ;;
+    esac
+}
+tee() { command cat; }
+stub_node() {
+    if [ "$MODEL_STATUS" != 0 ]; then printf '%s\n' 'Pi runtime ran after model setup failed' >&2; fi
+    if [ "$GH_AW_SYSTEM_PROMPT_MODE" = lazy ]; then printf '%s\n' --skill /trusted/workflow/SKILL.md; fi
+    return "$RUNTIME_STATUS"
+}
+stub_pi() {
+    while [ "$#" -gt 1 ]; do
+        case "$1" in
+            --no-skills) return 99 ;;
+            --no-extensions) printf '%s\n' "$1" ;;
+            --system-prompt|--append-system-prompt|--skill)
+                printf '%s=<%s>\n' "$1" "$2"; shift ;;
+        esac
+        shift
+    done
+}
+`
+	for _, tc := range []struct {
+		name, selection, mode      string
+		modelStatus, runtimeStatus int
+		wantCode                   int
+		wantOutput                 string
+	}{
+		{name: "dynamic eager", mode: "eager", wantOutput: "--skill=</workflow/eager/SKILL.md>\n--append-system-prompt=</tmp/gh-aw/aw-prompts/system.txt>\n"},
+		{name: "dynamic lazy", mode: "lazy", wantOutput: "--no-extensions\n--system-prompt=<>\n--skill=</trusted/workflow/SKILL.md>\n--append-system-prompt=</gh-aw-runtime/trusted-system-prompt/system-prompt.md>\n"},
+		{name: "dynamic invalid", mode: "invalid", wantCode: 1, wantOutput: "Missing validated system prompt mode in sandbox\n"},
+		{name: "dynamic eager model failure", mode: "eager", modelStatus: 23, wantCode: 23},
+		{name: "dynamic lazy model failure", mode: "lazy", modelStatus: 23, wantCode: 23},
+		{name: "dynamic eager runtime failure", mode: "eager", runtimeStatus: 24, wantCode: 24},
+		{name: "dynamic lazy runtime failure", mode: "lazy", runtimeStatus: 24, wantCode: 24},
+		{name: "literal lazy model failure", selection: "lazy", mode: "lazy", modelStatus: 23, wantCode: 23},
+		{name: "literal lazy runtime failure", selection: "lazy", mode: "lazy", runtimeStatus: 24, wantCode: 24},
+		{name: "literal lazy rejects eager", selection: "lazy", mode: "eager", wantCode: 1, wantOutput: "Missing validated lazy system prompt mode in sandbox\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selection := tc.selection
+			if selection == "" {
+				selection = "${{ vars.AW_SYSTEM_PROMPT_MODE || 'eager' }}"
+			}
+			data.WorkflowPolicy.Features = map[string]any{systemPromptFeature: selection}
+			script := engine.buildPiCommand(NewMainEngineRun(data), "stub_pi", engine.buildPiArgs(NewMainEngineRun(data)), `( exit "$MODEL_STATUS" ) && `, false)
+			script = strings.ReplaceAll(script, `"$GH_AW_NODE_EXEC"`, "stub_node")
+			cmd := exec.CommandContext(t.Context(), "bash", "--noprofile", "--norc", "-o", "pipefail", "-c", stubs+script)
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GITHUB_WORKSPACE=.", "RUNNER_TEMP=/runner", "GH_AW_NODE_BIN=/bin/bash",
+				"GH_AW_SYSTEM_PROMPT_MODE=" + tc.mode, fmt.Sprintf("MODEL_STATUS=%d", tc.modelStatus), fmt.Sprintf("RUNTIME_STATUS=%d", tc.runtimeStatus)}
+			output, err := cmd.CombinedOutput()
+			if tc.wantCode == 0 {
+				require.NoError(t, err, "%s", output)
+			} else {
+				var exitErr *exec.ExitError
+				require.ErrorAs(t, err, &exitErr)
+				assert.Equal(t, tc.wantCode, exitErr.ExitCode(), "%s", output)
+			}
+			assert.Equal(t, tc.wantOutput, string(output))
+		})
+	}
+}
+
 func TestPiEngine_GetExecutionSteps_AutoModels(t *testing.T) {
 	for _, model := range []string{"", "auto", "copilot/auto"} {
 		t.Run(fmt.Sprintf("model=%q", model), func(t *testing.T) {
 			workflowData := &WorkflowData{
-				Name:               "test-pi-auto",
-				Model:              model,
-				EngineConfig:       &EngineConfig{ID: "pi"},
-				ParsedTools:        NewTools(map[string]any{}),
-				NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+				DisplayName: "test-pi-auto",
+				Model:       model,
+				Engine:      &EngineConfig{ID: "pi"},
+				Tools:       NewTools(map[string]any{}),
+				Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
 			}
-			steps := NewPiEngine().GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+			steps := NewPiEngine().GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 			require.Len(t, steps, 1)
 			stepText := strings.Join(steps[0], "\n")
-			assert.Contains(t, stepText, `--model "aw-gateway/${GH_AW_PI_MODEL#*/}"`)
+			assert.Contains(t, stepText, `--model "aw-gateway/$(cat /tmp/gh-aw/pi-model)"`)
+			assert.Less(t, strings.Index(stepText, "/pi_models_json.cjs"), strings.Index(stepText, "/pi_runtime.cjs"))
 			expectedModel := model
 			if expectedModel == "" {
 				expectedModel = "copilot/auto"
@@ -61,29 +261,133 @@ func TestPiEngine_GetExecutionSteps_AutoModels(t *testing.T) {
 }
 
 func TestPiEngine_GetExecutionSteps_DefaultWithOpenAIProvider(t *testing.T) {
+	t.Run("v0.29.22+ defaults to openai/auto", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			DisplayName: "test-pi-openai-default",
+			Engine:      &EngineConfig{ID: "pi", LLMProvider: LLMProviderOpenAI},
+			Tools:       NewTools(map[string]any{}),
+			Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		}
+		steps := NewPiEngine().GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
+		require.Len(t, steps, 1)
+		stepText := strings.Join(steps[0], "\n")
+		assert.Contains(t, stepText, `--model "aw-gateway/$(cat /tmp/gh-aw/pi-model)"`)
+		assert.Contains(t, stepText, "GH_AW_PI_MODEL: openai/auto")
+		assert.NotContains(t, stepText, "GH_AW_PI_MODEL_ID:")
+		assert.Contains(t, stepText, "GH_AW_LLM_PROVIDER=openai")
+		assert.NotContains(t, stepText, "--model aw-gateway/auto")
+	})
+
+	t.Run("older AWF pin without /select-model retains copilot/gpt-5.4 default", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			DisplayName: "test-pi-openai-default-old-awf",
+			Engine:      &EngineConfig{ID: "pi", LLMProvider: LLMProviderOpenAI},
+			Tools:       NewTools(map[string]any{}),
+			Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true, Version: "v0.29.21"}},
+		}
+		steps := NewPiEngine().GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
+		require.Len(t, steps, 1)
+		stepText := strings.Join(steps[0], "\n")
+		assert.Contains(t, stepText, "GH_AW_PI_MODEL: copilot/gpt-5.4")
+		assert.NotContains(t, stepText, "openai/auto")
+	})
+
+	t.Run("custom API target retains copilot/gpt-5.4 default instead of openai/auto", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			DisplayName: "test-pi-openai-default-custom-target",
+			Engine:      &EngineConfig{ID: "pi", LLMProvider: LLMProviderOpenAI, APITarget: "https://custom.openai.example/v1"},
+			Tools:       NewTools(map[string]any{}),
+			Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		}
+		steps := NewPiEngine().GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
+		require.Len(t, steps, 1)
+		stepText := strings.Join(steps[0], "\n")
+		assert.Contains(t, stepText, "GH_AW_PI_MODEL: copilot/gpt-5.4")
+		assert.NotContains(t, stepText, "openai/auto")
+	})
+
+	t.Run("authored models default alias is preserved instead of synthesizing auto", func(t *testing.T) {
+		workflowData := &WorkflowData{
+			DisplayName: "test-pi-authored-default-alias",
+			Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+			ModelPolicy: modelpolicy.Resolved{Aliases: map[string][]string{"": {"copilot/not-in-live-catalog", "copilot/gpt-4o"}}},
+			Engine:      &EngineConfig{ID: "pi"},
+			Tools:       NewTools(map[string]any{}),
+		}
+		steps := NewPiEngine().GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
+		require.Len(t, steps, 1)
+		stepText := strings.Join(steps[0], "\n")
+		assert.Contains(t, stepText, `--model "aw-gateway/$(cat /tmp/gh-aw/pi-model)"`)
+		assert.NotContains(t, stepText, "GH_AW_PI_MODEL: copilot/auto")
+		assert.NotContains(t, stepText, "GH_AW_PI_MODEL: copilot/not-in-live-catalog")
+
+		// Compatibility paths (model-catalog: false or unsandboxed) keep the first authored default entry.
+		catalogFalse := &WorkflowData{
+			DisplayName: "test-pi-default-alias-no-catalog",
+			Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+			ModelPolicy: modelpolicy.Resolved{Aliases: map[string][]string{"": {"copilot/gpt-4o"}}},
+			Engine:      &EngineConfig{ID: "pi", ModelCatalogDisabled: true},
+			Tools:       NewTools(map[string]any{}),
+		}
+		assert.Contains(t, strings.Join(NewPiEngine().GetExecutionSteps(NewMainEngineRun(catalogFalse), "/tmp/gh-aw/agent-stdio.log")[0], "\n"), "GH_AW_PI_MODEL: copilot/gpt-4o")
+
+		// Built-in RPC driver also receives the resolved model file when models[""] is deferred.
+		rpcDefault := &WorkflowData{
+			DisplayName: "test-pi-default-alias-rpc",
+			Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+			ModelPolicy: modelpolicy.Resolved{Aliases: map[string][]string{"": {"copilot/not-in-live-catalog", "copilot/gpt-4o"}}},
+			Engine:      &EngineConfig{ID: "pi", Driver: "pi_rpc_driver.cjs"},
+			Tools:       NewTools(map[string]any{}),
+		}
+		assert.Contains(t, strings.Join(NewPiEngine().GetExecutionSteps(NewMainEngineRun(rpcDefault), "/tmp/gh-aw/agent-stdio.log")[0], "\n"), `GH_AW_PI_MODEL="aw-gateway/$(cat /tmp/gh-aw/pi-model)"`)
+	})
+
+	t.Run("CLI --thinking exports GH_AW_PI_ARGS for model setup and custom driver receives resolved model", func(t *testing.T) {
+		cliData := &WorkflowData{
+			DisplayName: "test-pi-cli-thinking",
+			Model:       "copilot/auto",
+			Engine:      &EngineConfig{ID: "pi", Args: []string{"--thinking", "high"}},
+			Tools:       NewTools(map[string]any{}),
+			Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		}
+		cliStep := strings.Join(NewPiEngine().GetExecutionSteps(NewMainEngineRun(cliData), "/tmp/gh-aw/agent-stdio.log")[0], "\n")
+		assert.Contains(t, cliStep, "GH_AW_PI_ARGS:")
+		assert.Contains(t, cliStep, "--thinking")
+
+		customDriverData := &WorkflowData{
+			DisplayName: "test-pi-custom-driver-auto",
+			Model:       "copilot/auto",
+			Engine:      &EngineConfig{ID: "pi", Driver: "custom_pi_driver.cjs"},
+			Tools:       NewTools(map[string]any{}),
+			Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		}
+		customStep := strings.Join(NewPiEngine().GetExecutionSteps(NewMainEngineRun(customDriverData), "/tmp/gh-aw/agent-stdio.log")[0], "\n")
+		assert.Contains(t, customStep, `GH_AW_PI_MODEL="aw-gateway/$(cat /tmp/gh-aw/pi-model)"`)
+	})
+}
+
+func TestPiEngine_GetExecutionSteps_DefaultWithAnthropicProvider(t *testing.T) {
 	workflowData := &WorkflowData{
-		Name:               "test-pi-openai-default",
-		EngineConfig:       &EngineConfig{ID: "pi", LLMProvider: LLMProviderOpenAI},
-		ParsedTools:        NewTools(map[string]any{}),
-		NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		DisplayName: "test-pi-anthropic-default",
+		Engine:      &EngineConfig{ID: "pi", LLMProvider: LLMProviderAnthropic},
+		Tools:       NewTools(map[string]any{}),
+		Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
 	}
-	steps := NewPiEngine().GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := NewPiEngine().GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.Len(t, steps, 1)
 	stepText := strings.Join(steps[0], "\n")
-	assert.Contains(t, stepText, `--model "aw-gateway/${GH_AW_PI_MODEL#*/}"`)
-	assert.Contains(t, stepText, "GH_AW_PI_MODEL: copilot/gpt-5.4")
-	assert.NotContains(t, stepText, "GH_AW_PI_MODEL_ID:")
-	assert.Contains(t, stepText, "GH_AW_LLM_PROVIDER=openai")
-	assert.NotContains(t, stepText, "--model aw-gateway/auto")
+	assert.Contains(t, stepText, `--model "aw-gateway/$(cat /tmp/gh-aw/pi-model)"`)
+	assert.Contains(t, stepText, "GH_AW_PI_MODEL: anthropic/auto")
+	assert.Contains(t, stepText, "GH_AW_LLM_PROVIDER=anthropic")
 }
 
 func TestPiEngine_GetExecutionSteps_DefaultWithoutGateway(t *testing.T) {
 	workflowData := &WorkflowData{
-		Name:         "test-pi-native-default",
-		EngineConfig: &EngineConfig{ID: "pi"},
-		ParsedTools:  NewTools(map[string]any{}),
+		DisplayName: "test-pi-native-default",
+		Engine:      &EngineConfig{ID: "pi"},
+		Tools:       NewTools(map[string]any{}),
 	}
-	steps := NewPiEngine().GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := NewPiEngine().GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.Len(t, steps, 1)
 	stepText := strings.Join(steps[0], "\n")
 	assert.Contains(t, stepText, `--model "${GH_AW_PI_NATIVE_PROVIDER}/${GH_AW_PI_MODEL#*/}"`)
@@ -98,13 +402,13 @@ func TestPiEngine_GetExecutionSteps_DefaultWithoutGateway(t *testing.T) {
 
 func TestPiEngine_ResolveLLMProvider_DefaultGitHub(t *testing.T) {
 	engine := NewPiEngine()
-	assert.Equal(t, LLMProviderGitHub, engine.ResolveLLMProvider(&WorkflowData{EngineConfig: &EngineConfig{ID: "pi"}}))
+	assert.Equal(t, LLMProviderGitHub, engine.ResolveLLMProvider(NewMainEngineRun(&WorkflowData{Engine: &EngineConfig{ID: "pi"}})))
 }
 
 func TestPiEngine_GetRequiredSecretNames(t *testing.T) {
 	engine := NewPiEngine()
-	workflowData := &WorkflowData{Name: "test-workflow"}
-	secrets := engine.GetRequiredSecretNames(workflowData)
+	workflowData := &WorkflowData{DisplayName: "test-workflow"}
+	secrets := engine.GetRequiredSecretNames(NewMainEngineRun(workflowData))
 	assert.Contains(t, secrets, "COPILOT_GITHUB_TOKEN", "Required secrets should include COPILOT_GITHUB_TOKEN")
 	assert.NotContains(t, secrets, "PI_API_KEY", "Required secrets should not include PI_API_KEY")
 }
@@ -112,22 +416,22 @@ func TestPiEngine_GetRequiredSecretNames(t *testing.T) {
 func TestPiEngine_GetRequiredSecretNames_CopilotProvider(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "copilot/claude-sonnet-4-20250514",
-		EngineConfig: &EngineConfig{ID: "pi"},
+		DisplayName: "test-workflow",
+		Model:       "copilot/claude-sonnet-4-20250514",
+		Engine:      &EngineConfig{ID: "pi"},
 	}
-	secrets := engine.GetRequiredSecretNames(workflowData)
+	secrets := engine.GetRequiredSecretNames(NewMainEngineRun(workflowData))
 	assert.Contains(t, secrets, "COPILOT_GITHUB_TOKEN", "copilot/ prefix should require COPILOT_GITHUB_TOKEN")
 }
 
 func TestPiEngine_GetRequiredSecretNames_AnthropicProvider(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "anthropic/claude-sonnet-4-20250514",
-		EngineConfig: &EngineConfig{ID: "pi"},
+		DisplayName: "test-workflow",
+		Model:       "anthropic/claude-sonnet-4-20250514",
+		Engine:      &EngineConfig{ID: "pi"},
 	}
-	secrets := engine.GetRequiredSecretNames(workflowData)
+	secrets := engine.GetRequiredSecretNames(NewMainEngineRun(workflowData))
 	assert.Contains(t, secrets, "ANTHROPIC_API_KEY", "anthropic/ prefix should require ANTHROPIC_API_KEY")
 	assert.NotContains(t, secrets, "COPILOT_GITHUB_TOKEN", "anthropic/ prefix should not require COPILOT_GITHUB_TOKEN")
 }
@@ -135,40 +439,40 @@ func TestPiEngine_GetRequiredSecretNames_AnthropicProvider(t *testing.T) {
 func TestPiEngine_GetRequiredSecretNames_CodexProvider(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "codex/gpt-4o",
-		EngineConfig: &EngineConfig{ID: "pi"},
+		DisplayName: "test-workflow",
+		Model:       "codex/gpt-4o",
+		Engine:      &EngineConfig{ID: "pi"},
 	}
-	secrets := engine.GetRequiredSecretNames(workflowData)
+	secrets := engine.GetRequiredSecretNames(NewMainEngineRun(workflowData))
 	assert.Contains(t, secrets, "CODEX_API_KEY", "codex/ prefix should require CODEX_API_KEY")
 	assert.Contains(t, secrets, "OPENAI_API_KEY", "codex/ prefix should also require OPENAI_API_KEY (from Codex backend profile)")
 }
 
 func TestPiEngineAzureOIDCUsesKeylessOpenAIGateway(t *testing.T) {
 	data := &WorkflowData{
-		Name:  "test-pi-azure-oidc",
-		Model: "openai/gpt-5.4",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-pi-azure-oidc",
+		Model:       "openai/gpt-5.4",
+		Engine: &EngineConfig{
 			ID: "pi",
 			Auth: &EngineAuthConfig{
 				Type: "github-oidc", Provider: "azure", AzureTenantID: "tenant", AzureClientID: "client",
 			},
 		},
-		NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
 	}
 
 	engine := NewPiEngine()
-	assert.True(t, isPiAzureOIDC(data))
-	assert.NotContains(t, engine.GetRequiredSecretNames(data), "CODEX_API_KEY")
-	assert.NotContains(t, engine.GetRequiredSecretNames(data), "OPENAI_API_KEY")
+	assert.True(t, isPiAzureOIDC(NewMainEngineRun(data)))
+	assert.NotContains(t, engine.GetRequiredSecretNames(NewMainEngineRun(data)), "CODEX_API_KEY")
+	assert.NotContains(t, engine.GetRequiredSecretNames(NewMainEngineRun(data)), "OPENAI_API_KEY")
 
 	profile := piProviderProfile(data)
-	env := engine.buildPiExecutionEnv(data, profile, resolvePiBackend(data), true, true, true)
+	env := engine.buildPiExecutionEnv(NewMainEngineRun(data), profile, resolvePiBackend(data), true, true, true)
 	assert.NotContains(t, env, "CODEX_API_KEY")
 	assert.NotContains(t, env, "OPENAI_API_KEY")
 	assert.Equal(t, "azure", env["GH_AW_PI_AZURE_OIDC_AUTH"])
 
-	steps := engine.GetExecutionSteps(data, PiStreamingLogFile)
+	steps := engine.GetExecutionSteps(NewMainEngineRun(data), PiStreamingLogFile)
 	stepText := strings.Join(steps[0], "\n")
 	assert.Contains(t, stepText, "GH_AW_PI_GATEWAY_SECRET_ENV=AWF_AZURE_OIDC")
 	assert.NotContains(t, stepText, "secrets.CODEX_API_KEY")
@@ -176,18 +480,18 @@ func TestPiEngineAzureOIDCUsesKeylessOpenAIGateway(t *testing.T) {
 
 	otherProvider := *data
 	otherProvider.Model = "anthropic/claude-sonnet-4"
-	assert.False(t, isPiAzureOIDC(&otherProvider))
-	assert.Contains(t, engine.GetRequiredSecretNames(&otherProvider), "ANTHROPIC_API_KEY")
+	assert.False(t, isPiAzureOIDC(NewMainEngineRun(&otherProvider)))
+	assert.Contains(t, engine.GetRequiredSecretNames(NewMainEngineRun(&otherProvider)), "ANTHROPIC_API_KEY")
 }
 
 func TestPiEngine_GetRequiredSecretNames_NoPrefix(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "claude-sonnet-4-20250514",
-		EngineConfig: &EngineConfig{ID: "pi"},
+		DisplayName: "test-workflow",
+		Model:       "claude-sonnet-4-20250514",
+		Engine:      &EngineConfig{ID: "pi"},
 	}
-	secrets := engine.GetRequiredSecretNames(workflowData)
+	secrets := engine.GetRequiredSecretNames(NewMainEngineRun(workflowData))
 	assert.Contains(t, secrets, "COPILOT_GITHUB_TOKEN", "bare model (no prefix) should default to COPILOT_GITHUB_TOKEN")
 }
 
@@ -223,10 +527,10 @@ func TestPiEngine_GetDeclaredOutputFiles(t *testing.T) {
 func TestPiEngine_GetInstallationSteps_NoCustomCommand(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		EngineConfig: &EngineConfig{ID: "pi"},
+		DisplayName: "test-workflow",
+		Engine:      &EngineConfig{ID: "pi"},
 	}
-	steps := engine.GetInstallationSteps(workflowData)
+	steps := engine.GetInstallationSteps(NewMainEngineRun(workflowData))
 	assert.NotEmpty(t, steps, "Installation steps should not be empty")
 
 	// The steps should reference @earendil-works/pi-coding-agent
@@ -253,23 +557,23 @@ func TestPiEngine_GetInstallationSteps_NoCustomCommand(t *testing.T) {
 func TestPiEngine_GetInstallationSteps_WithCustomCommand(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		EngineConfig: &EngineConfig{ID: "pi", Command: "/custom/pi"},
+		DisplayName: "test-workflow",
+		Engine:      &EngineConfig{ID: "pi", Command: "/custom/pi"},
 	}
-	steps := engine.GetInstallationSteps(workflowData)
+	steps := engine.GetInstallationSteps(NewMainEngineRun(workflowData))
 	assert.Empty(t, steps, "Installation steps should be skipped when custom command is set")
 }
 
 func TestPiEngine_GetInstallationSteps_CustomCommandWithExtensions(t *testing.T) {
 	engine := NewPiEngine()
-	steps := engine.GetInstallationSteps(&WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+	steps := engine.GetInstallationSteps(NewMainEngineRun(&WorkflowData{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			ID:         "pi",
 			Command:    "/custom/pi",
 			Extensions: []string{"@pi/web-search"},
 		},
-	})
+	}))
 	stepContent := strings.Join(flattenSteps(steps), "\n")
 
 	assert.Contains(t, stepContent, "/custom/pi install @pi/web-search")
@@ -279,13 +583,13 @@ func TestPiEngine_GetInstallationSteps_CustomCommandWithExtensions(t *testing.T)
 func TestPiEngine_GetInstallationSteps_WithExtensions(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			ID:         "pi",
 			Extensions: []string{"@pi/web-search", "@pi/file-browser"},
 		},
 	}
-	steps := engine.GetInstallationSteps(workflowData)
+	steps := engine.GetInstallationSteps(NewMainEngineRun(workflowData))
 	require.NotEmpty(t, steps, "Steps should not be empty with extensions")
 
 	// Find extension install steps
@@ -304,11 +608,11 @@ func TestPiEngine_GetInstallationSteps_WithExtensions(t *testing.T) {
 func TestPiEngine_GetExecutionSteps_Basic(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		EngineConfig: &EngineConfig{ID: "pi"},
-		ParsedTools:  NewTools(map[string]any{}),
+		DisplayName: "test-workflow",
+		Engine:      &EngineConfig{ID: "pi"},
+		Tools:       NewTools(map[string]any{}),
 	}
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.Len(t, steps, 1, "Should produce exactly one execution step")
 
 	stepText := strings.Join(steps[0], "\n")
@@ -330,12 +634,12 @@ func TestPiEngine_GetExecutionSteps_Basic(t *testing.T) {
 func TestPiEngine_GetExecutionSteps_WithModel(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "copilot/claude-sonnet-4",
-		EngineConfig: &EngineConfig{ID: "pi"},
-		ParsedTools:  NewTools(map[string]any{}),
+		DisplayName: "test-workflow",
+		Model:       "copilot/claude-sonnet-4",
+		Engine:      &EngineConfig{ID: "pi"},
+		Tools:       NewTools(map[string]any{}),
 	}
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.NotEmpty(t, steps, "Steps should not be empty")
 
 	stepText := strings.Join(steps[0], "\n")
@@ -351,15 +655,15 @@ func TestPiEngine_GetExecutionSteps_WithModel(t *testing.T) {
 func TestPiEngine_GetExecutionSteps_IgnoresRedundantYoloArg(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name: "test-workflow",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Engine: &EngineConfig{
 			ID:   "pi",
 			Args: []string{"--yolo", "--custom-flag", "value", "--yolo=true"},
 		},
-		ParsedTools: NewTools(map[string]any{}),
+		Tools: NewTools(map[string]any{}),
 	}
 
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.NotEmpty(t, steps, "Steps should not be empty")
 
 	stepText := strings.Join(steps[0], "\n")
@@ -387,6 +691,32 @@ func TestFilterPiArgs(t *testing.T) {
 		filtered := filterPiArgs([]string{"--model", "fixed-model", "--thinking=high", "--custom-flag", "value"}, true)
 		assert.Equal(t, []string{"--custom-flag", "value"}, filtered)
 	})
+
+	t.Run("keeps managed flags before real double-dash after unknown boolean flags and handles short value aliases", func(t *testing.T) {
+		// --config and --mode do not consume `--` in Pi 1.6.0; -xt and -t do.
+		assert.Equal(t, 1, findPiDoubleDash([]string{"--config", "--", "message"}))
+		assert.Equal(t, 1, findPiDoubleDash([]string{"--mode", "--", "message"}))
+		assert.Equal(t, -1, findPiDoubleDash([]string{"-xt", "--", "--model", "gpt-4o"}))
+		assert.Equal(t, -1, findPiDoubleDash([]string{"-t", "--", "--model", "gpt-4o"}))
+		assert.Equal(t, []string{"-xt", "--"}, stripPiModelFlags([]string{"-xt", "--", "--model", "gpt-4o"}))
+
+		engine := NewPiEngine()
+		steps := engine.GetExecutionSteps(NewMainEngineRun(&WorkflowData{
+			DisplayName: "test-pi-config-double-dash",
+			Model:       "copilot/gpt-5.4",
+			Engine: &EngineConfig{
+				ID:   "pi",
+				Args: []string{"--config", "--", "message"},
+			},
+			Tools: NewTools(map[string]any{}),
+		}), "/tmp/gh-aw/agent-stdio.log")
+		require.NotEmpty(t, steps)
+		stepText := strings.Join(steps[0], "\n")
+		modelIdx := strings.Index(stepText, "--model ")
+		sepIdx := strings.Index(stepText, " -- message")
+		require.Greater(t, modelIdx, -1)
+		require.Greater(t, sepIdx, modelIdx, "managed --model and extensions must appear before `-- message`")
+	})
 }
 
 func TestResolvePiGatewaySecretEnvVar(t *testing.T) {
@@ -406,12 +736,12 @@ func TestResolvePiGatewaySecretEnvVar(t *testing.T) {
 func TestPiEngine_GetExecutionSteps_ProviderPrefixCopilot(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "copilot/claude-sonnet-4-20250514",
-		EngineConfig: &EngineConfig{ID: "pi"},
-		ParsedTools:  NewTools(map[string]any{}),
+		DisplayName: "test-workflow",
+		Model:       "copilot/claude-sonnet-4-20250514",
+		Engine:      &EngineConfig{ID: "pi"},
+		Tools:       NewTools(map[string]any{}),
 	}
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.Len(t, steps, 1, "Should produce exactly one execution step")
 
 	stepText := strings.Join(steps[0], "\n")
@@ -426,12 +756,12 @@ func TestPiEngine_GetExecutionSteps_ProviderPrefixCopilot(t *testing.T) {
 func TestPiEngine_GetExecutionSteps_ProviderPrefixAnthropic(t *testing.T) {
 	engine := NewPiEngine()
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "anthropic/claude-sonnet-4-20250514",
-		EngineConfig: &EngineConfig{ID: "pi"},
-		ParsedTools:  NewTools(map[string]any{}),
+		DisplayName: "test-workflow",
+		Model:       "anthropic/claude-sonnet-4-20250514",
+		Engine:      &EngineConfig{ID: "pi"},
+		Tools:       NewTools(map[string]any{}),
 	}
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.Len(t, steps, 1, "Should produce exactly one execution step")
 
 	stepText := strings.Join(steps[0], "\n")
@@ -450,16 +780,15 @@ func TestPiEngine_GetExecutionSteps_FirewallCopilotProvider(t *testing.T) {
 		"cli-proxy": true,
 	}
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "copilot/claude-sonnet-4-20250514",
-		EngineConfig: &EngineConfig{ID: "pi"},
-		Tools:        toolsRaw,
-		ParsedTools:  NewTools(toolsRaw),
-		NetworkPermissions: &NetworkPermissions{
+		DisplayName: "test-workflow",
+		Model:       "copilot/claude-sonnet-4-20250514",
+		Engine:      &EngineConfig{ID: "pi"},
+		Tools:       NewTools(toolsRaw),
+		Network: NetworkPermissions{
 			Firewall: &FirewallConfig{Enabled: true},
 		},
 	}
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.Len(t, steps, 1, "Should produce exactly one execution step")
 
 	stepText := strings.Join(steps[0], "\n")
@@ -493,19 +822,18 @@ func TestPiEngine_GetExecutionSteps_FirewallContextWindow(t *testing.T) {
 		"cli-proxy": true,
 	}
 	workflowData := &WorkflowData{
-		Name:  "test-workflow",
-		Model: "copilot/custom-model",
-		EngineConfig: &EngineConfig{
+		DisplayName: "test-workflow",
+		Model:       "copilot/custom-model",
+		Engine: &EngineConfig{
 			ID:            "pi",
 			ContextWindow: 256000,
 		},
-		Tools:       toolsRaw,
-		ParsedTools: NewTools(toolsRaw),
-		NetworkPermissions: &NetworkPermissions{
+		Tools: NewTools(toolsRaw),
+		Network: NetworkPermissions{
 			Firewall: &FirewallConfig{Enabled: true},
 		},
 	}
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.Len(t, steps, 1, "Should produce exactly one execution step")
 
 	stepText := strings.Join(steps[0], "\n")
@@ -519,16 +847,15 @@ func TestPiEngine_GetExecutionSteps_FirewallAnthropicProvider(t *testing.T) {
 		"cli-proxy": true,
 	}
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "anthropic/claude-opus-4-20251101",
-		EngineConfig: &EngineConfig{ID: "pi"},
-		Tools:        toolsRaw,
-		ParsedTools:  NewTools(toolsRaw),
-		NetworkPermissions: &NetworkPermissions{
+		DisplayName: "test-workflow",
+		Model:       "anthropic/claude-opus-4-20251101",
+		Engine:      &EngineConfig{ID: "pi"},
+		Tools:       NewTools(toolsRaw),
+		Network: NetworkPermissions{
 			Firewall: &FirewallConfig{Enabled: true},
 		},
 	}
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.Len(t, steps, 1, "Should produce exactly one execution step")
 
 	stepText := strings.Join(steps[0], "\n")
@@ -555,16 +882,15 @@ func TestPiEngine_GetExecutionSteps_FirewallCodexProvider(t *testing.T) {
 		"cli-proxy": true,
 	}
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "codex/gpt-4.1",
-		EngineConfig: &EngineConfig{ID: "pi"},
-		Tools:        toolsRaw,
-		ParsedTools:  NewTools(toolsRaw),
-		NetworkPermissions: &NetworkPermissions{
+		DisplayName: "test-workflow",
+		Model:       "codex/gpt-4.1",
+		Engine:      &EngineConfig{ID: "pi"},
+		Tools:       NewTools(toolsRaw),
+		Network: NetworkPermissions{
 			Firewall: &FirewallConfig{Enabled: true},
 		},
 	}
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.Len(t, steps, 1, "Should produce exactly one execution step")
 
 	stepText := strings.Join(steps[0], "\n")
@@ -597,17 +923,16 @@ func TestPiEngine_GetExecutionSteps_FirewallCopilotProvider_CopilotRequestsWrite
 	}
 
 	workflowData := &WorkflowData{
-		Name:         "test-workflow",
-		Model:        "copilot/gpt-5.4",
-		EngineConfig: &EngineConfig{ID: "pi"},
-		Tools:        toolsRaw,
-		ParsedTools:  NewTools(toolsRaw),
-		Permissions:  "permissions:\n  copilot-requests: write",
-		NetworkPermissions: &NetworkPermissions{
+		DisplayName: "test-workflow",
+		Model:       "copilot/gpt-5.4",
+		Engine:      &EngineConfig{ID: "pi"},
+		Tools:       NewTools(toolsRaw),
+		Permissions: permissions.NewFromMap(map[PermissionScope]PermissionLevel{PermissionCopilotRequests: PermissionWrite}),
+		Network: NetworkPermissions{
 			Firewall: &FirewallConfig{Enabled: true},
 		},
 	}
-	steps := engine.GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+	steps := engine.GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 	require.Len(t, steps, 1, "Should produce exactly one execution step")
 
 	stepText := strings.Join(steps[0], "\n")
@@ -632,9 +957,9 @@ func TestPiEngine_GetExecutionSteps_FirewallCopilotProvider_CopilotRequestsWrite
 
 func TestPiEngine_GetExecutionSteps_ModelRouting(t *testing.T) {
 	workflowData := &WorkflowData{
-		Name:  "routed-workflow",
-		Model: "gpt-5.6-sol",
-		EngineConfig: &EngineConfig{
+		DisplayName: "routed-workflow",
+		Model:       "gpt-5.6-sol",
+		Engine: &EngineConfig{
 			ID:          "pi",
 			LLMProvider: LLMProviderGitHub,
 			Args:        []string{"--model", "fixed-model", "--thinking", "high", "--custom-flag", "kept"},
@@ -642,11 +967,11 @@ func TestPiEngine_GetExecutionSteps_ModelRouting(t *testing.T) {
 				Goal: "cost", Mode: "balanced", AllowedModels: []string{"gpt-5.6-sol"},
 			},
 		},
-		NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
-		ParsedTools:        NewTools(map[string]any{}),
+		Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		Tools:   NewTools(map[string]any{}),
 	}
 
-	step := strings.Join(NewPiEngine().GetExecutionSteps(workflowData, "test-log")[0], "\n")
+	step := strings.Join(NewPiEngine().GetExecutionSteps(NewMainEngineRun(workflowData), "test-log")[0], "\n")
 	assert.Contains(t, step, "GH_AW_MODEL_ROUTING")
 	assert.Contains(t, step, "candidateModels")
 	assert.Contains(t, step, "pi_models_json.cjs")
@@ -657,11 +982,21 @@ func TestPiEngine_GetExecutionSteps_ModelRouting(t *testing.T) {
 	assert.NotContains(t, step, "GH_AW_PI_MODEL:")
 	assert.NotContains(t, step, "GH_AW_PI_NATIVE_PROVIDER:")
 	assert.NotContains(t, step, "GH_AW_PI_MODEL_ID:")
+	assert.Contains(t, step, "GH_AW_PI_BASELINE_ARGS:")
+	assert.NotContains(t, step, "GH_AW_PI_ARGS:")
 	assert.NotContains(t, step, "--model aw-gateway/gpt-5.6-sol")
 	assert.NotContains(t, step, "--thinking high")
 	assert.NotContains(t, step, "--model fixed-model")
 	assert.Contains(t, step, "--custom-flag kept")
 	assert.Contains(t, step, `--model "aw-gateway/$(cat /tmp/gh-aw/pi-routing-model)"`)
+
+	workflowData.Engine.Driver = "pi_rpc_driver.cjs"
+	workflowData.Engine.Args = []string{"--name", "--model", "--thinking=high", "-m", "fixed-model", "--", "--thinking", "low"}
+	env := make(map[string]string)
+	NewPiEngine().applyPiConfigEnv(env, NewMainEngineRun(workflowData))
+	assert.JSONEq(t, `["--thinking=high","-m","fixed-model"]`, env["GH_AW_PI_BASELINE_ARGS"])
+	assert.NotContains(t, env["GH_AW_PI_ARGS"], "fixed-model")
+	assert.NotContains(t, env["GH_AW_PI_ARGS"], "--thinking=high")
 }
 
 func TestPiEngineUsesAgentErrorDetection(t *testing.T) {
@@ -675,18 +1010,18 @@ func TestPiEngine_GetExecutionSteps_AliasModelResolvedAtRuntime(t *testing.T) {
 	}{
 		{model: "copilot/opus", wantAlias: true},
 		{model: "copilot/claude-opus-5.5"},
-		{model: "copilot/auto"},
+		{model: "copilot/auto", wantAlias: true},
 	} {
 		t.Run(tt.model, func(t *testing.T) {
 			workflowData := &WorkflowData{
-				Name:               "test-pi-alias",
-				Model:              tt.model,
-				ModelMappings:      BuiltinModelAliases(),
-				EngineConfig:       &EngineConfig{ID: "pi"},
-				ParsedTools:        NewTools(map[string]any{}),
-				NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+				DisplayName: "test-pi-alias",
+				Model:       tt.model,
+				Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+				ModelPolicy: modelpolicy.Resolved{Aliases: BuiltinModelAliases()},
+				Engine:      &EngineConfig{ID: "pi"},
+				Tools:       NewTools(map[string]any{}),
 			}
-			steps := NewPiEngine().GetExecutionSteps(workflowData, "/tmp/gh-aw/agent-stdio.log")
+			steps := NewPiEngine().GetExecutionSteps(NewMainEngineRun(workflowData), "/tmp/gh-aw/agent-stdio.log")
 			require.Len(t, steps, 1)
 			stepText := strings.Join(steps[0], "\n")
 			modelID := strings.TrimPrefix(tt.model, "copilot/")

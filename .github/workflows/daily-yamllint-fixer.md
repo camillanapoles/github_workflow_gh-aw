@@ -99,6 +99,7 @@ steps:
       pip3 install yamllint==1.38.0 --quiet
       yamllint --version
 imports:
+  - shared/reporting.md
   - shared/pr-safe-output-defaults.md
   - shared/otlp.md
 sandbox:
@@ -110,7 +111,7 @@ evals:
   - id: pr_created_or_noop
     question: Was a pull request created with Go generator fixes for yamllint issues, or was noop used when no issues required changes?
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 ---
 
 # Daily yamllint Fixer

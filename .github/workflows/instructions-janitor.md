@@ -29,6 +29,8 @@ safe-outputs:
 description: Packs instruction execution contracts into the first 7500 UTF-8 bytes, removes duplication, and keeps topic files focused
 emoji: 🧹
 model: router/balanced
+model-routing:
+  adaptive: true
 engine:
   id: claude
   model-provider: github
@@ -40,7 +42,7 @@ tools:
   - cat .github/aw/*.md
   - wc -l .github/aw/*.md
   - wc -c .github/aw/*.md
-  - "python3 scripts/check-instruction-prefixes.py *"
+  - "python3 scripts/check-instruction-prefixes.py:*"
   - "git log --since=\"*\" --pretty=format:\"%h %s\" -- docs/ .github/aw/"
   - "git log --since=\"*\" --name-only --pretty=format:\"%h %s\" -- docs/ .github/aw/"
   - "git diff *..HEAD -- docs/ .github/aw/"
@@ -60,6 +62,8 @@ evals:
     question: When a patch addresses duplicated guidance, does it replace repeated rules with references to a single focused canonical location? Return UNKNOWN when no duplication cleanup is proposed.
   - id: prefix-contract-preserved
     question: For edited instructions, are objective, mandatory constraints, task routes, verification and stop conditions actionable within the first 7500 UTF-8 bytes, with preserved semantics and early links to required detail? Return UNKNOWN when no edits are proposed.
+features:
+  system-prompt: lazy
 ---
 
 # Instructions Janitor

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/checkout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,9 +33,9 @@ func TestRuntimeCheckoutMaxReposParsing(t *testing.T) {
 	require.ErrorContains(t, err, "checkout.max-repos requires checkout.allowed-repos")
 	for _, limit := range []int{0, -1} {
 		_, err := NewCompiler().CompileToYAML(&WorkflowData{
-			CheckoutConfigs: []*CheckoutConfig{{
+			Checkout: checkout.Resolved{Entries: []*CheckoutConfig{{
 				Repository: "${{ vars.REPOS }}", Path: "targets", PathExplicit: true, Multi: true, AllowedRepos: []string{"org/*"}, MaxRepos: &limit,
-			}},
+			}}},
 		}, filepath.Join(t.TempDir(), "worker.md"))
 		require.ErrorContains(t, err, "checkout.max-repos must be a positive integer")
 	}
@@ -49,14 +50,14 @@ func TestRuntimeCheckoutMaxReposMerging(t *testing.T) {
 			if limit != 0 {
 				cfg.MaxRepos = &limit
 			} else {
-				limit = defaultCheckoutMaxRepos
+				limit = checkout.DefaultMaxRepos
 			}
 			expected = min(expected, limit)
 			configs = append(configs, cfg)
 		}
 		manager := NewCheckoutManager(configs)
-		require.Len(t, manager.ordered, 1)
-		assert.Equal(t, expected, manager.ordered[0].maxRepos, "merged entries must not broaden the effective cap")
+		require.Len(t, manager.merged.Ordered, 1)
+		assert.Equal(t, expected, manager.merged.Ordered[0].MaxRepos, "merged entries must not broaden the effective cap")
 	}
 }
 
@@ -136,7 +137,7 @@ func TestCompileRuntimeCheckoutRequiresAllowlist(t *testing.T) {
 			_, err = NewCompiler().ParseWorkflowString(content, file)
 			require.ErrorContains(t, err, "requires checkout.allowed-repos")
 			_, err = NewCompiler().CompileToYAML(&WorkflowData{
-				CheckoutConfigs: []*CheckoutConfig{{Multi: true, Repository: "${{ vars.REPOS }}", Path: "targets", PathExplicit: true}},
+				Checkout: checkout.Resolved{Entries: []*CheckoutConfig{{Multi: true, Repository: "${{ vars.REPOS }}", Path: "targets", PathExplicit: true}}},
 			}, file)
 			require.ErrorContains(t, err, "requires checkout.allowed-repos")
 		})
@@ -191,9 +192,9 @@ func TestRuntimeCheckoutRejectsLFS(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "LFS endpoints can bypass allowed-repos")
 		_, err = NewCompiler().CompileToYAML(&WorkflowData{
-			CheckoutConfigs: []*CheckoutConfig{{
+			Checkout: checkout.Resolved{Entries: []*CheckoutConfig{{
 				Repository: repository, Path: "targets", PathExplicit: true, Multi: true, AllowedRepos: []string{"org/*"}, LFS: true,
-			}},
+			}}},
 		}, filepath.Join(t.TempDir(), "worker.md"))
 		require.ErrorContains(t, err, "LFS endpoints can bypass allowed-repos")
 	}
@@ -219,9 +220,9 @@ func TestRuntimeCheckoutRejectsSubmodules(t *testing.T) {
 		}
 		for _, submodules := range []string{"true", "recursive", "${{ inputs.submodules }}"} {
 			_, err := NewCompiler().CompileToYAML(&WorkflowData{
-				CheckoutConfigs: []*CheckoutConfig{{
+				Checkout: checkout.Resolved{Entries: []*CheckoutConfig{{
 					Repository: repository, Path: "targets", PathExplicit: true, Multi: true, AllowedRepos: []string{"org/*"}, Submodules: submodules,
-				}},
+				}}},
 			}, filepath.Join(t.TempDir(), "worker.md"))
 			require.ErrorContains(t, err, "submodule URLs can bypass allowed-repos")
 		}
@@ -257,11 +258,12 @@ func TestRuntimeCheckoutFailureOutputs(t *testing.T) {
 	}
 	expected := "${{ steps.checkout-validate-1.outputs.checkout_error || steps.checkout-validate-2.outputs.checkout_error }}"
 	assert.Equal(t, expected, dynamicCheckoutFailureOutput(configs))
-	assert.Equal(t, expected, NewCompiler().buildMainJobOutputs(&WorkflowData{CheckoutConfigs: configs})["checkout_error"])
+	builder := NewCompiler()
+	assert.Equal(t, expected, builder.buildMainJobOutputs(builder.engineBinding, &WorkflowData{Checkout: checkout.Resolved{Entries: configs}})["checkout_error"])
 	assert.Empty(t, dynamicCheckoutFailureOutput(nil))
 	assert.Empty(t, dynamicCheckoutFailureOutput(configs[:1]))
 	assert.Equal(t, []string{"          GH_AW_CHECKOUT_ERROR: ${{ needs.worker.outputs.checkout_error }}\n"},
-		buildDynamicCheckoutFailureEnv(&WorkflowData{CheckoutConfigs: configs}, "worker"))
+		buildDynamicCheckoutFailureEnv(&WorkflowData{Checkout: checkout.Resolved{Entries: configs}}, "worker"))
 	assert.Empty(t, buildDynamicCheckoutFailureEnv(&WorkflowData{}, "worker"))
 }
 
@@ -337,9 +339,9 @@ Process each selected repository under targets.
 	yaml := string(lock)
 	assert.Contains(t, yaml, `GH_AW_DYNAMIC_REPOSITORIES: "${{ vars.WORKER_REPOS }}"`)
 	assert.Contains(t, yaml, "checkout_dynamic.cjs")
-	assert.Equal(t, 2, strings.Count(yaml, "uses: ./.gh-aw/checkouts/0"), "agent and safe_outputs must share checkout layout")
-	assert.Equal(t, 6, strings.Count(yaml, `GH_AW_DYNAMIC_MAX_REPOS: "3"`), "preparation, checkout and finalization in both jobs must share the cap")
-	assert.Equal(t, 6, strings.Count(yaml, `GH_AW_DYNAMIC_ALLOW_PRIVATE_REPOS: "true"`), "agent and safe_outputs must enforce the same private-repository policy")
+	assert.Equal(t, 3, strings.Count(yaml, "uses: ./.gh-aw/checkouts/0"), "agent, detection and safe_outputs must share checkout layout")
+	assert.Equal(t, 9, strings.Count(yaml, `GH_AW_DYNAMIC_MAX_REPOS: "3"`), "preparation, checkout and finalization in all three jobs must share the cap")
+	assert.Equal(t, 9, strings.Count(yaml, `GH_AW_DYNAMIC_ALLOW_PRIVATE_REPOS: "true"`), "agent, detection and safe_outputs must enforce the same private-repository policy")
 	assert.NotContains(t, yaml, "repository: ${{ vars.WORKER_REPOS }}")
 	assert.Equal(t, 2, strings.Count(yaml, "checkout_error: ${{ steps.checkout-validate-0.outputs.checkout_error }}"))
 	assert.Contains(t, yaml, "GH_AW_CHECKOUT_ERROR: ${{ needs.agent.outputs.checkout_error || needs.safe_outputs.outputs.checkout_error }}")
@@ -355,8 +357,8 @@ func TestRuntimeCheckoutAllowlistMerging(t *testing.T) {
 		{Repository: "${{ inputs.repos }}", Path: "targets", Multi: true, AllowedRepos: []string{"org/a"}},
 		{Repository: "${{ inputs.repos }}", Path: "targets", Multi: true, AllowedRepos: []string{"org/*"}},
 	})
-	require.Len(t, manager.ordered, 1)
-	assert.Equal(t, []string{"org/a"}, manager.ordered[0].allowedRepos, "imports must not broaden the main workflow's allowlist")
+	require.Len(t, manager.merged.Ordered, 1)
+	assert.Equal(t, []string{"org/a"}, manager.merged.Ordered[0].AllowedRepos, "imports must not broaden the main workflow's allowlist")
 }
 
 func TestRuntimeCheckoutAllowedRepoPatterns(t *testing.T) {

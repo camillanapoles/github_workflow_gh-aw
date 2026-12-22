@@ -9,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
 )
 
 // TestActionModeValidation tests the ActionMode type validation
@@ -68,22 +70,22 @@ func TestCompilerActionModeDefault(t *testing.T) {
 func TestCompilerSetActionMode(t *testing.T) {
 	compiler := NewCompiler(WithVersion("1.0.0"))
 
-	compiler.SetActionMode(ActionModeRelease)
+	compiler.actionMode = ActionModeRelease
 	if compiler.GetActionMode() != ActionModeRelease {
 		t.Errorf("Expected action mode release, got %s", compiler.GetActionMode())
 	}
 
-	compiler.SetActionMode(ActionModeDev)
+	compiler.actionMode = ActionModeDev
 	if compiler.GetActionMode() != ActionModeDev {
 		t.Errorf("Expected action mode dev, got %s", compiler.GetActionMode())
 	}
 
-	compiler.SetActionMode(ActionModeScript)
+	compiler.actionMode = ActionModeScript
 	if compiler.GetActionMode() != ActionModeScript {
 		t.Errorf("Expected action mode script, got %s", compiler.GetActionMode())
 	}
 
-	compiler.SetActionMode(ActionModeAction)
+	compiler.actionMode = ActionModeAction
 	if compiler.GetActionMode() != ActionModeAction {
 		t.Errorf("Expected action mode action, got %s", compiler.GetActionMode())
 	}
@@ -155,8 +157,8 @@ Test workflow with dev mode.
 
 	// Compile with dev mode (default)
 	compiler := NewCompiler(WithVersion("1.0.0"))
-	compiler.SetActionMode(ActionModeDev)
-	compiler.SetNoEmit(false)
+	compiler.actionMode = ActionModeDev
+	compiler.noEmit = false
 
 	if err := compiler.CompileWorkflow(workflowPath); err != nil {
 		t.Fatalf("Compilation failed: %v", err)
@@ -212,7 +214,7 @@ Test workflow with script mode.
 
 	// Compile with script mode (will be overridden by feature flag)
 	compiler := NewCompiler(WithVersion("1.0.0"))
-	compiler.SetNoEmit(false)
+	compiler.noEmit = false
 
 	if err := compiler.CompileWorkflow(workflowPath); err != nil {
 		t.Fatalf("Compilation failed: %v", err)
@@ -233,9 +235,9 @@ Test workflow with script mode.
 		t.Error("Expected 'repository: github/gh-aw' in checkout step for script mode")
 	}
 
-	// 2. Checkout should target path: /tmp/gh-aw/actions-source
-	if !strings.Contains(lockStr, "path: /tmp/gh-aw/actions-source") {
-		t.Error("Expected 'path: /tmp/gh-aw/actions-source' in checkout step for script mode")
+	// 2. Checkout should target a private path outside the shared runtime tree.
+	if !strings.Contains(lockStr, "path: ${{ runner.temp }}/gh-aw-actions-source-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ strategy.job-index }}") {
+		t.Error("Expected an invocation-private actions checkout path in script mode")
 	}
 
 	// 3. Checkout should use shallow clone (fetch-depth: 1)
@@ -244,8 +246,11 @@ Test workflow with script mode.
 	}
 
 	// 4. Setup step should run bash script instead of using "uses:"
-	if !strings.Contains(lockStr, "bash /tmp/gh-aw/actions-source/actions/setup/setup.sh") {
+	if !strings.Contains(lockStr, `bash "${GH_AW_ACTIONS_SOURCE_DIR}/actions/setup/setup.sh"`) {
 		t.Error("Expected setup script to run bash directly in script mode")
+	}
+	if !strings.Contains(lockStr, "Setup Node.js for gh-aw setup") || !strings.Contains(lockStr, "node-version: "+string(constants.DefaultNodeVersion)) {
+		t.Error("Expected Node.js to be provisioned before setup in script mode")
 	}
 
 	// 5. Setup step should have INPUT_DESTINATION environment variable
@@ -270,7 +275,7 @@ Test workflow with script mode.
 	}
 
 	// 9. Cleanup step should be generated for script mode (mirrors post.js)
-	if !strings.Contains(lockStr, "bash /tmp/gh-aw/actions-source/actions/setup/clean.sh") {
+	if !strings.Contains(lockStr, `bash "${GH_AW_ACTIONS_SOURCE_DIR}/actions/setup/clean.sh"`) {
 		t.Error("Expected 'Clean Scripts' step with clean.sh in script mode")
 	}
 
@@ -355,7 +360,7 @@ func TestVersionToGitRef(t *testing.T) {
 // caller's repo which has no actions/ directory.
 func TestCheckoutActionsFolderDevModeHasRepository(t *testing.T) {
 	compiler := NewCompiler(WithVersion("dev"))
-	compiler.SetActionMode(ActionModeDev)
+	compiler.actionMode = ActionModeDev
 
 	lines := compiler.generateCheckoutActionsFolder(nil)
 	combined := strings.Join(lines, "")
@@ -387,7 +392,7 @@ func TestCheckoutActionsFolderDevModeAlwaysEmitsCheckout(t *testing.T) {
 	for _, version := range versions {
 		t.Run(version, func(t *testing.T) {
 			compiler := NewCompiler(WithVersion(version))
-			compiler.SetActionMode(ActionModeDev)
+			compiler.actionMode = ActionModeDev
 
 			lines := compiler.generateCheckoutActionsFolder(nil)
 			if lines == nil {
@@ -424,7 +429,7 @@ func TestResolveSetupActionReferenceActionModeDevVersion(t *testing.T) {
 // TestCheckoutActionsFolderActionModeNoCheckout verifies that action mode does not generate a checkout step
 func TestCheckoutActionsFolderActionModeNoCheckout(t *testing.T) {
 	compiler := NewCompiler(WithVersion("v1.2.3"))
-	compiler.SetActionMode(ActionModeAction)
+	compiler.actionMode = ActionModeAction
 
 	lines := compiler.generateCheckoutActionsFolder(nil)
 	if len(lines) > 0 {
@@ -453,14 +458,14 @@ Test workflow with action mode.
 	}
 
 	compiler := NewCompiler(WithVersion("v1.2.3"))
-	compiler.SetActionMode(ActionModeAction)
-	compiler.SetNoEmit(false)
+	compiler.actionMode = ActionModeAction
+	compiler.noEmit = false
 	const setupSHA = "0123456789abcdef0123456789abcdef01234567"
-	compiler.actionCache = NewActionCache(tempDir)
+	compiler.actionCache = actioncache.NewActionCache(tempDir)
 	if !compiler.actionCache.Set("github/gh-aw-actions/setup", "v1.2.3", setupSHA) {
 		t.Fatal("Failed to seed setup action pin")
 	}
-	compiler.actionResolver = NewActionResolver(compiler.actionCache)
+	compiler.actionResolver = actioncache.NewActionResolver(compiler.actionCache)
 
 	if err := compiler.CompileWorkflow(workflowPath); err != nil {
 		t.Fatalf("Compilation failed: %v", err)
@@ -516,4 +521,23 @@ func TestResolveSetupActionReferenceActionModeWithResolver(t *testing.T) {
 			t.Errorf("expected 'github/gh-aw-actions/setup@v1.0.0', got %q", ref)
 		}
 	})
+}
+
+type recordingSHAResolver struct{ calls int }
+
+func (r *recordingSHAResolver) ResolveSHA(context.Context, string, string) (string, error) {
+	r.calls++
+	return "", errors.New("unexpected resolution")
+}
+
+func TestResolveSetupActionReferenceFullSHATagSkipsResolver(t *testing.T) {
+	const sha = "d07a5b1faab1b49fe2a841f847c519f03a53eb71"
+	resolver := &recordingSHAResolver{}
+	ref := ResolveSetupActionReference(context.Background(), ActionModeAction, "v1.0.0", sha, resolver)
+	if want := "github/gh-aw-actions/setup@" + sha + " # " + sha; ref != want {
+		t.Errorf("expected %q, got %q", want, ref)
+	}
+	if resolver.calls != 0 {
+		t.Errorf("a full-SHA tag must not be resolved (and cached as an identity pin), got %d calls", resolver.calls)
+	}
 }

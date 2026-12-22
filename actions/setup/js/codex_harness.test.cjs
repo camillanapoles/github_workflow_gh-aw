@@ -16,6 +16,7 @@ const {
   isRateLimitError,
   isTokenPerMinuteRateLimitError,
   isAuthenticationFailedError,
+  isCodexSessionProgress,
   isMissingApiKeyError,
   isServerError,
   isInvalidModelError,
@@ -127,7 +128,7 @@ function runHarnessFixture(script, { prompt = "fix the bug", args = [], env = {}
     const reflectPreload = path.join(dir, "reflect-fixture.cjs");
     fs.writeFileSync(
       reflectPreload,
-      `const fs=require("fs");const path=require("path");const reflect=require(${JSON.stringify(require.resolve("./awf_reflect.cjs"))});const data=${JSON.stringify(reflectData)};reflect.fetchAWFReflect=async()=>{fs.mkdirSync(path.dirname(reflect.AWF_REFLECT_OUTPUT_PATH),{recursive:true});fs.writeFileSync(reflect.AWF_REFLECT_OUTPUT_PATH,JSON.stringify(data));return {ok:${reflectOk},reflectData:data};};`
+      `const fs=require("fs");const path=require("path");const reflect=require(${JSON.stringify(require.resolve("./awf_reflect.cjs"))});reflect.AWF_REFLECT_OUTPUT_PATH=${JSON.stringify(path.join(dir, "awf-reflect.json"))};const data=${JSON.stringify(reflectData)};reflect.fetchAWFReflect=async()=>{fs.mkdirSync(path.dirname(reflect.AWF_REFLECT_OUTPUT_PATH),{recursive:true});fs.writeFileSync(reflect.AWF_REFLECT_OUTPUT_PATH,JSON.stringify(data));return {ok:${reflectOk},reflectData:data};};`
     );
     childEnv.NODE_OPTIONS = `${childEnv.NODE_OPTIONS || ""} --require=${JSON.stringify(reflectPreload)}`;
   }
@@ -146,15 +147,74 @@ function runHarnessFixture(script, { prompt = "fix the bug", args = [], env = {}
         .map(line => JSON.parse(line))
     : [];
   const telemetryPath = path.join(childEnv.GH_AW_HARNESS_TELEMETRY_DIR, "harness_retry.json");
-  return { result, calls, harnessRetry: fs.existsSync(telemetryPath) ? JSON.parse(fs.readFileSync(telemetryPath, "utf8")) : null };
+  return { result, calls, reflectPath: path.join(dir, "awf-reflect.json"), harnessRetry: fs.existsSync(telemetryPath) ? JSON.parse(fs.readFileSync(telemetryPath, "utf8")) : null };
 }
 
 describe("codex_harness.cjs", () => {
+  describe("successful main-session progress", () => {
+    it.each([
+      { type: "thread.started" },
+      { type: "item.completed", item: { type: "error", message: "Authentication failed (Request ID: abc)" } },
+      { type: "item.completed", item: { type: "user_message", text: "Please fix this" } },
+      { type: "item.completed", item: { type: "todo_list", items: [] } },
+      { type: "item.completed", item: { type: "command_execution", exit_code: 1 } },
+      { type: "item.completed", item: { type: "mcp_tool_call", status: "completed", result: { isError: true } } },
+      { type: "item.completed", item: { type: "mcp_tool_call", status: "pending" } },
+      { type: "item.completed", item: { type: "collab_tool_call", status: "completed" } },
+      { type: "item.completed", parent_thread_id: "main", item: { type: "agent_message", text: "Subagent output" } },
+      { type: "item.completed", item: { type: "agent_message", error: "Runtime failure" } },
+    ])("does not count metadata, diagnostics, or failed work: %j", event => {
+      expect(isCodexSessionProgress(event)).toBe(false);
+    });
+
+    it.each([
+      { type: "turn.completed" },
+      { type: "item.completed", item: { type: "agent_message", text: "Working" } },
+      { type: "item.completed", item: { type: "reasoning", text: "Planning the fix" } },
+      { type: "item.completed", item: { type: "command_execution", exit_code: 0 } },
+      { type: "item.completed", item: { type: "mcp_tool_call", status: "completed" } },
+    ])("counts successful model/tool work: %j", event => {
+      expect(isCodexSessionProgress(event)).toBe(true);
+    });
+  });
+
+  it.each(["error", "user_message"])("does not retry startup authentication after an %s completion", itemType => {
+    const message = "Authentication failed (Request ID: abc)";
+    const { result, calls } = runHarnessFixture(`
+if (process.argv.includes("resume")) process.exit(0);
+console.log(JSON.stringify({type:"thread.started",thread_id:"12345678-1234-1234-1234-123456789abc"}));
+console.log(JSON.stringify({type:"item.completed",item:{id:"diagnostic",type:${JSON.stringify(itemType)},message:${JSON.stringify(message)},text:${JSON.stringify(message)}}}));
+console.log(JSON.stringify({type:"error",message:${JSON.stringify(message)}}));
+process.exit(1);`);
+    expect(result.status, result.stderr).toBe(1);
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([
+    { progress: true, challenge: true, retries: true },
+    { progress: true, challenge: false, retries: true },
+    { progress: false, challenge: false, retries: false },
+  ])("only stops on first-attempt credential errors before Codex progress: %j", ({ progress, challenge, retries }) => {
+    const threadId = "12345678-1234-1234-1234-123456789abc";
+    const message = challenge ? "Authentication failed: unexpected status 403 Forbidden: <html>Blocked</html>" : "Authentication failed (Request ID: abc)";
+    const { result, calls } = runHarnessFixture(`
+if (process.argv.includes("resume")) process.exit(0);
+console.log(JSON.stringify({type:"thread.started", thread_id:${JSON.stringify(threadId)}}));
+if (${progress}) console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",id:"1",text:"Working"}}));
+console.log(JSON.stringify({type:"error",message:${JSON.stringify(message)}}));
+process.exit(1);`);
+    expect(result.status, result.stderr).toBe(retries ? 0 : 1);
+    expect(calls).toHaveLength(retries ? 2 : 1);
+    if (retries) expect(calls[1].args).toEqual(expect.arrayContaining(["resume", threadId]));
+    expect(result.stderr).toContain(`isAuthenticationFailedError=${!challenge}`);
+  });
+
   it.each([
     ["1", "2000", 2, "rate_limit_error", true],
     ["245", "60000", 1, "rate_limit_wait_exceeded", true],
-    ["245", "60000", 2, null, false],
-  ])("honors Retry-After=%s within cap=%s, attempts=%i, class=%s, GitHub=%s", (delay, cap, attempts, failureClass, github) => {
+    ["1", "2000", 2, "rate_limit_error", false],
+    ["245", "60000", 1, "rate_limit_wait_exceeded", false],
+  ])("honors Retry-After=%s within timeout budget, backoff cap=%s, attempts=%i, class=%s, GitHub=%s", (delay, cap, attempts, failureClass, github) => {
     const { result, calls, harnessRetry } = runHarnessFixture(
       `
         const attempts = fs.readFileSync(process.env.CODEX_HARNESS_STUB_CALLS, "utf8").trim().split("\\n").length;
@@ -164,13 +224,13 @@ describe("codex_harness.cjs", () => {
           process.exit(1);
         }
       `,
-      { env: { GH_AW_HARNESS_MAX_DELAY_MS: cap, GH_AW_LLM_PROVIDER: github ? "github" : "openai", ...(github ? { GH_AW_MODEL_AGENT_CODEX: "copilot/gpt-5" } : {}) } }
+      { env: { GH_AW_HARNESS_MAX_DELAY_MS: cap, GH_AW_TIMEOUT_MINUTES: "2", GH_AW_LLM_PROVIDER: github ? "github" : "openai", ...(github ? { GH_AW_MODEL_AGENT_CODEX: "copilot/gpt-5" } : {}) } }
     );
     expect(result.status, result.stderr).toBe(attempts === 2 ? 0 : 1);
     expect(calls).toHaveLength(attempts);
     if (failureClass) expect(harnessRetry.attempt_results[0].failure_classes).toEqual([failureClass]);
     else expect(harnessRetry.attempt_results[0].failure_classes || []).not.toContain("rate_limit_wait_exceeded");
-    if (attempts === 2) expect(harnessRetry.attempt_results[1].backoff_ms).toBe(github ? 1000 : 1);
+    if (attempts === 2) expect(harnessRetry.attempt_results[1].backoff_ms).toBe(1000);
   });
 
   it("does not use tool output as Retry-After timing evidence", () => {
@@ -232,12 +292,13 @@ describe("codex_harness.cjs", () => {
     const config = 'model_provider = "openai-proxy"\n[model_providers.openai-proxy]\nbase_url = "http://172.30.0.30:10000"\nwire_api = "responses"\nrequires_openai_auth = false\n';
 
     it("runs without API keys through the configured Entra proxy", () => {
-      const { result, calls } = runHarnessFixture(
+      const { result, calls, reflectPath } = runHarnessFixture(
         'const config=fs.readFileSync(process.env.CODEX_HOME+"/config.toml","utf8");if(process.env.CODEX_API_KEY||process.env.OPENAI_API_KEY||config.includes("env_key")||!config.includes("http://api-proxy:10000"))process.exitCode=1;',
         { env, reflectData: { endpoints: [endpoint] }, config }
       );
       expect(result.status).toBe(0);
       expect(calls).toHaveLength(1);
+      expect(JSON.parse(fs.readFileSync(reflectPath, "utf8"))).toEqual({ endpoints: [endpoint] });
     });
 
     describe("OpenAI WIF", () => {
@@ -261,9 +322,20 @@ describe("codex_harness.cjs", () => {
         expect(hasCodexOIDCProxy({ endpoints: [endpoint] }, { ...env, GH_AW_CODEX_OIDC_AUTH: "" }, "openai")).toBe(false);
         expect(hasCodexOIDCProxy({ endpoints: [endpoint] }, env, "azure")).toBe(false);
       });
+
+      it.each([undefined, "static-key", "github-oidc/azure"])("refuses to spawn without verified OpenAI WIF authentication (%s)", authType => {
+        const reflectedEndpoint = { ...endpoint };
+        if (authType === undefined) delete reflectedEndpoint.auth_type;
+        else reflectedEndpoint.auth_type = authType;
+        const { result, calls } = runHarnessFixture("", { env, reflectData: { endpoints: [reflectedEndpoint] }, config });
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("OpenAI WIF requires a configured OpenAI AWF proxy");
+        expect(calls).toHaveLength(0);
+      });
     });
 
     it.each([
+      ["missing auth metadata", { provider: "openai", configured: true, port: 10000, models_url: "http://api-proxy:10000/v1/models", models: ["gpt-5.4"] }],
       ["unconfigured", { ...endpoint, configured: false }],
       ["static key", { ...endpoint, auth_type: "static-key" }],
       ["other OIDC provider", { ...endpoint, auth_type: "github-oidc/gcp" }],
@@ -365,9 +437,9 @@ describe("codex_harness.cjs", () => {
     });
 
     it("workflow-defined alias overrides built-in", async () => {
-      const reflect = reflectFixtures.withCopilotModels(["claude-opus-6"]);
-      expect(await resolve("opus", reflect)).toBe("claude-opus-6");
-      expect(await resolve("opus", withAliases(reflect, { opus: ["copilot/claude-opus-5*"] }))).toBe("claude-opus-5.5");
+      const reflect = reflectFixtures.ddgReflect();
+      expect(await resolve("gpt-5", reflect)).toBe("gpt-5.6-luna");
+      expect(await resolve("gpt-5", withAliases(reflect, { "gpt-5": ["copilot/gpt-5.3*"] }))).toBe("gpt-5.3-codex");
     });
 
     // Incomplete discovery is derived from the recorded file (models_fetch_complete: false,
@@ -381,6 +453,13 @@ describe("codex_harness.cjs", () => {
       };
       await expect(resolve("copilot/gpt-5.6", reflectFixtures.incompleteDiscovery(), { refetchReflectData })).rejects.toMatchObject({ name: "ModelAliasResolutionError", reason: "catalog_unavailable" });
       expect(refetches).toBe(1);
+    });
+
+    it("preserves catalogue error context when refetch returns no data", async () => {
+      const reflectData = reflectFixtures.incompleteDiscovery();
+      const refetchReflectData = vi.fn(async () => null);
+      await expect(resolve("copilot/gpt-5.6", reflectData, { refetchReflectData })).rejects.toMatchObject({ reason: "catalog_unavailable", reflectData });
+      expect(refetchReflectData).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -429,6 +508,37 @@ describe("codex_harness.cjs", () => {
       expect(result.selection).toMatchObject({ endpoint: "/responses", selected_endpoint: "/chat/completions" });
     });
 
+    it.each([
+      ["/responses", "/responses", null],
+      ["/responses", "/chat/completions", "not supported by this engine"],
+      ["/chat/completions", "/responses", "not configured in apiProxy.routing.endpoints"],
+    ])("binds routed Codex to the selected endpoint only when compatible (configured %s, selected %s)", (configuredEndpoint, endpoint, error) => {
+      const dir = makeHarnessTempDir("constrained-routing-");
+      const awfConfigPath = path.join(dir, "effective-awf.json");
+      fs.writeFileSync(awfConfigPath, JSON.stringify({ apiProxy: { routing: { endpoints: [configuredEndpoint] } } }));
+      const reflect = {
+        ...reflectData,
+        endpoints: [{ ...reflectData.endpoints[0], routing_models: [{ model_id: "gpt-5.6-sol", candidate_metadata_complete: true, supported_endpoints: ["/chat/completions", "/responses"] }] }],
+        routing: { ...reflectData.routing, selection: { ...reflectData.routing.selection, endpoint } },
+      };
+      const { result, calls } = runHarnessFixture("process.exit(0);", {
+        env: { ...COPILOT_ROUTING_ENV, GH_AW_MODEL_ROUTING: "1", GH_AW_TMP_DIR: dir, GH_AW_AWF_CONFIG_PATH: awfConfigPath },
+        reflectData: reflect,
+      });
+      const outcome = JSON.parse(fs.readFileSync(path.join(dir, "agent", "awf-routing-outcome.json"), "utf8"));
+      if (error) {
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(`selected endpoint ${endpoint}, which is ${error}; refusing to start Codex`);
+        expect(calls).toHaveLength(0);
+        expect(outcome).toMatchObject({ status: "rejected", failure_code: "unsupported_endpoint" });
+      } else {
+        expect(result.status, result.stderr).toBe(0);
+        expect(calls).toHaveLength(1);
+        expect(calls[0].args).toContain("gpt-5.6-sol");
+        expect(outcome).toMatchObject({ status: "selected", endpoint, selected_endpoint: endpoint });
+      }
+    });
+
     it("drops fixed model and reasoning-effort configuration", () => {
       const args = removeCodexRoutingOverrides(["exec", "-m", "fixed", "-c", 'model_reasoning_effort="low"', "--json"]);
       expect(args).toEqual(["exec", "--json"]);
@@ -437,12 +547,14 @@ describe("codex_harness.cjs", () => {
 
     // Derived fixtures: the recorded /reflect from run 38945917145 (routing: null) with an
     // added selected routing block for gpt-5.6-luna, which advertises none..max there.
-    const runRoutedHarness = effort => {
+    const runRoutedHarness = (effort, awfConfigText, reflectData = reflectFixtures.withRoutingSelection("gpt-5.6-luna", effort)) => {
       const dir = makeHarnessTempDir("routed-effort-");
+      const awfConfigPath = path.join(dir, "awf-config.json");
+      if (awfConfigText !== undefined) fs.writeFileSync(awfConfigPath, awfConfigText);
       const { result, calls } = runHarnessFixture("process.exit(0);", {
         args: ["--model", "fixed-model", "-c", 'model_reasoning_effort="low"'],
-        env: { GH_AW_MODEL_ROUTING: "1", GH_AW_MODEL_AGENT_CODEX: "fixed-model", GH_AW_LLM_PROVIDER: "github", GH_AW_TMP_DIR: dir },
-        reflectData: reflectFixtures.withRoutingSelection("gpt-5.6-luna", effort),
+        env: { GH_AW_MODEL_ROUTING: "1", GH_AW_MODEL_AGENT_CODEX: "fixed-model", GH_AW_LLM_PROVIDER: "github", GH_AW_TMP_DIR: dir, GH_AW_AWF_CONFIG_PATH: awfConfigPath },
+        reflectData,
       });
       const outcomePath = path.join(dir, "agent", "awf-routing-outcome.json");
       const outcome = fs.existsSync(outcomePath) ? JSON.parse(fs.readFileSync(outcomePath, "utf8")) : null;
@@ -486,6 +598,21 @@ describe("codex_harness.cjs", () => {
       expect(result.stderr).toContain("unsupported reasoning effort ultra; refusing to start Codex");
       expect(calls).toHaveLength(0);
       expect(outcome).toMatchObject({ status: "rejected", failure_code: "unsupported_effort", detail: "AWF /reflect returned unsupported reasoning effort ultra" });
+    });
+
+    it("records a launch rejection when the effective AWF config is unreadable", () => {
+      const { result, calls, outcome } = runRoutedHarness("high", "{");
+      expect(result.status).toBe(1);
+      expect(calls).toHaveLength(0);
+      expect(result.stderr).toContain("refusing to start Codex");
+      expect(outcome).toMatchObject({ status: "rejected", failure_code: "invalid_selection", detail: expect.stringContaining("Cannot read AWF config for Codex model routing") });
+    });
+
+    it("reports the AWF routing failure even when the effective config is malformed", () => {
+      const { result, calls, outcome } = runRoutedHarness("high", "{", { routing: { status: "failed", failure_code: "no_route" } });
+      expect(result.status).toBe(1);
+      expect(calls).toHaveLength(0);
+      expect(outcome).toMatchObject({ status: "failed", failure_code: "no_route", detail: "AWF model routing is failed (no_route)" });
     });
 
     describe("native OpenAI routing", () => {
@@ -869,6 +996,37 @@ fs.appendFileSync(process.env.GH_AW_SAFE_OUTPUTS, JSON.stringify(item) + "\\n");
       expect(item).toMatchObject({ type: "report_incomplete", reason: "infrastructure_error" });
       expect(item.details).toMatch(/^Codex run stopped by a runtime guard\./);
       expect(item.details).toContain("Codex reached the soft execution deadline");
+    });
+
+    it("ignores tool output errors when classifying soft-deadline failures", () => {
+      const toolDir = makeHarnessTempDir("codex-soft-deadline-tool-output-");
+      const { result: toolResult } = runHarnessFixture(
+        `console.log(JSON.stringify({type:"item.completed",item:{type:"command_execution",aggregated_output:"503 Service Unavailable"}}));process.on("SIGTERM",()=>process.exit(1));setInterval(()=>{},1000);`,
+        {
+          env: {
+            GH_AW_TIMEOUT_MINUTES: "0.04",
+            GH_AW_HARNESS_TELEMETRY_DIR: toolDir,
+            GH_AW_SAFE_OUTPUTS: "",
+          },
+        }
+      );
+      expect(toolResult.status).toBe(1);
+      const toolRetry = JSON.parse(fs.readFileSync(path.join(toolDir, "harness_retry.json"), "utf8"));
+      expect(toolRetry.attempt_results[0].failure_classes).toEqual(["runtime_guard", "agent_time_limit_exceeded"]);
+    });
+
+    it("preserves native error items when classifying soft-deadline failures", () => {
+      const errorItemDir = makeHarnessTempDir("codex-soft-deadline-error-item-");
+      const { result: errorItemResult } = runHarnessFixture(`console.log(JSON.stringify({type:"item.completed",item:{type:"error",message:"503 Service Unavailable"}}));process.on("SIGTERM",()=>process.exit(1));setInterval(()=>{},1000);`, {
+        env: {
+          GH_AW_TIMEOUT_MINUTES: "0.04",
+          GH_AW_HARNESS_TELEMETRY_DIR: errorItemDir,
+          GH_AW_SAFE_OUTPUTS: "",
+        },
+      });
+      expect(errorItemResult.status).toBe(1);
+      const errorItemRetry = JSON.parse(fs.readFileSync(path.join(errorItemDir, "harness_retry.json"), "utf8"));
+      expect(errorItemRetry.attempt_results[0].failure_classes).toEqual(expect.arrayContaining(["runtime_guard", "agent_time_limit_exceeded", "server_error"]));
     });
 
     it("requires a path for stdin prompt delivery", () => {
@@ -3008,5 +3166,633 @@ describe("Codex native sub-agent roles before spawn (github/gh-aw#70939)", () =>
     expect(records.filter(record => record.role !== "main")).toEqual([]);
     expect(rolesAtSpawn).toBeNull();
     expect(stagedAfter).toEqual(recordedAgents());
+  });
+});
+
+describe("Codex non-routed AWF POST /select-model tier selection", () => {
+  const { resolveCodexNonRoutedModelSelection } = require("./codex_harness.cjs");
+  const selectorReflect = {
+    endpoints: [{ provider: "openai", configured: true, models_url: "http://api-proxy:10000/v1/models", models: ["gpt-5.6-luna", "gpt-5.4"] }],
+    model_selector: { endpoint: "/select-model", method: "POST", supported_providers: ["openai", "copilot"] },
+  };
+
+  it.each([
+    { source: "the authored default", args: [], config: undefined, modelArgs: ["--model", "gpt-5.3-codex"] },
+    { source: "a CLI pin", args: ["--model", "gpt-5.6-sol"], config: undefined, modelArgs: ["--model", "gpt-5.6-sol"] },
+    { source: "a TOML pin", args: [], config: 'model = "gpt-5.6-sol"\n', modelArgs: [] },
+  ])("launches with $source without calling the selector when a default alias is authored", ({ args, config, modelArgs }) => {
+    const dir = makeHarnessTempDir("codex-default-alias-");
+    const preload = path.join(dir, "no-selector.cjs");
+    fs.writeFileSync(preload, 'globalThis.fetch = async () => { throw new Error("unexpected AWF selector request"); };\n');
+    const { result, calls } = runHarnessFixture("process.exit(0);", {
+      args,
+      config,
+      reflectData: {
+        ...selectorReflect,
+        endpoints: [{ provider: "copilot", configured: true, models: ["gpt-5.3-codex", "gpt-5.6-sol"] }],
+      },
+      env: {
+        AWF_REFLECT_ENABLED: "1",
+        GH_AW_PHASE: "agent",
+        GH_AW_LLM_PROVIDER: "github",
+        GH_AW_MODEL_AGENT_CODEX: "",
+        GH_AW_MODEL_ALIASES: JSON.stringify({ "": ["copilot/gpt-5.3-codex"] }),
+        GH_AW_TMP_DIR: dir,
+        GH_AW_AWF_CONFIG_PATH: path.join(dir, "missing-awf-config.json"),
+        NODE_OPTIONS: `--require=${JSON.stringify(preload)}`,
+      },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args).toEqual(["exec", "--json", ...modelArgs, "-"]);
+  });
+
+  it("calls POST /select-model without a gpt-* filter, replaces -m auto in place, and applies effort", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-select-model-"));
+    try {
+      let body = null;
+      const result = await resolveCodexNonRoutedModelSelection({
+        args: ["exec", "-m", "auto", "--skip-git-repo-check"],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl: async (_url, init) => {
+          body = JSON.parse(String(init?.body || "{}"));
+          return /** @type {any} */ {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: "selected", provider: "openai", wire_model: "gpt-5.6-luna", endpoint: "/responses", effort: "medium", tier: "standard", selection_source: "tier_fallback" }),
+          };
+        },
+        logger: () => {},
+      });
+      expect(body).toEqual({
+        provider: "openai",
+        endpoints: ["/responses"],
+        supported_efforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      });
+      expect(result.tierSelected).toBe(true);
+      expect(result.resolvedModel).toBe("gpt-5.6-luna");
+      expect(result.args).toEqual(["exec", "-c", 'model_reasoning_effort="medium"', "-m", "gpt-5.6-luna", "--skip-git-repo-check"]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { source: "workflow model", args: ["exec"], aliases: ["copilot/gpt-5.3-codex"], model: "gpt-5.3-codex", selectorCalls: 0 },
+    { source: "CLI model override", args: ["exec", "-m", "copilot/auto"], aliases: ["copilot/gpt-5.3-codex"], model: "gpt-5.3-codex", selectorCalls: 0 },
+    { source: "CLI auto with an explicit provider", args: ["exec", "-m", "copilot/auto"], aliases: ["copilot/gpt-5.3-codex", "openai/gpt-5.6-luna"], model: "gpt-5.6-luna", selectorCalls: 0, provider: "openai" },
+    { source: "restated built-in alias", args: ["exec"], aliases: ["copilot/auto", "large"], model: "gpt-5.6-luna", selectorCalls: 1 },
+  ])("launches Codex with the effective auto from $source", async ({ args, aliases, model, selectorCalls, provider = "github" }) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-auto-alias-"));
+    try {
+      const reflectData = { ...selectorReflect, endpoints: [...selectorReflect.endpoints, { provider: "copilot", configured: true, models: ["gpt-5.6-luna", "gpt-5.3-codex"] }] };
+      const fetchImpl = vi.fn(async () => Response.json({ status: "selected", provider: "copilot", wire_model: "gpt-5.6-luna", endpoint: "/responses", effort: null, tier: "standard", selection_source: "tier_fallback" }));
+      const result = await resolveCodexNonRoutedModelSelection({
+        args,
+        env: {
+          AWF_REFLECT_ENABLED: "1",
+          GH_AW_PHASE: "agent",
+          GH_AW_LLM_PROVIDER: provider,
+          GH_AW_LLM_PROVIDER_EXPLICIT: "1",
+          GH_AW_MODEL_AGENT_CODEX: args.length > 1 ? "gpt-5.6-luna" : "auto",
+          GH_AW_MODEL_ALIASES: JSON.stringify({ auto: aliases }),
+          GH_AW_TMP_DIR: tmpDir,
+        },
+        reflectData,
+        codexHome: tmpDir,
+        fetchImpl,
+        logger: () => {},
+      });
+      expect(fetchImpl).toHaveBeenCalledTimes(selectorCalls);
+      expect(result.resolvedModel).toBe(model);
+      expect(result.args).toEqual(["exec", args[1] || "--model", model]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves a concrete Codex --model when -c also names an authored auto alias", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-auto-alias-pin-"));
+    try {
+      const fetchImpl = vi.fn();
+      const pin = ["--model", "gpt-5.6-sol"];
+      const config = ["-c", 'model="auto"'];
+      for (const flags of [
+        [...pin, ...config],
+        [...config, ...pin],
+      ]) {
+        const args = ["exec", ...flags];
+        const result = await resolveCodexNonRoutedModelSelection({
+          args,
+          env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_MODEL_ALIASES: JSON.stringify({ auto: ["openai/gpt-5.6-luna"] }), GH_AW_TMP_DIR: tmpDir },
+          reflectData: selectorReflect,
+          codexHome: tmpDir,
+          fetchImpl,
+          logger: () => {},
+        });
+        expect(result.args).toEqual(args);
+      }
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves concrete Codex TOML model pin and forwards TOML model_reasoning_effort when automatic", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-toml-pin-"));
+    try {
+      fs.writeFileSync(path.join(tmpDir, "config.toml"), 'model = "gpt-5.6-sol"\n', "utf8");
+      const fetchImpl = vi.fn();
+      const pinned = await resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl,
+        logger: () => {},
+      });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(pinned.tierSelected).toBe(false);
+
+      fs.writeFileSync(path.join(tmpDir, "config.toml"), 'model_reasoning_effort = "high"\n', "utf8");
+      let body = null;
+      const autoWithEffort = await resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl: async (_url, init) => {
+          body = JSON.parse(String(init?.body || "{}"));
+          return /** @type {any} */ {
+            ok: true,
+            status: 200,
+            json: async () => ({ status: "selected", provider: "openai", wire_model: "gpt-5.6-luna", endpoint: "/responses", effort: "high", tier: "standard", selection_source: "tier_fallback" }),
+          };
+        },
+        logger: () => {},
+      });
+      expect(body.effort_override).toBe("high");
+      expect(autoWithEffort.args).toEqual(["exec", "--model", "gpt-5.6-luna"]);
+
+      // Concrete -c model="..." CLI override and single-quoted TOML model pin skip POST /select-model.
+      const fetchForPins = vi.fn();
+      const cliConfigPin = await resolveCodexNonRoutedModelSelection({
+        args: ["exec", "-c", 'model="gpt-5.6-sol"'],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl: fetchForPins,
+        logger: () => {},
+      });
+      expect(cliConfigPin.tierSelected).toBe(false);
+      expect(fetchForPins).not.toHaveBeenCalled();
+
+      fs.writeFileSync(path.join(tmpDir, "config.toml"), "model = 'gpt-5.6-sol' # pinned\n", "utf8");
+      const singleQuotedPin = await resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl: fetchForPins,
+        logger: () => {},
+      });
+      expect(singleQuotedPin.tierSelected).toBe(false);
+      expect(fetchForPins).not.toHaveBeenCalled();
+
+      // Attached -c=model=... short form and quoted TOML key also preserve concrete pins.
+      const attachedShortPin = await resolveCodexNonRoutedModelSelection({
+        args: ["exec", '-c=model="gpt-5.6-sol"'],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl: fetchForPins,
+        logger: () => {},
+      });
+      expect(attachedShortPin.tierSelected).toBe(false);
+
+      fs.writeFileSync(path.join(tmpDir, "config.toml"), "'model' = 'gpt-5.6-sol'\n", "utf8");
+      const quotedKeyPin = await resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl: fetchForPins,
+        logger: () => {},
+      });
+      expect(quotedKeyPin.tierSelected).toBe(false);
+
+      fs.writeFileSync(path.join(tmpDir, "config.toml"), "model = '''\ngpt-5.6-sol\n'''\n", "utf8");
+      const multilineTomlPin = await resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl: fetchForPins,
+        logger: () => {},
+      });
+      expect(multilineTomlPin.tierSelected).toBe(false);
+
+      // Multiline string containing [heading] does not hide a real top-level model pin below it,
+      // and model = "fake" inside a multiline string does not suppress automatic selection.
+      fs.writeFileSync(path.join(tmpDir, "config.toml"), 'developer_instructions = """\n[Review checklist]\n"""\nmodel = "gpt-5.4"\n', "utf8");
+      const pinAfterMultilineHeader = await resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl: fetchForPins,
+        logger: () => {},
+      });
+      expect(pinAfterMultilineHeader.tierSelected).toBe(false);
+      expect(fetchForPins).not.toHaveBeenCalled();
+
+      // Escaped triple quotes inside a multiline basic string do not prematurely end the string.
+      fs.writeFileSync(path.join(tmpDir, "config.toml"), 'developer_instructions = """\nExample: \\"""\n[Review checklist]\n"""\nmodel = "gpt-5.4"\n', "utf8");
+      const escapedTripleQuotePin = await resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl: fetchForPins,
+        logger: () => {},
+      });
+      expect(escapedTripleQuotePin.tierSelected).toBe(false);
+      expect(escapedTripleQuotePin.args).toEqual(["exec"]);
+      expect(fetchForPins).not.toHaveBeenCalled();
+
+      fs.writeFileSync(path.join(tmpDir, "config.toml"), 'developer_instructions = """\nmodel = "fake-model"\n"""\n', "utf8");
+      const fakeModelInString = await resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: { AWF_REFLECT_ENABLED: "1", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl: async () => /** @type {any} */ ({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: "selected", provider: "openai", wire_model: "gpt-5.6-luna", endpoint: "/responses", effort: null, tier: "standard", selection_source: "tier_fallback" }),
+        }),
+        logger: () => {},
+      });
+      expect(fakeModelInString.tierSelected).toBe(true);
+      expect(fakeModelInString.resolvedModel).toBe("gpt-5.6-luna");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips POST /select-model when engine.model-catalog is false", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-catalog-false-"));
+    try {
+      const fetchImpl = vi.fn();
+      const result = await resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: {
+          AWF_REFLECT_ENABLED: "1",
+          GH_AW_LLM_PROVIDER: "openai",
+          GH_AW_MODEL_CATALOG: "false",
+          GH_AW_MODEL_AGENT_CODEX: "auto",
+          GH_AW_MODEL_ALIASES: JSON.stringify({ auto: ["openai/gpt-5.6-luna"] }),
+          GH_AW_TMP_DIR: tmpDir,
+        },
+        reflectData: selectorReflect,
+        codexHome: tmpDir,
+        fetchImpl,
+        logger: () => {},
+      });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(result.resolvedModel).toBe("auto");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses POST /select-model during threat detection only for explicit/inherited auto", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-detection-selector-"));
+    try {
+      const skippedFetch = vi.fn();
+      const baseEnv = { AWF_REFLECT_ENABLED: "1", GH_AW_PHASE: "detection", GH_AW_LLM_PROVIDER: "openai", GH_AW_TMP_DIR: tmpDir };
+      const run = (args, envOverrides, fetchImpl) =>
+        resolveCodexNonRoutedModelSelection({
+          args,
+          env: { ...baseEnv, ...envOverrides },
+          reflectData: selectorReflect,
+          codexHome: tmpDir,
+          fetchImpl,
+          logger: () => {},
+        });
+
+      // Default detection alias, empty model, concrete override, and model-catalog: false skip POST /select-model.
+      for (const [envOverrides, expectedModel] of [
+        [{ GH_AW_MODEL_DETECTION_CODEX: "detection" }, undefined],
+        [{ GH_AW_MODEL_DETECTION_CODEX: "" }, undefined],
+        [{ GH_AW_MODEL_DETECTION_CODEX: "gpt-5.6-luna" }, undefined],
+        [{ GH_AW_MODEL_CATALOG: "false", GH_AW_MODEL_DETECTION_CODEX: "auto" }, "auto"],
+      ]) {
+        const res = await run(["exec"], envOverrides, skippedFetch);
+        expect(res.tierSelected).toBe(false);
+        if (expectedModel !== undefined) expect(res.resolvedModel).toBe(expectedModel);
+      }
+      expect(skippedFetch).not.toHaveBeenCalled();
+
+      // Inline env detection (GH_AW_MODEL_DETECTION_CODEX=auto) and external detector (-c model=auto) both call POST /select-model.
+      const selectFetch = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ status: "selected", provider: "openai", wire_model: "gpt-6-sol", endpoint: "/responses", effort: "medium", tier: "standard", selection_source: "tier_fallback" }),
+      }));
+      const inlineAuto = await run(["exec"], { GH_AW_MODEL_DETECTION_CODEX: "auto" }, selectFetch);
+      expect(inlineAuto.tierSelected).toBe(true);
+      expect(inlineAuto.resolvedModel).toBe("gpt-6-sol");
+      expect(inlineAuto.args).toEqual(["exec", "-c", 'model_reasoning_effort="medium"', "--model", "gpt-6-sol"]);
+
+      const externalAuto = await run(["exec", "-c", "model=auto"], {}, selectFetch);
+      expect(externalAuto.tierSelected).toBe(true);
+      expect(externalAuto.resolvedModel).toBe("gpt-6-sol");
+      expect(externalAuto.args).toEqual(["exec", "-c", 'model_reasoning_effort="medium"', "-c", 'model="gpt-6-sol"']);
+      expect(selectFetch).toHaveBeenCalledTimes(2);
+      expect(fs.existsSync(path.join(tmpDir, "agent", "model-resolution.json"))).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Codex /responses endpoint compatibility for main and threat detection", () => {
+  const { resolveCodexNonRoutedModelSelection } = require("./codex_harness.cjs");
+  const { loadBuiltinModelAliases } = require("./resolve_model_alias.cjs");
+  const subagentRuns = require("./fixtures/claude_codex_subagent_runs.cjs");
+  const builtinAliases = loadBuiltinModelAliases();
+  const purelockWithCurrentAliases = () => ({ ...subagentRuns.purelockReflect(), model_aliases: builtinAliases });
+  const tmpDirs = [];
+  afterAll(() => tmpDirs.forEach(dir => fs.rmSync(dir, { recursive: true, force: true })));
+  const envFor = (overrides = {}) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-responses-alias-"));
+    tmpDirs.push(dir);
+    return {
+      dir,
+      env: {
+        AWF_REFLECT_ENABLED: "1",
+        GH_AW_PHASE: "agent",
+        GH_AW_LLM_PROVIDER: "github",
+        GH_AW_TMP_DIR: dir,
+        GH_AW_AWF_CONFIG_PATH: path.join(dir, "missing-awf-config.json"),
+        ...overrides,
+      },
+      records: () => {
+        const file = path.join(dir, "agent", "model-resolution.json");
+        return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : [];
+      },
+    };
+  };
+
+  it("filters cross-family aliases to /responses-capable models on Copilot", async () => {
+    const ddg = reflectFixtures.ddgReflect();
+    const purelock = purelockWithCurrentAliases();
+    const { env } = envFor();
+
+    for (const [alias, expected] of [
+      ["detection", "gpt-5.4-mini"],
+      ["small", "gpt-5.4-mini"],
+      ["mini", "gpt-5.4-mini"],
+      ["large", "gpt-6.1-sol"],
+      ["agent", "gpt-6.1-sol"],
+      ["codex", "gpt-6.1-sol"],
+    ]) {
+      expect(await resolveCodexConfiguredModel({ model: alias, provider: "github", reflectData: ddg, aliasMap: builtinAliases, env, logger: () => {} })).toBe(expected);
+    }
+
+    // PureLock's Copilot catalog has claude-haiku-5.5 and gpt-6-luna (no gpt-5-mini).
+    expect(await resolveCodexConfiguredModel({ model: "detection", provider: "github", reflectData: purelock, aliasMap: builtinAliases, env, logger: () => {} })).toBe("gpt-6-luna");
+    expect(await resolveCodexConfiguredModel({ model: "large", provider: "github", reflectData: purelock, aliasMap: builtinAliases, env, logger: () => {} })).toBe("gpt-6.1-sol");
+  });
+
+  it("fails closed with unsupported_endpoint for incompatible exact models and aliases, honoring live exact IDs first", async () => {
+    const purelock = subagentRuns.purelockReflect();
+
+    // 1. Live exact model without /responses fails closed without logging exact or model_unavailable.
+    const exactRun = envFor();
+    const exactLogs = [];
+    await expect(resolveCodexConfiguredModel({ model: "claude-sonnet-5.5", provider: "github", reflectData: purelock, env: exactRun.env, logger: msg => exactLogs.push(msg) })).rejects.toMatchObject({
+      name: "ModelAliasResolutionError",
+      reason: "unsupported_endpoint",
+    });
+    expect(exactRun.records()).toEqual([{ engine: "codex", role: "main", configured_model: "claude-sonnet-5.5", resolved_model: null, provider: "copilot", status: "failed", cause: "unsupported_endpoint" }]);
+    expect(exactLogs.join("\n")).not.toMatch(/status=exact|The requested model is not supported/);
+
+    // 2. Alias whose only live matches lack /responses fails with unsupported_endpoint (0 refreshes when complete).
+    const aliasRun = envFor();
+    const aliasLogs = [];
+    let aliasRefreshes = 0;
+    await expect(
+      resolveCodexConfiguredModel({
+        model: "small",
+        provider: "github",
+        reflectData: purelock,
+        aliasMap: builtinAliases,
+        refetchReflectData: async () => (aliasRefreshes++, purelock),
+        env: aliasRun.env,
+        logger: msg => aliasLogs.push(msg),
+      })
+    ).rejects.toMatchObject({ name: "ModelAliasResolutionError", reason: "unsupported_endpoint" });
+    expect(aliasRefreshes).toBe(0);
+    expect(aliasRun.records()).toEqual([{ engine: "codex", role: "main", configured_model: "small", resolved_model: null, provider: "copilot", status: "failed", cause: "unsupported_endpoint" }]);
+    expect(aliasLogs.join("\n")).not.toMatch(/The requested model is not supported/);
+
+    // 3. Exact ID wins over a same-named alias both on complete data and after one refresh from incomplete discovery.
+    const incomplete = subagentRuns.purelockReflect();
+    incomplete.models_fetch_complete = false;
+    incomplete.endpoints.forEach(endpoint => endpoint.configured && ((endpoint.models = null), (endpoint.routing_models = null)));
+    for (const opts of [{ reflectData: purelock }, { reflectData: incomplete, refetchReflectData: async () => purelock }]) {
+      const shadowRun = envFor({ GH_AW_MODEL_ALIASES: JSON.stringify({ "claude-sonnet-5.5": ["copilot/gpt-6.1-sol"] }) });
+      await expect(resolveCodexConfiguredModel({ model: "claude-sonnet-5.5", provider: "github", env: shadowRun.env, logger: () => {}, ...opts })).rejects.toMatchObject({ name: "ModelAliasResolutionError", reason: "unsupported_endpoint" });
+      expect(shadowRun.records()).toEqual([{ engine: "codex", role: "main", configured_model: "claude-sonnet-5.5", resolved_model: null, provider: "copilot", status: "failed", cause: "unsupported_endpoint" }]);
+    }
+
+    // 4. Incomplete initial discovery refreshes once before failing an alias with unsupported_endpoint.
+    const partialInitial = subagentRuns.purelockReflect();
+    partialInitial.models_fetch_complete = false;
+    let partialRefreshes = 0;
+    const partialRun = envFor();
+    await expect(
+      resolveCodexConfiguredModel({
+        model: "small",
+        provider: "github",
+        reflectData: partialInitial,
+        aliasMap: builtinAliases,
+        refetchReflectData: async () => (partialRefreshes++, purelock),
+        env: partialRun.env,
+        logger: () => {},
+      })
+    ).rejects.toMatchObject({ name: "ModelAliasResolutionError", reason: "unsupported_endpoint" });
+    expect(partialRefreshes).toBe(1);
+    expect(partialRun.records()).toEqual([{ engine: "codex", role: "main", configured_model: "small", resolved_model: null, provider: "copilot", status: "failed", cause: "unsupported_endpoint" }]);
+
+    // 5. Native OpenAI protocol names (chat_completions vs responses) are respected.
+    const openAIReflect = subagentRuns.specEnforcerReflect();
+    const openAIRun = envFor({ GH_AW_LLM_PROVIDER: "openai" });
+    expect(await resolveCodexConfiguredModel({ model: "gpt-5.4", provider: "openai", reflectData: openAIReflect, env: openAIRun.env, logger: () => {} })).toBe("gpt-5.4");
+    openAIReflect.endpoints.flatMap(ep => ep.routing_models || []).find(m => m.model_id === "gpt-5.4").supported_endpoints = ["chat_completions"];
+    await expect(resolveCodexConfiguredModel({ model: "gpt-5.4", provider: "openai", reflectData: openAIReflect, env: openAIRun.env, logger: () => {} })).rejects.toMatchObject({
+      name: "ModelAliasResolutionError",
+      reason: "unsupported_endpoint",
+    });
+
+    // 6. Endpoint-triggered refresh re-resolves an alias when refreshed metadata confirms the initial candidate is chat-only.
+    const initialIncomplete = subagentRuns.purelockReflect();
+    initialIncomplete.endpoints.flatMap(ep => ep.routing_models || []).find(m => m.model_id === "claude-haiku-5.5").candidate_metadata_complete = false;
+    const refreshResolveRun = envFor();
+    let endpointRefreshes = 0;
+    const resolvedAfterRefresh = await resolveCodexConfiguredModel({
+      model: "detection",
+      provider: "github",
+      reflectData: initialIncomplete,
+      aliasMap: builtinAliases,
+      refetchReflectData: async () => (endpointRefreshes++, purelockWithCurrentAliases()),
+      env: refreshResolveRun.env,
+      logger: () => {},
+    });
+    expect(endpointRefreshes).toBe(1);
+    expect(resolvedAfterRefresh).toBe("gpt-6-luna");
+    expect(refreshResolveRun.records()).toEqual([{ engine: "codex", role: "main", configured_model: "detection", resolved_model: "gpt-6-luna", provider: "copilot", status: "resolved", cause: null }]);
+
+    // 7. Explicit provider override strips mismatched prefix before checking the active provider's catalogue.
+    const explicitOpenAI = envFor({ GH_AW_LLM_PROVIDER: "openai", GH_AW_LLM_PROVIDER_EXPLICIT: "1" });
+    const explicitResult = await resolveCodexNonRoutedModelSelection({
+      args: ["exec", "--model", "copilot/gpt-5.4"],
+      env: explicitOpenAI.env,
+      reflectData: subagentRuns.specEnforcerReflect(),
+      codexHome: explicitOpenAI.dir,
+      logger: () => {},
+    });
+    expect(explicitResult.resolvedModel).toBe("gpt-5.4");
+    expect(explicitResult.args).toEqual(["exec", "--model", "gpt-5.4"]);
+    expect(explicitOpenAI.records()).toEqual([{ engine: "codex", role: "main", configured_model: "copilot/gpt-5.4", resolved_model: "gpt-5.4", provider: "openai", status: "exact", cause: null }]);
+  });
+
+  it("preserves missing/incomplete endpoint metadata, providers without routing_models, and model-catalog: false", async () => {
+    const purelock = purelockWithCurrentAliases();
+    const { env } = envFor();
+
+    // gpt-4o has candidate_metadata_complete: false in purelockReflect(); keep existing pass-through.
+    expect(await resolveCodexConfiguredModel({ model: "gpt-4o", provider: "github", reflectData: purelock, env, logger: () => {} })).toBe("gpt-4o");
+
+    // Provider without per-model routing_models remains unfiltered.
+    const noMetadata = { endpoints: [{ provider: "copilot", configured: true, models: ["claude-haiku-5.5"] }], models_fetch_complete: true };
+    expect(await resolveCodexConfiguredModel({ model: "small", provider: "github", reflectData: noMetadata, aliasMap: builtinAliases, env, logger: () => {} })).toBe("claude-haiku-5.5");
+
+    // engine.model-catalog: false keeps verbatim pass-through for both exact models and CLI aliases.
+    const optOut = envFor({ GH_AW_MODEL_CATALOG: "false", GH_AW_PHASE: "detection", GH_AW_MODEL_DETECTION_CODEX: "detection" });
+    const res = await resolveCodexNonRoutedModelSelection({
+      args: ["exec", "-c", "model=detection"],
+      env: optOut.env,
+      reflectData: purelock,
+      codexHome: optOut.dir,
+      logger: () => {},
+    });
+    expect(res.resolvedModel).toBe("detection");
+    expect(res.args).toEqual(["exec", "-c", "model=detection"]);
+  });
+
+  it("rewrites winning CLI aliases in place for bundled detection and preserves compatible explicit CLI pins", async () => {
+    const purelock = purelockWithCurrentAliases();
+
+    // Bundled threat detection passes `-c model=detection` alongside GH_AW_MODEL_DETECTION_CODEX=detection.
+    const detectionRun = envFor({ GH_AW_PHASE: "detection", GH_AW_MODEL_DETECTION_CODEX: "detection" });
+    const detectionResult = await resolveCodexNonRoutedModelSelection({
+      args: ["exec", "-c", "model=detection", "-c", "model_provider=openai-proxy", "--skip-git-repo-check"],
+      env: detectionRun.env,
+      reflectData: purelock,
+      codexHome: detectionRun.dir,
+      logger: () => {},
+    });
+    expect(detectionResult.tierSelected).toBe(false);
+    expect(detectionResult.resolvedModel).toBe("gpt-6-luna");
+    expect(detectionResult.args).toEqual(["exec", "-c", 'model="gpt-6-luna"', "-c", "model_provider=openai-proxy", "--skip-git-repo-check"]);
+
+    // Compatible explicit CLI pin is left intact even when env names a different alias or incompatible model.
+    const pinRun = envFor({ GH_AW_MODEL_AGENT_CODEX: "claude-haiku-5.5" });
+    const configPin = await resolveCodexNonRoutedModelSelection({
+      args: ["exec", "-c", "model=gpt-5.6-sol", "--skip-git-repo-check"],
+      env: pinRun.env,
+      reflectData: purelock,
+      codexHome: pinRun.dir,
+      logger: () => {},
+    });
+    expect(configPin.resolvedModel).toBe("gpt-5.6-sol");
+    expect(configPin.args).toEqual(["exec", "-c", "model=gpt-5.6-sol", "--skip-git-repo-check"]);
+
+    // Explicit --model alias replaces only the winning flag in place without rewriting a shadowed -c model=.
+    const flagAlias = await resolveCodexNonRoutedModelSelection({
+      args: ["exec", "--model", "large", "-c", 'model="gpt-5.6-sol"'],
+      env: pinRun.env,
+      reflectData: purelock,
+      codexHome: pinRun.dir,
+      logger: () => {},
+    });
+    expect(flagAlias.resolvedModel).toBe("gpt-6.1-sol");
+    expect(flagAlias.args).toEqual(["exec", "--model", "gpt-6.1-sol", "-c", 'model="gpt-5.6-sol"']);
+
+    // Repeated -c/--config model overrides rewrite only the winning occurrence.
+    const repeatedConfig = await resolveCodexNonRoutedModelSelection({
+      args: ["exec", "-c", "model=gpt-5.6-sol", "--config=model=large"],
+      env: pinRun.env,
+      reflectData: purelock,
+      codexHome: pinRun.dir,
+      logger: () => {},
+    });
+    expect(repeatedConfig.resolvedModel).toBe("gpt-6.1-sol");
+    expect(repeatedConfig.args).toEqual(["exec", "-c", "model=gpt-5.6-sol", '--config=model="gpt-6.1-sol"']);
+
+    // Incompatible explicit CLI pin fails before launch even when env has a compatible model.
+    const badPinRun = envFor({ GH_AW_MODEL_AGENT_CODEX: "gpt-6.1-sol" });
+    await expect(
+      resolveCodexNonRoutedModelSelection({
+        args: ["exec", "-c", "model=claude-haiku-5.5"],
+        env: badPinRun.env,
+        reflectData: purelock,
+        codexHome: badPinRun.dir,
+        logger: () => {},
+      })
+    ).rejects.toMatchObject({ name: "ModelAliasResolutionError", reason: "unsupported_endpoint" });
+
+    // TOML alias resolves and injects --model, while incompatible TOML exact model fails closed.
+    const tomlRun = envFor();
+    fs.writeFileSync(path.join(tomlRun.dir, "config.toml"), 'model = "large"\n', "utf8");
+    const tomlAlias = await resolveCodexNonRoutedModelSelection({
+      args: ["exec"],
+      env: tomlRun.env,
+      reflectData: purelock,
+      codexHome: tomlRun.dir,
+      logger: () => {},
+    });
+    expect(tomlAlias.resolvedModel).toBe("gpt-6.1-sol");
+    expect(tomlAlias.args).toEqual(["exec", "--model", "gpt-6.1-sol"]);
+
+    fs.writeFileSync(path.join(tomlRun.dir, "config.toml"), 'model = "claude-sonnet-5.5"\n', "utf8");
+    await expect(
+      resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: tomlRun.env,
+        reflectData: purelock,
+        codexHome: tomlRun.dir,
+        logger: () => {},
+      })
+    ).rejects.toMatchObject({ name: "ModelAliasResolutionError", reason: "unsupported_endpoint" });
+  });
+
+  it("rejects a TOML-only model pin qualified for a different provider", async () => {
+    const tomlRun = envFor({ GH_AW_LLM_PROVIDER: "openai" });
+    fs.writeFileSync(path.join(tomlRun.dir, "config.toml"), 'model = "copilot/gpt-5.6-sol"\n', "utf8");
+    await expect(
+      resolveCodexNonRoutedModelSelection({
+        args: ["exec"],
+        env: tomlRun.env,
+        reflectData: subagentRuns.specEnforcerReflect(),
+        codexHome: tomlRun.dir,
+        logger: () => {},
+      })
+    ).rejects.toThrow("model prefix 'copilot' does not match configured provider 'openai'");
   });
 });

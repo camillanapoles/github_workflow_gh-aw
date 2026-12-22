@@ -3,10 +3,14 @@
 package workflow
 
 import (
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -75,20 +79,15 @@ func TestExtractCustomJobNeeds(t *testing.T) {
 // ========================================
 
 func TestBuildCustomJob_AutoActivationDependency(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
-	require.NoError(t, compiler.jobManager.AddJob(&Job{Name: string(constants.ActivationJobName)}))
 
-	data := &WorkflowData{Name: "Test"}
 	configMap := map[string]any{
 		"runs-on": "ubuntu-latest",
 		"steps":   []any{map[string]any{"run": "echo hello"}},
 	}
 
-	job, err := compiler.buildCustomJob(
+	job, err := buildCustomJob(
 		"my-job",
 		configMap,
-		data,
 		true, // activation job was created
 		map[string]struct{}{},
 		map[string]struct{}{},
@@ -102,21 +101,16 @@ func TestBuildCustomJob_AutoActivationDependency(t *testing.T) {
 }
 
 func TestBuildCustomJob_ExplicitNeedsPreventAutoActivation(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
-	require.NoError(t, compiler.jobManager.AddJob(&Job{Name: string(constants.ActivationJobName)}))
 
-	data := &WorkflowData{Name: "Test"}
 	configMap := map[string]any{
 		"runs-on": "ubuntu-latest",
 		"needs":   "some-other-job",
 		"steps":   []any{map[string]any{"run": "echo hello"}},
 	}
 
-	job, err := compiler.buildCustomJob(
+	job, err := buildCustomJob(
 		"my-job",
 		configMap,
-		data,
 		true,
 		map[string]struct{}{},
 		map[string]struct{}{},
@@ -130,11 +124,7 @@ func TestBuildCustomJob_ExplicitNeedsPreventAutoActivation(t *testing.T) {
 }
 
 func TestBuildCustomJob_PromptReferencedJobNoAutoActivation(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
-	require.NoError(t, compiler.jobManager.AddJob(&Job{Name: string(constants.ActivationJobName)}))
 
-	data := &WorkflowData{Name: "Test"}
 	configMap := map[string]any{
 		"runs-on": "ubuntu-latest",
 		"steps":   []any{map[string]any{"run": "echo compute"}},
@@ -142,10 +132,9 @@ func TestBuildCustomJob_PromptReferencedJobNoAutoActivation(t *testing.T) {
 
 	// "precompute" is referenced in markdown body; must NOT get activation dep
 	promptReferenced := map[string]struct{}{"precompute": {}}
-	job, err := compiler.buildCustomJob(
+	job, err := buildCustomJob(
 		"precompute",
 		configMap,
-		data,
 		true,
 		promptReferenced,
 		map[string]struct{}{},
@@ -157,18 +146,14 @@ func TestBuildCustomJob_PromptReferencedJobNoAutoActivation(t *testing.T) {
 }
 
 func TestBuildCustomJob_NoActivationJobCreated(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
 
-	data := &WorkflowData{Name: "Test"}
 	configMap := map[string]any{
 		"runs-on": "ubuntu-latest",
 	}
 
-	job, err := compiler.buildCustomJob(
+	job, err := buildCustomJob(
 		"my-job",
 		configMap,
-		data,
 		false, // activation job was NOT created
 		map[string]struct{}{},
 		map[string]struct{}{},
@@ -180,19 +165,15 @@ func TestBuildCustomJob_NoActivationJobCreated(t *testing.T) {
 }
 
 func TestBuildCustomJob_InvalidTimeoutMinutesError(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
 
-	data := &WorkflowData{Name: "Test"}
 	configMap := map[string]any{
 		"runs-on":         "ubuntu-latest",
 		"timeout-minutes": "not-an-expression",
 	}
 
-	_, err := compiler.buildCustomJob(
+	_, err := buildCustomJob(
 		"my-job",
 		configMap,
-		data,
 		false,
 		map[string]struct{}{},
 		map[string]struct{}{},
@@ -203,10 +184,7 @@ func TestBuildCustomJob_InvalidTimeoutMinutesError(t *testing.T) {
 }
 
 func TestBuildCustomJob_InputsNotSupportedError(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
 
-	data := &WorkflowData{Name: "Test"}
 	configMap := map[string]any{
 		"runs-on": "ubuntu-latest",
 		"inputs": map[string]any{
@@ -215,10 +193,9 @@ func TestBuildCustomJob_InputsNotSupportedError(t *testing.T) {
 		"steps": []any{map[string]any{"run": "echo hello"}},
 	}
 
-	_, err := compiler.buildCustomJob(
+	_, err := buildCustomJob(
 		"my-job",
 		configMap,
-		data,
 		false,
 		map[string]struct{}{},
 		map[string]struct{}{},
@@ -230,20 +207,15 @@ func TestBuildCustomJob_InputsNotSupportedError(t *testing.T) {
 }
 
 func TestBuildCustomJob_UsesReusableWorkflow(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
-	require.NoError(t, compiler.jobManager.AddJob(&Job{Name: string(constants.ActivationJobName)}))
 
-	data := &WorkflowData{Name: "Test"}
 	configMap := map[string]any{
 		"uses": "./.github/workflows/reusable.yml",
 		"with": map[string]any{"input1": "value1"},
 	}
 
-	job, err := compiler.buildCustomJob(
+	job, err := buildCustomJob(
 		"call-reusable",
 		configMap,
-		data,
 		true,
 		map[string]struct{}{},
 		map[string]struct{}{},
@@ -256,38 +228,36 @@ func TestBuildCustomJob_UsesReusableWorkflow(t *testing.T) {
 }
 
 // ========================================
-// configureCustomJobSteps Tests
+// prepareCustomJobSteps Tests
 // ========================================
 
-func TestConfigureCustomJobSteps_NoStepsFields(t *testing.T) {
-	compiler := NewCompiler()
-	data := &WorkflowData{Name: "Test"}
-	job := &Job{Name: "my-job"}
+func TestPrepareCustomJobSteps_NoStepsFields(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{DisplayName: "Test"}
 	configMap := map[string]any{"runs-on": "ubuntu-latest"}
 
-	err := compiler.configureCustomJobSteps(job, "my-job", configMap, data)
+	prepared, err := compiler.prepareCustomJobSteps("my-job", configMap, data, false, false)
 
 	require.NoError(t, err)
-	assert.Empty(t, job.Steps, "no steps fields means no steps added")
+	assert.Empty(t, prepared.steps, "no steps fields means no steps added")
 }
 
-func TestConfigureCustomJobSteps_WithStepsOnly(t *testing.T) {
-	compiler := NewCompiler()
-	data := &WorkflowData{Name: "Test"}
-	job := &Job{Name: "my-job"}
+func TestPrepareCustomJobSteps_WithStepsOnly(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{DisplayName: "Test"}
 	configMap := map[string]any{
 		"steps": []any{
 			map[string]any{"name": "Step 1", "run": "echo hello"},
 		},
 	}
 
-	err := compiler.configureCustomJobSteps(job, "my-job", configMap, data)
+	prepared, err := compiler.prepareCustomJobSteps("my-job", configMap, data, false, false)
 
 	require.NoError(t, err)
-	assert.NotEmpty(t, job.Steps)
+	assert.NotEmpty(t, prepared.steps)
 	// GHES host step should be present
 	assert.True(t, func() bool {
-		for _, s := range job.Steps {
+		for _, s := range prepared.steps {
 			if strings.Contains(s, "GH_HOST") {
 				return true
 			}
@@ -296,96 +266,90 @@ func TestConfigureCustomJobSteps_WithStepsOnly(t *testing.T) {
 	}(), "GHES host config step should be injected")
 }
 
-func TestConfigureCustomJobSteps_WithSetupStepsOnly(t *testing.T) {
-	compiler := NewCompiler()
-	data := &WorkflowData{Name: "Test"}
-	job := &Job{Name: "my-job"}
+func TestPrepareCustomJobSteps_WithSetupStepsOnly(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{DisplayName: "Test"}
 	configMap := map[string]any{
 		"setup-steps": []any{
 			map[string]any{"name": "Setup Step", "run": "echo setup"},
 		},
 	}
 
-	err := compiler.configureCustomJobSteps(job, "my-job", configMap, data)
+	prepared, err := compiler.prepareCustomJobSteps("my-job", configMap, data, false, false)
 
 	require.NoError(t, err)
-	assert.NotEmpty(t, job.Steps)
+	assert.NotEmpty(t, prepared.steps)
 }
 
-func TestConfigureCustomJobSteps_WithPreStepsOnly(t *testing.T) {
-	compiler := NewCompiler()
-	data := &WorkflowData{Name: "Test"}
-	job := &Job{Name: "my-job"}
+func TestPrepareCustomJobSteps_WithPreStepsOnly(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{DisplayName: "Test"}
 	configMap := map[string]any{
 		"pre-steps": []any{
 			map[string]any{"name": "Pre Step", "run": "echo pre"},
 		},
 	}
 
-	err := compiler.configureCustomJobSteps(job, "my-job", configMap, data)
+	prepared, err := compiler.prepareCustomJobSteps("my-job", configMap, data, false, false)
 
 	require.NoError(t, err)
-	assert.NotEmpty(t, job.Steps)
+	assert.NotEmpty(t, prepared.steps)
 }
 
-func TestConfigureCustomJobSteps_AllThreeStepTypes(t *testing.T) {
-	compiler := NewCompiler()
-	data := &WorkflowData{Name: "Test"}
-	job := &Job{Name: "my-job"}
+func TestPrepareCustomJobSteps_AllThreeStepTypes(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{DisplayName: "Test"}
 	configMap := map[string]any{
 		"setup-steps": []any{map[string]any{"name": "S", "run": "echo setup"}},
 		"pre-steps":   []any{map[string]any{"name": "P", "run": "echo pre"}},
 		"steps":       []any{map[string]any{"name": "R", "run": "echo regular"}},
 	}
 
-	err := compiler.configureCustomJobSteps(job, "my-job", configMap, data)
+	prepared, err := compiler.prepareCustomJobSteps("my-job", configMap, data, false, false)
 
 	require.NoError(t, err)
-	assert.NotEmpty(t, job.Steps)
-	all := strings.Join(job.Steps, "\n")
+	assert.NotEmpty(t, prepared.steps)
+	all := strings.Join(prepared.steps, "\n")
 	// setup step name, pre step name, and regular step name should all appear
 	assert.Contains(t, all, "echo setup")
 	assert.Contains(t, all, "echo pre")
 	assert.Contains(t, all, "echo regular")
 }
 
-func TestConfigureCustomJobSteps_InvalidStepsType(t *testing.T) {
-	compiler := NewCompiler()
-	data := &WorkflowData{Name: "Test"}
-	job := &Job{Name: "my-job"}
+func TestPrepareCustomJobSteps_InvalidStepsType(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{DisplayName: "Test"}
 	configMap := map[string]any{
 		"steps": "not-a-list", // invalid: must be an array
 	}
 
-	err := compiler.configureCustomJobSteps(job, "my-job", configMap, data)
+	_, err := compiler.prepareCustomJobSteps("my-job", configMap, data, false, false)
 
 	require.Error(t, err)
 	require.ErrorContains(t, err, "steps")
 }
 
-func TestConfigureCustomJobSteps_InvalidPreStepsType(t *testing.T) {
-	compiler := NewCompiler()
-	data := &WorkflowData{Name: "Test"}
-	job := &Job{Name: "my-job"}
+func TestPrepareCustomJobSteps_InvalidPreStepsType(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{DisplayName: "Test"}
 	configMap := map[string]any{
 		"pre-steps": "not-a-list",
 	}
 
-	err := compiler.configureCustomJobSteps(job, "my-job", configMap, data)
+	_, err := compiler.prepareCustomJobSteps("my-job", configMap, data, false, false)
 
 	require.Error(t, err)
 	require.ErrorContains(t, err, "pre-steps")
 }
 
-func TestConfigureCustomJobSteps_InvalidSetupStepsType(t *testing.T) {
-	compiler := NewCompiler()
-	data := &WorkflowData{Name: "Test"}
-	job := &Job{Name: "my-job"}
+func TestPrepareCustomJobSteps_InvalidSetupStepsType(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{DisplayName: "Test"}
 	configMap := map[string]any{
 		"setup-steps": "not-a-list",
 	}
 
-	err := compiler.configureCustomJobSteps(job, "my-job", configMap, data)
+	_, err := compiler.prepareCustomJobSteps("my-job", configMap, data, false, false)
 
 	require.Error(t, err)
 	require.ErrorContains(t, err, "setup-steps")
@@ -396,21 +360,20 @@ func TestConfigureCustomJobSteps_InvalidSetupStepsType(t *testing.T) {
 // ========================================
 
 func TestApplyBuiltinJobNeedsAugmentations_NilData(t *testing.T) {
-	compiler := NewCompiler()
-	err := compiler.applyBuiltinJobAugmentations(nil)
+	compiler := newJobBuilderCompiler()
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, nil)
 	require.NoError(t, err)
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_NilJobs(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	data := &WorkflowData{Jobs: nil}
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_NonBuiltinJobIgnored(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
 
 	data := &WorkflowData{
 		Jobs: map[string]any{
@@ -421,13 +384,13 @@ func TestApplyBuiltinJobNeedsAugmentations_NonBuiltinJobIgnored(t *testing.T) {
 	}
 
 	// Non-builtin job in Jobs map should be silently skipped
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_BuiltinNoNeeds(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	activationJob := &Job{Name: string(constants.ActivationJobName), Needs: []string{"pre_activation"}}
 	require.NoError(t, compiler.jobManager.AddJob(activationJob))
 
@@ -440,15 +403,15 @@ func TestApplyBuiltinJobNeedsAugmentations_BuiltinNoNeeds(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	// Existing needs unchanged
 	assert.Equal(t, []string{"pre_activation"}, activationJob.Needs)
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_AddsNeedsAsString(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	customJob := &Job{Name: "build"}
 	require.NoError(t, compiler.jobManager.AddJob(customJob))
 	activationJob := &Job{Name: string(constants.ActivationJobName), Needs: []string{"pre_activation"}}
@@ -462,15 +425,15 @@ func TestApplyBuiltinJobNeedsAugmentations_AddsNeedsAsString(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	assert.Contains(t, activationJob.Needs, "build")
 	assert.Contains(t, activationJob.Needs, "pre_activation", "existing needs should be preserved")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_AddsNeedsAsArray(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	customJob1 := &Job{Name: "build"}
 	customJob2 := &Job{Name: "test"}
 	require.NoError(t, compiler.jobManager.AddJob(customJob1))
@@ -486,15 +449,15 @@ func TestApplyBuiltinJobNeedsAugmentations_AddsNeedsAsArray(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	assert.Contains(t, activationJob.Needs, "build")
 	assert.Contains(t, activationJob.Needs, "test")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_DeduplicatesNeeds(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	customJob := &Job{Name: "build"}
 	require.NoError(t, compiler.jobManager.AddJob(customJob))
 	activationJob := &Job{Name: string(constants.ActivationJobName), Needs: []string{"build"}}
@@ -508,7 +471,7 @@ func TestApplyBuiltinJobNeedsAugmentations_DeduplicatesNeeds(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	// Should only have "build" once
 	count := 0
@@ -521,8 +484,8 @@ func TestApplyBuiltinJobNeedsAugmentations_DeduplicatesNeeds(t *testing.T) {
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_UnknownJobError(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	activationJob := &Job{Name: string(constants.ActivationJobName)}
 	require.NoError(t, compiler.jobManager.AddJob(activationJob))
 
@@ -534,14 +497,14 @@ func TestApplyBuiltinJobNeedsAugmentations_UnknownJobError(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "unknown job")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_SelfReferenceError(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	activationJob := &Job{Name: string(constants.ActivationJobName)}
 	require.NoError(t, compiler.jobManager.AddJob(activationJob))
 
@@ -553,14 +516,14 @@ func TestApplyBuiltinJobNeedsAugmentations_SelfReferenceError(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "should not depend on itself")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_TargetJobNotInManagerError(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	// activation job NOT added to job manager; only a custom job is
 	customJob := &Job{Name: "build"}
 	require.NoError(t, compiler.jobManager.AddJob(customJob))
@@ -573,14 +536,13 @@ func TestApplyBuiltinJobNeedsAugmentations_TargetJobNotInManagerError(t *testing
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "requires an existing built-in job")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_InvalidConfigNotMap(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
 
 	data := &WorkflowData{
 		Jobs: map[string]any{
@@ -588,14 +550,14 @@ func TestApplyBuiltinJobNeedsAugmentations_InvalidConfigNotMap(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "expects an object")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_HyphenAliasNormalized(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	customJob := &Job{Name: "build"}
 	require.NoError(t, compiler.jobManager.AddJob(customJob))
 	// pre_activation (underscore) is the canonical builtin name
@@ -611,14 +573,14 @@ func TestApplyBuiltinJobNeedsAugmentations_HyphenAliasNormalized(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	assert.Contains(t, preActivationJob.Needs, "build")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_AddsIfCondition(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	agentJob := &Job{Name: string(constants.AgentJobName)}
 	require.NoError(t, compiler.jobManager.AddJob(agentJob))
 
@@ -630,14 +592,14 @@ func TestApplyBuiltinJobNeedsAugmentations_AddsIfCondition(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	assert.Equal(t, "needs.build.outputs.outcome == 'failure'", agentJob.If)
 }
 
 func TestApplyBuiltinJobAugmentations_OverridesTimeoutMinutes(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	agentJob := &Job{
 		Name:                     string(constants.AgentJobName),
 		TimeoutMinutesExpression: "${{ fromJSON(vars.GH_AW_DEFAULT_TIMEOUT_MINUTES || '60') }}",
@@ -652,14 +614,14 @@ func TestApplyBuiltinJobAugmentations_OverridesTimeoutMinutes(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, compiler.applyBuiltinJobAugmentations(data))
+	require.NoError(t, compiler.applyBuiltinJobAugmentations(compiler.jobManager, data))
 	assert.Equal(t, 90, agentJob.TimeoutMinutes)
 	assert.Empty(t, agentJob.TimeoutMinutesExpression)
 }
 
 func TestApplyBuiltinJobAugmentations_RejectsTimeoutMinutesExpression(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	detectionJob := &Job{
 		Name:                     string(constants.DetectionJobName),
 		TimeoutMinutesExpression: "${{ fromJSON(vars.GH_AW_DEFAULT_TIMEOUT_MINUTES || '60') }}",
@@ -674,14 +636,14 @@ func TestApplyBuiltinJobAugmentations_RejectsTimeoutMinutesExpression(t *testing
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must be a positive integer")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_CombinesIfCondition(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	agentJob := &Job{
 		Name: string(constants.AgentJobName),
 		If:   "${{ github.event_name == 'pull_request' }}",
@@ -696,14 +658,14 @@ func TestApplyBuiltinJobNeedsAugmentations_CombinesIfCondition(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	assert.Equal(t, "(github.event_name == 'pull_request') && (needs.build.outputs.outcome == 'failure')", agentJob.If)
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_InvalidIfTypeError(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	agentJob := &Job{Name: string(constants.AgentJobName)}
 	require.NoError(t, compiler.jobManager.AddJob(agentJob))
 
@@ -715,14 +677,14 @@ func TestApplyBuiltinJobNeedsAugmentations_InvalidIfTypeError(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "jobs.agent.if expects a string")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_IfPrefixStripped(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	agentJob := &Job{Name: string(constants.AgentJobName)}
 	require.NoError(t, compiler.jobManager.AddJob(agentJob))
 
@@ -735,7 +697,7 @@ func TestApplyBuiltinJobNeedsAugmentations_IfPrefixStripped(t *testing.T) {
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	// The "if: " prefix must be stripped; Job.If holds only the bare expression.
 	assert.Equal(t, "needs.build.outputs.outcome == 'failure'", agentJob.If)
@@ -743,8 +705,8 @@ func TestApplyBuiltinJobNeedsAugmentations_IfPrefixStripped(t *testing.T) {
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_TargetJobNotInManager_IfOnlyReportsIfField(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	// Activation job is NOT in the manager; only a custom build job is.
 	buildJob := &Job{Name: "build"}
 	require.NoError(t, compiler.jobManager.AddJob(buildJob))
@@ -758,15 +720,15 @@ func TestApplyBuiltinJobNeedsAugmentations_TargetJobNotInManager_IfOnlyReportsIf
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "jobs.activation.if")
 	require.ErrorContains(t, err, "requires an existing built-in job")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_TargetJobNotInManager_NeedsOnlyReportsNeedsField(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	buildJob := &Job{Name: "build"}
 	require.NoError(t, compiler.jobManager.AddJob(buildJob))
 
@@ -779,15 +741,15 @@ func TestApplyBuiltinJobNeedsAugmentations_TargetJobNotInManager_NeedsOnlyReport
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "jobs.activation.needs")
 	require.ErrorContains(t, err, "requires an existing built-in job")
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_StatusFuncAddsSuccessGuards(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	// Simulate agent job with activation as a compiler-owned prerequisite.
 	agentJob := &Job{
 		Name:  string(constants.AgentJobName),
@@ -810,15 +772,15 @@ func TestApplyBuiltinJobNeedsAugmentations_StatusFuncAddsSuccessGuards(t *testin
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	// The user condition does not contain a status function, so no extra guards are needed.
 	assert.Equal(t, "needs.build.outputs.outcome == 'failure'", agentJob.If)
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_StatusFuncFailureAddsSuccessGuards(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	agentJob := &Job{
 		Name:  string(constants.AgentJobName),
 		Needs: []string{string(constants.ActivationJobName)},
@@ -840,7 +802,7 @@ func TestApplyBuiltinJobNeedsAugmentations_StatusFuncFailureAddsSuccessGuards(t 
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	// Explicit success guard must be added for the compiler-owned activation prerequisite.
 	assert.Contains(t, agentJob.If, "needs.activation.result == 'success'")
@@ -848,8 +810,8 @@ func TestApplyBuiltinJobNeedsAugmentations_StatusFuncFailureAddsSuccessGuards(t 
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_StatusFuncAlwaysAddsSuccessGuards(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	agentJob := &Job{
 		Name:  string(constants.AgentJobName),
 		Needs: []string{string(constants.ActivationJobName)},
@@ -866,7 +828,7 @@ func TestApplyBuiltinJobNeedsAugmentations_StatusFuncAlwaysAddsSuccessGuards(t *
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	// always() must not bypass activation's implicit success check.
 	assert.Contains(t, agentJob.If, "needs.activation.result == 'success'")
@@ -874,8 +836,8 @@ func TestApplyBuiltinJobNeedsAugmentations_StatusFuncAlwaysAddsSuccessGuards(t *
 }
 
 func TestApplyBuiltinJobNeedsAugmentations_StatusFuncKeepsCustomJobUnguarded(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
+
 	// probe is a custom job auto-wired as an agent prerequisite by the compiler.
 	agentJob := &Job{
 		Name:  string(constants.AgentJobName),
@@ -896,7 +858,7 @@ func TestApplyBuiltinJobNeedsAugmentations_StatusFuncKeepsCustomJobUnguarded(t *
 		},
 	}
 
-	err := compiler.applyBuiltinJobAugmentations(data)
+	err := compiler.applyBuiltinJobAugmentations(compiler.jobManager, data)
 	require.NoError(t, err)
 	// activation is compiler-owned and stays guarded.
 	assert.Contains(t, agentJob.If, "needs.activation.result == 'success'")
@@ -1016,7 +978,9 @@ func TestInsertSetupStepsAtStartCustomJobs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := insertSetupStepsAtStart(tt.steps, tt.setupSteps)
+			job := Job{steps: jobsteps.New(tt.steps)}
+			require.NoError(t, job.steps.Insert(job.Name, 0, tt.setupSteps))
+			result := job.stepFragments()
 			if len(tt.setupSteps) == 0 {
 				assert.Equal(t, tt.steps, result)
 				return
@@ -1031,98 +995,94 @@ func TestInsertSetupStepsAtStartCustomJobs(t *testing.T) {
 	}
 }
 
-// ========================================
-// insertPreStepsAtEarliestBoundary Tests
-// ========================================
+func TestInsertStepsAtSlot(t *testing.T) {
+	steps := []string{"- name: Generate\n", "  run: &cmd echo prompt\n", "- name: 'Renamed'\n  run: *cmd\n"}
+	slot := jobsteps.Slot{Name: activationContentSlot, Before: 2}
+	for _, slots := range [][]jobsteps.Slot{nil, {slot, slot}, {{Name: slot.Name, Before: 1}}, {{Name: slot.Name, Before: -1}}, {{Name: slot.Name, Before: 4}}} {
+		job := Job{steps: jobsteps.New(slices.Clone(steps), slots...)}
+		require.ErrorContains(t, job.steps.Fill(job.Name, slot.Name, []string{"- run: echo user\n"}), slot.Name)
+		require.Equal(t, steps, job.stepFragments())
+	}
+	job := Job{steps: jobsteps.New(steps, slot)}
+	require.NoError(t, job.steps.Insert(job.Name, 0, []string{"- run: echo earlier\n"}))
+	require.NoError(t, job.steps.Fill(job.Name, slot.Name, []string{"- run: echo user\n"}))
+	require.Equal(t, "- run: echo user\n", job.stepFragments()[3])
+}
 
-func TestInsertPreStepsAtEarliestBoundary(t *testing.T) {
-	tests := []struct {
-		name           string
-		steps          []string
-		preSteps       []string
-		expectedLength int
-		expectContains []string
+func TestInsertStepsAtSlotEnd(t *testing.T) {
+	job := Job{steps: jobsteps.New([]string{"- run: echo existing"}, jobsteps.Slot{Name: "end", Before: 1})}
+	user := []string{"- run: echo user\n"}
+	require.ErrorContains(t, job.steps.Fill(job.Name, "end", user), "line boundary")
+	require.Equal(t, []string{"- run: echo existing"}, job.stepFragments())
+	job.steps = jobsteps.New([]string{"- run: echo existing\n"}, jobsteps.Slot{Name: "end", Before: 1})
+	require.NoError(t, job.steps.Fill(job.Name, "end", user))
+	require.Equal(t, "- run: echo existing\n- run: echo user\n", strings.Join(job.stepFragments(), ""))
+}
+
+func TestActivationContentOrder(t *testing.T) {
+	const prompt = "Stage prompt files for artifact upload"
+	for _, tc := range []struct {
+		config string
+		want   []string
 	}{
-		{
-			name:           "empty pre-steps returns original unchanged",
-			steps:          []string{"- run: echo step1"},
-			preSteps:       nil,
-			expectedLength: 1,
-			expectContains: []string{"- run: echo step1"},
-		},
-		{
-			name:           "no existing steps just returns pre-steps",
-			steps:          nil,
-			preSteps:       []string{"- run: echo pre"},
-			expectedLength: 1,
-			expectContains: []string{"- run: echo pre"},
-		},
-		{
-			name: "inserts before checkout step",
-			steps: []string{
-				"- name: other step",
-				"  run: echo other",
-				"- uses: actions/checkout@abc123",
-				"  with:",
-				"    persist-credentials: false",
-			},
-			preSteps:       []string{"- name: pre", "  run: echo pre"},
-			expectedLength: 7,
-		},
-		{
-			name: "inserts at end when no checkout or token-mint",
-			steps: []string{
-				"- run: echo step1",
-			},
-			preSteps:       []string{"- run: echo pre"},
-			expectedLength: 2,
-		},
-	}
+		{"", []string{prompt, "Imported", "Local", constants.ActivationUploadArtifactStepName}},
+		{"ambient-folders: [docs]", []string{"Imported", "Local", constants.ActivationStageAmbientFoldersStepName, prompt, constants.ActivationUploadArtifactStepName}},
+	} {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "shared.md"), []byte(`---
+jobs:
+  activation:
+    steps:
+      - name: Imported
+        run: echo imported
+---
+`), 0o600))
+		lock := compileAndReadLock(t, filepath.Join(dir, "main.md"), `---
+on:
+  workflow_dispatch:
+  admission: true
+strict: false
+engine: copilot
+inlined-imports: true
+imports: [shared.md]
+`+tc.config+`
+jobs:
+  activation:
+    pre-steps:
+      - name: Early
+        run: echo early
+    steps:
+      - name: Local
+        run: echo local
+---
+# Activation order
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := insertPreStepsAtEarliestBoundary(tt.steps, tt.preSteps, false)
-			assert.Len(t, result, tt.expectedLength)
-			for _, expected := range tt.expectContains {
-				assert.Contains(t, result, expected)
+## agent: reader
+---
+model: reader-model
+tools: [Read]
+---
+Read files.
+`)
+		job := lockJobs(t, lock)["activation"]
+		var names []string
+		for _, raw := range job["steps"].([]any) {
+			step := raw.(map[string]any)
+			name, _ := step["name"].(string)
+			if step["id"] == "admission" || step["id"] == "generate_aw_info" {
+				name = step["id"].(string)
 			}
-		})
-	}
-}
-
-func TestInsertActivationStepsBeforeArtifactStaging(t *testing.T) {
-	steps := []string{
-		"      - name: Generate prompt\n",
-		"        run: echo prompt\n",
-		"      - name: Stage ambient folders for activation artifact\n",
-		"        run: echo stage\n",
-		"      - name: Upload activation artifact\n",
-		"        run: echo upload\n",
-	}
-	activationSteps := []string{
-		"      - name: Initialize Squad team\n",
-		"        run: echo squad\n",
-	}
-
-	result := insertActivationStepsBeforeArtifactStaging(string(constants.ActivationJobName), steps, activationSteps)
-
-	squadIndex := indexOfStep(result, "Initialize Squad team")
-	stageIndex := indexOfStep(result, "Stage ambient folders for activation artifact")
-	uploadIndex := indexOfStep(result, "Upload activation artifact")
-	require.NotEqual(t, -1, squadIndex)
-	require.NotEqual(t, -1, stageIndex)
-	require.NotEqual(t, -1, uploadIndex)
-	assert.Less(t, squadIndex, stageIndex, "activation steps should run before ambient folders are staged")
-	assert.Less(t, stageIndex, uploadIndex, "ambient folders should still stage before upload")
-}
-
-func indexOfStep(steps []string, needle string) int {
-	for i, step := range steps {
-		if strings.Contains(step, needle) {
-			return i
+			names = append(names, name)
 		}
+		require.Contains(t, names, "admission")
+		require.Less(t, slices.Index(names, "admission"), slices.Index(names, "Early"))
+		require.Less(t, slices.Index(names, "Early"), slices.Index(names, "generate_aw_info"))
+		require.Contains(t, stepEnv(t, job, "generate_aw_info"), "GH_AW_INFO_MARKDOWN_METADATA")
+		start := slices.Index(names, tc.want[0])
+		require.Greater(t, start, slices.Index(names, "generate_aw_info"))
+		require.GreaterOrEqual(t, len(names), start+len(tc.want))
+		require.Equal(t, tc.want, names[start:start+len(tc.want)])
 	}
-	return -1
 }
 
 // ========================================
@@ -1597,28 +1557,21 @@ func TestValidateRestrictedBuiltinSetupSteps(t *testing.T) {
 
 func TestShouldSkipCustomJob(t *testing.T) {
 	t.Run("pre_activation job always skipped", func(t *testing.T) {
-		compiler := NewCompiler()
-		compiler.jobManager = NewJobManager()
-		assert.True(t, compiler.shouldSkipCustomJob(string(constants.PreActivationJobName)))
+		assert.True(t, NewJobManager().shouldSkipCustomJob(string(constants.PreActivationJobName)))
 	})
 
 	t.Run("pre-activation hyphen alias skipped", func(t *testing.T) {
-		compiler := NewCompiler()
-		compiler.jobManager = NewJobManager()
-		assert.True(t, compiler.shouldSkipCustomJob("pre-activation"))
+		assert.True(t, NewJobManager().shouldSkipCustomJob("pre-activation"))
 	})
 
 	t.Run("builtin job that already exists is skipped", func(t *testing.T) {
-		compiler := NewCompiler()
-		compiler.jobManager = NewJobManager()
-		require.NoError(t, compiler.jobManager.AddJob(&Job{Name: string(constants.ActivationJobName)}))
-		assert.True(t, compiler.shouldSkipCustomJob(string(constants.ActivationJobName)))
+		jobs := NewJobManager()
+		require.NoError(t, jobs.AddJob(&Job{Name: string(constants.ActivationJobName)}))
+		assert.True(t, jobs.shouldSkipCustomJob(string(constants.ActivationJobName)))
 	})
 
 	t.Run("custom job that does not exist is not skipped", func(t *testing.T) {
-		compiler := NewCompiler()
-		compiler.jobManager = NewJobManager()
-		assert.False(t, compiler.shouldSkipCustomJob("my-new-job"))
+		assert.False(t, NewJobManager().shouldSkipCustomJob("my-new-job"))
 	})
 }
 

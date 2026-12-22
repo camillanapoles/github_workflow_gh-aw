@@ -17,6 +17,8 @@ permissions:
   copilot-requests: write
 
 model: router/economy
+model-routing:
+  adaptive: true
 engine:
   id: claude
   model-provider: github
@@ -54,7 +56,8 @@ imports:
     with:
       branch-name: "memory/session-insights"
       description: "Historical session analysis data"
-  - ../skills/jqschema/SKILL.md  # Must come before copilot-session-data-fetch.md (dependency)
+  # Must come before copilot-session-data-fetch.md (dependency)
+  - ../skills/jqschema/SKILL.md
   - shared/copilot-session-data-fetch.md
   - shared/session-analysis-charts.md
   - shared/session-analysis-strategies.md
@@ -63,7 +66,7 @@ imports:
   - shared/otlp.md
 timeout-minutes: 45
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: sessions_analyzed
     question: Did the agent analyze GitHub Copilot coding agent sessions?

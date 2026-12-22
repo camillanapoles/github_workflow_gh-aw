@@ -3,46 +3,48 @@ package workflow
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
+	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/workflow/cachepolicy"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 	"github.com/goccy/go-yaml"
 )
 
 // generateCacheSteps generates cache steps for the workflow based on cache configuration
-func generateCacheSteps(builder *strings.Builder, data *WorkflowData, verbose bool) {
+func (c *compilerInputs) generateCacheSteps(sink diagnosticSink, builder *strings.Builder, data *WorkflowData, verbose bool, readOnly ...bool) {
 	if data.Cache == "" {
 		return
 	}
+	forceRestoreOnly := len(readOnly) > 0 && readOnly[0]
 
 	cacheLog.Print("Generating cache steps from frontmatter cache configuration")
 	builder.WriteString("      # Cache configuration from frontmatter processed below\n")
 	caches, err := parseCacheStepConfigs(data.Cache)
 	if err != nil {
 		if verbose {
-			fmt.Fprintf(os.Stderr, "Warning: Failed to parse cache configuration: %v\n", err)
+			sink.emitDiagnostic(console.FormatWarningMessage(fmt.Sprintf("Failed to parse cache configuration: %v", err)))
 		}
 		return
 	}
 	for i, cache := range caches {
-		if data.DryRun {
-			writeCacheStepWithAction(builder, cache, i, len(caches), "actions/cache/restore")
+		if forceRestoreOnly {
+			c.writeConditionalCacheStep(builder, cache, i, len(caches), "actions/cache/restore", nil)
 		} else if IsDetectionJobEnabled(data.SafeOutputs) {
 			// Match the runner's trigger-scoped cache-write boundary, including
 			// workflows that mix trusted and low-trust events.
 			trusted := cacheWriteAllowedCondition()
-			writeConditionalCacheStep(builder, cache, i, len(caches), "actions/cache", trusted)
-			writeConditionalCacheStep(builder, cache, i, len(caches), "actions/cache/restore", &NotNode{Child: trusted})
+			c.writeConditionalCacheStep(builder, cache, i, len(caches), "actions/cache", trusted)
+			c.writeConditionalCacheStep(builder, cache, i, len(caches), "actions/cache/restore", &conditions.NotNode{Child: trusted})
 		} else {
-			writeCacheStep(builder, cache, i, len(caches))
+			c.writeConditionalCacheStep(builder, cache, i, len(caches), "actions/cache", nil)
 		}
 	}
 }
 
 // cacheWriteAllowedCondition grants writes only for platform-write-capable events.
-func cacheWriteAllowedCondition() ConditionNode {
-	var terms []ConditionNode
+func cacheWriteAllowedCondition() conditions.ConditionNode {
+	var terms []conditions.ConditionNode
 	for _, event := range cachepolicy.WriteEvents() {
 		terms = append(terms, BuildEquals(BuildPropertyAccess("github.event_name"), BuildStringLiteral(event)))
 	}
@@ -79,21 +81,13 @@ func normalizeCacheStepArray(cacheArray []any) []map[string]any {
 	return caches
 }
 
-func writeCacheStep(builder *strings.Builder, cache map[string]any, idx int, total int) {
-	writeCacheStepWithAction(builder, cache, idx, total, "actions/cache")
-}
-
-func writeCacheStepWithAction(builder *strings.Builder, cache map[string]any, idx int, total int, action string) {
-	writeConditionalCacheStep(builder, cache, idx, total, action, nil)
-}
-
-func writeConditionalCacheStep(builder *strings.Builder, cache map[string]any, idx, total int, action string, condition ConditionNode) {
+func (c *compilerInputs) writeConditionalCacheStep(builder *strings.Builder, cache map[string]any, idx, total int, action string, condition conditions.ConditionNode) {
 	stepName := resolveCacheStepName(cache, idx, total)
 	fmt.Fprintf(builder, "      - name: %s\n", stepName)
 	if condition != nil {
 		builder.WriteString("        if: ${{ " + RenderCondition(condition) + " }}\n")
 	}
-	fmt.Fprintf(builder, "        uses: %s\n", getActionPin(action))
+	fmt.Fprintf(builder, "        uses: %s\n", c.getActionPin(action))
 	builder.WriteString("        with:\n")
 	writeCacheStepValue(builder, "key", cache["key"])
 	writeCachePath(builder, cache["path"])

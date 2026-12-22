@@ -4,21 +4,25 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
 	"github.com/github/gh-aw/pkg/workflow/actions"
 	"github.com/github/gh-aw/pkg/workflow/aw"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 	workflowlint "github.com/github/gh-aw/pkg/workflow/lint"
 )
 
-func (c *Compiler) lintCompiledWorkflow(data *WorkflowData, content, sourcePath string) error {
-	if !c.lint {
-		return nil
-	}
+type lintOrigins struct {
+	actions   map[string]struct{}
+	checkouts checkoutPositions
+}
+
+func (c *compilation) lintFinalWorkflow(data *WorkflowData, content, sourcePath string, origins lintOrigins) error {
 	workflowLog.Print("Linting generated Actions graph and authored AW document")
 	graph, err := actions.Parse([]byte(content))
 	if err != nil {
@@ -32,80 +36,172 @@ func (c *Compiler) lintCompiledWorkflow(data *WorkflowData, content, sourcePath 
 	if err != nil {
 		return fmt.Errorf("configure compiler workflow linter: %w", err)
 	}
-	diagnostics, err := runner.Run(c.ctx, c.compilerLintInput(data, graph, sourcePath))
-	var failures []error
-	if err != nil {
-		failures = append(failures, fmt.Errorf("workflow lint analysis failed: %w", err))
-	}
-	checkouts, checkoutErr := c.artipackedCheckoutLintPaths(graph)
-	if checkoutErr != nil {
-		failures = append(failures, checkoutErr)
-	}
-	for _, diagnostic := range diagnostics {
-		_, exemptCheckout := checkouts[diagnostic.Path]
-		if diagnostic.RuleID == "artipacked" && diagnostic.Severity == workflowlint.Warning && exemptCheckout {
-			continue
+	input := c.compilerLintInput(data, graph, sourcePath)
+	input.GeneratedActionRefs = origins.actions
+	input.ActionAdvisories = c.actionAdvisoryIndex(content)
+	checkouts, checkoutErr := artipackedCheckoutLintPaths(graph, origins.checkouts)
+	warned := c.compileState.pullRequestTargetWarned
+	suppressions := data.ThreatDetectionSuppressions
+	report := func(parent *compilerInputs, diagnostics []workflowlint.Diagnostic, analysisErr error) error {
+		var failures []error
+		if analysisErr != nil {
+			failures = append(failures, fmt.Errorf("workflow lint analysis failed: %w", analysisErr))
 		}
-		if diagnostic.Severity == workflowlint.Warning && (diagnostic.RuleID == "secret-leak" ||
-			diagnostic.RuleID == "grader-file-io" || diagnostic.RuleID == "environment-file-injection" ||
-			diagnostic.RuleID == "template-injection" && strings.HasPrefix(diagnostic.Message, "Incomplete template-injection output-flow analysis:")) {
-			continue
+		if checkoutErr != nil {
+			failures = append(failures, checkoutErr)
 		}
-		message := fmt.Sprintf("[%s] %s at %s (script line %d)",
-			diagnostic.RuleID, diagnostic.Message, diagnostic.Path, diagnostic.Line)
-		if diagnostic.ThreatRuleID != "" {
-			message = diagnostic.ThreatRuleID + ": " + message
-			var suppressions []ThreatDetectionSuppression
-			if data.ParsedFrontmatter != nil {
-				suppressions = data.ParsedFrontmatter.ThreatDetectionSuppressions
-			}
-			if isThreatDetectionRuleSuppressed(suppressions, diagnostic.ThreatRuleID, time.Now()) {
+		for _, diagnostic := range diagnostics {
+			if omitCompilerLintWarning(diagnostic, checkouts, warned) {
 				continue
 			}
-		}
-		if diagnostic.Severity == workflowlint.Error {
-			failures = append(failures, errors.New(message))
-		} else {
-			if _, err := fmt.Fprintln(os.Stderr, formatCompilerMessage(sourcePath, "warning", message)); err != nil {
-				failures = append(failures, fmt.Errorf("write workflow lint warning: %w", err))
+			if err := parent.reportCompilerLintDiagnostic(sourcePath, diagnostic, suppressions); err != nil {
+				failures = append(failures, err)
 			}
-			c.IncrementWarningCount()
+		}
+		if err := errors.Join(failures...); err != nil {
+			return formatCompilerError(sourcePath, "error", err.Error(), err)
+		}
+		return nil
+	}
+	if c.worker != nil {
+		finish := runner.PrepareWorkerLint(c.requestContext(), input)
+		c.worker.finishLint = func(parent *Compiler) error {
+			diagnostics, err := finish()
+			return report(&parent.compilerInputs, diagnostics, err)
+		}
+		return nil
+	}
+	diagnostics, err := runner.Run(c.requestContext(), input)
+	return report(&c.compilerInputs, diagnostics, err)
+}
+
+func (c *compilerInputs) reportCompilerLintDiagnostic(sourcePath string, diagnostic workflowlint.Diagnostic, suppressions []ThreatDetectionSuppression) error {
+	message := fmt.Sprintf("[%s] %s at %s (script line %d)",
+		diagnostic.RuleID, diagnostic.Message, diagnostic.Path, diagnostic.Line)
+	if diagnostic.ThreatRuleID != "" {
+		message = diagnostic.ThreatRuleID + ": " + message
+		if diagnostic.RuleID != "overprovisioned-secrets" &&
+			isThreatDetectionRuleSuppressed(suppressions, diagnostic.ThreatRuleID, time.Now()) {
+			return nil
 		}
 	}
-	if err := errors.Join(failures...); err != nil {
-		return formatCompilerError(sourcePath, "error", err.Error(), err)
+	if diagnostic.Severity == workflowlint.Error {
+		return errors.New(message)
 	}
-	return nil
+	err := c.writeCheckedDiagnostic("write workflow lint warning", formatCompilerMessage(sourcePath, "warning", message))
+	c.IncrementWarningCount()
+	return err
 }
 
-func (c *Compiler) compilerLintInput(data *WorkflowData, graph *actions.Workflow, sourcePath string) workflowlint.Input {
-	generatedActionRefs := compilerGeneratedActionRefs(data)
-	// An explicit --action-tag is a caller-selected reference override. Do not
-	// let compiler ownership downgrade mutable fallback refs; callers must opt in
-	// with --allow-action-refs when the override cannot be resolved to a SHA.
-	if c.actionTag != "" {
-		generatedActionRefs = nil
+// actionAdvisoryIndex resolves compiled action pins against GitHub Security
+// Advisories. Lookup failures (offline, unauthenticated, WASM) only warn so
+// that advisory checks never block compilation on network availability.
+func (c *compilerInputs) actionAdvisoryIndex(content string) map[string][]workflowlint.ActionAdvisory {
+	if c.actionAdvisories == nil {
+		return nil
 	}
-	return workflowlint.Input{
+	index, err := c.actionAdvisories.LookupIndex(c.requestContext(), c.GetSharedActionCache(), content)
+	if err == nil {
+		return index
+	}
+	if c.worker != nil {
+		c.worker.enqueue(func(parent *Compiler) {
+			parent.warnAdvisoryUnavailable(err)
+		})
+	} else {
+		c.warnAdvisoryUnavailable(err)
+	}
+	return index
+}
+
+func (c *compilerInputs) warnAdvisoryUnavailable(err error) {
+	if c.actionAdvisories.AcceptWarning(err) != nil {
+		c.emitDiagnostic(console.FormatWarningMessage(
+			"Skipped GitHub Security Advisory checks for the remaining actions: " + err.Error() +
+				". " + actioncache.ActionAdvisoryUnavailableHint + "."))
+	}
+}
+
+func omitCompilerLintWarning(diagnostic workflowlint.Diagnostic, checkouts map[string]struct{}, pullRequestTargetWarned bool) bool {
+	if diagnostic.Severity != workflowlint.Warning {
+		return false
+	}
+	// Deduplicate CTR-008 only when validation emitted the equivalent warning.
+	if diagnostic.RuleID == "dangerous-triggers" && diagnostic.ThreatRuleID == "CTR-008" &&
+		pullRequestTargetWarned {
+		return true
+	}
+	_, exemptCheckout := checkouts[diagnostic.Path]
+	return diagnostic.RuleID == "artipacked" && exemptCheckout ||
+		diagnostic.RuleID == "secret-leak" || diagnostic.RuleID == "grader-file-io" ||
+		diagnostic.RuleID == "environment-file-injection" ||
+		diagnostic.RuleID == "template-injection" && strings.HasPrefix(diagnostic.Message, "Incomplete template-injection output-flow analysis:")
+}
+
+func (c *compilerInputs) compilerLintInput(data *WorkflowData, graph *actions.Workflow, sourcePath string) workflowlint.Input {
+	resolvedTools := data.Tools.ToMap()
+	if _, disabled := data.EffectiveTools().ExplicitlyDisabledTools["github"]; disabled {
+		resolvedTools["github"] = false
+	}
+	if caches := data.EffectiveTools().Memory.Cache.DeclaredCacheEntries(); caches != nil {
+		entries := make([]any, 0, len(caches))
+		for _, cache := range caches {
+			entries = append(entries, map[string]any{"id": cache.ID})
+		}
+		resolvedTools["cache-memory"] = entries
+	}
+	if data.EffectiveTools().Memory.Repo != nil && !data.Tools.IsDisabled("repo-memory") {
+		resolvedTools["repo-memory"] = true
+	}
+	resolvedScripts := make(map[string]string)
+	for name, tool := range data.MCPScripts.Tools {
+		if tool != nil && tool.Run != "" {
+			resolvedScripts[name] = tool.Run
+		}
+	}
+	resolvedAgentSandbox := isSandboxEnabled(&data.Sandbox, &data.Network)
+	input := workflowlint.Input{
 		Workflow: graph, Document: c.lintPolicyDocument(data), AuthoredJobs: data.Jobs, SourcePath: sourcePath,
-		AllowActionRefs: c.allowActionRefs, SafeOutputJobs: safeOutputLintJobs(data), GeneratedActionRefs: generatedActionRefs,
+		ResolvedTools: resolvedTools, ResolvedRoles: c.dryRunWorkflowData(data).Triggers.TriggerAccess.Roles, ResolvedMCPScripts: resolvedScripts,
+		ResolvedAgentSandbox: &resolvedAgentSandbox,
+		AllowActionRefs:      c.allowActionRefs, SafeOutputJobs: safeOutputLintJobs(data),
+		CompiledWorkflow: true,
 	}
+	// Containment checks are github.com-only; never send enterprise pins there.
+	host := ghcli.RequestHost(c.requestContext())
+	if !c.verifyAuthorization && !c.ghesArtifactCompat && (host == "" || host == "github.com") {
+		if resolver := c.GetSharedActionResolver(); resolver != nil {
+			input.CommitVerifier = resolver
+		}
+	}
+	return input
 }
 
-func compilerGeneratedActionRefs(data *WorkflowData) map[string]struct{} {
-	generated := maps.Clone(data.generatedActionRefs)
+// The final YAML tells lint which references are used, not who chose them.
+// Match authored declarations against the references emitted by this build.
+func (c *compilation) compilerGeneratedActionRefs(data *WorkflowData, rendered *SafeOutputsConfig) map[string]struct{} {
+	// An explicit --action-tag is caller-selected, not a compiler fallback.
+	if c.actionTag != "" {
+		return nil
+	}
+	pins := c.compileState.pinInventory()
+	generated := maps.Clone(pins.generatedActionRefs)
 	// Authored pin failures must not inherit a matching compiler-generated fallback.
 	// Authored pre-/post-/agent steps are pinned before rendering; unresolved
 	// literal collisions are covered here without re-parsing their YAML strings.
-	for _, failure := range data.ActionResolutionFailures {
-		if failure.compilerGenerated {
-			continue
-		}
+	removeFailure := func(repo, ref string) {
 		for reference := range generated {
-			if extractActionRepo(reference) == failure.Repo &&
-				extractActionVersion(reference) == failure.Ref {
+			if extractActionRepo(reference) == repo && extractActionVersion(reference) == ref {
 				delete(generated, reference)
 			}
+		}
+	}
+	for _, failure := range data.Document.UnresolvedActions {
+		removeFailure(failure.Repo, failure.Ref)
+	}
+	for _, failure := range pins.actionResolutionFailures {
+		if !failure.generated {
+			removeFailure(failure.Repo, failure.Ref)
 		}
 	}
 	for _, value := range data.Jobs {
@@ -116,17 +212,19 @@ func compilerGeneratedActionRefs(data *WorkflowData) map[string]struct{} {
 			}
 		}
 	}
-	for _, step := range data.OnSteps {
+	for _, step := range data.Triggers.ActivationHooks.Steps {
 		removeAuthoredActionRef(generated, step)
 	}
-	if data.SecretMasking != nil {
-		for _, step := range data.SecretMasking.Steps {
-			removeAuthoredActionRef(generated, step)
-		}
+	for _, step := range secretMaskingSteps(data) {
+		removeAuthoredActionRef(generated, step)
 	}
 	if data.SafeOutputs != nil {
 		removeAuthoredStepActionRefs(generated, data.SafeOutputs.Steps)
-		for _, action := range data.SafeOutputs.Actions {
+		actions := data.SafeOutputs.Actions
+		if rendered != nil && len(rendered.Actions) > 0 {
+			actions = rendered.Actions
+		}
+		for _, action := range actions {
 			reference := action.ResolvedRef
 			if reference == "" {
 				reference = action.Uses
@@ -161,14 +259,16 @@ func removeAuthoredActionRef(generated map[string]struct{}, value map[string]any
 	}
 }
 
-func (c *Compiler) lintPolicyDocument(data *WorkflowData) *aw.Document {
-	if data.SourceDocument == nil {
+func (c *compilerInputs) lintPolicyDocument(data *WorkflowData) *aw.Document {
+	if data.Document.Source == nil {
 		return nil
 	}
-	document := *data.SourceDocument
-	document.Frontmatter = data.SourceDocument.FrontmatterResult().Frontmatter
-	document.Frontmatter["strict"] = c.effectiveStrictMode(data.RawFrontmatter)
-	return &document
+	document := data.Document.Source.Snapshot()
+	if document.Frontmatter == nil {
+		document.Frontmatter = make(map[string]any)
+	}
+	document.Frontmatter["strict"] = c.workflowStrict(data)
+	return document
 }
 
 func safeOutputLintJobs(data *WorkflowData) []string {

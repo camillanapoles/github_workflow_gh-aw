@@ -10,6 +10,11 @@ set +o histexpand
 
 set -e
 
+if [[ "${RUNNER_ENVIRONMENT:-}" == "self-hosted" ]]; then
+  # shellcheck source=assert_docker_lease.sh
+  source "$(dirname "${BASH_SOURCE[0]}")/assert_docker_lease.sh" awmg-mcpg
+fi
+
 # Restrict default file creation mode to owner-only (rw-------) for all new files.
 # This prevents the race window between file creation via output redirection and
 # a subsequent chmod, which would leave credential-bearing files world-readable
@@ -95,6 +100,10 @@ if ! echo "$MCP_GATEWAY_DOCKER_COMMAND" | grep -qE '^docker run'; then
   echo "ERROR: MCP_GATEWAY_DOCKER_COMMAND has incorrect syntax"
   echo "Expected: docker run command with image and arguments"
   exit 1
+fi
+
+if [[ "${RUNNER_ENVIRONMENT:-}" == "self-hosted" ]]; then
+  MCP_GATEWAY_DOCKER_COMMAND="docker run --label io.github.gh-aw.invocation=${GH_AW_DOCKER_OWNER} ${MCP_GATEWAY_DOCKER_COMMAND#docker run}"
 fi
 
 # Validate container command includes required flags
@@ -465,12 +474,10 @@ echo ""
 # Check MCP server functionality
 echo "Checking MCP server functionality..."
 MCP_CHECK_START=$(date +%s%3N)
-if [ -f ${RUNNER_TEMP}/gh-aw/actions/check_mcp_servers.sh ]; then
+if [ -f "${RUNNER_TEMP}/gh-aw/actions/check_mcp_servers.cjs" ]; then
   echo "Running MCP server checks..."
-  if ! bash ${RUNNER_TEMP}/gh-aw/actions/check_mcp_servers.sh \
-    /tmp/gh-aw/mcp-config/gateway-output.json \
-    "http://localhost:${MCP_GATEWAY_PORT}" \
-    "${MCP_GATEWAY_AGENT_ID}"; then
+  if ! "${GH_AW_NODE:-node}" "${RUNNER_TEMP}/gh-aw/actions/check_mcp_servers.cjs" \
+    /tmp/gh-aw/mcp-config/gateway-output.json; then
     echo "ERROR: MCP server checks failed - no servers could be connected"
     echo "Gateway process will be terminated"
     kill $GATEWAY_PID 2>/dev/null || true
@@ -478,7 +485,7 @@ if [ -f ${RUNNER_TEMP}/gh-aw/actions/check_mcp_servers.sh ]; then
   fi
   print_timing $MCP_CHECK_START "MCP server connectivity checks"
 else
-  echo "WARNING: MCP server check script not found at ${RUNNER_TEMP}/gh-aw/actions/check_mcp_servers.sh"
+  echo "WARNING: MCP server check script not found at ${RUNNER_TEMP}/gh-aw/actions/check_mcp_servers.cjs"
   echo "Skipping MCP server functionality checks"
 fi
 echo ""

@@ -10,12 +10,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 const serviceNowImportIncident = "0123456789abcdef0123456789abcdef"
+
 const serviceNowImportItem = "fedcba9876543210fedcba9876543210"
 
 const serviceNowImportGrants = `      instance: https://example.service-now.com
@@ -41,7 +43,7 @@ func serviceNowImportCompiler(t *testing.T, with, selection string) (*Compiler, 
 	compiler := NewCompiler(WithNoEmit(true), WithSkipValidation(true))
 	compiler.gitRoot = root
 	installConnectorTestSources(t, root)
-	compiler.SetActionMode(ActionModeDev)
+	compiler.actionMode = ActionModeDev
 	compiler.version = "v0.0.0-1-gdc0f368c6c"
 	return compiler, path
 }
@@ -126,18 +128,18 @@ func TestServiceNowMarkdownDocumentation(t *testing.T) {
 	compiler := NewCompiler(WithNoEmit(true), WithSkipValidation(true))
 	compiler.gitRoot = root
 	installConnectorTestSources(t, root)
-	compiler.SetActionMode(ActionModeDev)
+	compiler.actionMode = ActionModeDev
 	compiler.version = "v0.0.0-1-gdc0f368c6c"
 	data, err := compiler.ParseWorkflowFile(path)
 	require.NoError(t, err)
-	config := data.Connectors["servicenow"]
+	config := data.Connectors.Resolved["servicenow"]
 	require.NotNil(t, config)
 	assert.Nil(t, config.Context)
 	require.NotNil(t, config.Agent)
 	require.NotNil(t, config.SafeOutputs)
 	assert.Equal(t, []string{"SERVICENOW_READ_TOKEN"}, config.Agent.Secrets())
 	assert.Equal(t, []string{"SERVICENOW_WRITE_TOKEN"}, config.SafeOutputs.Secrets())
-	assert.True(t, templatableBoolIsTrue(data.SafeOutputs.Staged))
+	assert.True(t, safeoutputs.TemplatableBoolIsTrue(data.SafeOutputs.Staged))
 	for _, operation := range []string{"append-incident-work-note", "append-requested-item-work-note"} {
 		key := "servicenow-" + operation
 		script := data.SafeOutputs.Scripts[key]
@@ -174,7 +176,7 @@ func TestServiceNowMarkdownIndependentSelections(t *testing.T) {
 			data, err := compiler.ParseWorkflowFile(path)
 			require.NoError(t, err)
 			if test.read || test.write {
-				config := data.Connectors["servicenow"]
+				config := data.Connectors.Resolved["servicenow"]
 				require.NotNil(t, config)
 				assert.Equal(t, test.read, config.Agent != nil)
 				assert.Equal(t, test.write, config.SafeOutputs != nil)
@@ -182,7 +184,7 @@ func TestServiceNowMarkdownIndependentSelections(t *testing.T) {
 				if test.read {
 					assert.Equal(t, []string{"APPROVED_SERVICENOW_READER"}, config.Agent.Secrets())
 					assert.Equal(t, []string{"https://example.service-now.com"}, config.Agent.Origins())
-					tool, ok := data.Tools["servicenow"].(map[string]any)
+					tool, ok := data.Tools.ToMap()["servicenow"].(map[string]any)
 					require.True(t, ok)
 					assert.Equal(t, "node", tool["entrypoint"])
 					assert.Equal(t, []string{"${RUNNER_TEMP}/gh-aw/actions/connector_runtime.cjs", "serve"}, tool["entrypointArgs"])
@@ -201,7 +203,7 @@ func TestServiceNowMarkdownIndependentSelections(t *testing.T) {
 					assert.Contains(t, string(plan), "x_example.journal")
 				}
 			} else {
-				assert.Empty(t, data.Connectors)
+				assert.Empty(t, data.Connectors.Resolved)
 			}
 			output, err := compiler.CompileToYAML(data, path)
 			require.NoError(t, err)

@@ -33,9 +33,10 @@ func (c *Compiler) mergeSafeJobsFromIncludedConfigs(topSafeJobs map[string]*Safe
 		}
 
 		// Extract safe-jobs from the safe-outputs.jobs field
-		includedSafeJobs := extractSafeJobsFromFrontmatter(map[string]any{
-			"safe-outputs": safeOutputsConfig,
-		})
+		var includedSafeJobs map[string]*SafeJobConfig
+		if jobsMap, ok := safeOutputsConfig["jobs"].(map[string]any); ok {
+			includedSafeJobs = parseSafeJobsConfig(jobsMap)
+		}
 
 		// Merge with conflict detection
 		var err error
@@ -46,12 +47,4 @@ func (c *Compiler) mergeSafeJobsFromIncludedConfigs(topSafeJobs map[string]*Safe
 	}
 
 	return result, nil
-}
-
-// needsGitCommands checks if safe outputs configuration requires Git commands
-func needsGitCommands(safeOutputs *SafeOutputsConfig) bool {
-	if safeOutputs == nil {
-		return false
-	}
-	return safeOutputs.CreatePullRequests != nil || safeOutputs.PushToPullRequestBranch != nil
 }

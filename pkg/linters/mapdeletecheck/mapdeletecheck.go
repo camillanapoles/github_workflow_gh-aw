@@ -44,10 +44,7 @@ func analyzeIfStmt(pass *analysis.Pass, n ast.Node, generatedFiles filecheck.Gen
 	}
 
 	pos := pass.Fset.PositionFor(ifStmt.Pos(), false)
-	if filecheck.ShouldSkipFilename(pos.Filename, generatedFiles) {
-		return
-	}
-	if nolint.HasDirectiveForLinter(pos, noLintIndex, "mapdeletecheck") {
+	if analyzerutil.IsSuppressed(pos, generatedFiles, noLintIndex, "mapdeletecheck") {
 		return
 	}
 	if ifStmt.Else != nil {
@@ -105,11 +102,11 @@ func matchDeleteCallStmt(pass *analysis.Pass, body *ast.BlockStmt, mapExpr, keyE
 	if !ok {
 		return false
 	}
-	delCall, ok := exprStmt.X.(*ast.CallExpr)
+	delCall, ok := astutil.UnwrapParenExpr(exprStmt.X).(*ast.CallExpr)
 	if !ok {
 		return false
 	}
-	delIdent, ok := delCall.Fun.(*ast.Ident)
+	delIdent, ok := astutil.UnwrapParenExpr(delCall.Fun).(*ast.Ident)
 	if !ok || delIdent.Name != "delete" {
 		return false
 	}
@@ -148,7 +145,7 @@ func matchMapIndexAssign(pass *analysis.Pass, stmt ast.Stmt) (mapExpr, keyExpr a
 	}
 
 	// Rhs must be a map index expression.
-	idxExpr, ok := a.Rhs[0].(*ast.IndexExpr)
+	idxExpr, ok := astutil.UnwrapParenExpr(a.Rhs[0]).(*ast.IndexExpr)
 	if !ok {
 		return nil, nil, nil
 	}

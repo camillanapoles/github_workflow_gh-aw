@@ -2,598 +2,554 @@ package workqueue
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
+	"math/rand/v2"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
+	"regexp"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
+	"unicode/utf8"
 
-	"github.com/cli/go-gh/v2/pkg/api"
 	"github.com/cli/go-gh/v2/pkg/auth"
+	"github.com/github/gh-aw/pkg/workqueue/protocol"
 )
 
-// queueGit adapts the ledger object operations to Git plumbing. API clients are
-// reserved for external identity, policy and worker evidence, never ledger data.
-type queueGit struct {
-	dir, remote, ref, head string
-	env                    []string
-	reuseValidated         bool
+// gitLedgerStore is the Git transport of the queue ledger: ref advertisement
+// with ls-remote, verified fetches into an isolated temporary bare repository,
+// object reads with cat-file, and leased pushes. It never touches the caller's
+// checkout, and the credential reaches Git only through the child environment.
+type gitLedgerStore struct {
+	dir, remote, ref, branch string
+	// baseEnv runs local plumbing; networkEnv adds the Authorization header.
+	baseEnv, networkEnv []string
+
+	advertisedOnce bool
+	advertised     map[string]string
+	defaultName    string
+	fetched        bool
+	verifiedHead   string
 }
 
-// LedgerSession reuses one isolated object store for a scoped series of ledger
-// operations. Each operation still resolves the remote queue ref before use.
-type LedgerSession struct {
-	mu      sync.Mutex
-	branch  Branch
-	cleanup func()
-	closed  bool
-}
+const (
+	gitCommandTimeout  = runtimeGitCommandTimeoutMs * time.Millisecond
+	gitOutputBytes     = runtimeGitOutputBytes
+	gitMaxObjectBytes  = runtimeGitObjectBytes
+	gitMaxTreeEntries  = runtimeGitTreeEntries
+	gitObjectHeaderMax = runtimeGitObjectHeaderBytes
+)
 
-const queueGitCommandTimeout = 120 * time.Second
-const queueGitMetadataBytes = 1 << 20
+// gitCommitIdentity is the author and committer of queue commits.
+var gitCommitIdentity = [2]string{"github-actions[bot]", "41898282+github-actions[bot]@users.noreply.github.com"}
 
-var errQueueGitOutputLimit = errors.New("queue Git output exceeds size limit")
-
-type queueGitOutput struct {
+type limitedOutput struct {
 	buffer   bytes.Buffer
 	limit    int
 	cancel   context.CancelFunc
 	exceeded bool
 }
 
-func (output *queueGitOutput) Write(data []byte) (int, error) {
+func (output *limitedOutput) Write(data []byte) (int, error) {
 	if len(data) > output.limit-output.buffer.Len() {
 		output.exceeded = true
 		output.cancel()
-		return 0, errQueueGitOutputLimit
+		return 0, errors.New("queue Git output exceeds size limit")
 	}
 	return output.buffer.Write(data)
 }
 
-func (b Branch) withLedger(ctx context.Context) (Branch, func(), error) {
-	if err := b.validate(); err != nil {
-		return b, nil, err
+// boundedDiagnostic retains a prefix for retry classification but drains stderr.
+type boundedDiagnostic struct {
+	buffer bytes.Buffer
+	limit  int
+}
+
+func (output *boundedDiagnostic) Write(data []byte) (int, error) {
+	n := len(data)
+	remaining := output.limit - output.buffer.Len()
+	if remaining > 0 {
+		_, _ = output.buffer.Write(data[:min(len(data), remaining)])
 	}
-	if b.ledgerRequestFn != nil || b.ledger != nil {
-		return b, func() {}, nil
-	}
-	host := b.Host
+	return n, nil
+}
+
+func newGitLedgerStore(ctx context.Context, b Branch) (*gitLedgerStore, error) {
+	host, token := b.Host, b.token
 	if host == "" {
 		host, _ = auth.DefaultHost()
 	}
-	if !resourceHostPattern.MatchString(strings.ToLower(host)) {
-		return b, nil, errors.New("invalid queue Git host")
+	host = strings.ToLower(host)
+	if !protocol.ResourceHostPattern.MatchString(host) {
+		return nil, protocol.QueueError("repository_scope_invalid", "queue Git transport requires the configured HTTPS GitHub origin")
 	}
-	token, _ := auth.TokenForHost(host)
 	if token == "" {
-		return b, nil, errors.New("queue Git transport requires credentials for the selected GitHub host")
+		token, _ = auth.TokenForHost(host)
 	}
-	remote := (&url.URL{Scheme: "https", Host: host, Path: b.Remote + ".git"}).String()
-	ledger, err := newQueueGit(ctx, remote, b.Name, token)
-	if err != nil {
-		return b, nil, err
+	if token == "" {
+		return nil, protocol.QueueError("repository_unavailable", "queue Git transport requires a repository token")
 	}
-	b.ledger = ledger
-	return b, func() { _ = os.RemoveAll(ledger.dir) }, nil
-}
-
-// OpenLedgerSession creates a scoped session with an isolated Git object store.
-func (b Branch) OpenLedgerSession(ctx context.Context) (*LedgerSession, error) {
-	b, cleanup, err := b.withLedger(ctx)
+	dir, err := os.MkdirTemp("", "gh-aw-queue-git-")
 	if err != nil {
 		return nil, err
 	}
-	if b.ledgerRequestFn == nil && b.ledger != nil {
-		b.ledger.reuseValidated = true
-	}
-	return &LedgerSession{branch: b, cleanup: cleanup}, nil
-}
-
-func (b Branch) withClientLedgerSession(ctx context.Context) (Branch, *LedgerSession, error) {
-	b, err := b.withClient()
-	if err != nil {
-		return b, nil, err
-	}
-	session, err := b.OpenLedgerSession(ctx)
-	return b, session, err
-}
-
-func (b Branch) withAuthenticatedLedgerSession(ctx context.Context, role string) (Branch, Actor, *LedgerSession, error) {
-	return b.withAuthenticatedLedgerSessionAccess(ctx, role, false)
-}
-
-func (b Branch) withAuthenticatedLedgerSessionAccess(ctx context.Context, role string, allowMaintain bool) (Branch, Actor, *LedgerSession, error) {
-	b, err := b.withClient()
-	if err != nil {
-		return b, Actor{}, nil, err
-	}
-	actor, err := b.authenticate(ctx, role, allowMaintain)
-	if err != nil {
-		return b, Actor{}, nil, err
-	}
-	session, err := b.OpenLedgerSession(ctx)
-	return b, actor, session, err
-}
-
-// Read refreshes the queue head and reads its validated ledger.
-func (s *LedgerSession) Read(ctx context.Context) ([]QueueCommit, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, errors.New("work queue ledger session is closed")
-	}
-	return s.branch.Read(ctx)
-}
-
-// Publish publishes a checked request using the session's object store.
-func (s *LedgerSession) Publish(ctx context.Context, actor Actor, request Request) (Publication, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return Publication{}, errors.New("work queue ledger session is closed")
-	}
-	return s.branch.Publish(ctx, actor, request)
-}
-
-// Compact compacts the current queue using the session's object store.
-func (s *LedgerSession) Compact(ctx context.Context) (Compaction, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return Compaction{}, errors.New("work queue ledger session is closed")
-	}
-	return s.branch.Compact(ctx)
-}
-
-// Close removes the session's temporary Git object store.
-func (s *LedgerSession) Close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.closed {
-		s.closed = true
-		s.cleanup()
-	}
-}
-
-func newQueueGit(ctx context.Context, remote, branch, token string) (*queueGit, error) {
-	// Do not reuse a checkout: it may be shallow, sparse, credential-free, or
-	// contain replacements, alternates, hooks and unrelated source history.
-	dir, err := os.MkdirTemp("", "gh-aw-workqueue-")
-	if err != nil {
+	if dir, err = filepath.Abs(dir); err != nil {
 		return nil, err
 	}
-	absolute, err := filepath.Abs(dir)
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, err
-	}
-	dir = absolute
-	q := &queueGit{dir: dir, remote: remote, ref: "refs/heads/" + branch}
+	server := (&url.URL{Scheme: "https", Host: host}).String()
+	remote := cmp.Or(b.remoteURL, server+"/"+b.Remote+".git")
+	store := &gitLedgerStore{dir: dir, remote: remote, ref: "refs/heads/" + b.Name, branch: b.Name, advertised: map[string]string{}}
 	for _, value := range os.Environ() {
-		key, _, _ := strings.Cut(value, "=")
-		if (!strings.HasPrefix(key, "GIT_") || key == "GIT_EXEC_PATH") && key != "SSH_ASKPASS" {
-			q.env = append(q.env, value)
+		if key, _, _ := strings.Cut(value, "="); !strings.HasPrefix(key, "GIT_") || key == "GIT_EXEC_PATH" {
+			store.baseEnv = append(store.baseEnv, value)
 		}
 	}
-	q.env = append(q.env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
-		"GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1",
-		"GIT_AUTHOR_NAME=GitHub Work Queue", "GIT_AUTHOR_EMAIL=work-queue@github.com",
-		"GIT_COMMITTER_NAME=GitHub Work Queue", "GIT_COMMITTER_EMAIL=work-queue@github.com")
-	if token != "" {
-		// The credential exists only in this child environment, never argv, a
-		// URL, repository config, or an error containing Git's stderr.
-		header := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
-		q.env = append(q.env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http."+remote+".extraheader",
-			"GIT_CONFIG_VALUE_0=AUTHORIZATION: basic "+header)
-	}
-	if _, err := q.run(ctx, nil, "init", "--bare", "--template=", dir); err != nil {
-		_ = os.RemoveAll(dir)
+	store.baseEnv = append(store.baseEnv, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=", "SSH_ASKPASS=", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1",
+		"GIT_AUTHOR_NAME="+gitCommitIdentity[0], "GIT_AUTHOR_EMAIL="+gitCommitIdentity[1],
+		"GIT_COMMITTER_NAME="+gitCommitIdentity[0], "GIT_COMMITTER_EMAIL="+gitCommitIdentity[1])
+	// git_auth_env.cjs#buildGitAuthEnv: never argv, a URL, repository config or logs.
+	header := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	store.networkEnv = append(append([]string{}, store.baseEnv...), "GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http."+server+"/.extraheader", "GIT_CONFIG_VALUE_0=Authorization: basic "+header)
+	if _, err := store.git(ctx, false, nil, "init", "--bare", "--quiet", "--template="); err != nil {
+		store.close()
 		return nil, err
 	}
-	return q, nil
+	if _, err := store.git(ctx, false, nil, "check-ref-format", store.ref); err != nil {
+		store.close()
+		return nil, err
+	}
+	return store, nil
 }
 
-func (q *queueGit) run(ctx context.Context, input []byte, operation string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, queueGitCommandTimeout)
+func (s *gitLedgerStore) close() {
+	if err := os.RemoveAll(s.dir); err != nil {
+		branchLog.Printf("failed to remove temporary queue repository: %v", err)
+	}
+}
+
+// git runs one Git command; failures never carry Git's arguments, environment or stderr.
+func (s *gitLedgerStore) git(ctx context.Context, network bool, input []byte, args ...string) ([]byte, error) {
+	output, _, err := s.gitWithFailure(ctx, network, input, args...)
+	return output, err
+}
+
+type gitFailure struct {
+	retry, ambiguous, permanent bool
+}
+
+func (s *gitLedgerStore) gitWithFailure(ctx context.Context, network bool, input []byte, args ...string) ([]byte, gitFailure, error) {
+	ctx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
 	defer cancel()
-	limit := queueGitMetadataBytes
-	if operation == "cat-file" && slices.Contains(args, "blob") {
-		limit = maxParseBytes
-	}
-	output := &queueGitOutput{limit: limit, cancel: cancel}
-	base := []string{"--no-replace-objects", "-c", "core.hooksPath=" + os.DevNull,
-		"-c", "credential.helper=", "-c", "core.askPass=", "-c", "http.followRedirects=false",
-		"-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
-		"-c", "fetch.fsckObjects=true",
-		"-c", "maintenance.auto=false", "-c", "gc.auto=0", operation}
-	command := exec.CommandContext(ctx, "git", append(base, args...)...)
-	command.Dir, command.Env = q.dir, q.env
-	command.Stdin = bytes.NewReader(input)
-	command.Stdout, command.Stderr = output, io.Discard
-	command.WaitDelay = time.Second
-	err := command.Run()
-	if output.exceeded {
-		return nil, errQueueGitOutputLimit
-	}
-	if err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
+	var timer *time.Timer
+	var ambiguous bool
+	for attempt := 0; ; attempt++ {
+		// Repeat only the same transport operation, including the original push lease.
+		output, failure, err := s.gitAttempt(ctx, network, input, args...)
+		ambiguous = ambiguous || failure.ambiguous
+		failure.ambiguous = ambiguous
+		if !failure.retry || attempt >= 3 {
+			return output, failure, err
 		}
-		return output.buffer.Bytes(), fmt.Errorf("queue Git %s failed: %w", operation, err)
-	}
-	return output.buffer.Bytes(), nil
-}
-
-func (b Branch) ledgerRequest(ctx context.Context, method, endpoint string, body, response any) error {
-	if b.ledgerRequestFn != nil {
-		return b.ledgerRequestFn(ctx, method, endpoint, body, response)
-	}
-	if b.ledger == nil {
-		return errors.New("queue Git transport is not initialized")
-	}
-	value, err := b.ledger.request(ctx, method, endpoint, body)
-	if err != nil {
-		return err
-	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(data, response)
-}
-
-func (q *queueGit) resolve(ctx context.Context) (any, error) {
-	sha, err := q.advertisedHead(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if q.reuseValidated && sha == q.head {
-		if _, err := os.Stat(filepath.Join(q.dir, "shallow")); !os.IsNotExist(err) {
-			return nil, errors.New("queue Git history must not be shallow")
-		}
-		return gitReference{Ref: q.ref, Object: struct {
-			SHA string `json:"sha"`
-		}{q.head}}, nil
-	}
-	previousHead := q.head
-	if _, err := q.run(ctx, nil, "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-		q.remote, "+"+q.ref+":refs/heads/ledger"); err != nil {
-		return nil, err
-	}
-	output, err := q.run(ctx, nil, "rev-parse", "--verify", "refs/heads/ledger^{commit}")
-	if err != nil {
-		return nil, err
-	}
-	newHead := strings.TrimSpace(string(output))
-	if err := q.verifyFetchedHistory(ctx, previousHead, newHead); err != nil {
-		return nil, err
-	}
-	q.head = newHead
-	return gitReference{Ref: q.ref, Object: struct {
-		SHA string `json:"sha"`
-	}{q.head}}, nil
-}
-
-func (q *queueGit) advertisedHead(ctx context.Context) (string, error) {
-	output, err := q.run(ctx, nil, "ls-remote", "--exit-code", "--refs", q.remote, q.ref)
-	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 2 {
-			q.head = ""
-			return "", &api.HTTPError{StatusCode: http.StatusNotFound, Message: "queue branch does not exist"}
-		}
-		return "", err
-	}
-	var sha string
-	for line := range strings.SplitSeq(strings.TrimSpace(string(output)), "\n") {
-		if line == "" {
-			continue
-		}
-		value, ref, ok := strings.Cut(line, "\t")
-		if !ok {
-			return "", errInvalidHeadReference
-		}
-		if ref != q.ref {
-			continue
-		}
-		if sha != "" || !revisionPattern.MatchString(value) || strings.Trim(value, "0") == "" {
-			return "", errInvalidHeadReference
-		}
-		sha = value
-	}
-	if sha == "" {
-		q.head = ""
-		return "", &api.HTTPError{StatusCode: http.StatusNotFound, Message: "queue branch does not exist"}
-	}
-	if !revisionPattern.MatchString(sha) {
-		return "", errInvalidHeadReference
-	}
-	return sha, nil
-}
-
-func (q *queueGit) verifyFetchedHistory(ctx context.Context, previousHead, newHead string) error {
-	if _, err := os.Stat(filepath.Join(q.dir, "shallow")); !os.IsNotExist(err) {
-		return errors.New("queue Git history must not be shallow")
-	}
-	if previousHead != "" {
-		if _, err := q.run(ctx, nil, "merge-base", "--is-ancestor", previousHead, newHead); err == nil {
-			var added []byte
-			added, err = q.run(ctx, nil, "rev-list", "--objects", "--missing=print", newHead, "^"+previousHead)
-			if err != nil {
-				return err
-			}
-			for line := range strings.SplitSeq(string(added), "\n") {
-				if strings.HasPrefix(line, "?") {
-					return errors.New("queue Git history must not contain missing objects")
-				}
-			}
+		delay := (250 * time.Millisecond) << attempt
+		delay += rand.N(delay) //nolint:gosec // Non-cryptographic retry jitter.
+		if timer == nil {
+			timer = time.NewTimer(delay)
 		} else {
-			var exit *exec.ExitError
-			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
-				return err
-			}
-			if _, err := q.run(ctx, nil, "fsck", "--connectivity-only", "--no-dangling", "--no-reflogs", newHead); err != nil {
-				return err
-			}
+			timer.Reset(delay)
 		}
-	} else if _, err := q.run(ctx, nil, "fsck", "--connectivity-only", "--no-dangling", "--no-reflogs", newHead); err != nil {
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, failure, err
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *gitLedgerStore) gitCommand(ctx context.Context, args ...string) *exec.Cmd {
+	base := []string{"-c", "credential.helper=", "-c", "core.hooksPath=" + os.DevNull, "-c", "http.followRedirects=false",
+		"-c", "fetch.fsckObjects=true", "--git-dir", s.dir}
+	command := exec.CommandContext(ctx, "git", append(base, args...)...)
+	configureGitProcess(command)
+	command.WaitDelay = time.Second
+	command.Env = s.baseEnv
+	command.Stderr = io.Discard
+	return command
+}
+
+func (s *gitLedgerStore) gitAttempt(ctx context.Context, network bool, input []byte, args ...string) ([]byte, gitFailure, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	output := &limitedOutput{limit: gitOutputBytes, cancel: cancel}
+	diagnostic := &boundedDiagnostic{limit: 1024 * 1024}
+	command := s.gitCommand(ctx, args...)
+	if network {
+		command.Env = s.networkEnv
+		command.Stderr = diagnostic
+	}
+	command.Stdin = bytes.NewReader(input)
+	command.Stdout = output
+	if err := command.Run(); err != nil || output.exceeded {
+		status := "transport"
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 && ctx.Err() == nil && !output.exceeded {
+			status = strconv.Itoa(exitErr.ExitCode())
+		}
+		permanent := network && status == "128" && permanentGitFailure(diagnostic.buffer.String())
+		retry := network && status == "128" && !permanent
+		failure := gitFailure{retry: retry, ambiguous: network && (retry || status == "transport"), permanent: permanent}
+		return nil, failure, protocol.QueueError("git_transport_failed", "queue Git %s failed (%s); check queue credentials and repository access", args[0], status)
+	}
+	return output.buffer.Bytes(), gitFailure{}, nil
+}
+
+func permanentGitFailure(stderr string) bool {
+	message := strings.ToLower(stderr)
+	for _, marker := range []string{"authentication failed", "permission denied", "repository not found", "could not read username", "returned error: 401", "returned error: 403", "returned error: 404", "access denied", "write access to repository not granted"} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// advertise refreshes the default branch and every advertised branch head.
+func (s *gitLedgerStore) advertise(ctx context.Context) error {
+	output, err := s.git(ctx, true, nil, "ls-remote", "--symref", s.remote, "HEAD", "refs/heads/*")
+	if err != nil {
 		return err
+	}
+	s.advertised, s.defaultName, s.fetched, s.advertisedOnce = map[string]string{}, "", false, true
+	for line := range strings.SplitSeq(strings.TrimSpace(string(output)), "\n") {
+		value, ref, _ := strings.Cut(line, "\t")
+		if ref == "HEAD" && strings.HasPrefix(value, "ref: refs/heads/") {
+			s.defaultName = strings.TrimPrefix(value, "ref: refs/heads/")
+		} else if ref != "" && GitRevisionPattern.MatchString(value) {
+			s.advertised[ref] = value
+		}
 	}
 	return nil
 }
 
-func (q *queueGit) commit(ctx context.Context, sha string) (string, []string, error) {
-	if !revisionPattern.MatchString(sha) {
-		return "", nil, errors.New("invalid queue Git revision")
+// head advertises the repository; an absent queue branch is "" only when the
+// repository is empty or its default branch is readable.
+func (s *gitLedgerStore) head(ctx context.Context) (string, error) {
+	if err := s.advertise(ctx); err != nil {
+		return "", err
 	}
-	raw, err := q.run(ctx, nil, "cat-file", "commit", sha)
-	if err != nil {
-		return "", nil, err
+	if sha := s.advertised[s.ref]; sha != "" {
+		return sha, nil
 	}
-	var tree string
-	var parents []string
-	headers, _, complete := strings.Cut(string(raw), "\n\n")
-	if !complete {
-		return "", nil, errors.New("queue Git commit headers are incomplete")
+	if len(s.advertised) > 0 && (s.defaultName == "" || s.advertised["refs/heads/"+s.defaultName] == "") {
+		return "", protocol.QueueError("repository_unavailable", "cannot establish contents access before treating the queue as absent")
 	}
-	for line := range strings.SplitSeq(headers, "\n") {
-		if value, ok := strings.CutPrefix(line, "tree "); ok {
-			tree = value
-		}
-		if value, ok := strings.CutPrefix(line, "parent "); ok {
-			parents = append(parents, value)
-		}
-	}
-	if !revisionPattern.MatchString(tree) {
-		return "", nil, errors.New("queue Git commit has invalid tree")
-	}
-	for _, parent := range parents {
-		if !revisionPattern.MatchString(parent) {
-			return "", nil, errors.New("queue Git commit has invalid parent")
-		}
-	}
-	return tree, parents, nil
+	return "", nil
 }
 
-func (q *queueGit) request(ctx context.Context, method, endpoint string, body any) (any, error) {
-	switch {
-	case method == http.MethodGet && endpoint == "git/ref/heads/"+strings.TrimPrefix(q.ref, "refs/heads/"):
-		return q.resolve(ctx)
-	case method == http.MethodGet && strings.HasPrefix(endpoint, "git/commits/"):
-		tree, parents, err := q.commit(ctx, strings.TrimPrefix(endpoint, "git/commits/"))
-		values := []map[string]string{}
-		for _, parent := range parents {
-			values = append(values, map[string]string{"sha": parent})
-		}
-		return map[string]any{"tree": map[string]string{"sha": tree}, "parents": values}, err
-	case method == http.MethodGet && strings.HasPrefix(endpoint, "git/trees/"):
-		return q.readTree(ctx, strings.TrimPrefix(endpoint, "git/trees/"))
-	case method == http.MethodGet && strings.HasPrefix(endpoint, "git/blobs/"):
-		sha := strings.TrimPrefix(endpoint, "git/blobs/")
-		if !revisionPattern.MatchString(sha) {
-			return nil, errors.New("invalid queue Git blob")
-		}
-		data, err := q.run(ctx, nil, "cat-file", "blob", sha)
-		return map[string]string{"encoding": "base64", "content": base64.StdEncoding.EncodeToString(data)}, err
-	case method == http.MethodPost && endpoint == "git/trees":
-		return q.writeTree(ctx, body)
-	case method == http.MethodPost && endpoint == "git/commits":
-		return q.createCommit(ctx, body)
-	case method == http.MethodPost && endpoint == "git/refs" ||
-		method == http.MethodPatch && endpoint == "git/refs/heads/"+strings.TrimPrefix(q.ref, "refs/heads/"):
-		return q.push(ctx, body)
+func (s *gitLedgerStore) shallow() error {
+	if _, err := os.Stat(filepath.Join(s.dir, "shallow")); err == nil {
+		return protocol.QueueError("checkpoint_invalid", "queue history must not be shallow")
 	}
-	return nil, errors.New("unsupported queue Git operation")
+	return nil
 }
 
-func (q *queueGit) readTree(ctx context.Context, sha string) (any, error) {
-	if !revisionPattern.MatchString(sha) {
-		return nil, errors.New("invalid queue Git tree")
-	}
-	raw, err := q.run(ctx, nil, "ls-tree", "-z", sha)
-	if err != nil {
-		return nil, err
-	}
-	entries := []map[string]string{}
-	if len(raw) == 0 {
-		return map[string]any{"tree": entries}, nil
-	}
-	for entry := range strings.SplitSeq(strings.TrimSuffix(string(raw), "\x00"), "\x00") {
-		meta, name, hasName := strings.Cut(entry, "\t")
-		mode, remaining, hasMode := strings.Cut(meta, " ")
-		kind, object, hasType := strings.Cut(remaining, " ")
-		if !hasName || !hasMode || !hasType || !revisionPattern.MatchString(object) {
-			return nil, errors.New("invalid queue Git tree entry")
-		}
-		entries = append(entries, map[string]string{"path": name, "mode": mode, "type": kind, "sha": object})
-	}
-	return map[string]any{"tree": entries}, nil
-}
-
-func (q *queueGit) publicationParents() []string {
-	if q.head == "" {
+// fetchObjects fetches and verifies the complete queue history once per advertisement.
+func (s *gitLedgerStore) fetchObjects(ctx context.Context) error {
+	if s.fetched {
 		return nil
 	}
-	return []string{q.head}
+	if err := s.shallow(); err != nil {
+		return err
+	}
+	// Recheck access through advertisement, then reuse the validated local history.
+	if s.verifiedHead != "" && s.advertised[s.ref] == s.verifiedHead {
+		s.fetched = true
+		return nil
+	}
+	if _, err := s.git(ctx, true, nil, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", s.remote, "+"+s.ref+":refs/heads/queue"); err != nil {
+		return err
+	}
+	if err := s.shallow(); err != nil {
+		return err
+	}
+	if _, err := s.git(ctx, false, nil, "fsck", "--connectivity-only", "--no-dangling", "--no-reflogs", "refs/heads/queue"); err != nil {
+		return err
+	}
+	head, err := s.git(ctx, false, nil, "rev-parse", "--verify", "refs/heads/queue^{commit}")
+	if err != nil {
+		return err
+	}
+	s.verifiedHead, s.fetched = strings.TrimSpace(string(head)), true
+	return nil
 }
 
-func (q *queueGit) createCommit(ctx context.Context, body any) (any, error) {
-	var value struct {
-		Tree    string
-		Message string
-		Parents []string
+func gitObjectReaderFailure() error {
+	return protocol.QueueError("git_transport_failed", "queue Git object reader failed; check the complete queue history and repository access")
+}
+
+func gitObjectInvalid() error {
+	return protocol.QueueError("ledger_invalid", "queue Git object has an invalid identity, type or size")
+}
+
+var gitObjectHeaderPattern = regexp.MustCompile(runtimePatternGitObjectHeader)
+
+// object reads one verified object of the fetched history with cat-file --batch.
+func (s *gitLedgerStore) object(ctx context.Context, oid, kind string) ([]byte, error) {
+	if !GitRevisionPattern.MatchString(oid) {
+		return nil, protocol.QueueError("ledger_invalid", "invalid queue Git object identity")
 	}
-	if err := decodeGitBody(body, &value); err != nil {
+	if err := s.fetchObjects(ctx); err != nil {
 		return nil, err
 	}
-	if !revisionPattern.MatchString(value.Tree) || !slices.Equal(value.Parents, q.publicationParents()) {
-		return nil, errors.New("queue publication must extend the observed Git head")
+	ctx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
+	defer cancel()
+	output := &limitedOutput{limit: gitMaxObjectBytes + gitObjectHeaderMax + 2, cancel: cancel}
+	command := s.gitCommand(ctx, "cat-file", "--batch")
+	command.Stdin = strings.NewReader(oid + "\n")
+	command.Stdout = output
+	runErr := command.Run()
+	data := output.buffer.Bytes()
+	end := bytes.IndexByte(data, '\n')
+	if end == -1 {
+		if output.exceeded || len(data) > gitObjectHeaderMax {
+			return nil, gitObjectInvalid()
+		}
+		return nil, gitObjectReaderFailure()
 	}
-	args := []string{value.Tree}
-	for _, parent := range value.Parents {
+	match := gitObjectHeaderPattern.FindSubmatch(data[:end])
+	if end > gitObjectHeaderMax || match == nil || string(match[1]) != oid || string(match[2]) != kind {
+		return nil, gitObjectInvalid()
+	}
+	size, err := strconv.Atoi(string(match[3]))
+	if err != nil || size > gitMaxObjectBytes {
+		return nil, gitObjectInvalid()
+	}
+	body := data[end+1:]
+	if len(body) > size+1 || (len(body) == size+1 && body[size] != '\n') {
+		return nil, gitObjectInvalid()
+	}
+	if runErr != nil || len(body) < size+1 {
+		return nil, gitObjectReaderFailure()
+	}
+	return body[:size], nil
+}
+
+// gitTreeEntry is one entry of a Git tree object.
+type gitTreeEntry struct {
+	mode, kind, sha, path string
+}
+
+func (s *gitLedgerStore) commitTree(ctx context.Context, sha string) (string, error) {
+	data, err := s.object(ctx, sha, "commit")
+	if err != nil {
+		return "", err
+	}
+	header, _, _ := strings.Cut(string(data), "\n\n")
+	for line := range strings.SplitSeq(header, "\n") {
+		if tree, ok := strings.CutPrefix(line, "tree "); ok {
+			return tree, nil
+		}
+	}
+	return "", nil
+}
+
+func (s *gitLedgerStore) tree(ctx context.Context, sha string) ([]gitTreeEntry, error) {
+	data, err := s.object(ctx, sha, "tree")
+	if err != nil {
+		return nil, err
+	}
+	entries := []gitTreeEntry{}
+	oidBytes := len(sha) / 2
+	for offset := 0; offset < len(data); {
+		space := bytes.IndexByte(data[offset:], ' ')
+		nul := -1
+		if space >= 0 {
+			space += offset
+			if index := bytes.IndexByte(data[space+1:], 0); index >= 0 {
+				nul = space + 1 + index
+			}
+		}
+		if space < 0 || nul < 0 || nul+1+oidBytes > len(data) || len(entries) >= gitMaxTreeEntries {
+			return nil, protocol.QueueError("ledger_invalid", "queue Git tree is malformed or oversized")
+		}
+		mode := fmt.Sprintf("%06s", string(data[offset:space]))
+		name := data[space+1 : nul]
+		if !utf8.Valid(name) {
+			return nil, protocol.QueueError("request_invalid", "queue Git tree entry name must be valid UTF-8")
+		}
+		kind := "blob"
+		switch mode {
+		case "040000":
+			kind = "tree"
+		case "160000":
+			kind = "commit"
+		}
+		entries = append(entries, gitTreeEntry{mode: mode, kind: kind, sha: hex.EncodeToString(data[nul+1 : nul+1+oidBytes]), path: string(name)})
+		offset = nul + 1 + oidBytes
+	}
+	return entries, nil
+}
+
+// read returns the log of a commit of the queue history and its tree.
+func (s *gitLedgerStore) read(ctx context.Context, head string) ([]byte, string, error) {
+	tree, err := s.commitTree(ctx, head)
+	if err != nil {
+		return nil, "", err
+	}
+	if tree == "" {
+		return nil, "", protocol.QueueError("ledger_invalid", "queue commit has no tree")
+	}
+	entries, err := s.tree(ctx, tree)
+	if err != nil {
+		return nil, "", err
+	}
+	var logs []gitTreeEntry
+	for _, entry := range entries {
+		if entry.path == protocol.FileName {
+			logs = append(logs, entry)
+		}
+	}
+	if len(logs) != 1 || logs[0].kind != "blob" || logs[0].mode != "100644" {
+		return nil, "", protocol.QueueError("ledger_invalid", "existing queue must contain exactly one regular log")
+	}
+	data, err := s.object(ctx, logs[0].sha, "blob")
+	if err != nil {
+		return nil, "", err
+	}
+	// The bounds of the JS store's base64 blob transfer.
+	if base64.StdEncoding.EncodedLen(len(data)) > (protocol.LedgerBytes+2)/3*4 {
+		return nil, "", protocol.QueueError("resource_limit", "queue blob exceeds the ledger bound")
+	}
+	if len(data) > protocol.LedgerBytes {
+		return nil, "", protocol.QueueError("ledger_invalid", "queue blob is oversized or truncated")
+	}
+	if !utf8.Valid(data) {
+		return nil, "", protocol.QueueError("ledger_invalid", "queue blob contains malformed UTF-8")
+	}
+	return data, tree, nil
+}
+
+// write commits content as the whole log on baseTree and pushes it leased at parent.
+func (s *gitLedgerStore) write(ctx context.Context, parent, baseTree string, content []byte, message string) (string, error) {
+	if parent == "" {
+		if err := s.prepareEmptyRepository(ctx); err != nil {
+			return "", err
+		}
+	}
+	blob, err := s.git(ctx, false, content, "hash-object", "-w", "--stdin")
+	if err != nil {
+		return "", err
+	}
+	entries := []gitTreeEntry{}
+	if baseTree != "" {
+		if entries, err = s.tree(ctx, baseTree); err != nil {
+			return "", err
+		}
+	}
+	logEntry := gitTreeEntry{mode: "100644", kind: "blob", sha: strings.TrimSpace(string(blob)), path: protocol.FileName}
+	replaced := false
+	for index := range entries {
+		if entries[index].path == protocol.FileName {
+			entries[index], replaced = logEntry, true
+		}
+	}
+	if !replaced {
+		entries = append(entries, logEntry)
+	}
+	var input strings.Builder
+	for _, entry := range entries {
+		fmt.Fprintf(&input, "%s %s %s\t%s\x00", entry.mode, entry.kind, entry.sha, entry.path)
+	}
+	tree, err := s.git(ctx, false, []byte(input.String()), "mktree", "-z")
+	if err != nil {
+		return "", err
+	}
+	args := []string{"commit-tree", strings.TrimSpace(string(tree))}
+	if parent != "" {
 		args = append(args, "-p", parent)
 	}
-	raw, err := q.run(ctx, []byte(value.Message+"\n"), "commit-tree", args...)
-	return map[string]string{"sha": strings.TrimSpace(string(raw))}, err
+	commit, err := s.git(ctx, false, []byte(message), append(args, "-F", "-")...)
+	if err != nil {
+		return "", err
+	}
+	sha := strings.TrimSpace(string(commit))
+	return sha, s.push(ctx, s.ref, sha, parent)
 }
 
-func decodeGitBody(body, value any) error {
-	data, err := json.Marshal(body)
-	if err != nil {
+// prepareEmptyRepository refuses a first publication the repository cannot hold
+// beside a separate default branch.
+func (s *gitLedgerStore) prepareEmptyRepository(ctx context.Context) error {
+	if err := s.advertise(ctx); err != nil {
 		return err
 	}
-	return json.Unmarshal(data, value)
+	if len(s.advertised) != 0 {
+		return nil
+	}
+	if err := validateQueueBranchName(s.defaultName); err != nil {
+		return err
+	}
+	if s.defaultName == s.branch {
+		return protocol.QueueError("branch_invalid", "queue branch cannot be the default branch of an empty repository")
+	}
+	return protocol.QueueError("repository_unavailable", "queue publication requires a readable, separate default branch")
 }
 
-func (q *queueGit) writeTree(ctx context.Context, body any) (any, error) {
-	var value struct {
-		BaseTree string `json:"base_tree"`
-		Tree     []struct{ Path, Mode, Type, Content string }
+// push moves ref from expected ("" = absent) to sha ("" = delete) with a lease;
+// a lease lost to a proven race is errLedgerConflict, anything else ambiguous.
+func (s *gitLedgerStore) push(ctx context.Context, ref, sha, expected string) error {
+	if !strings.HasPrefix(ref, "refs/heads/") || (sha != "" && !GitRevisionPattern.MatchString(sha)) || (expected != "" && !GitRevisionPattern.MatchString(expected)) {
+		return protocol.QueueError("publication_invalid", "invalid checked queue ref update")
 	}
-	if err := decodeGitBody(body, &value); err != nil {
-		return nil, err
+	if _, err := s.git(ctx, false, nil, "check-ref-format", ref); err != nil {
+		return err
 	}
-	if len(value.Tree) != 1 {
-		return nil, errors.New("invalid queue Git tree update")
-	}
-	var content string
-	for _, entry := range value.Tree {
-		if entry.Path != FileName || entry.Mode != "100644" || entry.Type != "blob" {
-			return nil, errors.New("invalid queue Git tree update")
-		}
-		content = entry.Content
-	}
-	return q.writeLogTree(ctx, value.BaseTree, content)
-}
-
-func (q *queueGit) writeLogTree(ctx context.Context, baseTree, content string) (any, error) {
-	var entries []byte
-	if baseTree != "" {
-		if !revisionPattern.MatchString(baseTree) {
-			return nil, errors.New("invalid queue Git base tree")
-		}
-		raw, err := q.run(ctx, nil, "ls-tree", "-z", baseTree)
+	if ref == s.ref && expected == "" {
+		output, err := s.git(ctx, true, nil, "ls-remote", "--symref", s.remote, "HEAD")
 		if err != nil {
-			return nil, err
+			return err
 		}
-		for entry := range strings.SplitSeq(string(raw), "\x00") {
-			_, name, ok := strings.Cut(entry, "\t")
-			if ok && name != FileName {
-				entries = append(entries, (entry + "\x00")...)
-			}
+		resolved := false
+		for line := range strings.SplitSeq(string(output), "\n") {
+			value, _, _ := strings.Cut(line, "\t")
+			resolved = resolved || GitRevisionPattern.MatchString(value)
 		}
-	}
-	blob, err := q.run(ctx, []byte(content), "hash-object", "-w", "--stdin")
-	if err != nil {
-		return nil, err
-	}
-	entries = append(entries, ("100644 blob " + strings.TrimSpace(string(blob)) + "\t" + FileName + "\x00")...)
-	tree, err := q.run(ctx, entries, "mktree", "-z")
-	return map[string]string{"sha": strings.TrimSpace(string(tree))}, err
-}
-
-func (q *queueGit) push(ctx context.Context, body any) (any, error) {
-	var value struct{ SHA, Ref string }
-	if err := decodeGitBody(body, &value); err != nil {
-		return nil, err
-	}
-	if value.Ref != "" && value.Ref != q.ref {
-		return nil, errors.New("invalid queue publication ref")
-	}
-	_, parents, err := q.commit(ctx, value.SHA)
-	if err != nil {
-		return nil, err
-	}
-	if !slices.Equal(parents, q.publicationParents()) {
-		return nil, errors.New("queue publication must be a linear fast-forward")
-	}
-	if q.head == "" {
-		if err := q.requireHostedDefault(ctx); err != nil {
-			return nil, err
+		if !resolved || strings.Contains(string(output), "ref: "+ref+"\tHEAD") {
+			return protocol.QueueError("repository_unavailable", "queue publication requires a readable, separate default branch")
 		}
 	}
-	output, err := q.run(ctx, nil, "push", "--porcelain", "--no-verify", "--recurse-submodules=no",
-		"--force-with-lease="+q.ref+":"+q.head, q.remote, value.SHA+":"+q.ref)
-	if err != nil {
-		if strings.Contains(string(output), "[rejected] (stale info)") ||
-			strings.Contains(string(output), "[rejected] (fetch first)") ||
-			strings.Contains(string(output), "[rejected] (non-fast-forward)") {
-			return nil, &api.HTTPError{StatusCode: http.StatusConflict, Message: "queue Git compare-and-swap conflict"}
+	if _, failure, err := s.gitWithFailure(ctx, true, nil, "push", "--quiet", "--porcelain", "--force-with-lease="+ref+":"+expected, s.remote, sha+":"+ref); err != nil {
+		if failure.permanent {
+			return err
 		}
-
-		// Let the existing stable-request retry path distinguish accepted writes
-		// from rejected leases by fetching and replaying authoritative history.
-		return nil, err
-	}
-	if _, err := q.run(ctx, nil, "update-ref", "refs/heads/ledger", value.SHA); err != nil {
-		return nil, err
-	}
-	q.head = value.SHA
-	return map[string]any{}, nil
-}
-
-func (q *queueGit) requireHostedDefault(ctx context.Context) error {
-	output, err := q.run(ctx, nil, "ls-remote", "--symref", q.remote, "HEAD")
-	if err != nil {
+		// Resolve a lost response only when the desired change is visible;
+		// otherwise classify a proven race or keep the failure ambiguous.
+		if advertiseErr := s.advertise(ctx); advertiseErr != nil {
+			return advertiseErr
+		}
+		// A lost response followed by a failed lease retry can still leave the
+		// requested change in place. An unchanged request proves nothing.
+		if failure.ambiguous && sha != expected && s.advertised[ref] == sha {
+			return nil
+		}
+		if s.advertised[ref] != expected {
+			return errLedgerConflict
+		}
 		return err
 	}
-	if len(output) == 0 {
-		return errors.New("queue publication requires an existing non-queue default branch")
-	}
-	var defaultRef, revision string
-	for line := range strings.SplitSeq(strings.TrimSpace(string(output)), "\n") {
-		value, name, ok := strings.Cut(line, "\t")
-		if !ok {
-			return errors.New("invalid remote Git HEAD advertisement")
-		}
-		if name != "HEAD" {
-			continue
-		}
-		if ref, symbolic := strings.CutPrefix(value, "ref: "); symbolic {
-			if defaultRef != "" {
-				return errors.New("invalid remote Git HEAD advertisement")
-			}
-			defaultRef = ref
-		} else {
-			if revision != "" {
-				return errors.New("invalid remote Git HEAD advertisement")
-			}
-			revision = value
-		}
-	}
-	if !strings.HasPrefix(defaultRef, "refs/heads/") || defaultRef == q.ref ||
-		!revisionPattern.MatchString(revision) || strings.Trim(revision, "0") == "" {
-		return errors.New("queue publication requires an existing non-queue default branch")
+	if sha == "" {
+		delete(s.advertised, ref)
+	} else {
+		s.advertised[ref] = sha
 	}
 	return nil
 }

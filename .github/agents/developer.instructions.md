@@ -17,9 +17,10 @@ the sections below are detailed reference, not mandatory startup context.
    the final save run `make agent-report-progress` once, then commit/push.
 3. Use these `.github/skills/<name>/SKILL.md` references by task:
    `developer-code-organization` for file boundaries, engine separation, WASM
-   stubs and strings; `developer-internals` for validation, YAML, schemas,
-   messages and MCP logs; `developer-security` for injection, shell and supply
-   chain; `developer-release` for changesets and breaking CLI changes.
+   stubs and strings; `developer-internals` for typed settings, feature slices,
+   validation, YAML, schemas, messages and MCP logs; `developer-security` for
+   injection, shell and supply chain; `developer-release` for changesets and
+   breaking CLI changes.
 4. Put tests beside implementation. Reuse shared helpers; preserve schema,
    engine and safe-output contracts. Never move agent writes into conclusion.
 5. For console output load `console-rendering`; for error wording load
@@ -42,6 +43,46 @@ the sections below are detailed reference, not mandatory startup context.
 10. For complex requests, specify input path/format, trigger, success threshold,
     output destination and scope. Release changes use the linked release skill;
     never merge changes to the reusable `.github/workflows/dev.md` harness.
+11. **Decode-once typed settings**: Decode each frontmatter settings section
+    once in its owning decoder, normalize shorthands into one typed shape, and
+    return decode errors without hiding them. Never read or patch a raw
+    frontmatter map in compiler logic, and never add new flattened fields to
+    shared workflow data or import-resolver hubs. Typed maps (such as
+    `map[string]string` or `map[string]MyConfig` for open-ended user keys like
+    env vars, metadata, or named experiments) are valid; reading or patching a
+    redundant untyped frontmatter copy alongside typed structs is not. Allow
+    read-only raw maps only at the edges: pre-decode YAML reading, shorthand
+    normalization, schema validation, and import discovery; inside a section's
+    own decoder; verbatim GitHub Actions pass-through (custom steps, jobs,
+    services, authored trigger block); source hashing; and whole-document
+    security scans, lint rules, or codemods. Never read or patch a raw map
+    because a typed value might be missing, a field is not typed yet, a setting
+    accepts string or object shorthand, or to pass data downstream.
+12. **Choose the owner**: `FrontmatterConfig` holds core fields such as name
+    and description. Engine, tools/MCP, safe outputs, connectors, triggers and
+    Actions settings stay in typed compiler subsystems. Keep `SourceDocument`
+    immutable. Resolve imports from ordered `Frontmatters` and
+    `YAMLWorkflowImports` in the owner, not the parser. Lower hub field-count
+    caps when removing fields. See `DEVGUIDE.md` for ordering and lifecycle.
+13. **Optional feature slices**: Use standalone packages under
+    `pkg/workflow/feature/<name>/`. Never import `pkg/workflow` or `pkg/parser`,
+    perform I/O or read another feature's settings. Use `Config` by default (add
+    `Resolved` only when resolution changes shape), decode only the feature's
+    section, and add one field by authored path on `WorkflowData` plus one resolve call in the
+    matching phase. Group `on.*` options into named cohesive families
+    (`skipconditions`, `activationfeedback`, `activationchecks`,
+    `activationcredentials`, `activationhooks`, `triggeraccess`, `rungating`,
+    `commands`). Prefer one slice per top-level feature key; extend existing
+    families such as `budgets` and `modelpolicy` for related keys. Reuse shared
+    decode helpers (`pkg/workflow/slicedecode`, `actionslanguageservice.IsWholeExpression`,
+    `githubapp.Decode`/`Clone`). Keep adapters lean: reuse the generic helpers in
+    `pkg/workflow/feature_slices.go` (including `decodeImportedOnMappings`),
+    put query and immutable-update methods on `Config` instead of thin
+    nil-check wrappers, skip creating an adapter file when there is no YAML
+    rendering or cross-feature logic (e.g. `excludedenv`), avoid deprecated
+    alias re-exports unless external packages import them, and share the
+    pattern ADR (`docs/adr/87097-introduce-feature-slices-with-pre-activation-skip-conditions.md`)
+    for the slice pattern. Follow `developer-internals` for examples.
 
 <!-- instruction-prefix-end -->
 
@@ -49,9 +90,11 @@ the sections below are detailed reference, not mandatory startup context.
 
 ## Code Organization Patterns
 
-#### 1. Create Functions Pattern (`create_*.go`)
+#### 1. Compiler changes
 
-One file per GitHub entity. Examples: `create_issue.go`, `create_pull_request.go`, `create_discussion.go`, `create_code_scanning_alert.go`, `create_agent_task.go`.
+Start with [Where compiler behavior belongs](../../DEVGUIDE.md#1-where-compiler-behavior-belongs).
+Use [file organization principles](../skills/developer-code-organization/SKILL.md#file-organization-principles)
+to choose a package. File length is a readability hint, not a splitting rule.
 
 #### 2. Engine Separation Pattern
 
@@ -64,29 +107,6 @@ Tests alongside implementation:
 - Integration: `feature_integration_test.go`
 - Scenario: `feature_scenario_test.go`
 
-### File Creation Decision Tree
-
-```mermaid
-graph TD
-    A[Need New Functionality?] --> B{Size > 200 lines?}
-    B -->|Yes| C[Create New File]
-    B -->|No| D{Related to Existing File?}
-    D -->|Yes| E[Add to Existing File]
-    D -->|No| C
-    C --> F{Multiple Related Operations?}
-    F -->|Yes| G[Use Create Pattern: create_*.go]
-    F -->|No| H[Use Domain Pattern]
-    E --> I{File > 1000 lines?}
-    I -->|Yes| J[Consider Splitting]
-    I -->|No| K[Keep in Same File]
-```
-
-### File Size Guidelines
-
-- **Small (50-200 lines)**: Utilities, helpers, simple features
-- **Medium (200-500 lines)**: Domain-specific logic, focused features
-- **Large (500-1000 lines)**: Complex features, comprehensive implementations
-- **Very Large (1000+ lines)**: Consider splitting if not cohesive
 ---
 
 ## Validation Architecture
@@ -516,19 +536,14 @@ If **two or more** closed PRs exist on the same topic:
 | Feature | Implementation File | Test File |
 |---------|-------------------|-----------|
 | Validation | `pkg/workflow/validation.go` | `pkg/workflow/validation_test.go` |
-| Safe Outputs | `pkg/workflow/safe_outputs.go` | `pkg/workflow/safe_outputs_test.go` |
+| Built-in safe outputs | `pkg/workflow/safeoutputs/safe_output_handlers.go` | `pkg/workflow/safeoutputs/safe_outputs_handler_registry_test.go` |
 | String Processing | `pkg/workflow/strings.go` | `pkg/workflow/strings_test.go` |
 | Actions Build | `pkg/cli/actions_build_command.go` | `pkg/cli/actions_build_command_test.go` |
 | Schema Validation | `pkg/parser/schemas/` | Various test files |
 
 ### Common Patterns
 
-**New GitHub entity handler**:
-1. Create `create_<entity>.go` in `pkg/workflow/`
-2. Implement `Create<Entity>()`
-3. Add validation (centralized or domain-specific)
-4. Add test file
-5. Update safe output messages
+**New built-in safe output**: Follow the [safe-output agent](./create-safe-output-type.agent.md) for registration, validation and tests.
 
 **New validation**:
 1. Centralized or domain-specific?

@@ -36,20 +36,32 @@ func TestGitHubContextPrompt_CompilesConditionalValues(t *testing.T) {
 			}
 		}
 	}
-	if conditions != 8 {
-		t.Errorf("expected 8 context conditions, got %d", conditions)
+	if conditions != 9 {
+		t.Errorf("expected 9 context conditions, got %d", conditions)
+	}
+}
+
+func TestGitHubContextPromptIncludesNativeIssueStatusContextWithoutStatusFields(t *testing.T) {
+	if !strings.Contains(githubContextPromptText, "github.event.action == 'status_changed'") {
+		t.Fatal("expected native status_changed event condition")
+	}
+	if strings.Contains(githubContextPromptText, "toJSON(github.aw.context.issue_status)") {
+		t.Fatal("status fields must not be interpolated into the prompt")
+	}
+	if !strings.Contains(githubContextPromptText, "Fetch the issue before acting on its latest status") {
+		t.Fatal("expected guidance to fetch the issue before acting")
 	}
 }
 
 func TestGitHubContextPrompt_PassesValuesToActionsRenderer(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	data := &WorkflowData{
-		Name:        "context",
+		DisplayName: "context",
 		WorkflowID:  "context",
-		ParsedTools: NewTools(map[string]any{"github": map[string]any{}}),
+		Tools:       NewTools(map[string]any{"github": map[string]any{}}),
 	}
 	var output strings.Builder
-	if err := compiler.generatePrompt(&output, data, false, nil); err != nil {
+	if _, err := compiler.generatePrompt(compiler.builderInputs(), &output, data, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	_, rendering, found := strings.Cut(output.String(), "- name: Interpolate variables and render templates\n")

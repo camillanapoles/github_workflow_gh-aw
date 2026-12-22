@@ -14,7 +14,7 @@ const { withTransportIntegrity } = require("./transport_integrity.cjs");
 const { withExecutionTrace } = require("./safe_output_trace.cjs");
 const path = require("path");
 const { generateStagedPreview } = require("./staged_preview.cjs");
-const { isStagedMode } = require("./safe_output_helpers.cjs");
+const { isStagedMode, matchesRequiredAuthor } = require("./safe_output_helpers.cjs");
 const { pushSignedCommits } = require("./push_signed_commits.cjs");
 const { updateActivationCommentWithCommit, updateActivationComment } = require("./update_activation_comment.cjs");
 const { getErrorMessage } = require("./error_helpers.cjs");
@@ -25,21 +25,22 @@ const { detectForkPR, checkBranchPushable } = require("./pr_helpers.cjs");
 const { resolveTargetRepoConfig, resolveAndValidateRepo } = require("./repo_helpers.cjs");
 const { createAuthenticatedGitHubClient } = require("./handler_auth.cjs");
 const { checkFileProtection, checkFileProtectionPostApply } = require("./manifest_file_helpers.cjs");
-const { ERR_SYSTEM, POLICY_FILE_PROTECTION_DENIED_REASON_CODE } = require("./error_codes.cjs");
+const { ERR_SYSTEM, POLICY_FILE_PROTECTION_DENIED_REASON_CODE, SAFE_OUTPUT_CONTRACT_FILE_PROTECTION, SAFE_OUTPUT_CONTRACT_EMPTY_PATCH } = require("./error_codes.cjs");
 const { buildWorkflowRunUrl } = require("./workflow_metadata_helpers.cjs");
 const { buildProtectedFileBlocks, getPromptPath } = require("./messages_core.cjs");
-const { withGitHubHostToken } = require("./git_auth_helpers.cjs");
+const { pushWithRuntimeCheckoutToken, withGitHubHostToken } = require("./git_auth_helpers.cjs");
 const gitHelpers = require("./git_helpers.cjs");
 const { ensureFullHistoryForBundle, importLocalBundle, offlineGitOptions, linearizeRangeAsCommit, ensureSafeDirectoryTrust } = gitHelpers;
 const { extractPatchBaseCommit } = require("./commit_sha_helpers.cjs");
-const { findRepoCheckout } = require("./find_repo_checkout.cjs");
+const { BUNDLE_PREVIEW_HEADER } = require("./git_patch_utils.cjs");
+const { findRepoCheckout, resolveMappedCheckout } = require("./find_repo_checkout.cjs");
 const { getEffectiveDetectionConclusion } = require("./threat_detection_warning.cjs");
 const { getDetectionWarningBlocks } = require("./messages_run_status.cjs");
 const { parseReportMarkdown } = require("./report_markdown.cjs");
 const { renderSizedReport } = require("./report_size.cjs");
 const { attachExecutionState } = require("./safe_output_execution_metadata.cjs");
 const { resolveTransportPaths } = require("./resolve_transport_paths.cjs");
-const { recoverObjectPack, isObjectPack, recoveryToken, traceObjectPack } = require("./object_pack_transport.cjs");
+const { OBJECT_PACK_PREVIEW_HEADER, recoverObjectPack, isObjectPack, recoveryToken, traceObjectPack } = require("./object_pack_transport.cjs");
 const { buildManualBranchApplyCommands, buildFallbackIssueBlocks, withTransientPushRetry } = require("./create_pull_request_helpers.cjs");
 
 /**
@@ -490,6 +491,11 @@ async function main(config = {}) {
   // Extract configuration from config parameter
   const target = config.target !== undefined && config.target !== null && config.target !== "" ? String(config.target) : "triggering";
   const titlePrefix = config.title_prefix || "";
+  const hasRequiredAuthor = Object.prototype.hasOwnProperty.call(config, "required_author");
+  if (hasRequiredAuthor && (typeof config.required_author !== "string" || !config.required_author.trim())) {
+    return async () => ({ success: false, error: "required_author must be a non-empty string when configured" });
+  }
+  const requiredAuthor = hasRequiredAuthor ? config.required_author.trim() : "";
   const rawRequiredLabels = config.required_labels ?? config.labels;
   const envLabels = rawRequiredLabels ? (Array.isArray(rawRequiredLabels) ? rawRequiredLabels : rawRequiredLabels.split(",")).map(label => String(label).trim()).filter(label => label) : [];
   const ifNoChanges = config.if_no_changes || "warn";
@@ -539,6 +545,9 @@ async function main(config = {}) {
   }
   if (titlePrefix) {
     core.info(`Title prefix: ${titlePrefix}`);
+  }
+  if (requiredAuthor) {
+    core.info(`Required author: ${requiredAuthor}`);
   }
   if (envLabels.length > 0) {
     core.info(`Required labels: ${envLabels.join(", ")}`);
@@ -602,7 +611,7 @@ async function main(config = {}) {
     const repoResult = resolveAndValidateRepo(message, defaultTargetRepo, allowedRepos, "push to PR branch");
     if (!repoResult.success) {
       trace("repo");
-      return { success: false, error: repoResult.error };
+      return repoResult;
     }
     const itemRepo = repoResult.repo;
     const repoParts = repoResult.repoParts;
@@ -671,10 +680,6 @@ async function main(config = {}) {
         ? ". If the bundle includes commits already merged into the current base branch, set allow-merged-base-baseline: true under safe-outputs.push-to-pull-request-branch to recognize the merged base ancestor."
         : "";
     core.info(`Apply transport mode: ${applyTransport} (patch file present: ${hasPatchFile}, bundle file present: ${hasBundleFile})`);
-    if (bundleFilePath && !hasBundleFile) {
-      core.warning(`Bundle file path was provided but file is not present on disk: ${bundleFilePath}; falling back to patch transport`);
-    }
-
     // Always require a patch file. The patch remains the preview/debug artifact and
     // the first-pass validation input; bundle transport adds an authoritative
     // pre-apply git diff check later after the bundle ref has been fetched.
@@ -703,6 +708,17 @@ async function main(config = {}) {
       throw new Error(`Failed to read file ${patchFilePath}: ${getErrorMessage(err)}`, { cause: err });
     }
 
+    if (!hasBundleFile && patchContent.startsWith(`${OBJECT_PACK_PREVIEW_HEADER}\n`)) {
+      return { success: false, error: "Object-pack recovery envelope is missing. The preview changed after packaging, so the push cannot be applied." };
+    }
+    const compactBundlePreview = patchContent.startsWith(`${BUNDLE_PREVIEW_HEADER}\n`);
+    if (!hasBundleFile && compactBundlePreview) {
+      return { success: false, error: "The Git bundle for this preview is missing. A bundle preview cannot be applied with git am." };
+    }
+    if (bundleFilePath && !hasBundleFile) {
+      core.warning(`Bundle file path was provided but file is not present on disk: ${bundleFilePath}; falling back to patch transport`);
+    }
+
     // Check for actual error conditions
     if (patchContent.includes("Failed to generate patch")) {
       trace("pgen");
@@ -719,7 +735,7 @@ async function main(config = {}) {
     let protectedFilesForFallback = [];
     /**
      * @param {string} patchContent
-     * @returns {{ error: { success: boolean, error: string, skipped?: boolean, reasonCode?: string } | null, fallbackFiles: string[] }}
+     * @returns {{ error: { success: boolean, error: string, skipped?: boolean, reasonCode?: string, errorCode?: string } | null, fallbackFiles: string[] }}
      */
     function validatePatch(patchContent) {
       const fallbackFiles = [];
@@ -757,6 +773,7 @@ async function main(config = {}) {
         if (sizeForCheckKb > maxSizeKb) {
           trace("size");
           const msg = `Patch size (${sizeForCheckKb} KB) exceeds maximum allowed size (${maxSizeKb} KB)${mergedBaseBaselineHint}`;
+          // An incremental patch can include upstream changes the model did not author.
           return { error: { success: false, error: msg }, fallbackFiles };
         }
 
@@ -775,7 +792,7 @@ async function main(config = {}) {
               ? `Cannot push to pull request branch: patch modifies files outside the allowed-files list (${filesStr}). Add the files to the allowed-files configuration field or remove them from the patch.`
               : `Cannot push to pull request branch: patch modifies protected files (${filesStr}). Add them to the allowed-files configuration field or set protected-files: fallback-to-issue to create a review issue instead.`;
           core.warning(msg);
-          return { error: { success: false, skipped: true, reasonCode: POLICY_FILE_PROTECTION_DENIED_REASON_CODE, error: msg }, fallbackFiles };
+          return { error: { success: false, skipped: true, reasonCode: POLICY_FILE_PROTECTION_DENIED_REASON_CODE, errorCode: SAFE_OUTPUT_CONTRACT_FILE_PROTECTION, error: msg }, fallbackFiles };
         }
         if (protection.action === "fallback") {
           trace("fall");
@@ -801,7 +818,7 @@ async function main(config = {}) {
       switch (ifNoChanges) {
         case "error":
           trace("nerr");
-          return { success: false, error: "No changes to push - failing as configured by if-no-changes: error" };
+          return { success: false, errorCode: SAFE_OUTPUT_CONTRACT_EMPTY_PATCH, error: "No changes to push - failing as configured by if-no-changes: error" };
         case "ignore":
           trace("ignr");
           return { success: false, error: msg, skipped: true };
@@ -812,7 +829,7 @@ async function main(config = {}) {
       }
     }
 
-    core.info("Patch content validation passed");
+    core.info(isStaged && hasBundleFile ? "Patch preview validation passed; bundle history has not been validated" : "Patch content validation passed");
     core.info(`Target configuration: ${target}`);
 
     // If in staged mode, emit 🎭 Staged Mode Preview via generateStagedPreview
@@ -820,7 +837,9 @@ async function main(config = {}) {
       trace("stag");
       await generateStagedPreview({
         title: "Push to PR Branch",
-        description: "The following changes would be pushed if staged mode was disabled:",
+        description: hasBundleFile
+          ? "The following changes would be pushed if staged mode was disabled. Bundle history and file protection have not been fully validated; a live push may be rejected."
+          : "The following changes would be pushed if staged mode was disabled:",
         items: [{ target, commit_message: message.commit_message }],
         renderItem: item => {
           let content = `**Target:** ${item.target}\n\n`;
@@ -910,21 +929,22 @@ async function main(config = {}) {
     /** @type {any} */
     let repoCwd = undefined;
     const workflowRepo = process.env.GITHUB_REPOSITORY || "";
-    if (itemRepo.toLowerCase() !== workflowRepo.toLowerCase()) {
+    const isTargetingDifferentRepo = itemRepo.toLowerCase() !== workflowRepo.toLowerCase();
+    const targetLower = itemRepo.toLowerCase();
+    const selectedPath = config.scoped_checkout_mapping?.[targetLower];
+    if (isTargetingDifferentRepo || selectedPath !== undefined) {
       core.info(`Cross-repo push: looking for checkout of ${itemRepo}`);
-      // First try the checkout mapping (faster than scanning the workspace)
-      const checkoutMappingConfig = config.checkout_mapping || null;
-      if (checkoutMappingConfig) {
-        const targetLower = itemRepo.toLowerCase();
-        const mappedPath = checkoutMappingConfig[targetLower];
-        if (mappedPath) {
-          const path = require("path");
-          repoCwd = path.resolve(process.env.GITHUB_WORKSPACE || process.cwd(), mappedPath);
-          core.info(`Using checkout mapping: ${itemRepo} -> ${mappedPath}`);
+      const mappedPath = selectedPath ?? (isTargetingDifferentRepo ? config.checkout_mapping?.[targetLower] : undefined);
+      if (mappedPath !== undefined) {
+        try {
+          repoCwd = resolveMappedCheckout(itemRepo, mappedPath) || undefined;
+        } catch (error) {
+          return { success: false, error: getErrorMessage(error) };
         }
+        if (repoCwd) core.info(`Using checkout mapping: ${itemRepo} -> ${mappedPath}`);
       }
       // Fall back to workspace scan if not found in mapping
-      if (!repoCwd) {
+      if (!repoCwd && isTargetingDifferentRepo) {
         const checkoutResult = findRepoCheckout(itemRepo, process.env.GITHUB_WORKSPACE, { allowedRepos: [...allowedRepos] });
         if (!checkoutResult.success) {
           return {
@@ -933,8 +953,24 @@ async function main(config = {}) {
           };
         }
         repoCwd = checkoutResult.path;
+        if (selectedPath !== undefined) {
+          try {
+            const relative = path.relative(process.env.GITHUB_WORKSPACE || process.cwd(), repoCwd);
+            repoCwd = resolveMappedCheckout(itemRepo, relative) || undefined;
+            if (!repoCwd) return { success: false, error: `Discovered checkout for '${itemRepo}' is missing or unsafe` };
+          } catch (error) {
+            return { success: false, error: getErrorMessage(error) };
+          }
+        }
       }
-      core.info(`Found checkout for ${itemRepo} at: ${repoCwd}`);
+      if (selectedPath !== undefined && !isTargetingDifferentRepo && !repoCwd) {
+        try {
+          if (!resolveMappedCheckout(itemRepo, ".")) return { success: false, error: `Checkout for '${itemRepo}' is missing or unsafe` };
+        } catch (error) {
+          return { success: false, error: getErrorMessage(error) };
+        }
+      }
+      if (repoCwd) core.info(`Found checkout for ${itemRepo} at: ${repoCwd}`);
     }
 
     // Base options for all git exec calls - includes cwd when running in a subdirectory checkout
@@ -953,6 +989,12 @@ async function main(config = {}) {
         pull_number: pullNumber,
       });
       pullRequest = response.data;
+      if (requiredAuthor && !matchesRequiredAuthor(pullRequest.user, requiredAuthor)) {
+        return {
+          success: false,
+          error: `Pull request author does not match required author "${requiredAuthor}"`,
+        };
+      }
       if (pullRequest.state === "closed") {
         trace("clos");
         const reason = `Pull request #${pullNumber} is closed; refusing to push to its branch`;
@@ -1034,6 +1076,11 @@ async function main(config = {}) {
     const pushRemoteUrl = pushRepo.toLowerCase() === itemRepo.toLowerCase() ? "" : `${(process.env.GITHUB_SERVER_URL || "https://github.com").replace(/\/+$/, "")}/${pushRepo}.git`;
     const pullRequestHeadRepoParams = pushRemoteUrl ? { head_repo: pushRepo } : {};
     const branchRemoteName = pushRemoteUrl || "origin";
+    const runtimeCheckoutPush = !signedCommits && !configuredHeadRepo && !headGitHubToken ? { repository: itemRepo, token: config["github-token"] || process.env.GH_AW_PR_API_TOKEN || "" } : undefined;
+    const pushAuxiliaryBranch = (/** @type {string[]} */ args, /** @type {import("@actions/exec").ExecOptions} */ options) =>
+      runtimeCheckoutPush
+        ? pushWithRuntimeCheckoutToken(runtimeCheckoutPush.repository, runtimeCheckoutPush.token, args, options)
+        : withGitHubHostToken(pushRemoteUrl ? headGitHubToken : "", () => exec.getExecOutput("git", args, options), options.cwd);
 
     // SECURITY: Sanitize branch name to prevent shell injection (CWE-78)
     // Branch names from GitHub API must be normalized before use in git commands
@@ -1331,7 +1378,7 @@ async function main(config = {}) {
         core.info(`Applying changes from bundle: ${bundleFilePath}`);
         const bundleRef = `refs/bundles/push-${branchName.replace(/[^a-zA-Z0-9-]/g, "-")}`;
         try {
-          const trustedTip = signedCommits ? "" : await resolveTrustedBaseTip(gitHelpers, baseGitOpts, pullRequest.base?.ref);
+          const trustedTip = await resolveTrustedBaseTip(gitHelpers, baseGitOpts, pullRequest.base?.ref);
           const bundleGitOpts = offlineGitOptions(baseGitOpts);
           await ensureFullHistoryForBundle(
             exec,
@@ -1349,7 +1396,8 @@ async function main(config = {}) {
 
           await importLocalBundle(exec, bundleFilePath, `refs/heads/${branchName}`, bundleRef, baseGitOpts);
           core.info(`Imported local bundle to ${bundleRef}`);
-          const trustedBase = await resolveBundleTrustedBase(gitHelpers, baseGitOpts, rangeBaseRef, bundleRef, trustedTip, githubClient, repoParts, allowMergedBaseBaseline);
+          const trustedBase = signedCommits ? "" : await resolveBundleTrustedBase(gitHelpers, baseGitOpts, rangeBaseRef, bundleRef, trustedTip, githubClient, repoParts, allowMergedBaseBaseline);
+          const signedOctopusBase = signedCommits ? await resolveBundleTrustedBase(gitHelpers, baseGitOpts, rangeBaseRef, bundleRef, trustedTip, githubClient, repoParts, false) : "";
           const validationBase = await getBundleValidationBase(gitHelpers, baseGitOpts, rangeBaseRef, bundleRef, trustedBase);
           validationBaseRef = validationBase.ref;
           validationConflictFiles = validationBase.conflictedFiles;
@@ -1383,8 +1431,9 @@ async function main(config = {}) {
           // content preserved only by the bundle transport).
           {
             let bundleFiles = await getBundlePreApplyFiles(exec, bundleGitOpts, protectionBaseRef, bundleRef, validationConflictFiles);
-            if (deferBundleValidation) {
-              const octopus = await exec.getExecOutput("git", ["rev-list", "--min-parents=3", bundleRef, "--not", ...agentHistoryExclusions], bundleGitOpts);
+            {
+              const octopusExclusions = signedOctopusBase ? [rangeBaseRef, signedOctopusBase] : agentHistoryExclusions;
+              const octopus = await exec.getExecOutput("git", ["rev-list", "--min-parents=3", bundleRef, "--not", ...octopusExclusions], bundleGitOpts);
               if (octopus.stdout.trim()) {
                 trace("octo");
                 return { success: false, error: "Cannot validate agent-created octopus merge commits in the bundle. Use two-parent merges instead." };
@@ -1405,7 +1454,7 @@ async function main(config = {}) {
                     ? `Cannot push to pull request branch: bundle modifies files outside the allowed-files list (${filesStr}). Add the files to the allowed-files configuration field or remove them from the bundle.`
                     : `Cannot push to pull request branch: bundle modifies protected files (${filesStr}). Add them to the allowed-files configuration field or set protected-files: fallback-to-issue to create a review issue instead.`;
                 core.warning(msg);
-                return { success: false, skipped: true, reasonCode: POLICY_FILE_PROTECTION_DENIED_REASON_CODE, error: msg };
+                return { success: false, skipped: true, reasonCode: POLICY_FILE_PROTECTION_DENIED_REASON_CODE, errorCode: SAFE_OUTPUT_CONTRACT_FILE_PROTECTION, error: msg };
               }
               if (bundleProtection.action === "fallback") {
                 trace("bfbk");
@@ -1633,17 +1682,12 @@ async function main(config = {}) {
           // a typed, actionable error instead of a bare git exit-1.
           // For fork-backed PRs, push to the head repo remote instead of origin.
           const reviewPushRemote = pushRemoteUrl || "origin";
-          await require("./work_queue_git_effects.cjs").assertGitPushAuthorized({ remote: reviewPushRemote, branch: reviewBranchName, cwd: baseGitOpts.cwd, gitAuthEnv });
-          const reviewPushOutput = await withGitHubHostToken(
-            pushRemoteUrl ? headGitHubToken : "",
-            async () =>
-              exec.getExecOutput("git", ["push", reviewPushRemote, reviewBranchName], {
-                env: { ...process.env, ...gitAuthEnv },
-                ...baseGitOpts,
-                ignoreReturnCode: true,
-              }),
-            baseGitOpts.cwd
-          );
+          await require("./work_queue_client.cjs").assertGitPushAuthorized({ remote: reviewPushRemote, branch: reviewBranchName, cwd: baseGitOpts.cwd, gitAuthEnv });
+          const reviewPushOutput = await pushAuxiliaryBranch(["push", reviewPushRemote, reviewBranchName], {
+            env: { ...process.env, ...gitAuthEnv },
+            ...baseGitOpts,
+            ignoreReturnCode: true,
+          });
           if (reviewPushOutput.exitCode !== 0) {
             const reviewPushStderr = (reviewPushOutput.stderr || "").trim();
             // GitHub rejects pushes to branches containing .github/workflows/** changes
@@ -1791,6 +1835,7 @@ async function main(config = {}) {
             gitAuthEnv,
             pushRemoteUrl,
             pushToken: headGitHubToken,
+            runtimeCheckoutPush,
             signedCommits,
             allowGitPushFallback,
             requireExistingBranch: true,
@@ -1876,17 +1921,12 @@ async function main(config = {}) {
             // Use getExecOutput to capture stderr for 'workflows' scope diagnostics.
             // For fork-backed PRs, push to the head repo remote instead of origin.
             const fallbackPushRemote = pushRemoteUrl || "origin";
-            await require("./work_queue_git_effects.cjs").assertGitPushAuthorized({ remote: fallbackPushRemote, branch: fallbackBranchName, cwd: baseGitOpts.cwd, gitAuthEnv });
-            const fallbackPushOutput = await withGitHubHostToken(
-              pushRemoteUrl ? headGitHubToken : "",
-              async () =>
-                exec.getExecOutput("git", ["push", fallbackPushRemote, fallbackBranchName], {
-                  env: { ...process.env, ...gitAuthEnv },
-                  ...baseGitOpts,
-                  ignoreReturnCode: true,
-                }),
-              baseGitOpts.cwd
-            );
+            await require("./work_queue_client.cjs").assertGitPushAuthorized({ remote: fallbackPushRemote, branch: fallbackBranchName, cwd: baseGitOpts.cwd, gitAuthEnv });
+            const fallbackPushOutput = await pushAuxiliaryBranch(["push", fallbackPushRemote, fallbackBranchName], {
+              env: { ...process.env, ...gitAuthEnv },
+              ...baseGitOpts,
+              ignoreReturnCode: true,
+            });
             if (fallbackPushOutput.exitCode !== 0) {
               const fallbackPushStderr = (fallbackPushOutput.stderr || "").trim();
               if (isWorkflowsScopeRejection(fallbackPushStderr)) {
@@ -1975,7 +2015,7 @@ async function main(config = {}) {
       switch (ifNoChanges) {
         case "error":
           trace("nerr");
-          return { success: false, error: "No changes to apply - failing as configured by if-no-changes: error" };
+          return { success: false, errorCode: SAFE_OUTPUT_CONTRACT_EMPTY_PATCH, error: "No changes to apply - failing as configured by if-no-changes: error" };
         case "ignore":
           trace("ignr");
           // Silent success
@@ -1997,6 +2037,9 @@ async function main(config = {}) {
         return { success: false, error: "Failed to get commit SHA" };
       }
       commitSha = commitShaRes.stdout.trim();
+      if (hasChanges) {
+        core.warning("The pushed code commit could not be confirmed; local HEAD will not be recorded as published revision evidence");
+      }
     }
 
     // Get repository base URL and construct URLs
@@ -2064,6 +2107,7 @@ async function main(config = {}) {
     // This works around the GITHUB_TOKEN limitation where pushes don't trigger CI events.
     // Restricting to exactly 1 new commit prevents the CI trigger token being used on
     // multi-commit branches where workflow files may have been iteratively modified.
+    let headSha = hasChanges ? pushedCommitSha : "";
     const ciStaleReason = hasChanges ? await getStalePullRequestReason(githubClient, { repo: repoParts, payload: { pull_request: { number: pullNumber, state: "open" } } }) : null;
     if (ciStaleReason) core.info(ciStaleReason);
     if (hasChanges && !ciStaleReason) {
@@ -2078,9 +2122,13 @@ async function main(config = {}) {
       });
       if (ciTriggerResult.success && !ciTriggerResult.skipped) {
         core.info("Extra empty commit pushed - CI checks should start shortly");
+        headSha = typeof ciTriggerResult.commit_sha === "string" ? ciTriggerResult.commit_sha : "";
+      } else if (!ciTriggerResult.success) {
+        headSha = "";
       }
     }
 
+    const revisionStatus = hasChanges ? (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(headSha) ? "confirmed" : "unavailable") : undefined;
     return attachExecutionState(
       {
         success: true,
@@ -2091,6 +2139,9 @@ async function main(config = {}) {
         branch_name: branchName,
         commit_sha: commitSha,
         commit_url: commitUrl,
+        ...(revisionStatus && !pushedCommitSha ? { commit_sha_unconfirmed: true } : {}),
+        ...(revisionStatus === "confirmed" ? { head_sha: headSha } : {}),
+        ...(revisionStatus ? { revision_status: revisionStatus } : {}),
       },
       branchStateBefore || (remoteHeadBeforePatch ? { head_sha: remoteHeadBeforePatch } : null),
       commitSha ? { head_sha: commitSha } : null

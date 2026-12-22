@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 
@@ -67,9 +66,15 @@ func injectZizmorUnverifiedCreatorAnnotations(yamlStr string) string {
 // ConvertStepToYAML converts a step map to YAML string with proper indentation.
 // This is a shared utility function used by all engines and the compiler.
 func ConvertStepToYAML(stepMap map[string]any) (string, error) {
+	return convertStepToYAML(stepMap, nil)
+}
+
+func convertStepToYAML(stepMap map[string]any, fieldOrder []string) (string, error) {
 	stepConversionLog.Printf("Converting step to YAML: fields=%d", len(stepMap))
-	// Use OrderMapFields to get ordered MapSlice
-	orderedStep := OrderMapFields(stepMap, constants.PriorityStepFields)
+	if len(fieldOrder) == 0 {
+		fieldOrder = constants.PriorityStepFields
+	}
+	orderedStep := OrderMapFields(stepMap, fieldOrder)
 
 	// Wrap in array for step list format and marshal with proper options
 	yamlBytes, err := marshalYAMLWithOptions([]yaml.MapSlice{orderedStep}, DefaultMarshalOptions...)
@@ -83,7 +88,9 @@ func ConvertStepToYAML(stepMap map[string]any) (string, error) {
 
 	// Post-process to move version comments outside of quoted uses values
 	// This handles cases like: uses: "slug@sha # v1"  ->  uses: slug@sha # v1
-	yamlStr = unquoteUsesWithComments(yamlStr)
+	if _, hasUses := stepMap["uses"]; hasUses {
+		yamlStr = unquoteUsesWithComments(yamlStr)
+	}
 	// Inject zizmor ignore annotations before uses: lines from unverified creators.
 	// YAML comments are stripped during parse/marshal, so they must be re-injected here.
 	yamlStr = injectZizmorUnverifiedCreatorAnnotations(yamlStr)
@@ -155,15 +162,14 @@ func unquoteUsesWithComments(yamlStr string) string {
 }
 
 // renderStepFromMap renders a GitHub Actions step from a map to YAML
-func (c *Compiler) renderStepFromMap(out *strings.Builder, step map[string]any, data *WorkflowData, indent string) {
+func (c *compilerInputs) renderStepFromMap(out *strings.Builder, step map[string]any, data *WorkflowData, indent string) {
 	// Before rendering, extract any ${{ ... }} expressions from the run: field into
 	// env: variables to prevent shell injection attacks.  A compiler warning is emitted
 	// for every expression that is moved so that authors know their script was changed.
 	if sanitized, warnings, changed := sanitizeRunStepExpressions(step); changed {
 		stepConversionLog.Printf("Sanitized run-step expressions: %d warning(s) emitted", len(warnings))
 		for _, w := range warnings {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessageStderr(w))
-			c.IncrementWarningCount()
+			c.emitCountedWarning(console.FormatWarningMessageStderr(w))
 		}
 		step = sanitized
 	}
@@ -187,32 +193,8 @@ func (c *Compiler) renderStepFromMap(out *strings.Builder, step map[string]any, 
 			}
 			firstField = false
 
-			// Render the field based on its type
-			switch v := value.(type) {
-			case string:
-				// Handle multi-line strings (especially for 'run' field)
-				if field == "run" && strings.Contains(v, "\n") {
-					fmt.Fprintf(out, "%s: |\n", field)
-					lines := strings.SplitSeq(v, "\n")
-					for line := range lines {
-						fmt.Fprintf(out, "%s    %s\n", indent, line)
-					}
-				} else {
-					fmt.Fprintf(out, "%s: %s\n", field, v)
-				}
-			case map[string]any:
-				// For complex fields like "with" or "env" — sort keys for stable output.
-				fmt.Fprintf(out, "%s:\n", field)
-				for _, key := range sliceutil.SortedKeys(v) {
-					if field == "env" {
-						fmt.Fprintf(out, "%s    %s: %s\n", indent, key, formatStepEnvValueForYAML(v[key]))
-					} else {
-						fmt.Fprintf(out, "%s    %s: %v\n", indent, key, v[key])
-					}
-				}
-			default:
-				fmt.Fprintf(out, "%s: %v\n", field, v)
-			}
+			// Only the 'run' field is rendered as a block scalar for known fields.
+			writeStepFieldYAML(out, indent, field, value, field == "run")
 		}
 	}
 
@@ -229,31 +211,36 @@ func (c *Compiler) renderStepFromMap(out *strings.Builder, step map[string]any, 
 		}
 		firstField = false
 
-		switch v := value.(type) {
-		case string:
-			// Handle multi-line strings
-			if strings.Contains(v, "\n") {
-				fmt.Fprintf(out, "%s: |\n", field)
-				lines := strings.SplitSeq(v, "\n")
-				for line := range lines {
-					fmt.Fprintf(out, "%s    %s\n", indent, line)
-				}
-			} else {
-				fmt.Fprintf(out, "%s: %s\n", field, v)
+		// Unknown fields render any multi-line string as a block scalar.
+		writeStepFieldYAML(out, indent, field, value, true)
+	}
+}
+
+// writeStepFieldYAML renders a single step field as "field: value" YAML.
+// Strings containing newlines are rendered as block scalars when multilineBlock is true.
+// Map values are rendered with sorted keys for stable output; "env" values are YAML-quoted as needed.
+func writeStepFieldYAML(out *strings.Builder, indent, field string, value any, multilineBlock bool) {
+	switch v := value.(type) {
+	case string:
+		if multilineBlock && strings.Contains(v, "\n") {
+			fmt.Fprintf(out, "%s: |\n", field)
+			for line := range strings.SplitSeq(v, "\n") {
+				fmt.Fprintf(out, "%s    %s\n", indent, line)
 			}
-		case map[string]any:
-			// Sort keys for stable output.
-			fmt.Fprintf(out, "%s:\n", field)
-			for _, key := range sliceutil.SortedKeys(v) {
-				if field == "env" {
-					fmt.Fprintf(out, "%s    %s: %s\n", indent, key, formatStepEnvValueForYAML(v[key]))
-				} else {
-					fmt.Fprintf(out, "%s    %s: %v\n", indent, key, v[key])
-				}
-			}
-		default:
-			fmt.Fprintf(out, "%s: %v\n", field, v)
+		} else {
+			fmt.Fprintf(out, "%s: %s\n", field, v)
 		}
+	case map[string]any:
+		fmt.Fprintf(out, "%s:\n", field)
+		for _, key := range sliceutil.SortedKeys(v) {
+			if field == "env" {
+				fmt.Fprintf(out, "%s    %s: %s\n", indent, key, formatStepEnvValueForYAML(v[key]))
+			} else {
+				fmt.Fprintf(out, "%s    %s: %v\n", indent, key, v[key])
+			}
+		}
+	default:
+		fmt.Fprintf(out, "%s: %v\n", field, v)
 	}
 }
 

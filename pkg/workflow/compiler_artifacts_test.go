@@ -3,9 +3,9 @@
 package workflow
 
 import (
-	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,41 +13,65 @@ import (
 	"github.com/github/gh-aw/pkg/stringutil"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/modelpolicy"
+	"github.com/github/gh-aw/pkg/workflow/feature/runner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func extractWorkflowStepByName(t *testing.T, workflowYAML, stepName string) string {
-	t.Helper()
+func TestMCPScriptsPostAgentPlacement(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	engine := NewCopilotEngine()
+	data := &WorkflowData{Engine: &EngineConfig{ID: "copilot"}}
+	data.MCPScripts.Tools = map[string]*MCPScriptToolConfig{"echo": {Run: "echo ok"}}
+	outputs := compiler.collectPostAgentOutputs(data, engine, constants.AgentStdioLogPath, nil)
+	logs := slices.Index(outputs.artifactPaths, constants.TmpMcpLogsDir)
+	require.GreaterOrEqual(t, logs, 0)
+	assert.Equal(t, logs+1, slices.Index(outputs.artifactPaths, constants.TmpMcpScriptsLogsDir))
 
-	marker := "- name: " + stepName
-	nameIdx := strings.Index(workflowYAML, marker)
-	if nameIdx == -1 {
-		t.Fatalf("Expected %q step in generated workflow", stepName)
-	}
-
-	lineStart := nameIdx
-	for lineStart > 0 && workflowYAML[lineStart-1] != '\n' {
-		lineStart--
-	}
-	indent := workflowYAML[lineStart:nameIdx]
-	stepSection := workflowYAML[lineStart:]
-	nextStepMarker := "\n" + indent + "- name:"
-	if next := strings.Index(stepSection[1:], nextStepMarker); next != -1 {
-		stepSection = stepSection[:next+1]
-	}
-	return stepSection
+	var summary strings.Builder
+	compiler.generateSummarySteps(&summary, data, engine, outputs.summaryStep)
+	scripts := strings.Index(summary.String(), "Parse MCP Scripts logs")
+	require.GreaterOrEqual(t, scripts, 0)
+	assert.Less(t, scripts, strings.Index(summary.String(), "Parse MCP Gateway logs"))
 }
 
 func TestUnifiedArtifactUploadRequiresProtectedParserSuccess(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	var protected strings.Builder
-	compiler.generateUnifiedArtifactUpload(&protected, []string{"/tmp/gh-aw/agent-session.jsonl"}, "", &WorkflowData{}, true)
+	compiler.generateUnifiedArtifactUpload(compiler.stepOrderTracker, &protected, []string{"/tmp/gh-aw/agent-session.jsonl"}, "", &WorkflowData{}, true)
 	assert.Contains(t, protected.String(), "steps.parse_agent_logs.outcome == 'success'")
 
 	var unprotected strings.Builder
-	compiler.generateUnifiedArtifactUpload(&unprotected, []string{"/tmp/gh-aw/agent-session.jsonl"}, "", &WorkflowData{}, false)
+	compiler.generateUnifiedArtifactUpload(compiler.stepOrderTracker, &unprotected, []string{"/tmp/gh-aw/agent-session.jsonl"}, "", &WorkflowData{}, false)
 	assert.NotContains(t, unprotected.String(), "parse_agent_logs")
+}
+
+func TestAWFReflectArtifactRequiresVerifiedStaging(t *testing.T) {
+	for _, arcDind := range []bool{false, true} {
+		t.Run(map[bool]string{false: "standard", true: "arc-dind"}[arcDind], func(t *testing.T) {
+			data := &WorkflowData{Sandbox: SandboxConfig{Agent: &AgentSandboxConfig{ID: "awf"}}}
+			if arcDind {
+				data.Runner = runner.Config{Topology: runner.TopologyArcDind}
+			}
+			compiler := newJobBuilderCompiler()
+			paths := compiler.collectPostAgentOutputs(data, NewCopilotEngine(), "/tmp/gh-aw/agent-stdio.log", nil).artifactPaths
+			reflectPath := buildConditionalAWFReflectArtifactPath(arcDind)
+			require.Contains(t, paths, reflectPath)
+			assert.Contains(t, reflectPath, "steps.awf_reflect_summary.outputs.artifact_ready == 'true'")
+			assert.NotContains(t, paths, constants.AWFReflectFilePath.String())
+			assert.NotContains(t, paths, constants.AWFReflectFilePathExpr)
+			assert.Empty(t, recoveryArtifactScanRoots([]string{reflectPath}))
+			assert.True(t, isPathScannedBySecretRedaction(reflectPath))
+			assert.False(t, isPathScannedBySecretRedaction(strings.ReplaceAll(reflectPath, "sandbox/firewall/awf-reflect.json", "../../outside.json")))
+
+			var summary, upload strings.Builder
+			compiler.generateAWFReflectSummary(&summary, data)
+			compiler.generateUnifiedArtifactUpload(compiler.stepOrderTracker, &upload, paths, "", data, false)
+			assert.Contains(t, summary.String(), "id: awf_reflect_summary")
+			assert.Contains(t, upload.String(), reflectPath)
+		})
+	}
 }
 
 func TestProtectedSessionCapturePublicationPipeline(t *testing.T) {
@@ -85,6 +109,8 @@ env:
   GLOBAL_SECRET: ${{ secrets.CAPTURE_GLOBAL_SECRET }}
 imports: [engine.md]
 safe-outputs:
+  threat-detection:
+    engine: copilot
   create-issue:
     max: 1
 ---
@@ -180,91 +206,6 @@ func TestDownloadArtifactInputLinesUsePatternOnlyWhenSupported(t *testing.T) {
 	assert.Contains(t, v3Lines, "name: evals")
 	assert.NotContains(t, v3Lines, "pattern: evals")
 	assert.NotContains(t, v3Lines, "merge-multiple: true")
-}
-
-func TestAccessLogUploadConditional(t *testing.T) {
-	compiler := NewCompiler()
-
-	tests := []struct {
-		name        string
-		tools       map[string]any
-		mcpServers  map[string]any
-		expectSteps bool
-	}{
-		{
-			name: "no tools - no access log steps",
-			tools: map[string]any{
-				"github": map[string]any{
-					"allowed": []any{"list_issues"},
-				},
-			},
-			expectSteps: false,
-		},
-		{
-			name: "mcp server with container but no network permissions - no access log steps",
-			mcpServers: map[string]any{
-				"simple": map[string]any{
-					"container": "simple/tool",
-					"allowed":   []any{"test"},
-				},
-			},
-			expectSteps: false,
-		},
-		{
-			name: "mcp server with container - no access log steps (proxy removed)",
-			mcpServers: map[string]any{
-				"fetch": map[string]any{
-					"container": "mcp/fetch",
-					"allowed":   []any{"fetch"},
-				},
-			},
-			expectSteps: false, // Changed from true - per-tool proxy removed
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var yaml strings.Builder
-
-			// Combine tools and mcpServers for testing
-			testTools := tt.tools
-			if testTools == nil {
-				testTools = make(map[string]any)
-			}
-			if tt.mcpServers != nil {
-				// Add mcp servers to tools map for the test
-				maps.Copy(testTools, tt.mcpServers)
-			}
-
-			// Test generateExtractAccessLogs
-			compiler.generateExtractAccessLogs(&yaml, testTools)
-			extractContent := yaml.String()
-
-			// Test generateUploadAccessLogs
-			yaml.Reset()
-			compiler.generateUploadAccessLogs(&yaml, testTools)
-			uploadContent := yaml.String()
-
-			hasExtractStep := strings.Contains(extractContent, "name: Extract squid access logs")
-			hasUploadStep := strings.Contains(uploadContent, "name: Upload squid access logs")
-
-			if tt.expectSteps {
-				if !hasExtractStep {
-					t.Errorf("Expected extract step to be generated but it wasn't")
-				}
-				if !hasUploadStep {
-					t.Errorf("Expected upload step to be generated but it wasn't")
-				}
-			} else {
-				if hasExtractStep {
-					t.Errorf("Expected no extract step but one was generated")
-				}
-				if hasUploadStep {
-					t.Errorf("Expected no upload step but one was generated")
-				}
-			}
-		})
-	}
 }
 
 // TestPullRequestForksArrayFilter tests the pull_request forks: []string filter functionality with glob support
@@ -517,6 +458,8 @@ engine: copilot
 strict: false
 imports:
   - shared/ambient.md
+ambient-folders:
+  - src/context
 ---
 
 # Test Ambient Folders
@@ -537,16 +480,13 @@ imports:
 	}
 	lockYAML := string(lockContent)
 
-	for _, want := range []string{
-		"Stage ambient folders for activation artifact",
-		"GH_AW_AMBIENT_FOLDERS: \".squad\"",
-		"/tmp/gh-aw/ambient-folders",
+	for _, stepName := range []string{
+		constants.ActivationStageAmbientFoldersStepName,
 		"Restore ambient folders from activation artifact",
-		".squad",
 	} {
-		if !strings.Contains(lockYAML, want) {
-			t.Fatalf("Expected compiled workflow to contain %q, got:\n%s", want, lockYAML)
-		}
+		step := extractWorkflowStepByName(t, lockYAML, stepName)
+		assert.Contains(t, step, "\n          GH_AW_AMBIENT_FOLDERS: \".squad src/context\"\n", stepName)
+		assert.Contains(t, step, "/tmp/gh-aw/ambient-folders", stepName)
 	}
 }
 
@@ -734,15 +674,23 @@ Body.
 		"/tmp/gh-aw/agent_output.json",
 		"/tmp/gh-aw/safeoutputs.jsonl",
 		"/tmp/gh-aw/agent_execution.json",
+		"/tmp/gh-aw/agent-errors.jsonl",
 		"/tmp/gh-aw/agent_usage.jsonl",
 		"/tmp/gh-aw/agent_usage.json",
 		"/tmp/gh-aw/agent/harness_retry.json",
+		"/tmp/gh-aw/agent/routing-refusal.json",
+		"/tmp/gh-aw/agent/upstream-errors-fallback.jsonl",
 		"/tmp/gh-aw/sandbox/firewall-audit-logs/api-proxy-logs/token-usage.jsonl",
 		"/tmp/gh-aw/sandbox/firewall-audit-logs/api-proxy-logs/model-routing.jsonl",
+		"/tmp/gh-aw/sandbox/firewall-audit-logs/api-proxy-logs/adaptive-selection.jsonl",
 		"/tmp/gh-aw/sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl",
 		"/tmp/gh-aw/sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl",
+		"/tmp/gh-aw/sandbox/firewall/logs/api-proxy-logs/adaptive-selection.jsonl",
+		"/tmp/gh-aw/sandbox/firewall/logs/api-proxy-logs/agent-runtime/host-outcome.json",
 		"/tmp/gh-aw/sandbox/firewall/audit/api-proxy-logs/token-usage.jsonl",
 		"/tmp/gh-aw/sandbox/firewall/audit/api-proxy-logs/model-routing.jsonl",
+		"/tmp/gh-aw/sandbox/firewall/audit/api-proxy-logs/adaptive-selection.jsonl",
+		"/tmp/gh-aw/sandbox/firewall/audit/api-proxy-logs/agent-runtime/host-outcome.json",
 		constants.AWFResolvedConfigFilePath.String(),
 		"if-no-files-found: ignore",
 		"continue-on-error: true",
@@ -752,6 +700,11 @@ Body.
 		}
 	}
 	assert.NotContains(t, uploadSection, "/graders/")
+	assert.NotContains(t, uploadSection, "sandbox/firewall-audit-logs/api-proxy-logs/agent-runtime/host-outcome.json", "fallback upload must never include agent-writable legacy host-outcome.json")
+	assert.Contains(t, lockYAML, "awf_agent_runtime_invocation_id: ${{ steps.redact_secrets.outputs.awf_agent_runtime_invocation_id }}")
+	assert.Contains(t, lockYAML, "GH_AW_AWF_RUNTIME_INVOCATION_ID: ${{ needs.agent.outputs.awf_agent_runtime_invocation_id }}")
+	assert.Contains(t, lockYAML, "/tmp/gh-aw/usage/agent/host-outcome.json")
+	assert.NotContains(t, uploadSection, "upstream-errors.jsonl", "fallback upload must never include raw upstream-errors.jsonl with headers or bodies")
 	assert.Contains(t, extractWorkflowStepByName(t, lockYAML, "Upload agent artifacts"), "/tmp/gh-aw/agent/harness_retry.json")
 
 	// The fallback artifact must be uploaded before the (large, failure-prone) agent artifact.
@@ -809,23 +762,34 @@ safe-outputs:
 
 	for _, expected := range []string{
 		"${{ runner.temp }}/gh-aw/agent_output.json",
+		"${{ runner.temp }}/gh-aw/agent-errors.jsonl",
 		"${{ runner.temp }}/gh-aw/agent_usage.jsonl",
 		"${{ runner.temp }}/gh-aw/agent/harness_retry.json",
+		"${{ runner.temp }}/gh-aw/agent/routing-refusal.json",
+		"${{ runner.temp }}/gh-aw/agent/upstream-errors-fallback.jsonl",
+		"${{ runner.temp }}/gh-aw/sandbox/firewall-audit-logs/api-proxy-logs/token-usage.jsonl",
+		"${{ runner.temp }}/gh-aw/sandbox/firewall-audit-logs/api-proxy-logs/model-routing.jsonl",
+		"${{ runner.temp }}/gh-aw/sandbox/firewall-audit-logs/api-proxy-logs/adaptive-selection.jsonl",
 		"${{ runner.temp }}/gh-aw/sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl",
 		"${{ runner.temp }}/gh-aw/sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl",
+		"${{ runner.temp }}/gh-aw/sandbox/firewall/logs/api-proxy-logs/adaptive-selection.jsonl",
 		"${{ runner.temp }}/gh-aw/sandbox/firewall/audit/api-proxy-logs/token-usage.jsonl",
 		"${{ runner.temp }}/gh-aw/sandbox/firewall/audit/api-proxy-logs/model-routing.jsonl",
+		"${{ runner.temp }}/gh-aw/sandbox/firewall/audit/api-proxy-logs/adaptive-selection.jsonl",
 		"${{ runner.temp }}/gh-aw/awf-resolved-config.json",
 	} {
 		assert.Contains(t, uploadSection, expected)
 	}
 	assert.NotContains(t, uploadSection, "/tmp/gh-aw/")
+	assert.NotContains(t, uploadSection, "upstream-errors.jsonl")
 	consolidation := extractWorkflowStepByName(t, string(lockContent), "Consolidate artifacts for ARC/DinD")
 	assert.Less(t, strings.Index(string(lockContent), "Consolidate artifacts for ARC/DinD"), strings.Index(string(lockContent), "id: validate_final_recovery_envelopes"))
 	assert.Less(t, strings.Index(string(lockContent), "id: validate_final_recovery_envelopes"), strings.Index(string(lockContent), "Upload agent output fallback artifact"))
 	assert.Contains(t, uploadSection, "steps.validate_final_recovery_envelopes.outcome == 'success'")
-	assert.Contains(t, consolidation, `cp "${RUNNER_TEMP}/gh-aw/sandbox/agent/harness_retry.json" "${RUNNER_TEMP}/gh-aw/agent/harness_retry.json" || true`)
-	assert.Contains(t, consolidation, `cp "${RUNNER_TEMP}/gh-aw/sandbox/agent/harness_retry.json" "/tmp/gh-aw/agent/harness_retry.json" || true`)
+	assert.Contains(t, consolidation, `bash "${RUNNER_TEMP}/gh-aw/actions/safe_copy.sh" tree --no-clobber --exclude actions /tmp/gh-aw "${RUNNER_TEMP}/gh-aw" || true`)
+	assert.Contains(t, consolidation, `bash "${RUNNER_TEMP}/gh-aw/actions/safe_copy.sh" file "${RUNNER_TEMP}/gh-aw/sandbox/agent/harness_retry.json" "${RUNNER_TEMP}/gh-aw/agent/harness_retry.json" || true`)
+	assert.Contains(t, consolidation, `bash "${RUNNER_TEMP}/gh-aw/actions/safe_copy.sh" file "${RUNNER_TEMP}/gh-aw/sandbox/agent/harness_retry.json" "/tmp/gh-aw/agent/harness_retry.json" || true`)
+	assert.NotContains(t, consolidation, "cp -a")
 }
 
 func TestSampledAgentExecutionEvidenceReachesUsageArtifact(t *testing.T) {
@@ -849,8 +813,7 @@ safe-outputs:
 		t.Fatal(err)
 	}
 
-	compiler := NewCompiler()
-	compiler.SetUseSamples(true)
+	compiler := NewFileCompiler(CompilerOptions{UseSamples: true})
 	if err := compiler.CompileWorkflow(testFile); err != nil {
 		t.Fatalf("Failed to compile workflow: %v", err)
 	}
@@ -955,4 +918,78 @@ Body.
 	if strings.Contains(lockYAML, "Upload agent output fallback artifact") {
 		t.Error("Expected no fallback artifact upload when safe-outputs is not declared")
 	}
+}
+
+func TestAgentOutputFallbackArtifact_AdaptiveRoutingWithoutExplicitSafeOutputs(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "agent-output-fallback-adaptive-test")
+	testContent := `---
+on: workflow_dispatch
+permissions:
+  contents: read
+engine: copilot
+model: router
+model-routing:
+  adaptive: true
+strict: false
+---
+
+# Adaptive Routing Fallback
+
+Body.
+`
+	testFile := filepath.Join(tmpDir, "adaptive-fallback.md")
+	require.NoError(t, os.WriteFile(testFile, []byte(testContent), 0o600))
+
+	compiler := NewCompiler()
+	data, err := compiler.ParseWorkflowFile(testFile)
+	require.NoError(t, err)
+	require.True(t, data.ModelPolicy.AdaptiveSetting.Enabled)
+	require.True(t, data.SafeOutputs == nil || data.SafeOutputs.AutoInjectedCreateIssue)
+
+	lockYAML, err := compiler.CompileToYAML(data, testFile)
+	require.NoError(t, err)
+
+	uploadSection := extractWorkflowStepByName(t, lockYAML, "Upload agent output fallback artifact")
+	assert.Contains(t, uploadSection, "if: always() && steps.redact_secrets.outcome == 'success' && steps.validate_recovery_envelopes.outcome == 'success' && steps.validate_final_recovery_envelopes.outcome == 'success'")
+	assert.Contains(t, uploadSection, "name: agent-output-fallback\n")
+	for _, rel := range []string{
+		"agent-errors.jsonl",
+		"agent/routing-refusal.json",
+		"agent/upstream-errors-fallback.jsonl",
+		"sandbox/firewall-audit-logs/api-proxy-logs/token-usage.jsonl",
+		"sandbox/firewall-audit-logs/api-proxy-logs/model-routing.jsonl",
+		"sandbox/firewall-audit-logs/api-proxy-logs/adaptive-selection.jsonl",
+		"sandbox/firewall/logs/api-proxy-logs/token-usage.jsonl",
+		"sandbox/firewall/logs/api-proxy-logs/model-routing.jsonl",
+		"sandbox/firewall/logs/api-proxy-logs/adaptive-selection.jsonl",
+		"sandbox/firewall/logs/api-proxy-logs/agent-runtime/host-outcome.json",
+		"sandbox/firewall/audit/api-proxy-logs/token-usage.jsonl",
+		"sandbox/firewall/audit/api-proxy-logs/model-routing.jsonl",
+		"sandbox/firewall/audit/api-proxy-logs/adaptive-selection.jsonl",
+		"sandbox/firewall/audit/api-proxy-logs/agent-runtime/host-outcome.json",
+	} {
+		assert.Contains(t, uploadSection, "/tmp/gh-aw/"+rel)
+	}
+	assert.NotContains(t, uploadSection, "sandbox/firewall-audit-logs/api-proxy-logs/agent-runtime/host-outcome.json")
+	assert.NotContains(t, uploadSection, "upstream-errors.jsonl")
+	assert.Less(t, strings.Index(lockYAML, "- name: Upload agent output fallback artifact"), strings.Index(lockYAML, "- name: Upload agent artifacts"))
+	assert.Contains(t, lockYAML, `pattern: "{agent,agent-output-fallback}"`)
+
+	// Direct unit checks: adaptive opt-in emits fallback even when SafeOutputs is nil,
+	// including ARC/DinD path rewriting.
+	var nilSafeOutputs strings.Builder
+	newJobBuilderCompiler().generateAgentOutputFallbackUpload(NewStepOrderTracker(), &nilSafeOutputs, &WorkflowData{
+		ModelPolicy: modelpolicy.Resolved{AdaptiveSetting: modelpolicy.AdaptiveSetting{Enabled: true, Explicit: true}},
+	}, "", false)
+	assert.Contains(t, nilSafeOutputs.String(), "name: agent-output-fallback\n")
+
+	var arcDindAdaptive strings.Builder
+	newJobBuilderCompiler().generateAgentOutputFallbackUpload(NewStepOrderTracker(), &arcDindAdaptive, &WorkflowData{
+		ModelPolicy: modelpolicy.Resolved{AdaptiveSetting: modelpolicy.AdaptiveSetting{Enabled: true, Explicit: true}},
+		Runner:      runner.Config{Topology: runner.TopologyArcDind},
+	}, "", false)
+	assert.Contains(t, arcDindAdaptive.String(), "${{ runner.temp }}/gh-aw/agent/routing-refusal.json")
+	assert.Contains(t, arcDindAdaptive.String(), "${{ runner.temp }}/gh-aw/agent/upstream-errors-fallback.jsonl")
+	assert.Contains(t, arcDindAdaptive.String(), "${{ runner.temp }}/gh-aw/sandbox/firewall/logs/api-proxy-logs/adaptive-selection.jsonl")
+	assert.NotContains(t, arcDindAdaptive.String(), "/tmp/gh-aw/")
 }

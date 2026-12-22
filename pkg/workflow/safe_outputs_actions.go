@@ -7,7 +7,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,34 +16,15 @@ import (
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
+	"github.com/github/gh-aw/pkg/workflow/model"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/goccy/go-yaml"
 )
 
 var safeOutputActionsLog = logger.New("workflow:safe_outputs_actions")
 
-// SafeOutputActionConfig holds configuration for a single custom safe output action.
-// Each configured action is resolved at compile time to get its inputs from action.yml,
-// and is mounted as an MCP tool that the AI agent can call once per workflow run.
-type SafeOutputActionConfig struct {
-	Authorization *SafeOutputAuthorization `yaml:"authorization,omitempty"`
-	Staged        *TemplatableBool         `yaml:"staged,omitempty"`
-	Uses          string                   `yaml:"uses"`
-	Description   string                   `yaml:"description,omitempty"` // optional override of the action's description
-	Env           map[string]string        `yaml:"env,omitempty"`         // additional environment variables for the injected step
-
-	// Computed at compile time (not from frontmatter):
-	ResolvedRef       string                      `yaml:"-"` // Pinned action reference (e.g., "owner/repo@sha # v1")
-	Inputs            map[string]*ActionYAMLInput `yaml:"-"` // Inputs parsed from action.yml
-	ActionDescription string                      `yaml:"-"` // Description from action.yml
-	exactPinMapping   bool
-}
-
-// actionYAMLFile is the parsed structure of a GitHub Action's action.yml.
-type actionYAMLFile struct {
-	Name        string                      `yaml:"name"`
-	Description string                      `yaml:"description"`
-	Inputs      map[string]*ActionYAMLInput `yaml:"inputs"`
-}
+type SafeOutputActionConfig = model.SafeOutputActionConfig
 
 // actionRef holds the parsed components of a GitHub Action `uses` field.
 type actionRef struct {
@@ -76,7 +57,7 @@ func parseActionsConfig(actionsMap map[string]any) map[string]*SafeOutputActionC
 		}
 
 		actionConfig := &SafeOutputActionConfig{}
-		actionConfig.Authorization = parseLocalSafeOutputAuthorization(actionConfigMap["authorization"])
+		actionConfig.Authorization = safeoutputs.ParseLocalAuthorization(actionConfigMap["authorization"])
 		actionConfig.Staged = parseAuthorizationStaged(actionConfigMap["staged"])
 
 		if uses, ok := actionConfigMap["uses"].(string); ok {
@@ -172,7 +153,7 @@ func parseActionUsesField(uses string) (*actionRef, error) {
 //
 // When available, the action reference is pinned to a commit SHA for security;
 // if no pin is available, later step generation falls back to the original config.Uses.
-func (c *Compiler) fetchAndParseActionYAML(actionName string, config *SafeOutputActionConfig, markdownPath string, data *WorkflowData) error {
+func (c *compilation) fetchAndParseActionYAML(actionName string, config *SafeOutputActionConfig, markdownPath string, data *WorkflowData) error {
 	if config.Uses == "" {
 		return nil
 	}
@@ -182,7 +163,7 @@ func (c *Compiler) fetchAndParseActionYAML(actionName string, config *SafeOutput
 		safeOutputActionsLog.Printf("Warning: failed to parse uses field %q for action %q: %v", config.Uses, actionName, err)
 		return nil
 	}
-	metadataRef, exactMapped, err := mappedActionMetadataRef(ref, data)
+	metadataRef, exactMapped, err := c.mappedActionMetadataRef(ref, data)
 	if err != nil {
 		return fmt.Errorf("invalid action pin mapping for safe-output action %q: %w", actionName, err)
 	}
@@ -191,17 +172,17 @@ func (c *Compiler) fetchAndParseActionYAML(actionName string, config *SafeOutput
 	// priority resolution paths.
 	inputsFromFrontmatter := config.Inputs != nil
 
-	var actionYAML *actionYAMLFile
+	var actionYAML *actioncache.ActionYAMLFile
 	var resolvedRef string
 
 	if ref.IsLocal {
 		if !inputsFromFrontmatter {
-			actionYAML = readConfiguredLocalActionYAML(actionName, ref, markdownPath)
+			actionYAML = c.readConfiguredLocalActionYAML(actionName, ref, markdownPath)
 		}
 		resolvedRef = config.Uses // local paths stay as-is
 	} else {
 		// Pin the action ref for security.
-		pinned, pinErr := getActionPinWithData(ref.Repo, ref.Ref, data)
+		pinned, pinErr := c.getActionPinWithData(ref.Repo, ref.Ref, data)
 		var fetchRef string
 		if pinErr != nil {
 			if exactMapped {
@@ -216,10 +197,10 @@ func (c *Compiler) fetchAndParseActionYAML(actionName string, config *SafeOutput
 				return fmt.Errorf("failed to resolve mapped action %q: target %s@%s has no available pin", actionName, metadataRef.Repo, metadataRef.Ref)
 			}
 			resolvedRef = pinned
-			config.exactPinMapping = exactMapped
+			config.ExactPinMapping = exactMapped
 			// Extract the pinned SHA from the reference (format: "repo@sha # tag")
 			// and use it to fetch action.yml so the schema matches the exact pinned version.
-			if sha := extractSHAFromPinnedRef(pinned); sha != "" {
+			if sha := actioncache.ExtractSHAFromPinnedRef(pinned); sha != "" {
 				fetchRef = sha
 			} else {
 				fetchRef = ref.Ref
@@ -227,7 +208,7 @@ func (c *Compiler) fetchAndParseActionYAML(actionName string, config *SafeOutput
 		}
 
 		if !inputsFromFrontmatter {
-			actionYAML = fetchActionYAMLFromCacheOrRemote(actionName, config, metadataRef, fetchRef, resolvedRef, data)
+			actionYAML = c.fetchActionYAMLFromCacheOrRemote(actionName, config, metadataRef, fetchRef, exactMapped)
 		}
 	}
 
@@ -235,20 +216,29 @@ func (c *Compiler) fetchAndParseActionYAML(actionName string, config *SafeOutput
 	return nil
 }
 
-func readConfiguredLocalActionYAML(actionName string, ref *actionRef, markdownPath string) *actionYAMLFile {
-	actionYAML, err := readLocalActionYAML(ref.LocalPath, markdownPath)
+func (c *compilerInputs) readConfiguredLocalActionYAML(actionName string, ref *actionRef, markdownPath string) *actioncache.ActionYAMLFile {
+	actionYAML, err := c.readLocalActionYAML(ref.LocalPath, markdownPath)
 	if err != nil {
 		safeOutputActionsLog.Printf("Warning: failed to read local action.yml for %q at %s: %v", actionName, ref.LocalPath, err)
 	}
 	return actionYAML
 }
 
-func mappedActionMetadataRef(ref *actionRef, data *WorkflowData) (*actionRef, bool, error) {
+func (c *compilerInputs) mappedActionMetadataRef(ref *actionRef, data *WorkflowData) (*actionRef, bool, error) {
 	if data == nil {
 		return ref, false, nil
 	}
-	target, mapped := data.ActionPinMappings[actionpins.FormatCacheKey(ref.Repo, ref.Ref)]
+	target, mapped := c.repositoryPins.actions[actionpins.FormatCacheKey(ref.Repo, ref.Ref)]
 	if !mapped {
+		// A GHES compatibility override is not the requested tag's SHA.
+		// Cache its metadata by commit, not under the original tag.
+		if c.ghesArtifactCompat {
+			if pin, ok := actionpins.ResolveGHESActionPin(ref.Repo); ok {
+				override := *ref
+				override.Ref = actioncache.ExtractSHAFromPinnedRef(pin)
+				return &override, false, nil
+			}
+		}
 		return ref, false, nil
 	}
 	metadataRef, err := parseActionUsesField(target)
@@ -258,7 +248,7 @@ func mappedActionMetadataRef(ref *actionRef, data *WorkflowData) (*actionRef, bo
 	return metadataRef, true, nil
 }
 
-func applyResolvedActionYAML(config *SafeOutputActionConfig, resolvedRef string, inputsFromFrontmatter bool, actionYAML *actionYAMLFile) {
+func applyResolvedActionYAML(config *SafeOutputActionConfig, resolvedRef string, inputsFromFrontmatter bool, actionYAML *actioncache.ActionYAMLFile) {
 	config.ResolvedRef = resolvedRef
 	if !inputsFromFrontmatter && config.Inputs == nil && actionYAML != nil {
 		config.Inputs = actionYAML.Inputs
@@ -266,65 +256,46 @@ func applyResolvedActionYAML(config *SafeOutputActionConfig, resolvedRef string,
 	}
 }
 
-func fetchActionYAMLFromCacheOrRemote(actionName string, config *SafeOutputActionConfig, metadataRef *actionRef, fetchRef, resolvedRef string, data *WorkflowData) *actionYAMLFile {
-	if data != nil && data.ActionCache != nil {
-		if cachedInputs, ok := data.ActionCache.GetInputs(metadataRef.Repo, metadataRef.Ref); ok {
-			safeOutputActionsLog.Printf("Using cached inputs for %q (%s@%s)", actionName, metadataRef.Repo, metadataRef.Ref)
-			config.Inputs = cachedInputs
+func (c *compilerInputs) fetchActionYAMLFromCacheOrRemote(actionName string, config *SafeOutputActionConfig, metadataRef *actionRef, fetchRef string, exactMapped bool) *actioncache.ActionYAMLFile {
+	actionPath := metadataRef.Repo
+	metadataVersion := metadataRef.Ref
+	if metadataRef.Subdir != "" {
+		actionPath += "/" + metadataRef.Subdir
+		// Unmapped nested metadata follows the resolved base commit, not a nested tag pin.
+		if !exactMapped {
+			metadataVersion = fetchRef
 		}
-		if cachedDesc, ok := data.ActionCache.GetActionDescription(metadataRef.Repo, metadataRef.Ref); ok {
-			config.ActionDescription = cachedDesc
+	}
+	key := formatActionCacheKey(actionPath, metadataVersion)
+	if c != nil && c.actionCache != nil {
+		if entry, ok := c.actionCache.GetEntry(key); ok && (!gitutil.IsValidFullSHA(fetchRef) || entry.SHA == fetchRef) {
+			safeOutputActionsLog.Printf("Using cached metadata for %q (%s)", actionName, key)
+			config.Inputs = entry.Inputs
+			config.ActionDescription = entry.ActionDescription
 		}
 	}
 	if config.Inputs != nil {
+		if c != nil && c.actionResolver != nil {
+			c.actionResolver.MarkCacheKeyForContext(c.currentInputs().ctx, key)
+		}
 		return nil
 	}
 
-	actionYAML, err := fetchRemoteActionYAML(metadataRef.Repo, metadataRef.Subdir, fetchRef)
+	actionYAML, err := fetchRemoteActionYAML(c.requestContext(), metadataRef.Repo, metadataRef.Subdir, fetchRef)
 	if err != nil {
 		safeOutputActionsLog.Printf("Warning: failed to fetch action.yml for %q (%s): %v", actionName, config.Uses, err)
 	}
-	if actionYAML == nil || data == nil || data.ActionCache == nil {
-		return actionYAML
+	if actionYAML != nil && c != nil && c.actionCache != nil && gitutil.IsValidFullSHA(fetchRef) {
+		if c.actionCache.SetActionMetadata(actionPath, metadataVersion, fetchRef, actionYAML) && c.actionResolver != nil {
+			c.actionResolver.MarkCacheKeyForContext(c.currentInputs().ctx, key)
+		}
 	}
-
-	seedSHA := fetchRef
-	if !gitutil.IsValidFullSHA(seedSHA) {
-		seedSHA = extractSHAFromPinnedRef(resolvedRef)
-	}
-	if gitutil.IsValidFullSHA(seedSHA) {
-		data.ActionCache.Set(metadataRef.Repo, metadataRef.Ref, seedSHA)
-	}
-	if actionYAML.Inputs != nil {
-		data.ActionCache.SetInputs(metadataRef.Repo, metadataRef.Ref, actionYAML.Inputs)
-	}
-	data.ActionCache.SetActionDescription(metadataRef.Repo, metadataRef.Ref, actionYAML.Description)
 	return actionYAML
-}
-
-// extractSHAFromPinnedRef parses the SHA from a pinned action reference string.
-// The format produced by formatActionReference is "repo@sha # version".
-// Returns the SHA string, or empty string if it cannot be parsed.
-func extractSHAFromPinnedRef(pinned string) string {
-	// Find the @ separator between repo and sha
-	_, afterAt, found := strings.Cut(pinned, "@")
-	if !found {
-		return ""
-	}
-	// Strip the "# version" comment
-	if commentIdx := strings.Index(afterAt, " #"); commentIdx >= 0 {
-		afterAt = strings.TrimSpace(afterAt[:commentIdx])
-	}
-	// Validate it looks like a full SHA (40 hex chars)
-	if gitutil.IsValidFullSHA(afterAt) {
-		return afterAt
-	}
-	return ""
 }
 
 // fetchRemoteActionYAML fetches and parses action.yml from a GitHub repository.
 // It tries both action.yml and action.yaml filenames.
-func fetchRemoteActionYAML(repo, subdir, ref string) (*actionYAMLFile, error) {
+func fetchRemoteActionYAML(parent context.Context, repo, subdir, ref string) (*actioncache.ActionYAMLFile, error) {
 	for _, filename := range []string{"action.yml", "action.yaml"} {
 		var contentPath string
 		if subdir != "" {
@@ -340,7 +311,7 @@ func fetchRemoteActionYAML(repo, subdir, ref string) (*actionYAMLFile, error) {
 		// defer cancel() runs when the literal returns (not when the outer function returns),
 		// avoiding a defer-inside-loop resource-lifecycle issue.
 		output, err := func() ([]byte, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 			defer cancel()
 			cmd := ExecGHContext(ctx, "api", apiPath, "--jq", ".content")
 			return cmd.Output()
@@ -378,7 +349,7 @@ func fetchRemoteActionYAML(repo, subdir, ref string) (*actionYAMLFile, error) {
 }
 
 // readLocalActionYAML reads and parses a local action.yml file.
-func readLocalActionYAML(localPath, markdownPath string) (*actionYAMLFile, error) {
+func (c *compilerInputs) readLocalActionYAML(localPath, markdownPath string) (*actioncache.ActionYAMLFile, error) {
 	baseDir := filepath.Dir(markdownPath)
 
 	// Strip leading "./" from the local path
@@ -387,6 +358,7 @@ func readLocalActionYAML(localPath, markdownPath string) (*actionYAMLFile, error
 
 	for _, filename := range []string{"action.yml", "action.yaml"} {
 		fullPath := filepath.Join(actionDir, filename)
+		c.workflowReads.recordPath(fullPath)
 		content, err := os.ReadFile(fullPath)
 		if err != nil {
 			continue
@@ -398,8 +370,8 @@ func readLocalActionYAML(localPath, markdownPath string) (*actionYAMLFile, error
 }
 
 // parseActionYAMLContent parses raw action.yml YAML content.
-func parseActionYAMLContent(content []byte) (*actionYAMLFile, error) {
-	var parsed actionYAMLFile
+func parseActionYAMLContent(content []byte) (*actioncache.ActionYAMLFile, error) {
+	var parsed actioncache.ActionYAMLFile
 	if err := yaml.Unmarshal(content, &parsed); err != nil {
 		return nil, fmt.Errorf("failed to parse action YAML: %w", err)
 	}
@@ -494,7 +466,7 @@ func generateActionToolDefinition(actionName string, config *SafeOutputActionCon
 	}
 
 	if len(requiredFields) > 0 {
-		sort.Strings(requiredFields)
+		slices.Sort(requiredFields)
 		inputSchema["required"] = requiredFields
 	}
 
@@ -540,7 +512,7 @@ func actionOutputKey(normalizedName string) string {
 //   - Is guarded by an `if:` condition checking the payload output from process_safe_outputs
 //   - Uses the resolved action reference
 //   - Has a `with:` block populated from parsed payload output via fromJSON
-func (c *Compiler) buildActionSteps(data *WorkflowData) ([]string, error) {
+func (c *compilerInputs) buildActionSteps(data *WorkflowData) ([]string, error) {
 	if data.SafeOutputs == nil || len(data.SafeOutputs.Actions) == 0 {
 		return nil, nil
 	}
@@ -552,31 +524,27 @@ func (c *Compiler) buildActionSteps(data *WorkflowData) ([]string, error) {
 	for _, actionName := range actionNames {
 		config := data.SafeOutputs.Actions[actionName]
 		normalized := stringutil.NormalizeSafeOutputIdentifier(actionName)
-		actionSteps := buildActionStep(actionName, config)
+		condition := fmt.Sprintf("steps.process_safe_outputs.outputs.%s != ''", actionOutputKey(normalized))
 		if data.SafeOutputs.AuthorizationRequirements[normalized] != nil {
 			gate, err := c.buildAuthorizationGateStep(data, actionName, "action", config, config.Staged,
 				authorizationGateOptions{
 					Payload:    fmt.Sprintf("${{ steps.process_safe_outputs.outputs.%s }}", actionOutputKey(normalized)),
 					OutputPath: "${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}",
-					Condition:  fmt.Sprintf("steps.process_safe_outputs.outputs.%s != ''", actionOutputKey(normalized)),
+					Condition:  condition,
 				})
 			if err != nil {
 				return nil, err
 			}
 			steps = append(steps, gate...)
-			for i, line := range actionSteps {
-				if strings.HasPrefix(line, "        if:") {
-					actionSteps[i] = strings.TrimSuffix(line, "\n") + fmt.Sprintf(" && steps.authorize_%s.outputs.authorized == 'true'\n", normalized)
-				}
-			}
+			condition += fmt.Sprintf(" && steps.authorize_%s.outputs.authorized == 'true'", normalized)
 		}
-		steps = append(steps, actionSteps...)
+		steps = append(steps, buildActionStep(actionName, config, condition)...)
 	}
 
 	return steps, nil
 }
 
-func buildActionStep(actionName string, config *SafeOutputActionConfig) []string {
+func buildActionStep(actionName string, config *SafeOutputActionConfig, condition string) []string {
 	normalizedName := stringutil.NormalizeSafeOutputIdentifier(actionName)
 	outputKey := actionOutputKey(normalizedName)
 	actionRef := config.ResolvedRef
@@ -591,14 +559,14 @@ func buildActionStep(actionName string, config *SafeOutputActionConfig) []string
 	if displayName == "" {
 		displayName = actionName
 	}
-	if config.exactPinMapping {
+	if config.ExactPinMapping {
 		displayName += exactPinMappingMarker
 	}
 
 	steps := []string{
 		fmt.Sprintf("      - name: %s\n", displayName),
 		fmt.Sprintf("        id: action_%s\n", normalizedName),
-		fmt.Sprintf("        if: steps.process_safe_outputs.outputs.%s != ''\n", outputKey),
+		"        if: " + condition + "\n",
 	}
 	for _, prefix := range unverifiedCreatorActionPrefixes {
 		if strings.HasPrefix(actionRef, prefix) {
@@ -633,7 +601,7 @@ func appendSafeOutputActionInputs(steps *[]string, outputKey string, inputs map[
 			agentInputNames = append(agentInputNames, name)
 		}
 	}
-	sort.Strings(agentInputNames)
+	slices.Sort(agentInputNames)
 	if len(agentInputNames) == 0 {
 		return
 	}
@@ -647,7 +615,7 @@ func appendSafeOutputActionInputs(steps *[]string, outputKey string, inputs map[
 // resolveAllActions fetches action.yml for all configured actions and populates
 // the computed fields (ResolvedRef, Inputs, ActionDescription) in each config.
 // This should be called once during compilation before tool generation and step generation.
-func (c *Compiler) resolveAllActions(data *WorkflowData, markdownPath string) error {
+func (c *compilation) resolveAllActions(data *WorkflowData, markdownPath string) error {
 	if data.SafeOutputs == nil || len(data.SafeOutputs.Actions) == 0 {
 		return nil
 	}

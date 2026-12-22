@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/github/gh-aw/pkg/testutil"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRunSummaryAndDownloadResultEmbedRunAnalysis(t *testing.T) {
+	t.Parallel()
 	commonFields := map[string]struct{}{
 		"Run":                     {},
 		"Metrics":                 {},
@@ -68,7 +70,7 @@ func TestRunSummaryAndDownloadResultEmbedRunAnalysis(t *testing.T) {
 	jsonData, err := json.Marshal(RunSummary{
 		RunAnalysis: RunAnalysis{
 			Run:     WorkflowRun{DatabaseID: 123},
-			Metrics: workflow.LogMetrics{Turns: 2},
+			Metrics: LogMetrics{Turns: 2},
 		},
 	})
 	if err != nil {
@@ -114,7 +116,7 @@ func TestSaveAndLoadRunSummary(t *testing.T) {
 				Status:       "completed",
 				Conclusion:   "success",
 			},
-			Metrics: workflow.LogMetrics{
+			Metrics: LogMetrics{
 				TokenUsage: 1000,
 				Turns:      5,
 			},
@@ -236,7 +238,27 @@ func TestLoadRunSummaryVersionMismatch(t *testing.T) {
 	}
 }
 
+func TestLoadRunSummaryRejectsOlderSchema(t *testing.T) {
+	runDir := filepath.Join(testutil.TempDir(t, "test-*"), "run-12345")
+	require.NoError(t, os.MkdirAll(runDir, 0o755))
+
+	// Summaries written before report_incomplete was captured carry no
+	// schema_version and must be reprocessed even when cli_version matches.
+	data, err := json.Marshal(map[string]any{"cli_version": GetVersion(), "run_id": 12345})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(runDir, runSummaryFileName), data, 0o600))
+
+	_, ok := loadRunSummary(runDir, false)
+	assert.False(t, ok, "summary without current schema_version must not be reused")
+
+	require.NoError(t, saveRunSummary(runDir, &RunSummary{CLIVersion: GetVersion(), RunID: 12345}, false))
+	loaded, ok := loadRunSummary(runDir, false)
+	require.True(t, ok, "freshly saved summary should be reused")
+	assert.Equal(t, runSummarySchemaVersion, loaded.SchemaVersion)
+}
+
 func TestLoadRunSummaryMissingFile(t *testing.T) {
+	t.Parallel()
 	// Create a temporary directory for testing
 	tmpDir := testutil.TempDir(t, "test-*")
 	runDir := filepath.Join(tmpDir, "run-12345")
@@ -255,6 +277,7 @@ func TestLoadRunSummaryMissingFile(t *testing.T) {
 }
 
 func TestLoadRunSummaryInvalidJSON(t *testing.T) {
+	t.Parallel()
 	// Create a temporary directory for testing
 	tmpDir := testutil.TempDir(t, "test-*")
 	runDir := filepath.Join(tmpDir, "run-12345")
@@ -279,6 +302,7 @@ func TestLoadRunSummaryInvalidJSON(t *testing.T) {
 }
 
 func TestListArtifacts(t *testing.T) {
+	t.Parallel()
 	// Create a temporary directory structure for testing
 	tmpDir := testutil.TempDir(t, "test-*")
 	runDir := filepath.Join(tmpDir, "run-12345")
@@ -369,7 +393,7 @@ func TestRunSummaryJSONStructure(t *testing.T) {
 				WarningCount: 1,
 				LogsPath:     "/tmp/run-12345",
 			},
-			Metrics: workflow.LogMetrics{
+			Metrics: LogMetrics{
 				TokenUsage: 1000,
 				Turns:      5,
 			},
@@ -494,6 +518,7 @@ func TestSaveAndLoadRunSummary_SafeItemsCount(t *testing.T) {
 // "safe_items_count" (snake_case) in JSON so downstream audit tools (e.g. api-consumption-
 // report) can read it directly from run_summary.json without a fallback.
 func TestSafeItemsCountJSONKey(t *testing.T) {
+	t.Parallel()
 	run := WorkflowRun{SafeItemsCount: 7}
 	data, err := json.Marshal(run)
 	if err != nil {

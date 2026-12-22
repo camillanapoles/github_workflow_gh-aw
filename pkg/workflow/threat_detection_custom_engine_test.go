@@ -8,6 +8,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/workflowpolicy"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,47 +54,27 @@ safe-outputs:
 	return workflowPath
 }
 
-// TestCustomEngineThreatDetectionFallsBackToBuiltinEngine verifies that a workflow using a
-// custom engine does not emit `threat-detect --engine <custom-id>`, which the detection
-// binary rejects with a config_error at runtime.
-func TestCustomEngineThreatDetectionFallsBackToBuiltinEngine(t *testing.T) {
-	workflowPath := writeCustomEngineWorkflow(t, "")
-
-	compiler := NewCompiler()
-	require.NoError(t, compiler.CompileWorkflow(workflowPath))
-
-	lockContent, err := os.ReadFile(stringutil.MarkdownToLockFile(workflowPath))
-	require.NoError(t, err)
-
-	detectionSection := extractJobSection(string(lockContent), "detection")
-	require.NotEmpty(t, detectionSection, "detection job should be generated")
-	assert.NotContains(t, detectionSection, "--engine harness-engine",
-		"detection must not run with the custom engine id")
-	assert.Contains(t, detectionSection, "--engine "+defaultThreatDetectionEngineID,
-		"detection must fall back to the default built-in engine")
-}
-
-// TestCustomEngineDetectionEngineFrontmatter verifies that an engine definition can declare
-// its own detection engine via `detection-engine`.
-func TestCustomEngineDetectionEngineFrontmatter(t *testing.T) {
-	workflowPath := writeCustomEngineWorkflow(t, "  detection-engine: claude\n")
-
-	compiler := NewCompiler()
-	require.NoError(t, compiler.CompileWorkflow(workflowPath))
-
-	lockContent, err := os.ReadFile(stringutil.MarkdownToLockFile(workflowPath))
-	require.NoError(t, err)
-
-	detectionSection := extractJobSection(string(lockContent), "detection")
-	require.NotEmpty(t, detectionSection, "detection job should be generated")
-	assert.Contains(t, detectionSection, "--engine claude",
-		"detection must use the engine declared by the engine definition")
+// Bundled detection must not silently replace an incomplete imported engine.
+func TestCustomEngineThreatDetectionRequiresHarness(t *testing.T) {
+	for _, declaration := range []string{"", "  detection-engine: claude\n"} {
+		for _, flag := range []string{"", "true", "false"} {
+			workflow := writeCustomEngineWorkflow(t, declaration)
+			if flag != "" {
+				source, err := os.ReadFile(workflow)
+				require.NoError(t, err)
+				source = []byte(strings.Replace(string(source), "safe-outputs:", "features:\n  gh-aw-detection: "+flag+"\nsafe-outputs:", 1))
+				require.NoError(t, os.WriteFile(workflow, source, 0644))
+			}
+			require.ErrorContains(t, NewCompiler().CompileWorkflow(workflow), "behaviors.harness-script")
+		}
+	}
 }
 
 // TestGetThreatDetectionEngineIDNormalization covers the engine-id resolution rules used by
-// both the inline and external detection paths.
+// both values of the deprecated detection flag.
 func TestGetThreatDetectionEngineIDNormalization(t *testing.T) {
 	compiler := NewCompiler()
+	compiler.engineCatalog.Register(&EngineDefinition{ID: "python-agent", DetectionEngine: "python-agent", Behaviors: &EngineBehaviorDefinition{HarnessScript: "/* fixture */", Execution: &EngineExecutionDefinition{CommandName: "python3"}}})
 	compiler.engineCatalog.Register(&EngineDefinition{ID: "custom-declared", DetectionEngine: "codex"})
 	compiler.engineCatalog.Register(&EngineDefinition{ID: "custom-invalid", DetectionEngine: "harness-engine"})
 
@@ -102,16 +83,21 @@ func TestGetThreatDetectionEngineIDNormalization(t *testing.T) {
 		data     *WorkflowData
 		expected string
 	}{
-		{name: "built-in engine unchanged", data: &WorkflowData{AI: "claude"}, expected: "claude"},
-		{name: "pi normalized to copilot", data: &WorkflowData{AI: "pi"}, expected: "copilot"},
-		{name: "embedded unsupported engine falls back", data: &WorkflowData{AI: "gemini"}, expected: defaultThreatDetectionEngineID},
-		{name: "unknown custom engine falls back", data: &WorkflowData{AI: "harness-engine"}, expected: defaultThreatDetectionEngineID},
-		{name: "declared detection engine wins", data: &WorkflowData{AI: "custom-declared"}, expected: "codex"},
-		{name: "unsupported declared engine falls back", data: &WorkflowData{AI: "custom-invalid"}, expected: defaultThreatDetectionEngineID},
+		{name: "built-in engine unchanged", data: &WorkflowData{Engine: &EngineConfig{ID: "claude"}}, expected: "claude"},
+		{name: "pi retained", data: &WorkflowData{Engine: &EngineConfig{ID: "pi"}}, expected: "pi"},
+		{name: "gemini retained", data: &WorkflowData{Engine: &EngineConfig{ID: "gemini"}}, expected: "gemini"},
+		{name: "custom engine validated separately", data: &WorkflowData{Engine: &EngineConfig{ID: "harness-engine"}}, expected: "harness-engine"},
+		{name: "self opt-in with bundled detector", data: &WorkflowData{Engine: &EngineConfig{ID: "python-agent"}}, expected: "python-agent"},
+		{name: "deprecated flag retains imported detector", data: &WorkflowData{
+			Engine:         &EngineConfig{ID: "python-agent"},
+			WorkflowPolicy: workflowpolicy.Resolved{Features: map[string]any{"gh-aw-detection": false}},
+		}, expected: "python-agent"},
+		{name: "definition fallback ignored", data: &WorkflowData{Engine: &EngineConfig{ID: "custom-declared"}}, expected: "custom-declared"},
+		{name: "definition fallback ignored even if invalid", data: &WorkflowData{Engine: &EngineConfig{ID: "custom-invalid"}}, expected: "custom-invalid"},
 		{
 			name: "explicit threat-detection engine wins",
 			data: &WorkflowData{
-				AI: "harness-engine",
+				Engine: &EngineConfig{ID: "harness-engine"},
 				SafeOutputs: &SafeOutputsConfig{
 					ThreatDetection: &ThreatDetectionConfig{EngineConfig: &EngineConfig{ID: "claude"}},
 				},
@@ -127,18 +113,49 @@ func TestGetThreatDetectionEngineIDNormalization(t *testing.T) {
 	}
 }
 
-// TestCustomEngineThreatDetectionWarning verifies that compiling a custom-engine workflow
-// with threat detection enabled surfaces a warning naming the configuration keys that fix it.
-func TestCustomEngineThreatDetectionWarning(t *testing.T) {
-	workflowPath := writeCustomEngineWorkflow(t, "")
+func TestImportedDetectorDoesNotInheritOtherEngineModelOrBrowsingDomains(t *testing.T) {
+	for _, primary := range []string{"copilot", "pi", ""} {
+		assert.Empty(t, inheritedDetectionModel(&WorkflowData{Engine: &EngineConfig{ID: primary}, Model: "primary-model"}, "my-agent"))
+	}
+	assert.Equal(t, "provider/model", inheritedDetectionModel(&WorkflowData{Engine: &EngineConfig{ID: "my-agent"}, Model: "provider/model"}, "my-agent"))
+}
 
-	compiler := NewCompiler()
-	stderr := testutil.CaptureStderr(t, func() {
-		require.NoError(t, compiler.CompileWorkflow(workflowPath))
-	})
+func TestImportedDetectorRejectsDirectAuth(t *testing.T) {
+	for _, auth := range []string{`[{"secret":"ENGINE_TOKEN"}]`, `{"type":"github-oidc"}`} {
+		_, err := parseEngineDefinitionFromJSON(`{"id":"my-agent","detection-engine":"my-agent","auth":` + auth + `,"behaviors":{"secret-strategy":"universal-llm-consumer","execution":{"command-name":"python3"},"harness-script":"fixture"}}`)
+		require.ErrorContains(t, err, "direct-auth imported detectors are not supported")
+	}
 
-	if !strings.Contains(stderr, "safe-outputs.threat-detection.engine") ||
-		!strings.Contains(stderr, "harness-engine") {
-		t.Errorf("expected a threat detection warning naming the custom engine and the override key, got:\n%s", stderr)
+}
+
+func TestImportedDetectorRejectsMissingSetupAndModel(t *testing.T) {
+	c := newJobBuilderCompiler()
+	require.NoError(t, c.registerNamedEngineDefinitionFromJSON(`{"id":"my-agent","display-name":"My Agent","detection-engine":"my-agent","behaviors":{"secret-strategy":"universal-llm-consumer","execution":{"command-name":"python3","model-env-provider-prefix":"provider/"},"harness-script":"fixture"}}`))
+	data := &WorkflowData{Engine: &EngineConfig{ID: "my-agent"}, SafeOutputs: &SafeOutputsConfig{ThreatDetection: &ThreatDetectionConfig{}}}
+	_, err := c.buildDetectionJob(data, activationResult{hasActivation: true})
+	require.ErrorContains(t, err, "no captured runtime/setup prerequisites")
+	data.EnginePrerequisites = map[string]enginePrerequisites{"my-agent": {}}
+	_, err = c.buildDetectionJob(data, activationResult{hasActivation: true})
+	require.ErrorContains(t, err, "requires a provider-qualified model")
+}
+
+func TestImportedDetectorExplicitReplacement(t *testing.T) {
+	workflow := writeCustomEngineWorkflow(t, "")
+	source, err := os.ReadFile(workflow)
+	require.NoError(t, err)
+	content := strings.Replace(string(source), "  create-issue:", "  threat-detection:\n    engine: claude\n  create-issue:", 1)
+	require.NoError(t, os.WriteFile(workflow, []byte(content), 0600))
+	require.NoError(t, NewCompiler().CompileWorkflow(workflow))
+	lock, err := os.ReadFile(stringutil.MarkdownToLockFile(workflow))
+	require.NoError(t, err)
+	require.Contains(t, extractJobSection(string(lock), "detection"), "stage_threat_detection_runtime.cjs\" claude")
+}
+
+func TestImportedDetectionRequiresMatchingIDAndHarness(t *testing.T) {
+	for _, field := range []string{"other-engine", "harness-engine"} {
+		t.Run(field, func(t *testing.T) {
+			workflow := writeCustomEngineWorkflow(t, "  detection-engine: "+field+"\n")
+			require.ErrorContains(t, NewCompiler().CompileWorkflow(workflow), "definition's own id with behaviors.execution.command-name and behaviors.harness-script")
+		})
 	}
 }

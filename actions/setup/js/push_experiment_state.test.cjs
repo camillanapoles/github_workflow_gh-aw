@@ -238,16 +238,17 @@ describe("push_experiment_state", () => {
   });
 
   it("mergeExperimentStateJSONL compacts ledger and preserves counts via baseline_counts", () => {
-    // Build 514 run records (over MAX_LEDGER_RECORDS = 512).
+    // Build 516 run records (over MAX_LEDGER_RECORDS = 512).
     const baseMs = Date.UTC(2026, 0, 1);
     const makeRun = i => ({
       run_id: `run-${String(i).padStart(4, "0")}`,
       timestamp: new Date(baseMs + i * 60000).toISOString(), // 1 min apart, all unique
-      assignments: { f: i % 2 === 0 ? "A" : "B" },
+      assignments: { f: i % 2 === 0 ? "A" : "B", g: Math.floor(i / 2) % 2 === 0 ? "X" : "Y" },
+      active_assignments: { f: i % 2 === 0 ? "A" : "B", g: Math.floor(i / 2) % 2 === 0 ? "X" : "Y" },
     });
 
-    const remoteRuns = Array.from({ length: 513 }, (_, i) => makeRun(i));
-    const localRun = makeRun(513);
+    const remoteRuns = Array.from({ length: 515 }, (_, i) => makeRun(i));
+    const localRun = makeRun(515);
 
     const remote = remoteRuns.map(r => JSON.stringify(r)).join("\n") + "\n";
     const local = JSON.stringify(localRun) + "\n";
@@ -264,6 +265,8 @@ describe("push_experiment_state", () => {
     expect(entries[0].baseline_counts).toBeDefined();
     expect(entries[0].baseline_counts.f.A).toBeGreaterThan(0);
     expect(entries[0].baseline_counts.f.B).toBeGreaterThan(0);
+    expect(entries[0].baseline_interaction_counts).toHaveLength(4);
+    expect(entries[0].baseline_interaction_counts.reduce((sum, entry) => sum + entry.count, 0)).toBe(4);
   });
 
   it("mergeExperimentStateJSONL deduplicates and handles empty inputs", () => {
@@ -356,6 +359,40 @@ describe("push_experiment_state", () => {
 
     afterEach(() => {
       fs.rmSync(repoDir, { recursive: true, force: true });
+    });
+
+    it("fetches only the state branch tip while preserving its files and local commit base", async () => {
+      const { spawnSync } = require("child_process");
+      const remoteDir = fs.mkdtempSync(path.join(os.tmpdir(), "push-state-remote-"));
+      try {
+        const git = (args, cwd = remoteDir) => {
+          const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+          expect(result.status, result.stderr).toBe(0);
+          return result.stdout.trim();
+        };
+        git(["init"]);
+        git(["config", "user.email", "test@example.com"]);
+        git(["config", "user.name", "Test"]);
+        git(["checkout", "--orphan", "evals/myworkflow"]);
+        fs.writeFileSync(path.join(remoteDir, "evals.jsonl"), '{"runid":"old"}\n');
+        git(["add", "."]);
+        git(["commit", "-m", "old history"]);
+        const oldHead = git(["rev-parse", "HEAD"]);
+        fs.appendFileSync(path.join(remoteDir, "evals.jsonl"), '{"runid":"latest"}\n');
+        git(["commit", "-am", "latest history"]);
+        const remoteHead = git(["rev-parse", "HEAD"]);
+
+        const baseRef = await checkoutOrCreateBranch("evals/myworkflow", `file://${remoteDir}`, repoDir);
+        expect(baseRef).toBe(remoteHead);
+        expect(git(["rev-list", "--count", "HEAD"], repoDir)).toBe("1");
+        expect(spawnSync("git", ["cat-file", "-e", oldHead], { cwd: repoDir }).status).not.toBe(0);
+        expect(fs.readFileSync(path.join(repoDir, "evals.jsonl"), "utf8")).toBe('{"runid":"old"}\n{"runid":"latest"}\n');
+        fs.appendFileSync(path.join(repoDir, "evals.jsonl"), '{"runid":"new"}\n');
+        git(["commit", "-am", "new answers"], repoDir);
+        expect(git(["rev-list", "--count", `${baseRef}..HEAD`], repoDir)).toBe("1");
+      } finally {
+        fs.rmSync(remoteDir, { recursive: true, force: true });
+      }
     });
 
     it("retries only the fetch on transient failures and then checks out", async () => {

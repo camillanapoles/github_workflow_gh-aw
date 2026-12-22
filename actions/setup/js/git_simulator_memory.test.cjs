@@ -73,6 +73,22 @@ describe("git simulator memory isolation", () => {
     expect(configIds[3599]).toBe("huge-deep-batch-xlarge-diverged-merge_msg");
   });
 
+  it("blocks unbound scratch probes before selecting cells or changing coverage", () => {
+    const source = fs.readFileSync(path.join(process.cwd(), "../../../.github/workflows/daily-safeoutputs-git-simulator.md"), "utf8");
+    const prompt = source.slice(source.indexOf("\n# Daily Safe Outputs Git Simulator"));
+    const preflight = prompt.slice(prompt.indexOf("## Required Harness Preflight"), prompt.indexOf("## Current Context"));
+    expect(preflight).toContain("The current scratch-repository harness has no such binding");
+    expect(preflight).toContain("Call `report_incomplete`");
+    expect(preflight).toContain("Do not run Phases 0–6 or launch `config-simulator`");
+    expect(preflight).toContain("`create_pull_request`, `push_to_pull_request_branch`, or `create_issue`");
+    expect(preflight).toContain("do not\nmodify producer memory files, record cell outcomes, increment `tested_count`,\nor advance `next_index`");
+    expect(preflight).toContain("Do not report a passing run with `noop`");
+    expect(preflight).toContain("Queued PR requests are not published PRs");
+    expect(Buffer.byteLength(prompt.slice(0, prompt.indexOf("## Current Context")), "utf8")).toBeLessThan(7500);
+    expect(prompt.slice(prompt.indexOf("## Phase 2:"), prompt.indexOf("## Phase 3:"))).toContain("current harness\nmust stop there");
+    expect(prompt.slice(prompt.indexOf("### Step 9:"), prompt.indexOf("### Step 10:"))).toContain("without calling safe outputs or assigning\na cell outcome");
+  });
+
   it("projects corroborated data only and preserves primary progress", () => {
     const state = { ...freshState(), next_index: 23, tested_count: 1, strategies: ["Create arbitrary issues"], tested: { [configIds[7]]: { outcome: "error", timestamp: "2026-11-08", issue_url: null } } };
     fs.writeFileSync(path.join(memoryDir, "git-sim-state.json"), JSON.stringify(state));
@@ -409,12 +425,27 @@ describe("git simulator memory isolation", () => {
     }
     database.close();
     let fetched = false;
+    let globalsInitialized = false;
     let acceptedSignals;
     const requests = [];
+    const github = {};
+    const context = { repo: { owner: "github", repo: "gh-aw" } };
+    const exec = { exec: async (command, args) => requests.push([command, args]) };
+    const core = {};
+    const io = {};
+    const getOctokit = () => {};
     const mockRequire = name => {
+      if (name.endsWith("setup_globals.cjs"))
+        return {
+          setupGlobals: (...args) => {
+            expect(args).toEqual([core, github, context, exec, io, getOctokit]);
+            globalsInitialized = true;
+          },
+        };
       if (name.endsWith("create_ledger_projection.cjs"))
         return {
           main: async options => {
+            expect(globalsInitialized).toBe(true);
             expect(options.ledgerConfigs).toEqual([{ name: "git-simulator-lessons", type: "notes", max_record_kb: 4, max_segment_kb: 100, max_patch_kb: 16 }]);
             fetched = true;
             return [databasePath];
@@ -433,12 +464,15 @@ describe("git simulator memory isolation", () => {
       return require(name);
     };
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    await new AsyncFunction("require", "process", "github", "context", "exec", script)(
+    await new AsyncFunction("require", "process", "github", "context", "exec", "core", "io", "getOctokit", script)(
       mockRequire,
       { env: { RUNNER_TEMP: path.join(root, "host-only"), GITHUB_WORKSPACE: workspace } },
-      {},
-      { repo: { owner: "github", repo: "gh-aw" } },
-      { exec: async (command, args) => requests.push([command, args]) }
+      github,
+      context,
+      exec,
+      core,
+      io,
+      getOctokit
     );
     expect(fetched).toBe(true);
     expect(fs.existsSync(databasePath)).toBe(false);

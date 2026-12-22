@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/require"
 )
 
 // TestCollectPackageIncludesRecursive tests the recursive include dependency collection
@@ -151,6 +153,125 @@ on: push
 			}
 		})
 	}
+}
+
+func openWorkflowRootForTest(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, root.Close()) })
+	return root
+}
+
+func TestCopyIncludeDependenciesRejectsEscapingTargets(t *testing.T) {
+	t.Parallel()
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("force=%t", force), func(t *testing.T) {
+			t.Parallel()
+			parent := t.TempDir()
+			target := filepath.Join(parent, "workflows")
+			require.NoError(t, os.Mkdir(target, 0755))
+			source := filepath.Join(parent, "source.md")
+			require.NoError(t, os.WriteFile(source, []byte("new content"), 0644))
+			outside := filepath.Join(parent, "outside.md")
+			require.NoError(t, os.WriteFile(outside, []byte("original"), 0644))
+			linkedDirAvailable := os.Symlink(parent, filepath.Join(target, "linked-dir")) == nil
+			linkedFileAvailable := os.Symlink(outside, filepath.Join(target, "linked-file")) == nil
+			danglingAvailable := os.Symlink(filepath.Join(parent, "missing.md"), filepath.Join(target, "dangling")) == nil
+
+			for _, name := range []string{
+				"../outside.md", "sub/../../outside.md", filepath.Join(parent, "absolute.md"),
+				"linked-dir/outside.md", "linked-file", "dangling",
+			} {
+				t.Run(name, func(t *testing.T) {
+					switch name {
+					case "linked-dir/outside.md":
+						if !linkedDirAvailable {
+							t.Skip("symlink creation is unavailable")
+						}
+					case "linked-file":
+						if !linkedFileAvailable {
+							t.Skip("symlink creation is unavailable")
+						}
+					case "dangling":
+						if !danglingAvailable {
+							t.Skip("symlink creation is unavailable")
+						}
+					}
+					tracker := NewFileTracker()
+					root := openWorkflowRootForTest(t, target)
+					err := copyIncludeDependenciesFromPackageWithForceAtRoot([]IncludeDependency{
+						{SourcePath: source, TargetPath: "safe.md"},
+						{SourcePath: source, TargetPath: name},
+					}, target, root, false, force, tracker)
+					require.Error(t, err)
+					require.NoFileExists(t, filepath.Join(target, "safe.md"))
+					data, err := os.ReadFile(outside)
+					require.NoError(t, err)
+					require.Equal(t, "original", string(data))
+					require.NoFileExists(t, filepath.Join(parent, "missing.md"))
+				})
+			}
+		})
+	}
+}
+
+func TestCollectLocalIncludeDependenciesNestedTargetsAreWorkflowRelative(t *testing.T) {
+	sourceDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(sourceDir, "shared"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(sourceDir, "shared", "a.md"), []byte("@include ../c.md\n@include b.md\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(sourceDir, "c.md"), []byte("# C\n"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(sourceDir, "shared", "b.md"), []byte("# B\n"), 0644))
+
+	dependencies, err := collectLocalIncludeDependencies("@include shared/a.md\n", sourceDir, false)
+	require.NoError(t, err)
+	targetPaths := make([]string, 0, len(dependencies))
+	for _, dependency := range dependencies {
+		targetPaths = append(targetPaths, dependency.TargetPath)
+	}
+	require.ElementsMatch(t, []string{"shared/a.md", "c.md", "shared/b.md"}, targetPaths)
+}
+
+func TestCollectLocalIncludeDependenciesAcceptsLongMarkdownLines(t *testing.T) {
+	content := strings.Repeat("x", 70*1024)
+	dependencies, err := collectLocalIncludeDependencies(content, t.TempDir(), false)
+	require.NoError(t, err)
+	require.Empty(t, dependencies)
+}
+
+func TestCollectLocalIncludeDependenciesPropagatesRequiredNestedReadErrors(t *testing.T) {
+	sourceDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(sourceDir, "shared"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(sourceDir, "shared", "a.md"), []byte("@include missing.md\n"), 0644))
+
+	_, err := collectLocalIncludeDependencies("@include shared/a.md\n", sourceDir, false)
+	require.ErrorContains(t, err, "required include file")
+}
+
+func TestCopyIncludeDependenciesCleansTargetPathBeforeValidation(t *testing.T) {
+	parent := t.TempDir()
+	target := filepath.Join(parent, "workflows")
+	require.NoError(t, os.Mkdir(target, 0755))
+	source := filepath.Join(parent, "source.md")
+	require.NoError(t, os.WriteFile(source, []byte("content"), 0644))
+
+	root := openWorkflowRootForTest(t, target)
+	err := copyIncludeDependenciesFromPackageWithForceAtRoot([]IncludeDependency{
+		{SourcePath: source, TargetPath: "sub/../shared.md"},
+	}, target, root, false, false, nil)
+	require.NoError(t, err)
+	content, err := os.ReadFile(filepath.Join(target, "shared.md"))
+	require.NoError(t, err)
+	require.Equal(t, "content", string(content))
+}
+
+func TestCopyIncludeDependenciesPropagatesRequiredReadErrors(t *testing.T) {
+	targetDir := t.TempDir()
+	root := openWorkflowRootForTest(t, targetDir)
+	err := copyIncludeDependenciesFromPackageWithForceAtRoot([]IncludeDependency{
+		{SourcePath: filepath.Join(t.TempDir(), "missing.md"), TargetPath: "missing.md"},
+	}, targetDir, root, false, false, nil)
+	require.ErrorContains(t, err, "failed to read required include file")
 }
 
 // TestCollectPackageIncludesRecursive_CircularReference tests handling of circular includes
@@ -350,7 +471,8 @@ func TestCopyIncludeDependenciesFromPackageWithForce(t *testing.T) {
 			}
 
 			// Copy dependencies
-			err := copyIncludeDependenciesFromPackageWithForce(adjustedDeps, targetDir, false, tt.force, nil)
+			root := openWorkflowRootForTest(t, targetDir)
+			err := copyIncludeDependenciesFromPackageWithForceAtRoot(adjustedDeps, targetDir, root, false, tt.force, nil)
 			if err != nil {
 				t.Errorf("Unexpected error: %v", err)
 			}
@@ -398,9 +520,12 @@ func TestCopyIncludeDependenciesFromPackageWithForce(t *testing.T) {
 
 // TestCopyIncludeDependenciesFromPackageWithForce_FileTracker tests file tracking
 func TestCopyIncludeDependenciesFromPackageWithForce_FileTracker(t *testing.T) {
-	t.Parallel()
+	repoDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(repoDir, ".git"), 0755))
+	t.Chdir(repoDir)
 	sourceDir := testutil.TempDir(t, "test-*")
-	targetDir := testutil.TempDir(t, "test-*")
+	targetDir := filepath.Join(repoDir, ".github", "workflows")
+	require.NoError(t, os.MkdirAll(targetDir, 0755))
 
 	// Create source file
 	sourceFile := filepath.Join(sourceDir, "file.md")
@@ -419,7 +544,8 @@ func TestCopyIncludeDependenciesFromPackageWithForce_FileTracker(t *testing.T) {
 		},
 	}
 
-	err := copyIncludeDependenciesFromPackageWithForce(deps, targetDir, false, false, tracker)
+	root := openWorkflowRootForTest(t, targetDir)
+	err := copyIncludeDependenciesFromPackageWithForceAtRoot(deps, targetDir, root, false, false, tracker)
 	if err != nil {
 		t.Errorf("Unexpected error: %v", err)
 	}
@@ -437,7 +563,7 @@ func TestCopyIncludeDependenciesFromPackageWithForce_FileTracker(t *testing.T) {
 		t.Fatalf("Failed to update source file: %v", err)
 	}
 
-	err = copyIncludeDependenciesFromPackageWithForce(deps, targetDir, false, true, tracker2)
+	err = copyIncludeDependenciesFromPackageWithForceAtRoot(deps, targetDir, root, false, true, tracker2)
 	if err != nil {
 		t.Errorf("Unexpected error: %v", err)
 	}
@@ -446,6 +572,7 @@ func TestCopyIncludeDependenciesFromPackageWithForce_FileTracker(t *testing.T) {
 	if !found {
 		t.Errorf("File should be tracked as modified, got ModifiedFiles: %v", tracker2.ModifiedFiles)
 	}
+	require.Equal(t, "Content", string(tracker2.OriginalContent[targetFile]))
 }
 
 // TestIncludePattern tests the include pattern regex

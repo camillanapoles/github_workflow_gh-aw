@@ -945,7 +945,7 @@ describe("mcp_cli_bridge.cjs", () => {
     const output = stdoutChunks.join("");
     expect(output).toContain("Stdin is also supported");
     expect(output).toContain("reads a JSON object");
-    expect(output).toContain("\\u0027");
+    expect(output).toContain("apostrophes as \\u0027, typed as exactly six characters: backslash, u, 0, 0, 2, 7");
     expect(output).not.toMatch(/\bjq\b|\bnode\b|printf|<<|payload\.json/);
     expect(output).toMatch(/Recommended:\nsafeoutputs add_comment '\{/);
   });
@@ -1195,6 +1195,24 @@ describe("mcp_cli_bridge.cjs", () => {
 
     it("throws a loud error when the inline JSON argument is malformed", () => {
       expect(() => parseToolArgs(['{"message":'], {})).toThrow(/inline JSON argument is not valid JSON/i);
+    });
+
+    it("explains raw control characters such as a corrupted curly apostrophe", () => {
+      const corrupted = `{"body":"the specialist${String.fromCharCode(0x19)}s concern"}`;
+
+      expect(() => parseToolArgs([corrupted], {})).toThrow(/Raw control character U\+0019 at position \d+ .*curly quote or apostrophe.*\\u0027/s);
+      expect(() => parseToolArgs(['{"body":"line1\nline2"}'], {})).toThrow(/Raw control character U\+000A .*encode newlines/s);
+      expect(() => parseToolArgs(['{"message":'], {})).not.toThrow(/Raw control character/);
+
+      const trailingControl = `{"x":"ok"}${String.fromCharCode(0x01)}`;
+      let trailingControlError;
+      try {
+        parseToolArgs([trailingControl], {});
+      } catch (error) {
+        trailingControlError = error;
+      }
+      expect(trailingControlError.message).toMatch(/Unexpected non-whitespace character after JSON/);
+      expect(trailingControlError.message).not.toContain("Raw control character");
     });
 
     it("throws when the inline JSON argument is not an object", () => {

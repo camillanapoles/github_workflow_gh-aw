@@ -219,7 +219,7 @@ func logAndMaybeExplainSkip(runID int64, logReason, message string, verbose bool
 
 func populateRunJobEvidence(ctx context.Context, run *WorkflowRun, result *DownloadResult, verbose, logFailedJobs bool) {
 	// Add failed jobs to error count.
-	if jobs, failedJobCount, err := fetchJobDetailsForProcessedRun(ctx, run.DatabaseID, "", verbose, run.Attempt); err == nil {
+	if jobs, failedJobCount, err := fetchJobDetailsForProcessedRun(ctx, result.jobTarget(), "", verbose); err == nil {
 		result.JobDetails = jobs
 		run.ErrorCount += failedJobCount
 		if verbose && logFailedJobs && failedJobCount > 0 {
@@ -235,7 +235,7 @@ func populateRunJobEvidence(ctx context.Context, run *WorkflowRun, result *Downl
 		}
 	}
 	if result.JobDetails != nil && len(result.JobDetails) == 0 {
-		proof, err := fetchPRLifecycleForProcessedRun(ctx, *run)
+		proof, err := fetchPRLifecycleForProcessedRun(ctx, *run, result.repoTarget)
 		if err != nil {
 			logsOrchestratorLog.Printf("PR lifecycle evidence unavailable: %v", err)
 			if verbose {
@@ -282,10 +282,13 @@ func buildProcessedRun(ctx context.Context, result DownloadResult, verbose, logF
 		MissingTools:            result.MissingTools,
 		MissingData:             result.MissingData,
 		Noops:                   result.Noops,
+		Incomplete:              result.Incomplete,
+		ContinuationRequests:    result.ContinuationRequests,
 		MCPFailures:             result.MCPFailures,
 		MCPToolUsage:            result.MCPToolUsage,
 		SkillActivations:        result.SkillActivations,
 		TokenUsage:              result.TokenUsage,
+		ModelRouting:            result.ModelRouting,
 		WorkingSet:              result.WorkingSet,
 		Ledger:                  result.Ledger,
 		WorkQueue:               result.WorkQueue,

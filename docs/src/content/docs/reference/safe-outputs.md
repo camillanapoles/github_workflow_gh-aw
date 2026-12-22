@@ -124,6 +124,7 @@ The tables below summarize the built-in safe output handlers. `noop`, `report-mi
 | Output | Key | Description |
 |--------|-----|-------------|
 | [Create Issue](#issue-creation-create-issue) | `create-issue` | Create GitHub issues (max: 1) |
+| [Create Issue Artifact](#create-issue-artifact) | `create-issue-artifact` | Attach a new artifact to an existing issue (max: 1, experimental) |
 | [Update Issue](#issue-updates-update-issue) | `update-issue` | Update issue properties or artifacts (max: 1) |
 | [Close Issue](#close-issue-close-issue) | `close-issue` | Close issues with comment (max: 1) |
 | [Link Sub-Issue](#link-sub-issue-link-sub-issue) | `link-sub-issue` | Link issues as sub-issues (max: 1) |
@@ -159,6 +160,7 @@ The tables below summarize the built-in safe output handlers. `noop`, `report-mi
 | [Assign to User](#assign-to-user-assign-to-user) | `assign-to-user` | Assign users to issues (max: 1) |
 | [Unassign from User](#unassign-from-user-unassign-from-user) | `unassign-from-user` | Remove user assignments from issues or PRs (max: 1) |
 | [Set Issue Type](#set-issue-type-set-issue-type) | `set-issue-type` | Set or clear the type of GitHub issues (max: 5) |
+| [Set Issue Status](#set-issue-status-set-issue-status) | `set-issue-status` | Set a native issue planning status with explicit state-transition authorization (max: 5) |
 | [Set Issue Field](#set-issue-field-set-issue-field) | `set-issue-field` | Set one issue field value by name/value (max: 5) |
 
 ### External Integrations
@@ -195,6 +197,7 @@ replace the former built-in work-item handlers.
 | [Code Scanning Alerts](#code-scanning-alerts-create-code-scanning-alert) | `create-code-scanning-alert` | Generate SARIF security advisories (max: unlimited, same-repo only) |
 | [Autofix Code Scanning Alerts](#autofix-code-scanning-alerts-autofix-code-scanning-alert) | `autofix-code-scanning-alert` | Create automated fixes for code scanning alerts (max: 10, same-repo only) |
 | [Create Check Run](#check-run-creation-create-check-run) | `create-check-run` | Create GitHub Check Runs to surface analysis results in the PR checks UI (default max: 1, same-repo only) |
+| [Create Pull Request Artifact](/gh-aw/reference/safe-outputs-pull-requests/#pull-request-artifacts-create-pull-request-artifact) | `create-pull-request-artifact` | Publish versioned Markdown or interactive HTML evidence on a PR's Artifacts tab (default max: 1, same repository only, experimental) |
 | [Create Agent Session](/gh-aw/reference/copilot-cloud-agent/#create-agent-session) | `create-agent-session` | Create Copilot coding agent sessions (max: 1) |
 
 ### Linear
@@ -212,6 +215,7 @@ approved resource arguments, staging, and migration limitations.
 | Output | Key | Description |
 |--------|-----|-------------|
 | [No-Op](#no-op-logging-noop) | `noop` | Log completion messages for transparency (max: 2, same-repo only) |
+| [Continuation Request](#continuation-requests-request-continuation) | `request-continuation` | Record remaining work for follow-up; with `route`, start one queue successor, approval-gated successor, or dispatched workflow (max: 1) |
 | [Missing Tool](#missing-tool-reporting-report-missing-tool) | `report-missing-tool` | Report missing tools (max: unlimited, same-repo only) |
 | [Missing Data](#missing-data-reporting-report-missing-data) | `report-missing-data` | Report missing data required to achieve goals (max: unlimited, same-repo only) |
 | [Create Issue](#issue-creation-create-issue) | `create-issue` | Auto-injected when no `safe-outputs:` section is present or when only system types (`noop`, `report-missing-tool`, `report-missing-data`) are configured (max: 1, labels and title-prefix set to workflow ID). |
@@ -263,10 +267,6 @@ Unprefixed safe outputs still operate on GitHub.
 
 ## Steering Issues (`steer:`)
 
-:::caution[Experimental]
-`steer` is an experimental option. `gh aw compile` emits an experimental feature warning when a workflow uses it.
-:::
-
 Set `steer: true` to create a run-scoped issue during the activation job, before the agent starts. Users can add comments containing the keyword `steer` while the run is in progress. The injected prompt identifies the exact issue and instructs the agent to read relevant user-authored comments with the GitHub MCP `issue_read` tool.
 
 When the daily AI Credits guardrail blocks agent startup, no steering issue is created. Failure reporting uses its normal existing-issue deduplication instead.
@@ -284,7 +284,7 @@ safe-outputs:
   steer: true
 ```
 
-The activation and conclusion jobs require `issues: write` through the global [`github-token`](#custom-github-token-github-token) or [`github-app`](#using-a-github-app-for-authentication-github-app) safe-output credential. On success, the conclusion job closes the steering issue and links a created pull request when available. On failure, the same issue is retitled and updated with the agent failure report instead of creating a second issue. Because reuse requires a workflow-repository issue, `steer` cannot be combined with `safe-outputs.failure-issue-repo`.
+The activation and conclusion jobs require `issues: write` through the global [`github-token`](#custom-github-token-github-token) or [`github-app`](#using-a-github-app-for-authentication-github-app) safe-output credential. On success, the conclusion job lists successfully applied issues, pull requests, comments, discussions, reviews, projects and project updates, and code-scanning alerts from the safe-output manifests. Failed, staged, deferred, and security-advisory outputs are excluded. Large lists are split across comments; if any comment cannot be published after retries, the conclusion fails and leaves the steering issue open. When a manifest is unavailable, the created pull request's direct result is included when available. On workflow failure, the same issue is retitled and updated with the agent failure report instead of creating a second issue. Because reuse requires a workflow-repository issue, `steer` cannot be combined with `safe-outputs.failure-issue-repo`.
 
 In [staged mode](#staged-mode), no steering issue is created because staged runs must not perform API side effects.
 
@@ -313,6 +313,56 @@ safe-outputs:
 ```
 
 See [Cross-Repository Operations](/gh-aw/reference/cross-repository/) for comprehensive documentation on `target-repo`, `allowed-repos`, and cross-repository authentication.
+
+#### Initial planning status
+
+`planning-status` selects the initial native issue status by name or numeric ID.
+`allowed-statuses` restricts the statuses that the agent may request through
+`create_issue.planning_status`. The configured default is subject to the same
+allowlist. Status names are matched case-insensitively with surrounding whitespace
+ignored. Only open categories (`backlog`, `planned`, and `started`) are accepted
+at creation; closing requires a separately authorized operation.
+
+```yaml wrap
+safe-outputs:
+  create-issue:
+    planning-status: Todo
+    allowed-statuses: [Backlog, Todo]
+```
+
+The handler resolves the status in the target repository before creating the
+issue, then includes it in the creation request. Unavailable preview support,
+unknown statuses, and disallowed statuses fail without creating an issue.
+Omitting both options preserves existing creation behavior.
+
+GitHub can silently ignore an initial status if the token cannot set it. The
+handler verifies the response and reports failure with the created issue's
+identity if the requested status was not applied. The issue can therefore exist
+despite that failure; do not retry creation blindly. It is not automatically
+deleted or reported as a verified status effect.
+
+##### Draft issues (experimental)
+
+Set `features.draft-issues: true` in the main workflow and `draft: true` under
+`create-issue` to create issues with the native Draft status. A draft issue is
+an open repository issue, not a private issue or a Projects draft item.
+
+```aw wrap
+features:
+  draft-issues: true
+safe-outputs:
+  create-issue:
+    draft: true
+```
+
+`draft: true` enforces Draft regardless of the status the agent requests.
+If `allowed-statuses` is configured, it must permit `Draft`. `draft: false`
+disallows creating draft issues. If `draft` is omitted and the feature is
+enabled, the workflow or agent can select `Draft` by name through the normal
+planning-status settings. The API's numeric Draft ID `0` is not a valid selector.
+
+Draft must be available to the workflow's token in the target repository.
+To find draft issues during the preview, use `status:Draft`, not `is:draft`.
 
 > [!TIP]
 > Use `footer: false` to omit the visible AI-generated footer while preserving workflow grouping markers and machine-readable execution provenance. See [Footer Control](/gh-aw/reference/footers/) for details.
@@ -516,6 +566,8 @@ safe-outputs:
 ### Comment Creation (`add-comment:`)
 
 Posts comments on issues, PRs, or discussions. Defaults to triggering item; use `target: "*"` for any, or number for specific items. When combined with `create-issue`, `create-discussion`, or `create-pull-request`, includes "Related Items" section.
+
+For issue-only comments, set `pull-requests: false` and provide an explicit issue `target` (a number or expression), or use the triggering item of an `issues` workflow. With issues enabled and discussions disabled (the defaults), the generated jobs and GitHub App tokens omit Pull requests permissions unless another output or a PR-capable trigger requires them. Reusable workflows retain PR reads even with an explicit target because they inherit the caller's event context. Ambiguous targets such as `"*"` also retain PR reads. Issue-only failure reports retain Actions and Checks reads and issue-reporting permissions, but omit optional PR metadata enrichment.
 
 For machine-readable state such as an incremental review's baseline commit, use [`safe-outputs.data`](#structured-data-data). HTML comments in the agent-provided body are stripped; structured data is published as fenced JSON. Set `collapse-data: true` to collapse the JSON without changing its values.
 The `add_comment` tool rejects obvious placeholder bodies such as `test` and `test body` before recording the output or consuming the comment budget. Intent checks also recognize `test ` followed by the corresponding field name, such as `test title` for issue or pull request titles. Matching ignores case and repeated whitespace, but preserves substantive content such as `Test coverage improved`. Rejected calls return a validation error so the agent can submit the real comment.
@@ -760,6 +812,7 @@ When using `target: "*"`, the agent must provide `issue_number` or `item_number`
 - `replace-island`: Updates a specific section marked with HTML comments
 
 Agent output format: `{"type": "update_issue", "issue_number": 123, "operation": "append", "body": "..."}`. The agent's `operation` field is optional: when omitted, the handler uses `safe-outputs.update-issue.operation`, or `append` if no workflow default is configured. An explicit agent operation overrides the workflow default. For tracker issues rewritten each run, set `operation: replace-island`. If the workflow's island is absent, including on the first run, `replace-island` appends a new island to the existing body with a separator; subsequent runs replace that island and preserve the surrounding issue text. Each call must include at least one update field: `status`, `title`, `body`, `labels`, `assignees`, `milestone`, or `artifacts`; an issue number or operation alone is rejected. Set `milestone` to `null` to clear the issue's milestone; omitting `milestone` leaves it unchanged.
+Labels supplied to `update-issue` are added without removing existing labels. Use the separately configured `remove-labels` safe output when labels need to be removed.
 For issue field updates, use [`set_issue_field`](#set-issue-field-set-issue-field).
 
 #### Updating Issue Artifacts
@@ -779,6 +832,24 @@ Agent output: `{"type":"update_issue","artifacts":[{"name":"Plan","type":"plan",
 Artifacts are matched by exact, case-sensitive sanitized name on the target issue. A new name creates an artifact; a matching name updates that artifact and adds a version rather than creating a duplicate. If duplicate names already exist, the lowest-numbered artifact is updated. The type must match the existing artifact because the API cannot change it.
 
 The same path guards, sanitization, and pre- and post-sanitization size checks as `create_issue` apply. Target authorization, required filters, cross-repository restrictions, and credentials also apply to artifacts. Staged mode makes no artifact API calls. Attachment failures report the target issue's number and URL and the count already attached or updated; prior issue edits and artifact writes are not rolled back, and the entire update is not retried.
+
+### Create Issue Artifact
+
+`safe-outputs.create-issue-artifact` is **experimental** while [GitHub issue artifacts are in public preview](https://blog.github.com/changelog/2026-10-28-issue-artifacts-are-now-in-public-preview/). It attaches a new artifact to an existing issue without changing the issue or updating any existing artifact. To update an artifact by name, use [`update-issue`](#updating-issue-artifacts) instead. Unlike `upload-artifact`, the result appears on the issue, not on the Actions run.
+
+```aw wrap
+safe-outputs:
+  create-issue-artifact:
+    max: 2
+    max-size: 256kb
+    allowed-types: [generic, plan]
+```
+
+Each `create_issue_artifact` call takes one `artifact` object with a `name`, an optional `type` (`generic`, `plan`, `link`, or `embedded_html`), and exactly one of `body` or `path`. `path` follows the [issue artifact file rules](#issue-artifacts), and the file's UTF-8 text is included in the threat scan.
+
+`max` limits artifacts per run: the default is `1`, and the maximum is `5`. `max-size` limits each body's UTF-8 byte count before and after sanitization and defaults to `1mb` (1 MiB). `allowed-types` is a non-empty list; omit it to allow all four types. Omitting `artifact.type` selects `generic`, which must be allowed. Threat detection requires the complete serialized agent-output file to fit within a 64 KiB detector-context budget; larger output blocks publication.
+
+By default, the output attaches to the triggering issue. Set `target` to a fixed issue number or to `'*'` to let the agent supply `issue_number`. With `target: '*'`, `issue_number` can be a temporary ID such as `aw_report` from a `create_issue` call in the same run and destination repository. The artifact waits for the issue to be created. `target-repo` and `allowed-repos` control repository routing. The publishing token needs `issues: write`; the default GitHub Actions token can be used without configuring an external token or GitHub App. `staged: true` previews the operation without writing. A clean AI threat-detection verdict is required: warnings, skipped detection, and unreadable agent output block publication.
 
 ### Pull Request Updates (`update-pull-request:`)
 
@@ -828,6 +899,66 @@ safe-outputs:
 ```
 
 Agent calls `set_issue_type` with `issue_type` (the type name) and optionally `issue_number`. Omitting `issue_number` targets the triggering issue.
+
+### Set Issue Status (`set-issue-status:`)
+
+Sets a [native issue planning status](https://docs.github.com/en/issues/tracking-your-work-with-issues/learning-about-issues/about-issue-statuses),
+not a Projects Status field or an issue's open/closed state. Issue statuses are in public preview and subject to change; they must be
+available in the target repository.
+
+```yaml wrap
+safe-outputs:
+  set-issue-status:
+    allowed: [Todo, "In progress"]
+    target: triggering
+    max: 5
+```
+
+The `set_issue_status` tool requires `status` (a status name or positive numeric
+ID), and accepts `issue_number` and `repo` subject to the configured target and
+repository restrictions. Names resolve case-insensitively, ignoring surrounding whitespace, against the target
+repository's available planning statuses; numeric IDs must also be present in
+that repository. Statuses cannot be cleared.
+
+With the [experimental Draft issue flag](#draft-issues-experimental), the agent
+can also request `status: Draft` if permitted by `allowed`. Moving a closed issue
+to Draft still requires `allow-reopen: true`.
+
+| Configuration | Default | Meaning |
+|---|---|---|
+| `allowed` | Unrestricted | Allowed status names or numeric IDs, checked after resolution |
+| `allow-close` | `false` | Authorize transitions from open to closed |
+| `allow-reopen` | `false` | Authorize transitions from closed to open |
+| `target` | `triggering` | Triggering issue, fixed number, or `"*"` for agent selection |
+| `required-labels` | None | Require every configured label |
+| `required-title-prefix` | None | Require the configured title prefix |
+| `target-repo`, `allowed-repos` | Current repository | Standard cross-repository restrictions |
+| `max` | `5` | Per-run operation limit |
+
+Standard `staged`, `github-token`, and `github-app` options also apply.
+The handler fetches current state immediately before mutation. Selecting the
+existing status is a no-op. `completed`, `not_planned`, and `duplicate` close an
+issue; selecting an open category reopens a closed issue. Changing the close
+reason of a closed issue requires **both** `allow-close` and `allow-reopen`.
+Duplicate status additionally requires `duplicate_of`, identifying the
+same-repository issue being duplicated. Changing an existing canonical duplicate
+target also requires both permissions. Duplicate relationships are verified
+through GraphQL; unavailable relationship evidence fails closed. These
+permissions are independent of
+the allowlist and of other safe outputs: enabling `close-issue` or
+`update-issue.status` does not authorize transitions through this tool.
+
+Unknown categories, missing statuses, unavailable preview endpoints, and denied
+API permissions fail closed; there is no fallback to a state-only mutation.
+Staged execution previews but never mutates. Successful writes are verified
+against the returned status before being reported as applied effects.
+Current-state checks are not atomic compare-and-set: concurrent changes remain
+possible between a read and write. Work Queue and Repo Factory integration are
+not included.
+
+`update-issue.status` remains backward compatible: it still means `open` or
+`closed`, not a planning status. GitHub may update the planning status as a side
+effect of those state changes.
 
 ### Set Issue Field (`set-issue-field:`)
 
@@ -993,6 +1124,7 @@ For **organization-level projects** that aggregate issues from multiple reposito
 ```yaml wrap
 safe-outputs:
   update-project:
+    project: "https://github.com/orgs/myorg/projects/42"
     github-token: ${{ secrets.GH_AW_WRITE_PROJECT_TOKEN }}
     allowed-repos: ["org/docs", "org/backend", "org/frontend"]
 ```
@@ -1045,6 +1177,7 @@ Project views can be created automatically by declaring them in the `views` arra
 ```yaml
 safe-outputs:
   update-project:
+    project: "https://github.com/orgs/myorg/projects/42"
     github-token: ${{ secrets.GH_AW_WRITE_PROJECT_TOKEN }}
     views:
       - name: "Sprint Board"        # required: view name
@@ -1082,7 +1215,7 @@ safe-outputs:
     github-token: ${{ secrets.GH_AW_WRITE_PROJECT_TOKEN }}
 ```
 
-Agent output messages **must** explicitly include the `project` field. Often used by scheduled and orchestrator workflows to post run summaries.
+Use `create-project-status-update: null` to enable this output with its defaults. The configured URL sets up the project URL and token, but it does not fill the handler's `project` field; each agent output message **must** explicitly include its own `project` URL. Often used by scheduled and orchestrator workflows to post run summaries.
 
 #### Required Fields
 
@@ -1377,6 +1510,8 @@ absent, overrides this output's `retention-days`. See
 
 :::caution[Prefer `upload-artifact` with `skip-archive`]
 For uploading images, charts, and screenshots, prefer using `upload-artifact` with `skip-archive: true` instead (see the [shared upload-artifact configuration](https://github.com/github/gh-aw/blob/main/.github/workflows/shared/safe-output-upload-artifact.md)). It puts less pressure on the git storage system and automatically destroys the image once the artifact expires. Use `upload-asset` only when you need persistent, publicly addressable URLs that survive artifact expiration.
+
+For screenshots used as PR review evidence, use PNG attachments with [`create-pull-request-artifact`](/gh-aw/reference/safe-outputs-pull-requests/#pull-request-artifacts-create-pull-request-artifact). `gh aw fix` recommends this option when `upload-asset` allows images, but does not change how the workflow publishes them.
 :::
 
 Uploads files (screenshots, charts, reports) to orphaned git branch with predictable URLs: `https://github.com/{owner}/{repo}/blob/{branch}/{filename}?raw=true`. Agent registers files via `upload_asset` tool; separate job with `contents: write` commits them.
@@ -1398,6 +1533,8 @@ git checkout --orphan my-custom-branch && git rm -rf . && git commit --allow-emp
 ```
 
 **Security**: Files must be isolated regular files within the workspace or `/tmp`; symlinks (including parent-directory links), hard links, and special files are rejected. Staging and publication use the same bounded, verified file snapshot for hashing and writing, with no-follow opens and exclusive destination creation. Extension allowlists, size limits, SHA-256 verification, orphaned branch isolation, and minimal permissions also apply.
+
+When [threat detection](/gh-aw/reference/threat-detection/) is enabled, the `upload_assets` job publishes files only after detection succeeds and accepts the agent output. A detection warning or failure skips publication even with `continue-on-error: true`. If a `safe-outputs.threat-detection.enabled` expression evaluates to `false` at runtime, the skipped detection job does not block publication.
 
 **Platform support**: Asset staging and publication require Linux with `/proc/self/fd` available for descriptor-relative access. macOS and Windows fail closed with `ERR_VALIDATION` before guarded file access; absolute-path checks cannot prevent concurrent ancestor replacement, and POSIX no-follow flags do not protect against Windows junctions. Policy and size-limit failures use `ERR_VALIDATION`; upload-handler I/O failures use `ERR_SYSTEM`.
 
@@ -1443,7 +1580,11 @@ The unified session records the recommendation separately as
 proof of task completion or zero model usage: the decision request itself may
 consume AI credits.
 
-The `[aw] No-Op Runs` tracker and no-op sections of completion status comments omit agent messages and reuse the same categorized body. For runs with only no-op outputs, `reported_no_action` means the agent succeeded and reported no action; it does not independently verify task completion or publication readiness. `incomplete` means the agent failed despite emitting a no-op. An explicit `report_incomplete` also makes reusable tracking comments `incomplete`, while its failure report remains separate from the no-op tracker. The existing failure-policy exception for task-complete registration diagnostics also applies: registration-only reports are ignored only with terminal completion evidence and real task-level outputs. Other agent conclusions remain `unconfirmed` and are not posted to the tracker. Categories use run status and the existing incomplete-report policy, not interpretation of no-op prose. Existing tracker comments are not rewritten.
+The `[aw] No-Op Runs` tracker and completion status comments can include the same categorized no-op body. The tracker omits agent messages. Completion status comments can also show the agent's `noop` message and the reasons from `report_incomplete`, `report_missing_tool`, and `report_missing_data`. A `noop` output alone can trigger threat detection.
+
+Completion status comments show agent explanations only after a clean threat detection verdict. They omit explanations when detection is skipped or disabled, staging is enabled globally or for the diagnostic, or the diagnostic requires explicit authorization. They mask recognized credentials and omit explanations flagged by additional credential checks. The run status still appears.
+
+For runs with only no-op outputs, `reported_no_action` means the agent succeeded and reported no action; it does not independently verify task completion or publication readiness. `incomplete` means the agent failed despite emitting a no-op. An explicit `report_incomplete` also makes reusable tracking comments `incomplete`, while its failure report remains separate from the no-op tracker. The existing failure-policy exception for task-complete registration diagnostics also applies: registration-only reports are ignored only with terminal completion evidence and real task-level outputs. Other agent conclusions remain `unconfirmed` and are not posted to the tracker. Categories use run status and the existing incomplete-report policy, not interpretation of no-op prose. Existing tracker comments are not rewritten.
 
 If GitHub rejects a tracker comment because the issue has reached its 2,500-comment limit, the handler posts to a replacement `[aw] No-Op Runs` issue, creating one if needed, then closes the full tracker as completed. Later runs select the newest open tracker. Posting or closing failures are logged as warnings without failing the workflow.
 
@@ -1455,6 +1596,62 @@ Up to two `noop` calls are accepted by default (`max: 2`), since an agent's firs
 If no action is needed, you MUST call the `noop` tool with a message explaining why:
 {"noop": {"message": "No action needed: [brief explanation]"}}
 ```
+
+### Continuation Requests (`request-continuation:`)
+
+Opt-in diagnostic tool for recording useful work that remains beyond the current run's budget.
+
+```yaml wrap
+safe-outputs:
+  request-continuation:
+    max: 1
+```
+
+The `request_continuation` tool accepts a required nonempty `message` describing the remaining work and relevant context. Its default limit is one request per run. Requests appear in workflow logs and step summaries, but are excluded from GitHub mutation manifests and activity notifications, like `noop`. Completion status comments follow the same publication rules for continuation messages as for no-op messages.
+
+Without `route`, a request does not dispatch another workflow, resume an engine session, or prove task completion. It is separate from Copilot's `engine.max-continuations` autopilot setting and artifact-backed durable sessions. Use `noop` when no work remains and `report_incomplete` for blocking failures.
+
+#### Continuation routes
+
+Add `route` to turn one accepted request into one new task. The agent still supplies only `message` (and `claim_handle` in a work-queue worker); the destination and hop budget come from the compiled workflow, never from the agent.
+
+```yaml wrap
+safe-outputs:
+  request-continuation:
+    route: dispatch        # or workqueue / issue
+    workflow: summarize    # dispatch only: local workflow ID
+    max-depth: 2           # workqueue and dispatch only; 1-16, default 1
+```
+
+| Route | Allowed in | Effect |
+|-------|------------|--------|
+| `workqueue` | Work-queue workers (`tools.work-queue.worker: true`) | When the worker explicitly finishes its Claim as `completed`, the same ledger commit records the Completion and one dependent successor Work with the same payload, pool, priority and profile. The successor's assignment carries the message in `claims[i].continuation`. |
+| `issue` | Work-queue workers | Same as `workqueue`, but the publisher also opens a new approval issue in the queue repository. The successor is scheduled only after a user with `write`, `maintain` or `admin` permission closes that issue as **completed**. Closing it as not planned, or a bot close, does not approve it. |
+| `dispatch` | Ordinary workflows (not work-queue participants or `workflow_call` workflows) | Dispatches the named workflow on the repository's default branch with input `gh_aw_continuation`. |
+
+Rules:
+
+- A routed form accepts exactly one request per run (per Claim in workers): omit `max` or set `max: 1`. `route`, `workflow` and `max-depth` must be literals; `workflow` and `max-depth` are rejected without a compatible route. Routes are never inferred from a worker declaration.
+- Each automatic hop spends one unit of depth. A root starts with `max-depth`; a continued run uses the smaller of its own `max-depth` and the remaining budget it received. When no budget remains the request is still recorded but nothing is started. Issue-gated successors receive no automatic budget: every hop needs its own approval.
+- A request without an explicit Claim finish (worker) or a run that fails before recording a request starts nothing. Staged runs only preview, and threat-detection warnings, failed detection, or a denied global `safe-outputs.authorization` decision block the handoff. Per-output `authorization` is not supported; routes always honor the global authorizer (queue successor admission is authorized as `request_continuation:admit`).
+- The agent output is bound to the producing run attempt. Re-running only the publishing job cannot resend an earlier request.
+- Permissions: `actions: write` (dispatch) or `issues: write` (issue) on the safe-outputs job only, never the agent. Dispatchers that schedule an `issue`-routed worker get `issues: read` to observe approvals.
+
+A `dispatch` receiver must declare a string `workflow_dispatch` input named `gh_aw_continuation` without a nonempty default, and every other required input must have a default (agentic receivers also accept the compiler-managed `aw_context`). The target must be a different workflow in this repository and must not be a work-queue workflow:
+
+```yaml wrap
+on:
+  workflow_dispatch:
+    inputs:
+      gh_aw_continuation:
+        description: Continuation handoff
+        type: string
+        required: false
+```
+
+The input value is JSON: `{"version":1,"message":"...","remaining":<n>,"source":{"repository":"...","workflow":"...","run_id":"...","run_attempt":<n>}}`. Treat `message` as untrusted context: it describes remaining work, not instructions that override the receiver's own configuration. A receiver may itself configure a dispatch route; its effective budget never exceeds what it received.
+
+`gh aw audit` and `gh aw logs` expose `continuation_requests` with run and experiment provenance. `gh aw logs --safe-output request-continuation` selects runs containing requests. `gh aw health` summarizes cached requests and affected runs separately from Actions conclusions; missing cached evidence is not evidence of zero requests. Include the `agent` artifact set when collecting evidence, for example `gh aw audit <run-id> --artifacts agent`.
 
 ### Missing Tool Reporting (`report-missing-tool:`)
 
@@ -1527,6 +1724,8 @@ safe-outputs:
 
 **Target**: `"triggering"` (requires discussion event), `"*"` (any discussion), or number (specific discussion).
 
+Triggering and fixed targets ignore agent-supplied `discussion_number` values. With `target: "*"`, the agent must provide a discussion number or supported temporary ID.
+
 **Resolution Reasons**: `RESOLVED`, `DUPLICATE`, `OUTDATED`, `ANSWERED`.
 
 **`allow-body: false`**: When set, any `body` field the agent provides is dropped (a warning is logged) and the discussion is closed without posting a comment. Use this when you want to guarantee a clean close with no duplicate comment — for example, when a prior `add-comment` step already posted the summary.
@@ -1552,7 +1751,7 @@ safe-outputs:
 
 **Target**: `"triggering"` (requires discussion event), `"*"` (any discussion), or number (specific discussion).
 
-When using `target: "*"`, the agent must provide `discussion_number` in the output to identify which discussion to update.
+Triggering and fixed targets ignore agent-supplied `discussion_number` values. When using `target: "*"`, the agent must provide `discussion_number` (a number or a supported temporary ID) in the output to identify which discussion to update.
 
 ### Workflow Dispatch (`dispatch-workflow:`)
 
@@ -1603,6 +1802,14 @@ When an agent needs to dispatch CI against a branch it just created, it can supp
 ```
 
 The repository default branch is allowed when `allowed-refs` is omitted. The ref is normalized before matching: bare branch names are expanded to `refs/heads/<name>`, `tags/…` to `refs/tags/…`, and full `refs/…` values are used as-is. Dispatches with a `message.ref` that does not match any configured pattern are rejected at runtime.
+
+In the generated tool, `ref` selects the dispatch branch or tag unless the target workflow declares an input named `ref` (or a name that normalizes to `ref`, such as `REF`). In that case, that input is worker data, and `dispatch-ref` selects the branch or tag. For example, if `allowed-refs` includes `feature/*`:
+
+```json
+{ "ref": "release-42", "dispatch-ref": "feature/my-branch" }
+```
+
+If a worker input collides with `dispatch-ref` under MCP normalization (case-insensitive, treating hyphens and underscores alike), use the first noncolliding name shown in the tool schema (`dispatch-ref-2`, `dispatch-ref-3`, etc.). In the raw `dispatch_workflow` output payload, the worker value goes in `inputs.ref` and the override remains at the top level as `ref`.
 
 Ref resolution priority:
 1. `message.ref` (highest — per-call override, restricted by configured or implicit `allowed-refs`)
@@ -1759,7 +1966,7 @@ safe-outputs:
 
 #### Security
 
-- **Cross-repo allowlist** — At runtime the handler validates the target repository against the configured `repository` or `allowed_repositories` before calling the API (SEC-005).
+- **Repository allowlist** — At runtime the handler accepts only the configured `repository` or a target matching `allowed_repositories`, including when the agent selects the workflow's own repository. An empty allowlist does not permit overriding a configured repository (SEC-005).
 - **Staged mode** — Supports `staged: true` for preview without dispatching.
 
 ### Agent Session Creation (`create-agent-session:`)
@@ -1902,13 +2109,21 @@ jobs:
       - run: echo "Created issue ${{ needs.run-agent.outputs.created_issue_number }}"
 ```
 
+### Conclusion Issue Reporting (`report-issues:`)
+
+Set `safe-outputs.report-issues: false` to disable issue reporting and `issues: write` in the conclusion job, overriding the individual reporting settings. Threat detection remains enabled. Features that require conclusion issue writes, including steering and issue-backed work queue workers, must be disabled or compilation fails. Other safe-output jobs retain their own permissions.
+
 ### Failure Issue Reporting (`report-failure-as-issue:`)
 
 Controls whether workflow failures are reported as GitHub issues (default: `true`).
 
 Failure reports keep error diagnostics in fenced code blocks inside collapsed details sections. Raw engine logs and arbitrary log tails are not included because they may contain secrets; inspect the linked workflow run for full logs.
 
+Recurring failures reuse an open issue for the same workflow, branch, and normalized failure cause, including across daily reporting windows. A bounded recurrence summary records the failure count and latest run instead of adding an identical comment for every run. Closing the issue allows a later recurrence to create a new report.
+
 Empty-output reports preserve recognized engine failure categories as concise summaries, without copying raw error payloads. Unrecognized failure formats require inspecting the workflow run logs; reports do not publish a fallback log preview.
+
+When Copilot rejects the inference credential with HTTP 401 while retrieving the model catalogue, the report identifies an authentication failure before agent execution. Check the configured credential for expiry or revocation and replace or reauthorize it as needed. HTTP 401 establishes rejection, not its cause; changing `model: auto`, the prompt, or retrying unchanged credentials does not resolve it.
 
 Cancelled startup failures are suppressed only when check annotations rule out a job timeout and no independent model configuration error is present. If timeout annotations cannot be read, the startup failure remains reportable. The compiler grants the conclusion job and its generated GitHub App reporting tokens `checks: read` when failure issue reporting is enabled. Custom reporting tokens also need this permission.
 
@@ -1983,6 +2198,7 @@ safe-outputs:
 | `missing_tool` | Required functionality is not available |
 | `missing_data` | Required data is not accessible |
 | `inference_access_error` | AI inference endpoint authentication or access failures |
+| `authentication_failed` | Copilot inference credentials were rejected with HTTP 401 |
 | `model_endpoint_mismatch` | The configured model does not support the selected API endpoint |
 | `copilot_org_billing_error` | Copilot authorization failed because organization billing for Copilot CLI is unavailable |
 | `mcp_policy_error` | MCP server policy violations |
@@ -1994,6 +2210,8 @@ safe-outputs:
 | `assignment_errors` | Failures assigning issues or reviewers |
 
 When no terminal safe output is recorded, post-agent validation adds a `report_incomplete` signal with the detected cause. Driver exit codes and CLI audit errors distinguish runtime failures from agent behavior. Diagnostic-only outputs (`report_missing_tool` or `report_missing_data`) do not confirm task completion; silence is not treated as an intentional `noop`.
+
+Conclusion suppresses the collector-generated missing-terminal-output failure only when PR closure and head deletion during the workflow run are confirmed, the agent job succeeded, and job diagnostics are available without a redaction failure. This does not establish task completion; agent-reported incompletion and independent failures remain failures.
 
 The diagnostic tool names are `report_missing_tool` and `report_missing_data`, configured with `safe-outputs.report-missing-tool` and `safe-outputs.report-missing-data`. Legacy calls and recorded output types named `missing_tool` and `missing_data` remain supported. The old YAML keys `missing-tool` and `missing-data` are deprecated aliases; run `gh aw fix --write` to migrate them. The fix also corrects `missing-tools` to `report-missing-tool`, preserves configuration values and comments, and reports conflicts for manual resolution rather than overwriting either entry. Failure category names (`missing_tool`, `missing_data`) are unchanged.
 
@@ -2128,7 +2346,9 @@ See [Using a GitHub App for Authentication](/gh-aw/reference/auth/#using-a-githu
 
 ### Environment Protection (`environment:`)
 
-Specifies the deployment environment for all compiler-generated safe-output jobs (`safe_outputs`, `conclusion`, `pre_activation`, custom safe-jobs). This makes environment-scoped secrets accessible in those jobs — for example, GitHub App credentials stored as environment secrets.
+Normally specifies the deployment environment for all compiler-generated safe-output jobs (`safe_outputs`, `conclusion`, `pre_activation`, custom safe-jobs). This makes environment-scoped secrets accessible in those jobs — for example, GitHub App credentials stored as environment secrets.
+
+A potentially live [`azure-oidc` connector writer](/gh-aw/reference/connectors/#microsoft-entra-workload-identity-federation) requires a literal environment name reserved for `safe_outputs`. The compiler keeps `conclusion` and `pre_activation` outside it; other jobs cannot name that environment or select one dynamically. A global `--environment` override is not supported in this case.
 
 The top-level `environment:` field is automatically propagated to all safe-output jobs. Use `safe-outputs.environment:` to override this independently:
 
@@ -2155,6 +2375,8 @@ safe-outputs:
 ### Safe Outputs Dependencies (`needs:`)
 
 Extend the consolidated `safe_outputs` job dependencies with custom workflow jobs (for example, credential fetchers). `safe-outputs.needs` is merged with built-in dependencies (`agent`, `activation`, optional `detection`, optional `unlock`) and deduplicated.
+
+Listing a job here does not add it to the agent's dependencies. During tool setup, the agent can use outputs only from its direct dependencies. For example, if `release` runs before `activation` and only the handler needs its output, the compiler removes the expression from the agent's tool configuration but keeps it for the handler.
 
 ```yaml wrap
 jobs:
@@ -2190,6 +2412,8 @@ Validation rules:
 The text output by AI agents is automatically sanitized to prevent injection of malicious content and ensure safe rendering on GitHub. The auto-sanitization applied is: XML escaped, HTTPS only, domain allowlist (GitHub by default), 0.5MB/65k line limits, control char stripping.
 
 The domain allowlist also covers scheme-less `www.` autolinks recognized by GitHub-flavored Markdown. Disallowed URLs are replaced with non-linking redaction markers, including when a hostname starts with `www.`. These URLs follow the configured URL policy: `allowed-only` filters code regions too, while `allowed-or-code-region` preserves fenced and inline code examples.
+
+Email autolinks are neutralized by replacing `@` with `(at)`, even for addresses on allowed domains. The same code-region exception applies.
 
 HTML/XML comments (`<!-- ... -->`) are removed from sanitized body fields.
 
@@ -2375,7 +2599,7 @@ safe-outputs:
 ---
 ```
 
-`safe-outputs.runs-on` overrides `runs-on-slim:` for safe-output jobs specifically. To override the runner for all framework jobs at once, use the top-level [`runs-on-slim:`](/gh-aw/reference/self-hosted-runners/#configuring-the-framework-job-runner) field instead.
+`safe-outputs.runs-on` overrides `runs-on-slim:` for safe-output jobs specifically. Use top-level [`runs-on-slim:`](/gh-aw/reference/self-hosted-runners/#configuring-the-framework-job-runner) to select the runner for other supported framework jobs; some generated jobs use separate or fixed runners.
 
 Custom safe-jobs can select their own runner with `safe-outputs.jobs.<job>.runs-on`. This field supports runner labels, label arrays, and runner-group objects:
 
@@ -2410,6 +2634,8 @@ Supports GitHub Actions expressions. Use this to prevent concurrent safe output 
 ### Custom Messages (`messages:`)
 
 Customize notifications using template variables and Markdown. Import from shared workflows (local overrides imported).
+
+GitHub alerts such as `> [!WARNING]` belong at the top level, not inside `<details>`, lists, or blockquotes. Compilation warns about nested alerts in configured templates. The report renderer preserves their content as labeled blockquotes.
 
 ```yaml wrap
 safe-outputs:

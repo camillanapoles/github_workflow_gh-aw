@@ -18,7 +18,7 @@ import (
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/repoutil"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 	"github.com/spf13/cobra"
 )
 
@@ -90,6 +90,7 @@ This command fetches the pull request details, applies the changes as a single c
 and creates a new pull request in the target repository with the same title and body.
 
 The target repository defaults to the current repository unless --repo is specified.
+Transfer always creates a pull request; --create-pull-request is required to opt in to --auto-merge.
 
 The command will:
 1. Fetch the PR details (title, body, changes)
@@ -120,7 +121,7 @@ The command will:
 
 	addRepoFlag(cmd)
 	cmd.Flags().Bool("auto-merge", false, "Enable auto-merge on the created pull request (requires --create-pull-request)")
-	cmd.Flags().Bool("create-pull-request", false, "Create a pull request (always enabled for transfer)")
+	cmd.Flags().Bool("create-pull-request", false, "Required with --auto-merge; transfer always creates a pull request")
 	addPRMessageFlag(cmd)
 	cmd.Flags().Bool("pr", false, "Alias for --create-pull-request")
 	_ = cmd.Flags().MarkHidden("pr")
@@ -133,7 +134,7 @@ func checkRepositoryAccess(owner, repo string) (bool, error) {
 	prLog.Printf("Checking repository access: %s/%s", owner, repo)
 
 	// Get current user
-	output, err := workflow.RunGH("Fetching user info...", "api", "/user", "--jq", ".login")
+	output, err := ghcli.RunGH("Fetching user info...", "api", "/user", "--jq", ".login")
 	if err != nil {
 		prLog.Printf("Failed to get current user: %s", err)
 		return false, fmt.Errorf("could not get current user; ensure required prerequisites are configured, then retry: %w", err)
@@ -142,7 +143,7 @@ func checkRepositoryAccess(owner, repo string) (bool, error) {
 	prLog.Printf("Current user: %s", username)
 
 	// Check user's permission level for the repository
-	output, err = workflow.RunGH("Checking repository permissions...", "api", fmt.Sprintf("/repos/%s/%s/collaborators/%s/permission", owner, repo, username))
+	output, err = ghcli.RunGH("Checking repository permissions...", "api", fmt.Sprintf("/repos/%s/%s/collaborators/%s/permission", owner, repo, username))
 	if err != nil {
 		// If we get an error, it likely means we don't have access or the repo doesn't exist
 		prLog.Print("Repository access denied or repository not found")
@@ -168,7 +169,7 @@ func checkRepositoryAccess(owner, repo string) (bool, error) {
 // createForkIfNeeded creates a fork of the target repository and returns the fork repo name
 func createForkIfNeeded(targetOwner, targetRepo string, verbose bool) (forkOwner, forkRepo string, err error) {
 	// Get current user
-	output, err := workflow.RunGH("Fetching user info...", "api", "/user", "--jq", ".login")
+	output, err := ghcli.RunGH("Fetching user info...", "api", "/user", "--jq", ".login")
 	if err != nil {
 		return "", "", fmt.Errorf("could not get current user; ensure required prerequisites are configured, then retry: %w", err)
 	}
@@ -176,7 +177,7 @@ func createForkIfNeeded(targetOwner, targetRepo string, verbose bool) (forkOwner
 
 	// Check if fork already exists
 	forkRepoSpec := fmt.Sprintf("%s/%s", currentUser, targetRepo)
-	checkCmd := workflow.ExecGH("repo", "view", forkRepoSpec, "--json", "name")
+	checkCmd := ghcli.ExecGH("repo", "view", forkRepoSpec, "--json", "name")
 	if checkCmd.Run() == nil {
 		if verbose {
 			fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Fork already exists: "+forkRepoSpec))
@@ -185,7 +186,7 @@ func createForkIfNeeded(targetOwner, targetRepo string, verbose bool) (forkOwner
 	}
 
 	// Create fork
-	_, err = workflow.RunGH(fmt.Sprintf("Creating fork of %s/%s...", targetOwner, targetRepo), "repo", "fork", fmt.Sprintf("%s/%s", targetOwner, targetRepo), "--clone=false")
+	_, err = ghcli.RunGH(fmt.Sprintf("Creating fork of %s/%s...", targetOwner, targetRepo), "repo", "fork", fmt.Sprintf("%s/%s", targetOwner, targetRepo), "--clone=false")
 	if err != nil {
 		return "", "", fmt.Errorf("could not create fork; ensure required prerequisites are configured, then retry: %w", err)
 	}
@@ -202,7 +203,7 @@ func fetchPRInfo(owner, repo string, prNumber int) (*PRInfo, error) {
 	prLog.Printf("Fetching PR info: %s/%s#%d", owner, repo, prNumber)
 
 	// Fetch PR details using gh API
-	output, err := workflow.RunGH("Fetching pull request info...", "api", fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, repo, prNumber),
+	output, err := ghcli.RunGH("Fetching pull request info...", "api", fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, repo, prNumber),
 		"--jq", `{
 			number: .number,
 			title: .title,
@@ -240,7 +241,7 @@ func createPatchFromPR(sourceOwner, sourceRepo string, prInfo *PRInfo, verbose b
 	patchFile := filepath.Join(tempDir, "pr.patch")
 
 	// Use gh pr diff command directly - this is the most reliable method
-	diffContent, err := workflow.RunGH("Fetching pull request diff...", "pr", "diff", strconv.Itoa(prInfo.Number), "--repo", fmt.Sprintf("%s/%s", sourceOwner, sourceRepo))
+	diffContent, err := ghcli.RunGH("Fetching pull request diff...", "pr", "diff", strconv.Itoa(prInfo.Number), "--repo", fmt.Sprintf("%s/%s", sourceOwner, sourceRepo))
 	if err != nil {
 		return "", fmt.Errorf("could not get PR diff; ensure required prerequisites are configured, then retry: %w", err)
 	}
@@ -285,7 +286,7 @@ func resetGitWorktreeToHEAD() error {
 
 func checkoutUpdatedDefaultBranch(targetOwner, targetRepo string, verbose bool) error {
 	// Get the default branch of the target repository
-	defaultBranchOutput, err := workflow.RunGH("Fetching default branch...", "api", fmt.Sprintf("/repos/%s/%s", targetOwner, targetRepo), "--jq", ".default_branch")
+	defaultBranchOutput, err := ghcli.RunGH("Fetching default branch...", "api", fmt.Sprintf("/repos/%s/%s", targetOwner, targetRepo), "--jq", ".default_branch")
 	if err != nil {
 		return fmt.Errorf("could not get default branch; ensure required prerequisites are configured, then retry: %w", err)
 	}
@@ -356,7 +357,7 @@ func reportPatchRejectDetails(patchFile string, verbose bool) {
 	}
 	rejectCmd := exec.Command("git", "apply", "--reject", patchFile)
 	rejectOutput, _ := rejectCmd.CombinedOutput()
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Patch rejection details:"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Patch rejection details:"))
 	fmt.Fprintln(os.Stderr, string(rejectOutput))
 }
 
@@ -532,7 +533,7 @@ func createTransferPRWithAutoMerge(ctx context.Context, targetOwner, targetRepo 
 		headRef = branchName
 	}
 
-	output, err := workflow.RunGHContext(ctx, "Creating pull request...", "pr", "create",
+	output, err := ghcli.RunGHContext(ctx, "Creating pull request...", "pr", "create",
 		"--repo", repoFlag,
 		"--title", prInfo.Title,
 		"--body-file", bodyFile,
@@ -549,6 +550,39 @@ func createTransferPRWithAutoMerge(ctx context.Context, targetOwner, targetRepo 
 		return enablePRAutoMerge(ctx, strings.TrimSpace(string(output)))
 	}
 	return nil
+}
+
+// cloneTargetRepoToTemp clones the target repository into a new temporary directory
+// and changes the process working directory to it. On success the caller owns the
+// returned directory and is responsible for removing it. On failure the temporary
+// directory is removed before returning.
+func cloneTargetRepoToTemp(targetOwner, targetRepoName string, verbose bool) (string, error) {
+	if verbose {
+		fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Cloning target repository %s/%s...", targetOwner, targetRepoName)))
+	}
+	tempDir, err := os.MkdirTemp("", "gh-aw-pr-transfer-repo-")
+	if err != nil {
+		return "", fmt.Errorf("could not create temp directory for repo; ensure required prerequisites are configured, then retry: %w", err)
+	}
+
+	removeTempDir := func() {
+		if rmErr := os.RemoveAll(tempDir); rmErr != nil && verbose {
+			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("failed to clean up temporary directory %s: %v", tempDir, rmErr)))
+		}
+	}
+
+	cloneCmd := ghcli.ExecGH("repo", "clone", fmt.Sprintf("%s/%s", targetOwner, targetRepoName), tempDir)
+	if err := cloneCmd.Run(); err != nil {
+		removeTempDir()
+		return "", fmt.Errorf("could not clone target repository; ensure required prerequisites are configured, then retry: %w", err)
+	}
+
+	// Change to the cloned repository directory
+	if err := os.Chdir(tempDir); err != nil {
+		removeTempDir()
+		return "", fmt.Errorf("could not change to cloned repository directory; ensure required prerequisites are configured, then retry: %w", err)
+	}
+	return tempDir, nil
 }
 
 func transferPRWithMessage(ctx context.Context, prURL, targetRepo string, verbose, autoMerge bool, message string) error { //nolint:largefunc
@@ -611,106 +645,25 @@ func transferPRWithMessage(ctx context.Context, prURL, targetRepo string, verbos
 	var needsCleanup bool
 
 	if targetRepo != "" {
-		// Check if we're already in the target repository
+		// Reuse the current directory only when it is already the target repository
+		alreadyInTarget := false
 		if isGitRepo() {
-			slug, err := GetCurrentRepoSlug()
-			if err == nil {
-				currentOwner, currentRepoName, err := repoutil.SplitRepoSlug(slug)
-				if err == nil && currentOwner == targetOwner && currentRepoName == targetRepoName {
-					// We're already in the target repo
-					workingDir = "."
-				} else {
-					// We need to clone the target repository
-					if verbose {
-						fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Cloning target repository %s/%s...", targetOwner, targetRepoName)))
-					}
-					tempDir, err := os.MkdirTemp("", "gh-aw-pr-transfer-repo-")
-					if err != nil {
-						return fmt.Errorf("could not create temp directory for repo; ensure required prerequisites are configured, then retry: %w", err)
-					}
-
-					cloneCmd := workflow.ExecGH("repo", "clone", fmt.Sprintf("%s/%s", targetOwner, targetRepoName), tempDir)
-					if err := cloneCmd.Run(); err != nil {
-						// Clean up temporary directory on error
-						if rmErr := os.RemoveAll(tempDir); rmErr != nil && verbose {
-							fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("failed to clean up temporary directory %s: %v", tempDir, rmErr)))
-						}
-						return fmt.Errorf("could not clone target repository; ensure required prerequisites are configured, then retry: %w", err)
-					}
-
-					workingDir = tempDir
-					needsCleanup = true
-
-					// Change to the cloned repository directory
-					if err := os.Chdir(tempDir); err != nil {
-						// Clean up temporary directory on error
-						if rmErr := os.RemoveAll(tempDir); rmErr != nil && verbose {
-							fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("failed to clean up temporary directory %s: %v", tempDir, rmErr)))
-						}
-						return fmt.Errorf("could not change to cloned repository directory; ensure required prerequisites are configured, then retry: %w", err)
-					}
-				}
-			} else {
-				// Error getting current repo, clone anyway
-				if verbose {
-					fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Cloning target repository %s/%s...", targetOwner, targetRepoName)))
-				}
-				tempDir, err := os.MkdirTemp("", "gh-aw-pr-transfer-repo-")
-				if err != nil {
-					return fmt.Errorf("could not create temp directory for repo; ensure required prerequisites are configured, then retry: %w", err)
-				}
-
-				cloneCmd := workflow.ExecGH("repo", "clone", fmt.Sprintf("%s/%s", targetOwner, targetRepoName), tempDir)
-				if err := cloneCmd.Run(); err != nil {
-					// Clean up temporary directory on error
-					if rmErr := os.RemoveAll(tempDir); rmErr != nil && verbose {
-						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("failed to clean up temporary directory %s: %v", tempDir, rmErr)))
-					}
-					return fmt.Errorf("could not clone target repository; ensure required prerequisites are configured, then retry: %w", err)
-				}
-
-				workingDir = tempDir
-				needsCleanup = true
-
-				// Change to the cloned repository directory
-				if err := os.Chdir(tempDir); err != nil {
-					// Clean up temporary directory on error
-					if rmErr := os.RemoveAll(tempDir); rmErr != nil && verbose {
-						fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("failed to clean up temporary directory %s: %v", tempDir, rmErr)))
-					}
-					return fmt.Errorf("could not change to cloned repository directory; ensure required prerequisites are configured, then retry: %w", err)
+			if slug, err := GetCurrentRepoSlug(); err == nil {
+				if currentOwner, currentRepoName, err := repoutil.SplitRepoSlug(slug); err == nil {
+					alreadyInTarget = currentOwner == targetOwner && currentRepoName == targetRepoName
 				}
 			}
+		}
+
+		if alreadyInTarget {
+			workingDir = "."
 		} else {
-			// We're not in a git repository and need to clone
-			if verbose {
-				fmt.Fprintln(os.Stderr, console.FormatInfoMessage(fmt.Sprintf("Cloning target repository %s/%s...", targetOwner, targetRepoName)))
-			}
-			tempDir, err := os.MkdirTemp("", "gh-aw-pr-transfer-repo-")
+			tempDir, err := cloneTargetRepoToTemp(targetOwner, targetRepoName, verbose)
 			if err != nil {
-				return fmt.Errorf("could not create temp directory for repo; ensure required prerequisites are configured, then retry: %w", err)
+				return err
 			}
-
-			cloneCmd := workflow.ExecGH("repo", "clone", fmt.Sprintf("%s/%s", targetOwner, targetRepoName), tempDir)
-			if err := cloneCmd.Run(); err != nil {
-				// Clean up temporary directory on error
-				if rmErr := os.RemoveAll(tempDir); rmErr != nil && verbose {
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("failed to clean up temporary directory %s: %v", tempDir, rmErr)))
-				}
-				return fmt.Errorf("could not clone target repository; ensure required prerequisites are configured, then retry: %w", err)
-			}
-
 			workingDir = tempDir
 			needsCleanup = true
-
-			// Change to the cloned repository directory
-			if err := os.Chdir(tempDir); err != nil {
-				// Clean up temporary directory on error
-				if rmErr := os.RemoveAll(tempDir); rmErr != nil && verbose {
-					fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("failed to clean up temporary directory %s: %v", tempDir, rmErr)))
-				}
-				return fmt.Errorf("could not change to cloned repository directory; ensure required prerequisites are configured, then retry: %w", err)
-			}
 		}
 	} else {
 		// Using current repository as target
@@ -791,7 +744,7 @@ func applyPatchAndCreateTransferPR(ctx context.Context, patchFile string, prInfo
 	return operationErr
 }
 
-var createPRRunGHContextWithHost = workflow.RunGHContextWithHost
+var createPRRunGHContextWithHost = ghcli.RunGHContextWithHost
 
 // createPR creates a pull request using GitHub CLI and returns the PR number.
 func createPR(ctx context.Context, branchName, title, body string, verbose bool) (int, string, error) {

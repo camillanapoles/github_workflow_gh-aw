@@ -231,7 +231,7 @@ async function processImportsTextBased(frontmatterText, baseDir, visited = new S
   const sortedImports = [...imports].sort();
 
   for (const importPath of sortedImports) {
-    // Join import path with base directory (preserves relative paths for GitHub API compatibility)
+    // Resolve imports for GitHub API compatibility; connector aliases use the action snapshot.
     const fullPath = resolveHashImportPath(importPath, baseDir, rootDir);
 
     // Skip if already visited (cycle detection)
@@ -240,7 +240,7 @@ async function processImportsTextBased(frontmatterText, baseDir, visited = new S
 
     // Read imported file
     try {
-      const importContent = await fileReader(fullPath);
+      const importContent = await readHashImport(importPath, fullPath, fileReader);
       const { frontmatterText: importFrontmatterText } = extractFrontmatterAndBody(importContent);
 
       // Add to imported files list
@@ -318,8 +318,7 @@ function extractImportsFromText(frontmatterText) {
         } else if (item.startsWith("path:")) {
           item = item.substring("path:".length).trim();
         }
-        // Remove quotes if present
-        item = item.replace(/^["']|["']$/g, "");
+        item = stripImportInlineComment(item).replace(/^["']|["']$/g, "");
         if (item) {
           imports.push(item);
         }
@@ -328,6 +327,29 @@ function extractImportsFromText(frontmatterText) {
   }
 
   return imports;
+}
+
+/**
+ * Strip a comment from a trimmed YAML scalar without changing its quoted content.
+ * Keep in sync with stripImportInlineComment in pkg/parser/frontmatter_hash.go.
+ * @param {string} item
+ * @returns {string}
+ */
+function stripImportInlineComment(item) {
+  let quote = item[0] === '"' || item[0] === "'" ? item[0] : "";
+  for (let i = quote ? 1 : 0; i < item.length; i++) {
+    const ch = item[i];
+    if (quote) {
+      if ((quote === '"' && ch === "\\") || (quote === "'" && ch === "'" && item[i + 1] === "'")) {
+        i++;
+      } else if (ch === quote) {
+        quote = "";
+      }
+    } else if (ch === "#" && (i === 0 || item[i - 1] === " " || item[i - 1] === "\t")) {
+      return item.slice(0, i).trim();
+    }
+  }
+  return item;
 }
 
 /**
@@ -700,7 +722,7 @@ async function collectImportedBodies(frontmatterText, baseDir, visited = new Set
     visited.add(fullPath);
 
     try {
-      const importContent = await fileReader(fullPath);
+      const importContent = await readHashImport(importPath, fullPath, fileReader);
       const { frontmatterText: importFrontmatterText, markdown: importBody } = extractFrontmatterAndBody(importContent);
 
       importedBodyTexts.push(importBody);
@@ -736,6 +758,17 @@ function isWorkflowSpecImport(importPath) {
  */
 function resolveHashImportPath(importPath, baseDir, rootDir) {
   importPath = importPath.split("#", 1)[0];
+  if (importPath.startsWith("connector:")) {
+    const id = importPath.slice("connector:".length);
+    if (!/^[a-z][a-z0-9-]{0,62}$/.test(id)) {
+      throw new Error(`${ERR_VALIDATION}: invalid built-in connector import ${importPath}`);
+    }
+    const connectorPath = path.resolve(__dirname, "../../../.github/workflows/connectors", `${id}.md`);
+    if (!fs.existsSync(connectorPath)) {
+      throw new Error(`${ERR_VALIDATION}: built-in connector ${id} not found`);
+    }
+    return connectorPath;
+  }
   const fileRelative = !importPath.includes("/") || importPath.startsWith("./");
   let resolveBase = fileRelative ? baseDir : rootDir;
   const githubFolder = findGitHubFolder(resolveBase);
@@ -765,6 +798,13 @@ function resolveHashImportPath(importPath, baseDir, rootDir) {
     throw new Error(`${ERR_VALIDATION}: security: path ${importPath} must be within ${path.basename(securityBase)} folder (resolves to: ${relativePath})`);
   }
   return fullPath;
+}
+
+async function readHashImport(importPath, fullPath, fileReader) {
+  if (importPath.split("#", 1)[0].startsWith("connector:")) {
+    return defaultFileReader(fullPath);
+  }
+  return fileReader(fullPath);
 }
 
 /**

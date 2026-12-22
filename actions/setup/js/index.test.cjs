@@ -146,16 +146,10 @@ describe("custom safe-output issue API", () => {
   });
 
   it("renders one complete AST per custom or built-in issue, including Claim attribution", async () => {
-    const { withClaimExecution } = require("./work_queue_claim_scope.cjs");
+    const { withClaimExecution } = require("./work_queue_client.cjs");
     const render = vi.spyOn(require("./report_ast.cjs"), "renderReport");
     const assignment = {
-      version: 3,
       dispatch_id: "dispatch",
-      request_id: "request",
-      commit_id: "commit",
-      policy_epoch: "policy",
-      pool: "default",
-      worker_profile: "default",
       claims: [{ handle: "claim", work_id: "work-id", claim_id: "claim-id", work: {}, result_refs: [] }],
     };
     await withClaimExecution({ assignment, claim_handle: "claim" }, async () => {

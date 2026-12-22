@@ -5,6 +5,13 @@ const assert = require("assert");
 const { spawnSync } = require("child_process");
 
 describe("start_safe_outputs_server.sh", () => {
+  it("bypasses proxies for both MCP Scripts readiness checks", () => {
+    const content = fs.readFileSync(path.join(__dirname, "../sh/start_mcp_scripts_server.sh"), "utf8");
+    const checks = content.match(/curl[^\n]*\/health[^\n]*/g) || [];
+    assert.strictEqual(checks.length, 2);
+    for (const check of checks) assert.match(check, /--noproxy\s+['"]\*['"]/);
+  });
+
   it("checks safe_outputs_mcp_arguments.cjs before starting the server", () => {
     const scriptPath = path.join(__dirname, "../sh/start_safe_outputs_server.sh");
     const content = fs.readFileSync(scriptPath, "utf8");
@@ -16,7 +23,8 @@ describe("start_safe_outputs_server.sh", () => {
 
   it.each(["start_safe_outputs_server.sh", "start_mcp_scripts_server.sh"])("%s inherits DEBUG instead of forcing verbose logging", script => {
     const content = fs.readFileSync(path.join(__dirname, "../sh", script), "utf8");
-    assert.match(content, /^node mcp-server\.cjs >> /m);
+    const launchCommand = script === "start_mcp_scripts_server.sh" ? /^"\$GH_AW_NODE" mcp-server\.cjs >> /m : /^node mcp-server\.cjs >> /m;
+    assert.match(content, launchCommand);
     assert.doesNotMatch(content, /DEBUG=["']\*["']/);
   });
 

@@ -47,15 +47,11 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// formalEmptyPermissionsYAML is the minimal YAML fragment passed to
-// WorkflowData.Permissions when a test needs a WorkflowData value without
-// any meaningful top-level permissions block.  Using a shared constant avoids
-// duplicating the same literal string across multiple test functions.
-const formalEmptyPermissionsYAML = "permissions: {}"
 
 // TestFormalSG01_InputSanitizationInvariant (SG01_InputSanitization)
 //
@@ -105,14 +101,14 @@ func TestFormalSG01_InputSanitizationInvariant(t *testing.T) {
 // validateDangerousPermissions must reject every write-capable scope on the
 // agent job (id-token and metadata are excluded per their special semantics).
 func TestFormalSG02_AgentJobHasNoWritePermissions(t *testing.T) {
-	for _, scope := range GetAllPermissionScopes() {
+	for _, scope := range permissions.TokenScopes() {
 		if scope == PermissionIdToken || scope == PermissionMetadata {
 			continue
 		}
 		t.Run(string(scope), func(t *testing.T) {
-			perms := NewPermissions()
+			perms := permissions.New()
 			perms.Set(scope, PermissionWrite)
-			err := validateDangerousPermissions(&WorkflowData{Permissions: formalEmptyPermissionsYAML}, perms)
+			err := validateDangerousPermissions(&WorkflowData{Permissions: permissions.NewEmpty()}, perms)
 			require.Error(t, err,
 				"SG-02: agent job scope %s:write must be rejected by validateDangerousPermissions", scope)
 			require.ErrorContains(t, err, "write permissions",
@@ -166,27 +162,27 @@ func TestFormalSG03_NetworkAllowlistEnforcement(t *testing.T) {
 //
 // Invariant (F*):
 //
-//	val SG04 : NewPermissions () = {} ∧
+//	val SG04 : permissions.New () = {} ∧
 //	  validateDangerousPermissions (all-read) = Ok
 //
 // A freshly-created Permissions object must not contain any write grants, and
 // an all-read configuration must pass validation.
 func TestFormalSG04_LeastPrivilegeBasePermissions(t *testing.T) {
 	// Default (empty) permissions must not contain any write grants.
-	perms := NewPermissions()
-	err := validateDangerousPermissions(&WorkflowData{Permissions: formalEmptyPermissionsYAML}, perms)
+	perms := permissions.New()
+	err := validateDangerousPermissions(&WorkflowData{Permissions: permissions.NewEmpty()}, perms)
 	require.NoError(t, err,
 		"SG-04: default empty permissions must contain no write grants (least-privilege baseline)")
 
 	// An all-read permission set must also be accepted.
-	readAll := NewPermissions()
-	for _, scope := range GetAllPermissionScopes() {
+	readAll := permissions.New()
+	for _, scope := range permissions.TokenScopes() {
 		if scope == PermissionIdToken {
 			continue // id-token is write-or-absent, never read
 		}
 		readAll.Set(scope, PermissionRead)
 	}
-	err = validateDangerousPermissions(&WorkflowData{Permissions: formalEmptyPermissionsYAML}, readAll)
+	err = validateDangerousPermissions(&WorkflowData{Permissions: permissions.NewEmpty()}, readAll)
 	require.NoError(t, err,
 		"SG-04: an all-read permission set must be accepted for the agent job")
 }
@@ -353,8 +349,8 @@ ${{ github.event.issue.body }}
 	yamlOut, err := compiler.CompileToYAML(wd, "workflow.md")
 	require.Error(t, err, "T-CS-002: unauthorized expressions must fail compilation")
 	assert.Empty(t, yamlOut, "T-CS-002: expression safety failure must block lock-file emission")
-	require.ErrorContains(t, err, "unauthorized expressions found",
-		"T-CS-002: error must report unauthorized expression detection")
+	require.ErrorContains(t, err, "invalid expressions found",
+		"T-CS-002: error must report invalid expression detection")
 }
 
 // TestFormalBasicConformance_AllFourControls (BasicConformance)
@@ -413,9 +409,9 @@ Basic conformance: verify output isolation (safe_outputs job).
 		constants.SafeOutputsJobName)
 
 	// Control 3: Permission management — write grants rejected.
-	perms := NewPermissions()
+	perms := permissions.New()
 	perms.Set(PermissionContents, PermissionWrite)
-	err = validateDangerousPermissions(&WorkflowData{Permissions: formalEmptyPermissionsYAML}, perms)
+	err = validateDangerousPermissions(&WorkflowData{Permissions: permissions.NewEmpty()}, perms)
 	require.Error(t, err,
 		"BasicConformance[3]: permission management control must reject write grants")
 
@@ -560,12 +556,12 @@ PM-11: verify the compiled pre_activation job contains the membership-check step
 //	  isHandlerStaged(true, _) ⟹ PermissionBuilder(_) = nil
 func TestFormalStaged_HandlerRequiresNoWritePerms(t *testing.T) {
 	// isHandlerStaged must return true when the global staged flag is set.
-	assert.True(t, isHandlerStaged(true, nil),
+	assert.True(t, safeoutputs.IsHandlerStaged(true, nil),
 		"StagedHandlerNoWritePerms: globally staged handler must report staged=true")
 
 	// A TemplatableBool set to "true" on the handler must also be staged.
 	trueVal := TemplatableBool("true")
-	assert.True(t, isHandlerStaged(false, &trueVal),
+	assert.True(t, safeoutputs.IsHandlerStaged(false, &trueVal),
 		"StagedHandlerNoWritePerms: per-handler staged=true must report staged=true")
 
 	// When the global safe-outputs config is staged, ComputePermissionsForSafeOutputs
@@ -575,9 +571,9 @@ func TestFormalStaged_HandlerRequiresNoWritePerms(t *testing.T) {
 		Staged:       &trueValBool,
 		CreateIssues: &CreateIssuesConfig{},
 	}
-	perms := ComputePermissionsForSafeOutputs(stagedConfig)
+	perms := safeoutputs.ComputePermissionsForSafeOutputs(stagedConfig)
 	require.NotNil(t, perms)
-	for _, scope := range GetAllPermissionScopes() {
+	for _, scope := range permissions.TokenScopes() {
 		val, exists := perms.Get(scope)
 		if exists {
 			assert.NotEqual(t, PermissionWrite, val,
@@ -608,7 +604,7 @@ func TestFormalIDToken_OIDCVaultActionsRequireWriteScope(t *testing.T) {
 			steps := []any{
 				map[string]any{"uses": action + "@v2"},
 			}
-			assert.True(t, stepsRequireIDToken(steps),
+			assert.True(t, safeoutputs.StepsRequireIDToken(steps),
 				"IDTokenRequirement: OIDC vault action %q must trigger stepsRequireIDToken=true", action)
 		})
 	}
@@ -617,11 +613,11 @@ func TestFormalIDToken_OIDCVaultActionsRequireWriteScope(t *testing.T) {
 	plainSteps := []any{
 		map[string]any{"uses": "actions/checkout@abc123"},
 	}
-	assert.False(t, stepsRequireIDToken(plainSteps),
+	assert.False(t, safeoutputs.StepsRequireIDToken(plainSteps),
 		"IDTokenRequirement: non-OIDC action must not trigger stepsRequireIDToken=true")
 
 	// An empty steps list must return false.
-	assert.False(t, stepsRequireIDToken(nil),
+	assert.False(t, safeoutputs.StepsRequireIDToken(nil),
 		"IDTokenRequirement: nil steps must return false")
 }
 
@@ -789,21 +785,21 @@ func TestFormalRS008_OutputTargetValidation(t *testing.T) {
 //	getPushFallbackAsPullRequest({FallbackAsPullRequest: nil}) = true
 func TestFormalPushFallback_DefaultsToTrue(t *testing.T) {
 	// Nil config must default to true.
-	assert.True(t, getPushFallbackAsPullRequest(nil),
+	assert.True(t, safeoutputs.GetPushFallbackAsPullRequest(nil),
 		"getPushFallbackAsPullRequest: nil config must default to true")
 
 	// Config with nil FallbackAsPullRequest must also default to true.
-	assert.True(t, getPushFallbackAsPullRequest(&PushToPullRequestBranchConfig{}),
+	assert.True(t, safeoutputs.GetPushFallbackAsPullRequest(&PushToPullRequestBranchConfig{}),
 		"getPushFallbackAsPullRequest: config with nil FallbackAsPullRequest must default to true")
 
 	// Explicit false must be respected.
 	falseVal := false
-	assert.False(t, getPushFallbackAsPullRequest(&PushToPullRequestBranchConfig{FallbackAsPullRequest: &falseVal}),
+	assert.False(t, safeoutputs.GetPushFallbackAsPullRequest(&PushToPullRequestBranchConfig{FallbackAsPullRequest: &falseVal}),
 		"getPushFallbackAsPullRequest: explicit false must be returned as false")
 
 	// Explicit true must be respected.
 	trueVal := true
-	assert.True(t, getPushFallbackAsPullRequest(&PushToPullRequestBranchConfig{FallbackAsPullRequest: &trueVal}),
+	assert.True(t, safeoutputs.GetPushFallbackAsPullRequest(&PushToPullRequestBranchConfig{FallbackAsPullRequest: &trueVal}),
 		"getPushFallbackAsPullRequest: explicit true must be returned as true")
 }
 

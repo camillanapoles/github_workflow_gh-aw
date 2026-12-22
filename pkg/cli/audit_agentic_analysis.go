@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github/gh-aw/pkg/agentlogs"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/scanfindings"
 	"github.com/github/gh-aw/pkg/timeutil"
-	"github.com/github/gh-aw/pkg/workflow"
 )
 
 var auditAgenticLog = logger.New("cli:audit_agentic_analysis")
@@ -45,7 +45,7 @@ func buildToolUsageInfo(metrics LogMetrics) []ToolUsageInfo {
 	toolStats := make(map[string]*ToolUsageInfo)
 
 	for _, toolCall := range metrics.ToolCalls {
-		displayKey := workflow.PrettifyToolName(toolCall.Name)
+		displayKey := agentlogs.PrettifyToolName(toolCall.Name)
 		if existing, exists := toolStats[displayKey]; exists {
 			existing.CallCount += toolCall.CallCount
 			if toolCall.MaxInputSize > existing.MaxInputSize {
@@ -122,7 +122,7 @@ func addOrUpdateToolUsage(toolStats map[string]*ToolUsageInfo, name string, call
 	if normalizedName == "" {
 		return
 	}
-	displayKey := workflow.PrettifyToolName(normalizedName)
+	displayKey := agentlogs.PrettifyToolName(normalizedName)
 	if existing, exists := toolStats[displayKey]; exists {
 		updateExistingToolUsage(existing, callCount, maxInputSize, maxOutputSize, maxDuration)
 		return
@@ -246,7 +246,7 @@ func detectTaskDomain(processedRun ProcessedRun, createdItems []CreatedItemRepor
 		return &TaskDomainInfo{Name: "release_ops", Label: "Release / Ops", Reason: "Workflow metadata matches release or operational automation."}
 	case containsAny(combined, "research", "investigat", "analysis", "analy", "report", "audit"):
 		return &TaskDomainInfo{Name: "research", Label: "Research", Reason: "Workflow naming and instructions suggest exploratory analysis or reporting."}
-	case containsAny(combined, "triage", "label", "classif", "route") || containsAny(createdJoined, "add_labels", "remove_labels", "set_issue_type"):
+	case containsAny(combined, "triage", "label", "classif", "route") || containsAny(createdJoined, "add_labels", "remove_labels", "set_issue_type", "set_issue_status"):
 		return &TaskDomainInfo{Name: "triage", Label: "Triage", Reason: "The run focused on classification, routing, or issue state updates."}
 	case containsAny(combined, "fix", "patch", "repair", "refactor", "swe", "code", "review") || containsAny(createdJoined, "create_pull_request_review_comment", "submit_pull_request_review"):
 		return &TaskDomainInfo{Name: "code_fix", Label: "Code Fix", Reason: "The workflow appears oriented toward code changes or pull request review."}

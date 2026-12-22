@@ -85,6 +85,9 @@ func developmentConnectorCredentialRows(registration workflow.ConnectorRegistrat
 		if oidc := registration.OIDCTokens[name]; oidc != nil {
 			row.Route, row.Reference = "GitHub OIDC", connectorConsoleText(oidc.Audience)
 		}
+		if azure := registration.AzureOIDC[name]; azure != nil {
+			row.Route, row.Reference = "Azure OIDC", connectorConsoleText(azure.ClientID)
+		}
 		rows = append(rows, row)
 	}
 	if phase == "" || phase == "safe-output" {
@@ -110,7 +113,7 @@ func writeConnectorCredentialGuidance(text *strings.Builder, registration workfl
 		case "token":
 			writeConnectorTokenGuidance(text, row.Reference)
 		case "unconfigured":
-			text.WriteString("  Configure this credential's token.secret NAME, github-app, or github-oidc route in the declaration.\n")
+			text.WriteString("  Configure this credential's token.secret NAME, github-app, github-oidc, or azure-oidc route in the declaration.\n")
 			text.WriteString("  Use its normal import-schema bindings with --input name=JSON when the route is parameterized.\n")
 		case "trusted input":
 			fmt.Fprintf(text, "  Fixed host-owned resource input, not an authentication token: gh secret set %s\n", row.Reference) //nolint:fprintferrorunchecked // strings.Builder cannot fail.
@@ -137,6 +140,16 @@ func writeConnectorCredentialGuidance(text *strings.Builder, registration workfl
 			fmt.Fprintf(text, "  Configure provider trust for GitHub Actions OIDC and exact audience %q.\n", row.Reference) //nolint:fprintferrorunchecked // strings.Builder cannot fail.
 			text.WriteString("  The workflow's selected phase needs id-token: write. No static token secret provisions this route.\n")
 			text.WriteString("  Local read tests cannot acquire GitHub Actions identity; a token environment fallback is not accepted.\n")
+		case "Azure OIDC":
+			azure := registration.AzureOIDC[row.Credential]
+			if azure.AgentID != "" {
+				fmt.Fprintf(text, "  Entra tenant: %s; agent identity blueprint: %s; agent identity: %s; scope: %s.\n", connectorConsoleText(azure.TenantID), row.Reference, connectorConsoleText(azure.AgentID), connectorConsoleText(azure.Scope)) //nolint:fprintferrorunchecked // strings.Builder cannot fail.
+				text.WriteString("  Configure GitHub Actions federation on the blueprint only. Grant resource access (Azure RBAC, API permissions) to the agent identity, not the blueprint.\n")
+			} else {
+				fmt.Fprintf(text, "  Entra tenant: %s; application client: %s; scope: %s.\n", connectorConsoleText(azure.TenantID), row.Reference, connectorConsoleText(azure.Scope)) //nolint:fprintferrorunchecked // strings.Builder cannot fail.
+				text.WriteString("  Configure GitHub Actions federation and grant the Entra application only the access required for this phase.\n")
+			}
+			text.WriteString("  Token exchange requires id-token: write on the selected job and runs outside the agent. No static token secret provisions this route.\n")
 		}
 	}
 }
@@ -187,11 +200,20 @@ func writeConnectorDevelopmentCapabilities(text *strings.Builder, registration w
 			fmt.Fprintf(text, "    --args field %s: %s (%s)\n", input, inputs[input].Type, required) //nolint:fprintferrorunchecked // strings.Builder cannot fail.
 		}
 		for _, resource := range slices.Sorted(maps.Keys(resources)) {
-			fmt.Fprintf(text, "    --grant %s='[\"approved-id\"]' (exact constraint for %s)\n", resources[resource], resource) //nolint:fprintferrorunchecked // strings.Builder cannot fail.
+			fmt.Fprintf(text, "    --resource-grant %s='[\"approved-id\"]' (exact constraint for %s)\n", resources[resource], resource) //nolint:fprintferrorunchecked // strings.Builder cannot fail.
 		}
 	}
 	if registration.Spec == nil {
 		return
+	}
+	if phase == "" || phase == "inference" {
+		for _, name := range slices.Sorted(maps.Keys(registration.Spec.Inference)) {
+			profile := registration.Spec.Inference[name]
+			fmt.Fprintf(text, "  inference %s (%s); select engine.inference with connector, profile and an exact model from resources.%s.\n", name, profile.Protocol, profile.Models) //nolint:fprintferrorunchecked // strings.Builder cannot fail.
+		}
+		if len(registration.Spec.Inference) != 0 {
+			text.WriteString("  Inference is compiler configuration, not a callable tool. Validate a consumer with gh aw compile --strict --no-emit.\n")
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(registration.Spec.MCP)) {
 		op := registration.Spec.MCP[name]
@@ -235,7 +257,7 @@ func writeConnectorLookupCapabilities(text *strings.Builder, name, capabilityPha
 		}
 	}
 	for _, resource := range slices.Sorted(maps.Keys(grants)) {
-		fmt.Fprintf(text, "    --grant %s='[\"approved-id\"]' (conditional lookup grant, independent of canonical grants)\n", resource) //nolint:fprintferrorunchecked // strings.Builder cannot fail.
+		fmt.Fprintf(text, "    --resource-grant %s='[\"approved-id\"]' (conditional lookup grant, independent of canonical grants)\n", resource) //nolint:fprintferrorunchecked // strings.Builder cannot fail.
 	}
 	text.WriteString("    Staging keeps aliases unresolved and makes no lookup requests.\n")
 }

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
 
 type piSessionConfig struct {
@@ -18,19 +20,20 @@ type piSessionConfig struct {
 	Export  bool   `json:"export"`
 }
 
-func piSessionSettings(data *WorkflowData) piSessionConfig {
+func piSessionSettings(input engineInput) piSessionConfig {
+	data := engineSettings(input)
 	var parsed struct {
 		Session piSessionConfig `json:"session"`
 	}
-	if data != nil && data.EngineConfig != nil && data.EngineConfig.Config != "" {
-		if err := json.Unmarshal([]byte(data.EngineConfig.Config), &parsed); err != nil { //nolint:jsonunmarshalbytesconversion // Small configuration requires whole-document validation.
+	if data != nil && data.EngineConfig() != nil && data.EngineConfig().Config != "" {
+		if err := json.Unmarshal([]byte(data.EngineConfig().Config), &parsed); err != nil { //nolint:jsonunmarshalbytesconversion // Small configuration requires whole-document validation.
 			panic(fmt.Sprintf("BUG: invalid validated Pi configuration: %v", err))
 		}
 	}
 	return parsed.Session
 }
 
-func piToolPolicyJSON(data *WorkflowData) string {
+func piToolPolicyJSON(data *EngineRun) string {
 	policy := make(map[string]any)
 	if data != nil {
 		// Mounted MCP CLIs (for example github and safeoutputs) must stay executable
@@ -41,7 +44,7 @@ func piToolPolicyJSON(data *WorkflowData) string {
 				policy[name] = value
 			}
 		}
-		if data.BashDisabled {
+		if data.EffectiveTools().BashDisabled {
 			policy["bash"] = false
 		}
 	}
@@ -53,15 +56,15 @@ func piToolPolicyJSON(data *WorkflowData) string {
 }
 
 func (c *Compiler) validatePiEngineConfig(data *WorkflowData) error {
-	if data == nil || data.EngineConfig == nil || data.EngineConfig.ID != string(constants.PiEngine) {
+	if data == nil || data.Engine == nil || data.Engine.ID != string(constants.PiEngine) {
 		return nil
 	}
-	config := data.EngineConfig
+	config := data.Engine
 	if isModelRoutingEnabled(data) && config.Driver != "" && config.Driver != "pi_agent_core_driver.cjs" && config.Driver != "pi_rpc_driver.cjs" {
 		return errors.New("engine.model-routing requires the built-in Pi CLI, SDK, or RPC driver")
 	}
 	if config.Driver != "" && config.Driver != "pi_agent_core_driver.cjs" && config.Driver != "pi_rpc_driver.cjs" &&
-		(data.BashDisabled || HasBashExplicitRestriction(data.Tools) || data.Tools["edit"] == false) {
+		(data.EffectiveTools().BashDisabled || data.EffectiveTools().Bash.Restricted() || data.Tools.IsDisabled("edit")) {
 		return errors.New("engine 'pi' tool restrictions require the built-in CLI, SDK, or RPC driver; custom drivers must implement their own tool policy")
 	}
 	if config.Driver == "pi_agent_core_driver.cjs" && len(config.Args) > 0 {
@@ -69,10 +72,10 @@ func (c *Compiler) validatePiEngineConfig(data *WorkflowData) error {
 	}
 	provider := piConfiguredProvider(data)
 	if !slices.Contains([]string{"github-copilot", "anthropic", "openai", "google"}, provider) &&
-		isFirewallEnabled(data) && config.LLMProvider == "" {
+		workflowFirewallEnabled(data) && config.LLMProvider == "" {
 		return fmt.Errorf("engine 'pi' provider %q has no credential-isolated AWF route; configure engine.model-provider and a compatible custom API target, or explicitly disable the agent sandbox for native provider authentication", provider)
 	}
-	if config.Version != "" && config.Version != "latest" && !isExpression(config.Version) &&
+	if config.Version != "" && config.Version != "latest" && !conditions.IsExpression(config.Version) &&
 		!versionAtLeast(config.Version, string(constants.DefaultPiVersion), "1.0.0") {
 		return errors.New("engine 'pi' requires version 1.0.0 or newer for native MCP and session extensions; update engine.version or omit it")
 	}
@@ -131,16 +134,16 @@ func validatePiSessionConfig(raw json.RawMessage) error {
 	if session.ID != "" && session.Resume != "" {
 		return errors.New("engine.config.session for Pi cannot combine id and resume")
 	}
-	if slices.ContainsFunc([]string{session.ID, session.Resume, session.Fork}, containsExpression) {
+	if slices.ContainsFunc([]string{session.ID, session.Resume, session.Fork}, conditions.ContainsExpression) {
 		return errors.New("engine 'pi' session identifiers and paths must be literal values, not GitHub Actions expressions")
 	}
 	return nil
 }
 
-func piRuntimeConfigJSON(data *WorkflowData) string {
+func piRuntimeConfigJSON(data *EngineRun) string {
 	config := make(map[string]json.RawMessage)
-	if data.EngineConfig != nil && data.EngineConfig.Config != "" {
-		if err := json.Unmarshal([]byte(data.EngineConfig.Config), &config); err != nil || config == nil { //nolint:jsonunmarshalbytesconversion // Small configuration requires whole-document validation.
+	if data.EngineConfig() != nil && data.EngineConfig().Config != "" {
+		if err := json.Unmarshal([]byte(data.EngineConfig().Config), &config); err != nil || config == nil { //nolint:jsonunmarshalbytesconversion // Small configuration requires whole-document validation.
 			panic(fmt.Sprintf("BUG: invalid validated Pi configuration: %v", err))
 		}
 	}
@@ -165,49 +168,69 @@ func piRuntimeConfigJSON(data *WorkflowData) string {
 	return string(encoded)
 }
 
-func (e *PiEngine) applyPiConfigEnv(env map[string]string, data *WorkflowData) {
+func (e *PiEngine) applyPiConfigEnv(env map[string]string, data *EngineRun) {
 	env["GH_AW_PI_CONFIG"] = piRuntimeConfigJSON(data)
 	applyModelAliasOverridesEnv(env, "GH_AW_PI_MODEL_ALIASES", data)
-	childData := *data
-	if data.EngineConfig != nil {
-		childConfig := *data.EngineConfig
-		childConfig.Config = ""
-		childConfig.Args = nil
-		childConfig.Durable = nil
-		childData.EngineConfig = &childConfig
+	applyModelCatalogEnv(env, data)
+	env["GH_AW_PI_SUBAGENT_ARGS"] = encodePiArgs(e.buildPiArgs(data.ForSubagent()))
+	if conditions.IsExpression(systemPromptMode(data)) && data.PromptIsolation() == piLazyNativeSkillsIsolation {
+		env["GH_AW_PI_LAZY_SUBAGENT_ARGS"] = encodePiArgs(piLazyNativeSkillArgs())
 	}
-	childArgs, err := json.Marshal(e.buildPiArgs(&childData))
-	if err != nil {
-		panic(fmt.Sprintf("BUG: cannot encode Pi sub-agent arguments: %v", err))
-	}
-	env["GH_AW_PI_SUBAGENT_ARGS"] = string(childArgs)
 	env["GH_AW_PI_TOOL_BUDGET_DIR"] = constants.TmpPiAgentDir + "/tool-budget"
-	if data.EngineConfig == nil {
+	if data.EngineConfig() == nil {
 		return
 	}
-	config := data.EngineConfig
+	config := data.EngineConfig()
+	if config.Durable != nil && config.Driver == "pi_agent_core_driver.cjs" {
+		env["GH_AW_PI_DRIVER"] = config.Driver
+	}
 	env["GH_AW_PI_BARE"] = strconv.FormatBool(config.Bare)
 	if config.Command != "" {
 		env["GH_AW_PI_COMMAND"] = config.Command
 	}
-	if config.Driver == "pi_rpc_driver.cjs" {
-		encoded, err := json.Marshal(e.buildPiArgs(data))
-		if err != nil {
-			panic(fmt.Sprintf("BUG: cannot encode Pi RPC arguments: %v", err))
-		}
-		env["GH_AW_PI_ARGS"] = string(encoded)
+	routed := isModelRoutingEnabled(data)
+	overrides := piModelOverrides(config.Args)
+	if routed && len(overrides) > 0 {
+		// The routed CLI and RPC driver must never receive these as launch arguments.
+		env["GH_AW_PI_BASELINE_ARGS"] = encodePiArgs(overrides)
+	}
+	if config.Driver == "pi_rpc_driver.cjs" || (!routed && len(overrides) > 0) {
+		env["GH_AW_PI_ARGS"] = encodePiArgs(e.buildPiArgs(data))
 	}
 }
 
-func applyPiToolPolicyEnv(env map[string]string, data *WorkflowData) {
+func encodePiArgs(args []string) string {
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		panic(fmt.Sprintf("BUG: cannot encode Pi arguments: %v", err))
+	}
+	return string(encoded)
+}
+
+func piModelOverrides(args []string) []string {
+	flags, _ := splitPiArgsAtDoubleDash(args)
+	var overrides []string
+	for i := 0; i < len(flags); i++ {
+		key, _, inline := strings.Cut(flags[i], "=")
+		if key == "--thinking" || key == "--model" || key == "-m" {
+			overrides = append(overrides, flags[i])
+			if !inline && i+1 < len(flags) {
+				i++
+				overrides = append(overrides, flags[i])
+			}
+		} else if piValueFlags[flags[i]] {
+			i++
+		}
+	}
+	return overrides
+}
+
+func applyPiToolPolicyEnv(env map[string]string, data *EngineRun) {
 	env["GH_AW_PI_TOOL_POLICY"] = piToolPolicyJSON(data)
-	if data.EngineConfig == nil {
-		return
+	if data.Budgets().MaxToolCalls != "" {
+		env["GH_AW_MAX_TOOL_CALLS"] = data.Budgets().MaxToolCalls
 	}
-	if data.EngineConfig.MaxToolCalls != "" {
-		env["GH_AW_MAX_TOOL_CALLS"] = data.EngineConfig.MaxToolCalls
-	}
-	if data.EngineConfig.MaxToolDenials != "" {
-		env["GH_AW_MAX_TOOL_DENIALS"] = data.EngineConfig.MaxToolDenials
+	if data.Budgets().MaxToolDenials != "" {
+		env["GH_AW_MAX_TOOL_DENIALS"] = data.Budgets().MaxToolDenials
 	}
 }

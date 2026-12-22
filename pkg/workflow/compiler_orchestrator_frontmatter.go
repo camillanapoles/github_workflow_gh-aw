@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/workflow/aw"
+	"github.com/github/gh-aw/pkg/workflow/feature/skills"
 )
 
 var orchestratorFrontmatterLog = logger.New("workflow:compiler_orchestrator_frontmatter")
@@ -24,6 +24,8 @@ type frontmatterParseResult struct {
 	markdownDir              string
 	isSharedWorkflow         bool
 	document                 *aw.Document
+	skills                   skills.Config
+	schedules                scheduleAnnotations
 	// isRedirectOnly is true when the file has a redirect field but no 'on' trigger.
 	// Such files are redirect-only placeholders that point to a workflow's new location.
 	isRedirectOnly bool
@@ -45,7 +47,7 @@ func (c *Compiler) validateEngineBeforeSchema(
 	result *parser.FrontmatterResult,
 	frontmatterForValidation map[string]any,
 ) error {
-	engineValue, ok := frontmatterForValidation["engine"].(string)
+	engineValue, ok := decodeStringEngineName(frontmatterForValidation)
 	// Keep the empty-string default-engine behavior, but let whitespace-only values
 	// fall through to getAgenticEngine so they surface as invalid engine typos.
 	if !ok || engineValue == "" {
@@ -99,13 +101,14 @@ func (c *Compiler) parseFrontmatterSection(markdownPath string) (*frontmatterPar
 	}
 
 	// Preprocess schedule fields to convert human-friendly format to cron expressions
-	if err := c.preprocessScheduleFields(result.Frontmatter, cleanPath, contentString); err != nil {
+	schedules, err := c.preprocessScheduleFields(result.Frontmatter, cleanPath, contentString)
+	if err != nil {
 		orchestratorFrontmatterLog.Printf("Schedule preprocessing failed: %v", err)
 		return nil, err
 	}
-	onValue, hasOnField := result.Frontmatter["on"]
-	isMain := parser.HasConnectorTriggers(result.Frontmatter) || (hasOnField && !parser.IsImportSafeSharedWorkflowOn(onValue))
-	if err := c.normalizeWorkflowConnectors(result, cleanPath, contentString, isMain && result.Markdown != ""); err != nil {
+	// Normalize connector syntax on the cloned frontmatter before the native
+	// schema sees it, without modifying the authored source.
+	if err := c.normalizeWorkflowConnectors(result, cleanPath, contentString, isMainWorkflowFrontmatter(result.Frontmatter) && result.Markdown != ""); err != nil {
 		return nil, err
 	}
 
@@ -125,7 +128,8 @@ func (c *Compiler) parseFrontmatterSection(markdownPath string) (*frontmatterPar
 		return sharedResult, nil
 	}
 
-	if err := c.validateMainWorkflowFrontmatter(cleanPath, content, result, frontmatterForValidation); err != nil {
+	skillsCfg, err := c.validateMainWorkflowFrontmatter(cleanPath, content, result, frontmatterForValidation)
+	if err != nil {
 		return nil, err
 	}
 
@@ -133,6 +137,8 @@ func (c *Compiler) parseFrontmatterSection(markdownPath string) (*frontmatterPar
 
 	parsed := createFrontmatterParseResult(cleanPath, content, result, frontmatterForValidation)
 	parsed.document = document
+	parsed.skills = skillsCfg
+	parsed.schedules = schedules
 	return parsed, nil
 }
 
@@ -154,7 +160,7 @@ func (c *Compiler) readAndParseFrontmatter(markdownPath string) (string, []byte,
 
 	// Parse frontmatter and markdown
 	orchestratorFrontmatterLog.Printf("Parsing frontmatter from file: %s", cleanPath)
-	document, err := aw.Parse(contentString)
+	document, err := aw.Parse(contentString, parser.WithFrontmatterImports(filepath.Dir(cleanPath), c.getSharedImportCache()))
 	if err != nil {
 		orchestratorFrontmatterLog.Printf("Frontmatter extraction failed: %v", err)
 		return "", nil, "", nil, nil, c.createFrontmatterError(cleanPath, contentString, err, 2)
@@ -185,13 +191,9 @@ func (c *Compiler) parseSharedOrRedirectWorkflow(
 	// They occur when `gh aw add` downloads a workflow that has been moved but the redirect
 	// was not resolved to the full content during download.
 	if !hasOnField {
-		if redirectVal, hasRedirect := frontmatterForValidation["redirect"]; hasRedirect {
-			if redirectStr, ok := redirectVal.(string); ok {
-				if redirectTarget := strings.TrimSpace(redirectStr); redirectTarget != "" {
-					detectionLog.Printf("Redirect-only workflow detected: redirect=%s", redirectTarget)
-					return createFrontmatterParseResult(cleanPath, content, result, frontmatterForValidation, withRedirectOnly(redirectTarget)), true, nil
-				}
-			}
+		if redirectTarget := decodeFrontmatterRedirect(frontmatterForValidation); redirectTarget != "" {
+			detectionLog.Printf("Redirect-only workflow detected: redirect=%s", redirectTarget)
+			return createFrontmatterParseResult(cleanPath, content, result, frontmatterForValidation, withRedirectOnly(redirectTarget)), true, nil
 		}
 	}
 
@@ -211,82 +213,79 @@ func (c *Compiler) validateMainWorkflowFrontmatter(
 	content []byte,
 	result *parser.FrontmatterResult,
 	frontmatterForValidation map[string]any,
-) error {
+) (skills.Config, error) {
 	// For main workflows (with 'on' field), markdown content is required
 	if result.Markdown == "" {
 		orchestratorFrontmatterLog.Print("No markdown content found for main workflow")
-		return errors.New("no markdown content found")
+		return skills.Config{}, errors.New("no markdown content found")
 	}
 
 	if err := c.validateEngineBeforeSchema(cleanPath, content, result, frontmatterForValidation); err != nil {
 		orchestratorFrontmatterLog.Printf("String engine pre-validation failed: %v", err)
-		return err
+		return skills.Config{}, err
 	}
 
-	if err := c.validateMainWorkflowSchemaAndEventFilters(cleanPath, frontmatterForValidation); err != nil {
-		return err
+	skillsCfg, err := c.validateMainWorkflowSchemaAndEventFilters(cleanPath, frontmatterForValidation)
+	if err != nil {
+		return skills.Config{}, err
 	}
 	if err := c.validateMainWorkflowMarkdownConstraints(result.Markdown); err != nil {
-		return err
+		return skills.Config{}, err
 	}
 
 	c.emitMainWorkflowWarnings(cleanPath, result.Markdown)
-	return nil
+	return skillsCfg, nil
 }
 
-func (c *Compiler) validateMainWorkflowSchemaAndEventFilters(cleanPath string, frontmatterForValidation map[string]any) error {
+func (c *Compiler) validateMainWorkflowSchemaAndEventFilters(cleanPath string, frontmatterForValidation map[string]any) (skills.Config, error) {
 	// Validate main workflow frontmatter contains only expected entries
 	orchestratorFrontmatterLog.Printf("Validating main workflow frontmatter schema")
 	if err := parser.ValidateMainWorkflowFrontmatterWithSchemaAndLocation(frontmatterForValidation, cleanPath); err != nil {
 		orchestratorFrontmatterLog.Printf("Main workflow frontmatter validation failed: %v", err)
-		return err
+		return skills.Config{}, err
 	}
-	if err := validateFrontmatterSkills(frontmatterForValidation); err != nil {
+	skillsCfg, err := decodeSection(frontmatterForValidation, skills.FieldName, skills.Decode)
+	if err != nil {
 		orchestratorFrontmatterLog.Printf("Skills frontmatter validation failed: %v", err)
-		return err
-	}
-	if err := validateFrontmatterPlugins(frontmatterForValidation); err != nil {
-		orchestratorFrontmatterLog.Printf("Plugins frontmatter validation failed: %v", err)
-		return err
+		return skills.Config{}, err
 	}
 
 	// Validate event filter mutual exclusivity (branches/branches-ignore, paths/paths-ignore)
 	if err := ValidateEventFilters(frontmatterForValidation); err != nil {
 		orchestratorFrontmatterLog.Printf("Event filter validation failed: %v", err)
-		return err
+		return skills.Config{}, err
 	}
 
 	// Validate that push triggers are scoped to specific branches or tags to prevent fan-out.
 	// In strict mode this is an error; in non-strict mode it is downgraded to a warning.
 	if err := ValidatePushBranchScope(frontmatterForValidation); err != nil {
-		if c.effectiveStrictMode(frontmatterForValidation) {
+		if c.resolveMainStrictMode(frontmatterForValidation) {
 			orchestratorFrontmatterLog.Printf("Push branch/tag scope validation failed: %v", err)
-			return err
+			return skills.Config{}, err
 		}
 		orchestratorFrontmatterLog.Printf("Push branch/tag scope warning (non-strict mode): %v", err)
-		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(err.Error()))
-		c.IncrementWarningCount()
+		c.emitCountedWarning(console.FormatWarningMessage(err.Error()))
 	}
 
 	// Validate event type names in the 'on:' section for potential typos
 	if err := ValidateEventTypes(frontmatterForValidation); err != nil {
 		orchestratorFrontmatterLog.Printf("Event type validation failed: %v", err)
-		return err
+		return skills.Config{}, err
 	}
 
 	// Validate glob pattern syntax in event filters (branches, tags, paths, etc.)
 	if err := ValidateGlobPatterns(frontmatterForValidation); err != nil {
 		orchestratorFrontmatterLog.Printf("Glob pattern validation failed: %v", err)
-		return err
+		return skills.Config{}, err
 	}
 
 	// Validate that the runs-on field does not specify unsupported runner types (e.g. macOS)
 	if err := validateRunsOn(frontmatterForValidation, cleanPath); err != nil {
 		orchestratorFrontmatterLog.Printf("runs-on validation failed: %v", err)
-		return err
+		return skills.Config{}, err
 	}
 
-	return nil
+	return skillsCfg, nil
 }
 
 func (c *Compiler) validateMainWorkflowMarkdownConstraints(markdown string) error {
@@ -311,16 +310,14 @@ func (c *Compiler) emitMainWorkflowWarnings(cleanPath, markdown string) {
 	// the compiler converts double quotes to single quotes automatically — but authors
 	// should fix the source to use single quotes to keep it consistent with the output.
 	for _, w := range detectDoubleQuotedExperimentComparisons(markdown) {
-		fmt.Fprintln(os.Stderr, formatCompilerMessage(cleanPath, "warning", w))
-		c.IncrementWarningCount()
+		c.emitCountedWarning(formatCompilerMessage(cleanPath, "warning", w))
 	}
 
 	// Warn when template separators are embedded in the middle of a line.
 	// Keeping separators on their own lines improves compatibility with the
 	// template renderer and avoids brittle inline condition blocks.
 	for _, w := range detectMidlineTemplateSeparators(markdown) {
-		fmt.Fprintln(os.Stderr, formatCompilerMessage(cleanPath, "warning", w))
-		c.IncrementWarningCount()
+		c.emitCountedWarning(formatCompilerMessage(cleanPath, "warning", w))
 	}
 }
 

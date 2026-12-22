@@ -7,10 +7,11 @@ import (
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
-	"github.com/github/gh-aw/pkg/typeutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
-func (c *Compiler) applyBuiltinJobPreSteps(data *WorkflowData) error {
+func (c *compilation) applyBuiltinJobPreSteps(jobs *JobManager, data *WorkflowData) error {
 	if data == nil || data.Jobs == nil {
 		return nil
 	}
@@ -42,8 +43,17 @@ func (c *Compiler) applyBuiltinJobPreSteps(data *WorkflowData) error {
 		if err := validateRestrictedBuiltinSteps(jobName, targetJobName, hasSteps); err != nil {
 			return err
 		}
+		if isBuiltinJobName(targetJobName) {
+			for _, field := range []string{"setup-steps", "pre-steps", "steps"} {
+				if steps, ok := configMap[field].([]any); ok {
+					if err := validateNoSandboxedRunSteps(fmt.Sprintf("jobs.%s.%s", jobName, field), steps); err != nil {
+						return err
+					}
+				}
+			}
+		}
 
-		job, exists := c.jobManager.GetJob(targetJobName)
+		job, exists := jobs.GetJob(targetJobName)
 		if !exists {
 			continue
 		}
@@ -62,9 +72,19 @@ func (c *Compiler) applyBuiltinJobPreSteps(data *WorkflowData) error {
 			ensureBuiltinSetupContentsRead(job)
 		}
 
-		job.Steps = insertActivationStepsBeforeArtifactStaging(targetJobName, job.Steps, regularSteps)
-		job.Steps = insertPreStepsAtEarliestBoundary(job.Steps, preSteps, targetJobName == string(constants.ActivationJobName) && data.AdmissionEnabled)
-		job.Steps = insertSetupStepsAtStart(job.Steps, setupSteps)
+		if len(preSteps) > 0 {
+			if err := job.steps.Fill(job.Name, builtinPreStepsSlot, preSteps); err != nil {
+				return err
+			}
+		}
+		if len(regularSteps) > 0 {
+			if err := job.steps.Fill(job.Name, activationContentSlot, regularSteps); err != nil {
+				return err
+			}
+		}
+		if err := job.steps.Insert(job.Name, 0, setupSteps); err != nil {
+			return err
+		}
 		compilerJobsLog.Printf("Inserted %d setup-step(s), %d pre-step(s), and %d step(s) into built-in job '%s'", len(setupSteps), len(preSteps), len(regularSteps), targetJobName)
 	}
 
@@ -72,6 +92,9 @@ func (c *Compiler) applyBuiltinJobPreSteps(data *WorkflowData) error {
 }
 
 func validateCompilerOwnedJobCustomization(jobName string, data *WorkflowData) error {
+	if jobName == structuralDiffsJobName {
+		return errors.New("jobs.structural_diffs is compiler-owned and cannot be customized; configure tools.lsp instead")
+	}
 	if jobName == string(constants.ReportExperimentsJobName) && usesExperimentsBroker(data) {
 		return errors.New("jobs.report_experiments is compiler-owned and cannot be customized; configure experiments.storage instead")
 	}
@@ -82,10 +105,8 @@ func validateCompilerOwnedJobCustomization(jobName string, data *WorkflowData) e
 }
 
 func ensureBuiltinSetupContentsRead(job *Job) {
-	permissions := NewPermissionsParser(job.Permissions).ToPermissions()
-	if _, exists := permissions.Get(PermissionContents); !exists {
-		permissions.Set(PermissionContents, PermissionRead)
-		job.Permissions = permissions.RenderToYAML()
+	if _, exists := job.Permissions.Get(PermissionContents); !exists {
+		job.ensurePermissions().Set(PermissionContents, PermissionRead)
 		compilerJobsLog.Printf("Granted contents: read to built-in job '%s' for checkout setup-step", job.Name)
 	}
 }
@@ -104,7 +125,7 @@ func setupStepsRequireContentsRead(steps []any) bool {
 	return false
 }
 
-func (c *Compiler) extractBuiltinJobPreSteps(jobName, targetJobName string, configMap map[string]any, data *WorkflowData, hasSetupSteps, hasPreSteps, hasSteps bool) ([]string, []string, []string, error) {
+func (c *compilation) extractBuiltinJobPreSteps(jobName, targetJobName string, configMap map[string]any, data *WorkflowData, hasSetupSteps, hasPreSteps, hasSteps bool) ([]string, []string, []string, error) {
 	setupSteps, err := c.extractOptionalBuiltinJobSteps("setup-steps", jobName, configMap, data, hasSetupSteps)
 	if err != nil {
 		return nil, nil, nil, err
@@ -120,7 +141,7 @@ func (c *Compiler) extractBuiltinJobPreSteps(jobName, targetJobName string, conf
 	return setupSteps, preSteps, regularSteps, nil
 }
 
-func (c *Compiler) extractOptionalBuiltinJobSteps(field, jobName string, configMap map[string]any, data *WorkflowData, enabled bool) ([]string, error) {
+func (c *compilation) extractOptionalBuiltinJobSteps(field, jobName string, configMap map[string]any, data *WorkflowData, enabled bool) ([]string, error) {
 	if !enabled {
 		return nil, nil
 	}
@@ -129,30 +150,6 @@ func (c *Compiler) extractOptionalBuiltinJobSteps(field, jobName string, configM
 		return nil, fmt.Errorf("%s for built-in job '%s' could not be processed: %w. Check that %s is an array of valid step objects", field, jobName, err, field)
 	}
 	return steps, nil
-}
-
-func insertActivationStepsBeforeArtifactStaging(jobName string, steps []string, activationSteps []string) []string {
-	if len(activationSteps) == 0 {
-		return steps
-	}
-	if jobName != string(constants.ActivationJobName) {
-		return steps
-	}
-
-	insertIdx := len(steps)
-	for i, step := range steps {
-		if strings.Contains(step, "name: "+constants.ActivationStageAmbientFoldersStepName) ||
-			strings.Contains(step, "name: "+constants.ActivationUploadArtifactStepName) {
-			insertIdx = i
-			break
-		}
-	}
-
-	result := make([]string, 0, typeutil.SafeAllocationCapacity(len(steps), len(activationSteps)))
-	result = append(result, steps[:insertIdx]...)
-	result = append(result, activationSteps...)
-	result = append(result, steps[insertIdx:]...)
-	return result
 }
 
 func normalizeBuiltinJobAlias(jobName string) string {
@@ -213,12 +210,12 @@ func extractBuiltinJobIfAugmentation(jobName string, configMap map[string]any) (
 // applyBuiltinJobAugmentations merges supported jobs.<built-in> fields into
 // compiler-generated jobs. needs entries are added additively; if conditions are combined
 // with compiler-generated conditions via logical AND.
-func (c *Compiler) applyBuiltinJobAugmentations(data *WorkflowData) error {
+func (c *compilerInputs) applyBuiltinJobAugmentations(jobs *JobManager, data *WorkflowData) error {
 	if data == nil || data.Jobs == nil {
 		return nil
 	}
 
-	allJobs := c.jobManager.GetAllJobs()
+	allJobs := jobs.GetAllJobs()
 	for configuredJobName, rawConfig := range data.Jobs {
 		if err := c.applyBuiltinJobAugmentation(configuredJobName, rawConfig, data, allJobs); err != nil {
 			return err
@@ -239,6 +236,13 @@ func parseBuiltinJobAugmentation(jobName, targetJobName string, rawConfig any) (
 	configMap, ok := rawConfig.(map[string]any)
 	if !ok {
 		return builtinJobAugmentation{}, nil, fmt.Errorf("jobs.%s expects an object, got %T. Example: jobs:\n  %s:\n    runs-on: ubuntu-latest", jobName, rawConfig, jobName)
+	}
+	for _, field := range []string{
+		"container", "services", "defaults", "snapshot", "cancel-timeout-minutes", "cache-mode",
+	} {
+		if _, ok := configMap[field]; ok {
+			return builtinJobAugmentation{}, nil, fmt.Errorf("jobs.%s.%s is not supported on built-in jobs; use a custom job", jobName, field)
+		}
 	}
 	needs, err := extractBuiltinJobNeedsAugmentation(jobName, configMap)
 	if err != nil {
@@ -266,7 +270,7 @@ func parseBuiltinJobAugmentation(jobName, targetJobName string, rawConfig any) (
 	}, configMap, nil
 }
 
-func (c *Compiler) applyBuiltinJobAugmentation(jobName string, rawConfig any, data *WorkflowData, allJobs map[string]*Job) error {
+func (c *compilerInputs) applyBuiltinJobAugmentation(jobName string, rawConfig any, data *WorkflowData, allJobs map[string]*Job) error {
 	if err := validateCompilerOwnedJobCustomization(jobName, data); err != nil {
 		return err
 	}
@@ -284,14 +288,24 @@ func (c *Compiler) applyBuiltinJobAugmentation(jobName string, rawConfig any, da
 	if len(augmentation.needs) == 0 && augmentation.ifCondition == "" && !augmentation.hasPermissions && !augmentation.hasTimeout && !augmentation.hasContinueOnError {
 		return nil
 	}
-	targetJob, exists := c.jobManager.GetJob(targetJobName)
+	targetJob, exists := allJobs[targetJobName]
 	if !exists {
 		return fmt.Errorf("jobs.%s requires an existing built-in job %q, but this workflow does not generate it. Add the corresponding trigger/feature, or rename the job", augmentedBuiltinJobField(jobName, targetJobName, augmentation), targetJobName)
 	}
-	if augmentation.hasPermissions {
-		if err := applyBuiltinJobPermissionsAugmentation(jobName, targetJobName, configMap, targetJob); err != nil {
-			return err
+	if augmentation.hasPermissions && configMap["permissions"] != nil {
+		perms := permissions.NewParserFromValue(configMap["permissions"]).ToPermissions()
+		if targetJob.AuthoredPermissions == nil {
+			targetJob.AuthoredPermissions = perms.Clone()
+		} else {
+			targetJob.AuthoredPermissions.Merge(perms)
 		}
+		if targetJobName == string(constants.ConclusionJobName) && conclusionIssueReportingDisabled(data) {
+			if level, ok := perms.Get(PermissionIssues); ok && level == PermissionWrite {
+				return fmt.Errorf("safe-outputs.report-issues: false is incompatible with jobs.%s.permissions issues: write; remove the permission or enable issue reporting", jobName)
+			}
+		}
+		targetJob.ensurePermissions().Merge(perms)
+		compilerJobsLog.Printf("Applied jobs.%s.permissions augmentation to %q", jobName, targetJobName)
 	}
 	if augmentation.hasTimeout {
 		if err := extractCustomJobTimeoutMinutes(targetJob, jobName, configMap); err != nil {
@@ -300,6 +314,9 @@ func (c *Compiler) applyBuiltinJobAugmentation(jobName string, rawConfig any, da
 	}
 	if augmentation.hasContinueOnError {
 		extractCustomJobContinueOnError(targetJob, configMap)
+		if targetJob.ContinueOnError != nil && *targetJob.ContinueOnError && data.SafeOutputs != nil && data.SafeOutputs.RequiresFreshReviewSnapshot() {
+			return errors.New("jobs.agent.continue-on-error: true is incompatible with require-fresh-snapshot: true because it can mask agent failures; remove jobs.agent.continue-on-error or set it to false")
+		}
 	}
 	return c.applyBuiltinJobNeedsAndIf(jobName, targetJobName, targetJob, data.Jobs, allJobs, augmentation)
 }
@@ -323,7 +340,7 @@ func augmentedBuiltinJobField(jobName, targetJobName string, augmentation builti
 	return targetJobName + ".permissions"
 }
 
-func (c *Compiler) applyBuiltinJobNeedsAndIf(jobName, targetJobName string, targetJob *Job, customJobs map[string]any, allJobs map[string]*Job, augmentation builtinJobAugmentation) error {
+func (c *compilerInputs) applyBuiltinJobNeedsAndIf(jobName, targetJobName string, targetJob *Job, customJobs map[string]any, allJobs map[string]*Job, augmentation builtinJobAugmentation) error {
 	normalizedNeeds, err := normalizeBuiltinJobAugmentationNeeds(jobName, targetJobName, augmentation.needs, allJobs)
 	if err != nil {
 		return err
@@ -370,32 +387,6 @@ func mergeJobNeeds(existing, added []string) []string {
 	return merged
 }
 
-// applyBuiltinJobPermissionsAugmentation merges user-declared jobs.<built-in>.permissions
-// into a compiler-generated built-in job (e.g. safe_outputs, conclusion). The merge is
-// additive: the compiler-computed permissions are preserved and the user's declared scopes
-// are added on top, with write overriding read. This ensures scopes such as id-token: write
-// that authors declare under jobs.*.permissions are retained in the compiled lock file rather
-// than being dropped by the minimal least-privilege permission computation.
-func applyBuiltinJobPermissionsAugmentation(configuredJobName, targetJobName string, configMap map[string]any, targetJob *Job) error {
-	permissionsValue, exists := configMap["permissions"]
-	if !exists || permissionsValue == nil {
-		return nil
-	}
-
-	userPermissions := NewPermissionsParserFromValue(permissionsValue).ToPermissions()
-	if userPermissions == nil {
-		return nil
-	}
-
-	// Start from the compiler-computed permissions already rendered on the job, then merge
-	// the user-declared permissions additively so no compiler-required scope is lost.
-	merged := NewPermissionsParser(targetJob.Permissions).ToPermissions()
-	merged.Merge(userPermissions)
-	targetJob.Permissions = merged.RenderToYAML()
-	compilerJobsLog.Printf("Applied jobs.%s.permissions augmentation to %q", configuredJobName, targetJobName)
-	return nil
-}
-
 // selectCompilerOwnedNeeds returns the prerequisites of a built-in job that the compiler owns,
 // i.e. the needs that are not custom jobs declared under top-level `jobs:`. Custom jobs are
 // auto-wired as prerequisites of built-in jobs but remain author-owned, so the author picks
@@ -423,7 +414,7 @@ func selectCompilerOwnedNeeds(needs []string, customJobs map[string]any) []strin
 // target job runs. This function makes those guards explicit so user-supplied status functions
 // cannot inadvertently (or intentionally) bypass them. User-supplied needs are intentionally
 // excluded: authors choose their own result semantics for setup jobs they own.
-func (c *Compiler) guardIfAgainstStatusFuncBypass(userCondition string, compilerNeeds []string) string {
+func (c *compilerInputs) guardIfAgainstStatusFuncBypass(userCondition string, compilerNeeds []string) string {
 	if len(compilerNeeds) == 0 {
 		return userCondition
 	}
@@ -432,17 +423,17 @@ func (c *Compiler) guardIfAgainstStatusFuncBypass(userCondition string, compiler
 	// failure() as single ExpressionNode literals, so AST-based containsStatusFunc cannot be used
 	// here. A substring check is sufficient since GitHub Actions has a fixed, well-known set of
 	// status functions and user-defined functions are not supported in the expression language.
-	bare := stripExpressionWrapper(userCondition)
+	bare := conditions.StripExpressionWrapper(userCondition)
 	if !ifExpressionContainsStatusFunc(bare) {
 		return userCondition
 	}
 
 	// Build explicit success guards for each compiler-owned prerequisite.
 	compilerJobsLog.Printf("Status function detected in user if condition; adding explicit success guards for compiler needs: %v", compilerNeeds)
-	combined := ConditionNode(&ExpressionNode{Expression: bare})
+	combined := conditions.ConditionNode(&conditions.ExpressionNode{Expression: bare})
 	for _, need := range compilerNeeds {
 		expression := fmt.Sprintf("needs.%s.result == 'success'", need)
-		guard := &ExpressionNode{Expression: expression}
+		guard := &conditions.ExpressionNode{Expression: expression}
 		combined = BuildAnd(combined, guard)
 	}
 	return RenderCondition(combined)

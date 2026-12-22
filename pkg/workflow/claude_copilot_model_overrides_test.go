@@ -17,7 +17,6 @@ import (
 func compileClaudeOverridesWorkflow(t *testing.T, frontmatter string) (string, string) {
 	t.Helper()
 	compiler := NewCompiler()
-	compiler.SetSkipValidation(true)
 	workflowPath := filepath.Join(t.TempDir(), "claude-overrides.md")
 	source := "---\non: workflow_dispatch\npermissions:\n  contents: read\n  copilot-requests: write\ncheckout: false\ntools:\n  github: false\n" +
 		frontmatter + "---\nCall noop once."
@@ -88,7 +87,7 @@ func TestClaudeCopilotThreatDetectionModelOverrides(t *testing.T) {
 		lock, _ := compileClaudeOverridesWorkflow(t, mainEngine+"safe-outputs:\n  noop:\n")
 		detection := extractJobSection(lock, "detection")
 		require.NotEmpty(t, detection)
-		assert.Contains(t, detection, "threat-detect --engine copilot")
+		assert.Contains(t, detection, "stage_threat_detection_runtime.cjs\" claude")
 		assert.NotContains(t, detection, "modelOverrides")
 		assert.NotContains(t, detection, claudeSettingsEnvVar)
 	})
@@ -97,18 +96,18 @@ func TestClaudeCopilotThreatDetectionModelOverrides(t *testing.T) {
 		lock, _ := compileClaudeOverridesWorkflow(t, mainEngine+claudeDetection)
 		detection := extractJobSection(lock, "detection")
 		require.NotEmpty(t, detection)
-		assert.Contains(t, detection, "threat-detect --engine claude")
+		assert.Contains(t, detection, "stage_threat_detection_runtime.cjs\" claude")
 		assert.NotContains(t, detection, claudeSettingsEnvVar)
 		assert.NotContains(t, detection, "modelOverrides")
 	})
 
-	t.Run("inline claude detector", func(t *testing.T) {
+	t.Run("deprecated flag claude detector", func(t *testing.T) {
 		lock, _ := compileClaudeOverridesWorkflow(t, mainEngine+"features:\n  gh-aw-detection: false\n"+claudeDetection)
 		detection := extractJobSection(lock, "detection")
 		require.NotEmpty(t, detection)
-		assert.NotContains(t, detection, "threat-detect --engine")
+		assert.Contains(t, detection, "stage_threat_detection_runtime.cjs\" claude")
 		assert.NotContains(t, detection, "--settings")
-		assert.Contains(t, detection, "claude_harness.cjs")
+		assert.NotContains(t, detection, "modelOverrides")
 	})
 }
 
@@ -124,18 +123,18 @@ func TestClaudeCopilotThreatDetectionSettingsArgs(t *testing.T) {
 			lock, _ := compileClaudeOverridesWorkflow(t, mainEngine+detection)
 			detectionJob := extractJobSection(lock, "detection")
 			require.NotEmpty(t, detectionJob)
-			assert.Contains(t, detectionJob, "threat-detect --engine claude")
+			assert.Contains(t, detectionJob, "stage_threat_detection_runtime.cjs\" claude")
 			assert.Contains(t, detectionJob, claudeSettingsEnvVar+": /tmp/custom-settings.json")
 			assert.NotContains(t, detectionJob, "modelOverrides")
 		})
 
-		t.Run("inline claude detector "+name, func(t *testing.T) {
+		t.Run("deprecated flag claude detector "+name, func(t *testing.T) {
 			lock, _ := compileClaudeOverridesWorkflow(t, mainEngine+"features:\n  gh-aw-detection: false\n"+detection)
 			detectionJob := extractJobSection(lock, "detection")
 			require.NotEmpty(t, detectionJob)
-			assert.NotContains(t, detectionJob, "threat-detect --engine")
+			assert.Contains(t, detectionJob, "stage_threat_detection_runtime.cjs\" claude")
 			assert.Contains(t, detectionJob, "/tmp/custom-settings.json")
-			assert.NotContains(t, detectionJob, claudeSettingsEnvVar)
+			assert.Contains(t, detectionJob, claudeSettingsEnvVar+": /tmp/custom-settings.json")
 			assert.NotContains(t, detectionJob, "modelOverrides")
 		})
 	}

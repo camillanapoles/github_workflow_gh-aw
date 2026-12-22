@@ -5,11 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"path"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/github/gh-aw/pkg/stringutil"
+	workqueueslice "github.com/github/gh-aw/pkg/workflow/feature/workqueue"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
+	"github.com/github/gh-aw/pkg/workqueue"
 )
 
 // WorkQueueMemoryConfig declares data preparation; installed Claim scope remains authoritative.
@@ -17,38 +23,45 @@ type WorkQueueMemoryConfig struct {
 	Name         string         `json:"name"`
 	Path         string         `json:"path"`
 	TargetRepo   string         `json:"target-repo"`
-	BaseRevision string         `json:"base-revision"`
+	BaseRevision string         `json:"base-revision,omitempty"`
 	BranchPrefix string         `json:"branch-prefix"`
 	MaxBytes     int            `json:"max-bytes"`
 	Schema       map[string]any `json:"schema"`
 }
 
+// workQueueMemoryPreparation is the configuration the generated script hands
+// to prepareMemorySnapshot. Fields stay in JSON key order, which compiled
+// lock files already use.
+type workQueueMemoryPreparation struct {
+	MaxBytes int            `json:"max_bytes"`
+	Path     string         `json:"path"`
+	Schema   map[string]any `json:"schema"`
+}
+
 func configureWorkQueueMemory(data *WorkflowData) error {
-	tool, ok := data.Tools["work-queue"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	raw, exists := tool["memory"]
-	if !exists {
+	if !data.EffectiveTools().WorkQueue.Enabled() || !data.EffectiveTools().WorkQueue.Config.HasMemory {
 		return nil
 	}
 	if !isWorkQueueWorker(data) {
 		return errors.New("tools.work-queue.memory requires a declared work-queue worker")
 	}
-	config, err := parseWorkQueueMemory(raw)
+	config, err := parseWorkQueueMemory(data.EffectiveTools().WorkQueue.Config.RawMemory)
 	if err != nil {
 		return err
 	}
-	if data.SafeOutputs == nil {
-		data.SafeOutputs = &SafeOutputsConfig{WorkQueueEnabled: true}
-	}
 	outputs := data.SafeOutputs
-	for _, name := range []string{"noop", "constructor", "prototype", "work_queue_read", "work_queue_explain", "work_queue_submit", "work_queue_dispatch_next", "work_queue_claim_finish"} {
-		if config.Name == name {
-			return fmt.Errorf("tools.work-queue.memory.name: %q is reserved", name)
-		}
+	if outputs == nil {
+		outputs = &SafeOutputsConfig{WorkQueueEnabled: true}
+	} else {
+		// Validation adds generated entries even for directly constructed workflows.
+		outputs = new(*outputs)
+		outputs.Scripts = maps.Clone(outputs.Scripts)
+		outputs.ClaimAdapters = maps.Clone(outputs.ClaimAdapters)
 	}
-	if _, builtin := handlerRegistry[config.Name]; builtin {
+	if workqueueslice.IsReservedToolName(config.Name) || slices.Contains([]string{"noop", "request_continuation", "constructor", "prototype"}, config.Name) {
+		return fmt.Errorf("tools.work-queue.memory.name: %q is reserved", config.Name)
+	}
+	if safeoutputs.IsHandlerTool(config.Name) || config.Name == safeoutputs.ReportIncompleteIssueHandlerName {
 		return fmt.Errorf("tools.work-queue.memory.name: %q conflicts with a built-in output", config.Name)
 	}
 	script, adapter, err := buildWorkQueueMemoryPreparation(config)
@@ -66,6 +79,7 @@ func configureWorkQueueMemory(data *WorkflowData) error {
 	}
 	outputs.Scripts[config.Name] = script
 	outputs.ClaimAdapters[config.Name] = adapter
+	data.SafeOutputs = outputs
 	return nil
 }
 
@@ -74,7 +88,8 @@ func buildWorkQueueMemoryPreparation(config *WorkQueueMemoryConfig) (*SafeScript
 	if err != nil {
 		return nil, nil, fmt.Errorf("tools.work-queue.memory: %w", err)
 	}
-	preparation, err := json.Marshal(map[string]any{"path": config.Path, "max_bytes": config.MaxBytes, "schema": config.Schema})
+	preparation, err := json.Marshal(workQueueMemoryPreparation{MaxBytes: config.MaxBytes, Path: config.Path, Schema: config.Schema})
+
 	if err != nil {
 		return nil, nil, fmt.Errorf("tools.work-queue.memory: %w", err)
 	}
@@ -85,17 +100,24 @@ func buildWorkQueueMemoryPreparation(config *WorkQueueMemoryConfig) (*SafeScript
 	script := &SafeScriptConfig{
 		Description:      "Prepare one schema-validated immutable memory snapshot for this Claim",
 		Inputs:           map[string]*InputDefinition{"memory": {Type: "object", Required: true, Description: "Structured memory data conforming to the configured schema"}},
-		Script:           `return require("./work_queue_memory.cjs").prepareMemorySnapshot(item, JSON.parse(` + string(literal) + `));`,
+		Script:           `return require("./work_queue_client.cjs").prepareMemorySnapshot(item, JSON.parse(` + string(literal) + `));`,
 		MemorySchema:     config.Schema,
 		MemoryDefinition: string(encoded),
 		Max:              1,
 	}
-	adapter := &WorkQueueClaimAdapter{
+	return script, workQueueMemoryAdapter(config), nil
+}
+
+func workQueueMemoryAdapter(config *WorkQueueMemoryConfig) *WorkQueueClaimAdapter {
+	tree := &WorkQueueGitTree{BaseRevision: config.BaseRevision, BranchPrefix: config.BranchPrefix}
+	if config.BaseRevision == "" {
+		tree.OrphanMemoryPath = config.Path
+	}
+	return &WorkQueueClaimAdapter{
 		Mode: "script", EffectType: "git_tree", TargetRepo: config.TargetRepo,
 		FieldMap: map[string]string{"files": "files"},
-		GitTree:  &WorkQueueGitTree{BaseRevision: config.BaseRevision, BranchPrefix: config.BranchPrefix},
+		GitTree:  tree,
 	}
-	return script, adapter, nil
 }
 
 func validateWorkQueueMemoryConflicts(outputs *SafeOutputsConfig, name string, script *SafeScriptConfig, adapter *WorkQueueClaimAdapter) error {
@@ -161,6 +183,12 @@ func parseWorkQueueMemory(raw any) (*WorkQueueMemoryConfig, error) {
 	if err := decoder.Decode(config); err != nil {
 		return nil, fmt.Errorf("tools.work-queue.memory: %w", err)
 	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, errors.New("tools.work-queue.memory must be a single JSON object")
+	}
+	if _, exists := fields["base-revision"]; exists && !workqueue.GitRevisionPattern.MatchString(config.BaseRevision) {
+		return nil, errors.New("tools.work-queue.memory.base-revision requires an immutable commit SHA; omit it for a parentless snapshot")
+	}
 	for _, field := range []string{"name", "max-bytes"} {
 		if value, exists := fields[field]; exists && value == nil {
 			return nil, fmt.Errorf("tools.work-queue.memory.%s cannot be null; omit the field to use its default", field)
@@ -169,7 +197,7 @@ func parseWorkQueueMemory(raw any) (*WorkQueueMemoryConfig, error) {
 	if strings.Contains(string(encoded), "${{") {
 		return nil, errors.New("tools.work-queue.memory requires literal configuration without GitHub expressions")
 	}
-	if !workQueueAdapterNamePattern.MatchString(config.Name) || len(config.Name) > 64 {
+	if !workqueue.GraphQLNamePattern.MatchString(config.Name) || len(config.Name) > 64 {
 		return nil, errors.New("tools.work-queue.memory.name requires a bounded tool identifier")
 	}
 	config.Name = stringutil.NormalizeSafeOutputIdentifier(config.Name)
@@ -187,7 +215,7 @@ func validateWorkQueueMemoryTarget(config *WorkQueueMemoryConfig) error {
 		return errors.New("tools.work-queue.memory.path requires a fixed relative .json path without traversal")
 	}
 	for component := range strings.SplitSeq(config.Path, "/") {
-		if strings.EqualFold(component, ".git") {
+		if isDotGitComponent(component) {
 			return errors.New("tools.work-queue.memory.path cannot address Git metadata")
 		}
 	}
@@ -196,14 +224,31 @@ func validateWorkQueueMemoryTarget(config *WorkQueueMemoryConfig) error {
 			return errors.New("tools.work-queue.memory.path cannot contain control characters")
 		}
 	}
-	adapter := &WorkQueueClaimAdapter{Mode: "script", EffectType: "git_tree", TargetRepo: config.TargetRepo, FieldMap: map[string]string{"files": "files"}, GitTree: &WorkQueueGitTree{BaseRevision: config.BaseRevision, BranchPrefix: config.BranchPrefix}}
 	if !repoSlugPattern.MatchString(config.TargetRepo) || strings.Contains(config.TargetRepo, "${{") {
 		return errors.New("tools.work-queue.memory.target-repo requires a fixed repository")
 	}
-	if err := validateWorkQueueGitTreeAdapter(config.Name, adapter); err != nil {
+	if err := validateWorkQueueGitTreeAdapter(config.Name, workQueueMemoryAdapter(config)); err != nil {
 		return fmt.Errorf("tools.work-queue.memory: %w", err)
 	}
 	return nil
+}
+
+// isDotGitComponent reports a path component a checkout can resolve to .git:
+// any case, with Unicode format characters (ignored by HFS+, as git's
+// protectHFS check knows), with trailing dots or spaces or an NTFS stream
+// suffix (both dropped by Windows), or the 8.3 short name git~1, as git's
+// protectNTFS check rejects. The runtime adapter
+// (work_queue_adapter_files.cjs) applies the same rule.
+func isDotGitComponent(component string) bool {
+	component = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, component)
+	name, _, _ := strings.Cut(component, ":")
+	name = strings.ToLower(strings.TrimRight(name, ". "))
+	return name == ".git" || name == "git~1"
 }
 
 func validateWorkQueueMemorySnapshot(config *WorkQueueMemoryConfig) error {
@@ -211,69 +256,11 @@ func validateWorkQueueMemorySnapshot(config *WorkQueueMemoryConfig) error {
 		return errors.New("tools.work-queue.memory.max-bytes must be between 1 and 262144")
 	}
 	schemaBytes, err := json.Marshal(config.Schema)
-	rootType, typed := config.Schema["type"].(string)
-	if err != nil || len(schemaBytes) > 16384 || !typed || rootType != "object" {
-		return errors.New("tools.work-queue.memory.schema requires a bounded object schema")
+	if err == nil {
+		err = workqueue.ValidateMemorySchema(schemaBytes)
 	}
-	if err := validateWorkQueueMemorySchema(config.Schema, 0); err != nil {
-		return err
-	}
-	if _, err := compileSchema(string(schemaBytes), "inmem://work-queue-memory.json"); err != nil {
+	if err != nil {
 		return fmt.Errorf("tools.work-queue.memory.schema: %w", err)
-	}
-	return nil
-}
-
-func validateWorkQueueMemorySchema(schema map[string]any, depth int) error {
-	if depth > 16 {
-		return errors.New("tools.work-queue.memory.schema exceeds 16 nested schemas")
-	}
-	allowed := []string{"type", "description", "properties", "required", "additionalProperties", "items", "enum", "minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"}
-	for key := range schema {
-		if !slices.Contains(allowed, key) {
-			return fmt.Errorf("tools.work-queue.memory.schema: unsupported keyword %q; references and executable validators are unavailable", key)
-		}
-	}
-	kind, typed := schema["type"].(string)
-	if !typed || !slices.Contains([]string{"object", "array", "string", "number", "integer", "boolean", "null"}, kind) {
-		return errors.New("tools.work-queue.memory.schema: every schema requires one supported type")
-	}
-	if additional, exists := schema["additionalProperties"]; exists {
-		if _, ok := additional.(bool); !ok {
-			return errors.New("tools.work-queue.memory.schema.additionalProperties must be boolean")
-		}
-	}
-	if properties, exists := schema["properties"]; exists {
-		fields, ok := properties.(map[string]any)
-		if !ok {
-			return errors.New("tools.work-queue.memory.schema.properties must be an object")
-		}
-		for _, raw := range fields {
-			child, ok := raw.(map[string]any)
-			if !ok {
-				return errors.New("tools.work-queue.memory.schema.properties entries must be typed schemas")
-			}
-			if err := validateWorkQueueMemorySchema(child, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	if raw, exists := schema["items"]; exists {
-		child, ok := raw.(map[string]any)
-		if !ok {
-			return errors.New("tools.work-queue.memory.schema.items requires one typed schema")
-		}
-		if err := validateWorkQueueMemorySchema(child, depth+1); err != nil {
-			return err
-		}
-	}
-	if choices, exists := schema["enum"].([]any); exists {
-		for _, choice := range choices {
-			switch choice.(type) {
-			case map[string]any, []any:
-				return errors.New("tools.work-queue.memory.schema.enum supports scalar values only")
-			}
-		}
 	}
 	return nil
 }

@@ -41,21 +41,23 @@ func TestAuthorizationCoverageSetupPreservesStagedReport(t *testing.T) {
 			config := authorizationTestConfig(t, map[string]any{
 				"create-issue": false, "upload-code-coverage": coverage,
 			})
-			compiler := NewCompiler()
-			data := &WorkflowData{SafeOutputs: config}
-			job, err := compiler.buildUploadCodeCoverageJob(data, "agent")
+			compiler := newJobBuilderCompiler()
+			data := &WorkflowData{SafeOutputs: config, Observability: setupTestOIDC()}
+			job, err := compiler.assembleUploadCodeCoverageJob(compiler.outputInputs(".github/workflows/report.md"), data, "agent")
 			require.NoError(t, err)
-			steps := authorizationExecutorSteps(t, job.Steps)
+			requireSetupParity(t, job)
+			steps := authorizationExecutorSteps(t, job.stepFragments())
 			download := authorizationExecutorStepIndex(t, steps, "id", "download_upload_code_coverage_staging")
 			verify := authorizationExecutorStepIndex(t, steps, "name", "Verify code coverage report")
 			upload := authorizationExecutorStepIndex(t, steps, "id", "upload_code_coverage")
 			require.Less(t, download, verify)
 			if mode == "unprotected" {
 				require.Equal(t, verify+1, upload)
-				require.NotContains(t, strings.Join(job.Steps, ""), "authorize_upload_code_coverage")
+				require.NotContains(t, strings.Join(job.stepFragments(), ""), "authorize_upload_code_coverage")
 				return
 			}
-			setup := authorizationExecutorSteps(t, compiler.buildSafeOutputsSetupSteps(data))
+			require.Equal(t, `"report"`, job.Env["GH_AW_WORKFLOW_ID"])
+			setup := authorizationExecutorSteps(t, compiler.buildSafeOutputsSetupSteps(compiler.engineBinding, data).steps)
 			require.NotEmpty(t, setup)
 			require.Equal(t, setup, steps[:len(setup)])
 			require.LessOrEqual(t, len(setup), download)
@@ -90,17 +92,18 @@ func TestAuthorizationReusableLaunchDependenciesAndEvidence(t *testing.T) {
 			"authorization": authorizationTestAuthority("https://authority.example/a"),
 		},
 	})
-	data := &WorkflowData{SafeOutputs: config, On: "\"on\":\n  workflow_call:\n"}
+	data := &WorkflowData{SafeOutputs: config, Observability: setupTestOIDC(), Triggers: TriggerSummary{YAML: "\"on\":\n  workflow_call:\n"}}
 	require.NoError(t, resolveWorkflowSafeOutputAuthorizations(data))
-	compiler := NewCompiler()
-	_, err := compiler.buildCallWorkflowJobs(data, "")
+	compiler := newJobBuilderCompiler()
+	_, err := compiler.buildCallWorkflowJobs(compiler.outputInputs(""), data)
 	require.NoError(t, err)
 	artifactNames := map[string]bool{}
 	for _, workflow := range []string{"worker", "backup"} {
 		job, exists := compiler.jobManager.GetJob("authorize-call-" + workflow)
 		require.True(t, exists)
+		requireSetupParity(t, job)
 		require.Equal(t, []string{"safe_outputs", "activation", "agent"}, job.Needs)
-		steps := authorizationExecutorSteps(t, job.Steps)
+		steps := authorizationExecutorSteps(t, job.stepFragments())
 		download := authorizationExecutorStepIndex(t, steps, "id", "download-agent-output")
 		require.Contains(t, steps[download]["with"].(map[string]any)["pattern"], "${{ needs.agent.outputs.artifact_prefix }}agent")
 		gate := authorizationExecutorStepIndex(t, steps, "id", "authorize_call_workflow")

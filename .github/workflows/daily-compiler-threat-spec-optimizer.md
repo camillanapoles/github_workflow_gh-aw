@@ -10,6 +10,7 @@ permissions:
   pull-requests: read
   security-events: read
 imports:
+- shared/reporting.md
 - shared/pr-safe-output-defaults.md
 - uses: shared/daily-audit-base.md
   with:
@@ -72,7 +73,7 @@ tools:
     - code_security
 tracker-id: daily-compiler-threat-spec-optimizer
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: threat_coverage_analyzed
     question: Did the agent reconcile compiler threat coverage with W3C specification-driven detection rules?

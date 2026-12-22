@@ -33,7 +33,7 @@ safe-outputs:
     - concurrency
     - thread-safety
     - automated-analysis
-    - cookie
+    - scooby-snack
     max: 5
     title-prefix: "[concurrency] "
 description: Performs deep-dive concurrency analysis on each safe-outputs MCP server tool to ensure thread-safety and detect race conditions
@@ -107,8 +107,6 @@ tools:
     toolsets:
     - default
 tracker-id: mcp-concurrency-analysis
-features:
-  gh-aw-detection: true
 evals:
   - id: concurrency_analyzed
     question: Did the agent analyze safe-outputs MCP server tools for thread-safety and race conditions?
@@ -140,7 +138,7 @@ When issues are identified, create detailed issues with specific recommendations
 - **Run ID**: ${{ github.run_id }}
 - **Workspace**: ${{ github.workspace }}
 - **Tools Location**: `actions/setup/js/*.cjs`
-- **Tool Definitions**: `pkg/workflow/js/safe_outputs_tools.json`
+- **Tool Definitions**: `actions/setup/js/safe_outputs_tools.json`
 
 ## Analysis Process
 
@@ -168,9 +166,10 @@ If this is the first run or cache is empty, start fresh with the complete tool l
 
 ### Step 2: Get List of All MCP Server Tools
 
-Read `pkg/workflow/js/safe_outputs_tools.json` with native `view`. This is the canonical source tool catalog, not the smaller list of safe outputs enabled for this workflow. Extract each entry's `name` and sort the names lexicographically in your analysis; do not run `cat`, `jq`, `sort`, or `tr` pipelines.
+Read `actions/setup/js/safe_outputs_tools.json` with native `view`. This is the canonical source tool catalog, not the smaller list of safe outputs enabled for this workflow. Extract each entry's `name` and sort the names lexicographically in your analysis; do not run `cat`, `jq`, `sort`, or `tr` pipelines.
 
 Use the actual catalog rather than assuming a fixed tool count. Select only top-level tool names, not nested parameter fields named `name`.
+
 
 ### Step 3: Select Today's Tool for Analysis
 
@@ -181,7 +180,7 @@ Using a **round-robin scheme with priority for recently modified tools**:
    - Read `attachHandlers` in `actions/setup/js/safe_outputs_tools_loader.cjs`, including `handlerMap`, `defaultHandler`, and ledger/dynamic-tool overrides, to map the MCP tool name to its actual handler function.
    - Locate that function in `actions/setup/js/safe_outputs_handlers.cjs` using native search or Serena, and follow relevant imports.
    - For downstream safe-output processing, inspect `actions/setup/js/safe_output_handler_manager.cjs` and verify the implementation path with native `glob`.
-   - Do not assume a tool named `<tool_name>` has a file named `<tool_name>.cjs`. For example, `upload_asset` maps to `uploadAssetHandler` in `safe_outputs_handlers.cjs`; its downstream upload job uses `upload_assets.cjs` (plural), and its work-queue adapter uses `work_queue_upload_assets.cjs`.
+   - Do not assume a tool named `<tool_name>` has a file named `<tool_name>.cjs`. For example, `upload_asset` maps to `uploadAssetHandler` in `safe_outputs_handlers.cjs`, and its downstream upload job uses `upload_assets.cjs` (plural).
    - If a candidate's implementation cannot be resolved, record the discovery gap and select the next resolvable candidate. A missing guessed filename is not a concurrency finding.
 3. Get recent implementation changes with this exact allowed command:
    ```bash

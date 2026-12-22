@@ -19,6 +19,8 @@ For details on the alias syntax, fallback resolution algorithm, and how to defin
 
 `router` and `router/*` are reserved and are not aliases. `model: router`, `router/economy`, `router/balanced`, and `router/robust` choose [model routing](/gh-aw/reference/model-routing/) for the main agent; they can't be defined in `models:` or used in `models.allowed`, `models.blocked`, or `fallback-models`.
 
+Authored main-agent `model: auto` and `model: copilot/auto` are deprecated in favor of `model: router`. On eligible workflows with AWF v0.29.21 or newer, they route as `model: router` (and fall back deterministically to the highest-tier compatible model, such as picking `gpt-5.3-codex` over `gpt-5-nano`, when no router-known model is available). On sandboxed built-in engines running non-routed (`model-routing: false`, `engine.fallback-models`, or rolled-back runs) with AWF v0.29.22 or newer, omitted `model` and unshadowed `auto` also use AWF's coding-tier selector (`POST /select-model`) rather than the legacy `auto -> large` wildcard chain. Run `gh aw fix --write` to migrate eligible routed workflows; for non-routed workflows, omit `model` (with `model-routing: false`, setting `engine.model-provider: github` on Claude or Codex if migrating from `copilot/auto` to keep GitHub Copilot inference) or pin an explicit model or alias. The built-in `auto` alias below remains for unsandboxed runs, older AWF pins, unsupported providers, sub-agents, threat detection, and evals, and a workflow's own `models.auto` alias is left untouched.
+
 ### Vendor Aliases
 
 Vendor aliases map a short name to one or more provider-scoped glob patterns. The Copilot gateway is always tried first.
@@ -80,10 +82,13 @@ Vendor aliases map a short name to one or more provider-scoped glob patterns. Th
 
 Meta-aliases reference other aliases by name. They are resolved recursively until a concrete pattern is reached.
 
+For direct, unshadowed size choices on eligible main agents and inline sub-agents, [model routing](/gh-aw/reference/model-routing/#choose-a-routing-level) takes precedence over the fallback chains below: `small` favors economy, `medium` balanced, and `large` robust. Use `medium` to avoid opting into robust routing when moving from the previous `large` alias.
+
 | Meta-alias | Expands to |
 |------------|------------|
 | `opusplan` | `opus?effort=high` |
 | `small` | `mini` |
+| `medium` | `sonnet` → `gpt-6` → `gpt-5-pro` → `gpt-5` → `gemini-pro` |
 | `mini` | `haiku` → `gpt-5-mini` → `gpt-5-nano` → `gemini-flash-lite` |
 | `large` | `sonnet` → `gpt-6` → `gpt-5-pro` → `gpt-5` → `gemini-pro` |
 | `agent` | `sonnet-6x` → `gpt-6` → `gpt-5.4` → `gpt-5.5` → `gpt-5.6` → `gpt-5.3` → `gemini-pro` → `any` |

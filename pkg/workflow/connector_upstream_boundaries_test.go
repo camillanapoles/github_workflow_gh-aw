@@ -9,13 +9,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/feature/secretmasking"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/require"
 )
 
 func TestConnectorArtifactUploadRequiresCompletedRedaction(t *testing.T) {
 	compiler, data, path := parseAzureDevOpsConsumer(t, "safe-outputs:\n  staged: true\n  azure-devops-upload-attachment:\n")
-	data.SecretMasking = &SecretMaskingConfig{Steps: []map[string]any{
+	data.SecretMasking = secretmasking.Config{Steps: []map[string]any{
 		{"id": "connector_fixture_mask", "continue-on-error": true, "run": "exit 1"},
 	}}
 	require.True(t, usesSafeOutputsArtifactStaging(data.SafeOutputs))
@@ -55,7 +57,7 @@ func TestConnectorArtifactUploadRequiresCompletedRedaction(t *testing.T) {
 			require.Contains(t, step.If, "steps."+id+".outcome == 'success'")
 			outcomes["steps."+id+".outcome"] = "success"
 		}
-		condition, err := ParseExpression(step.If)
+		condition, err := conditions.ParseExpression(step.If)
 		require.NoError(t, err)
 		require.True(t, evaluateRedactionUploadGate(t, condition, outcomes))
 		for property := range outcomes {

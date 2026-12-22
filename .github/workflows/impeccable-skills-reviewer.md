@@ -26,7 +26,7 @@ permissions:
   pull-requests: read
   copilot-requests: write
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 
 network:
   allowed: [defaults, go, node]

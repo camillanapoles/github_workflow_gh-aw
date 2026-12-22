@@ -1,13 +1,14 @@
 ---
 private: true
 emoji: "🎭"
-description: Explores agentic-workflows custom agent behavior by generating software personas and analyzing responses to common automation tasks
+description: Explores agentic-workflows skill behavior by generating software personas and analyzing responses to common automation tasks
 on: daily
 max-daily-ai-credits: 10000
 model: router/economy
 engine:
-  id: claude
+  id: pi
   model-provider: github
+  bare: true
 permissions:
   contents: read
   actions: read
@@ -15,8 +16,8 @@ permissions:
   issues: read
   pull-requests: read
 experiments:
-  # New cohort: whole-run AIC and duration now include one fixed prefix probe.
-  sub_agent_strategy_prefix_v1:
+  # Skill-guided results are a new cohort; do not combine them with custom-agent results.
+  skill_sub_agent_strategy_prefix_v1:
     variants: [per_scenario, batch]
     description: "Test whether batch scenario testing reduces token costs vs. per-scenario sub-agent calls"
     hypothesis: "H0: no change in aic or duration. H1: batch reduces tokens by ≥20% and duration by ≥15% without quality loss"
@@ -29,7 +30,7 @@ experiments:
         threshold: ">=3"
     min_samples: 14
     weight: [50, 50]
-    start_date: "2026-11-13"
+    start_date: "2026-12-05"
     analysis_type: t_test
     tags: [cost_optimization, token_efficiency, sub_agents]
 # Token Budget Guardrails:
@@ -37,16 +38,16 @@ experiments:
 # - Prompt optimization: Reduced scenario testing scope (6-8 instead of 15-20)
 # - Output limits: Concise documentation (<1000 words with progressive disclosure)
 # - Target: 30-50% token reduction while maintaining quality
-# Note: max-turns not available for default Copilot engine (Claude only)
 tools:
   cli-proxy: true
   github:
     mode: local
-  cache-memory: true
+  cache-memory:
+    key: skill-persona-explorer-v1
 safe-outputs:
   create-issue:
-    title-prefix: "Agent Persona Exploration - "
-    labels: ["agent-research", "cookie"]
+    title-prefix: "Skill Persona Exploration - "
+    labels: ["agent-research", "scooby-snack", "backlog:reports"]
     max: 1
     close-older-issues: true
     expires: 2d
@@ -59,11 +60,9 @@ imports:
 
   - shared/otlp.md
   - shared/graders.md
-features:
-  gh-aw-detection: true
 evals:
   - id: personas_generated
-    question: Did the agent generate software personas for exploring custom agent behavior?
+    question: Did the agent generate software personas for exploring skill-guided behavior?
   - id: analysis_produced
     question: Was an analysis produced comparing agent responses across different automation tasks?
   - id: prefix_comprehension
@@ -71,9 +70,9 @@ evals:
 
 ---
 
-# Agent Persona Explorer
+# Skill Persona Explorer
 
-Explore `agentic-workflows` behavior across worker personas and automation tasks.
+Explore `agentic-workflows` skill behavior across worker personas and automation tasks.
 
 ## Execution contract
 
@@ -88,15 +87,15 @@ Explore `agentic-workflows` behavior across worker personas and automation tasks
   grammatical imperatives and precise terms; never reward lost safety,
   ambiguous shorthand or lower bytes at the expense of correct behavior.
 - Keep prefix-probe scores separate from primary scenario scores. Whole-run AIC
-  and duration include probe overhead; do not compare this new experiment cohort
-  with pre-probe runs. Failed invocations are unavailable evidence, never scores.
+  and duration include probe overhead; do not compare this skill experiment cohort
+  with earlier custom-agent or pre-probe runs. Failed invocations are unavailable evidence, never scores.
 - Publish one concise findings issue even for partial results, or `noop` if no
   data could be gathered. Preserve history only after publication as specified
   below. Recommendations target `.github/aw/*.md`, not `AGENTS.md`.
 
 ## Your Mission
 
-Systematically test the "agentic-workflows" custom agent to understand its capabilities, identify common patterns, and discover potential improvements in how it responds to various workflow creation requests. Each run should explore a **different slice** of the full persona space using `cache-memory` to remember what has already been covered.
+Systematically test the `agentic-workflows` skill to understand its capabilities, identify common patterns, and discover potential improvements in how it responds to various workflow creation requests. Each run should explore a **different slice** of the full persona space using `cache-memory` to remember what has already been covered.
 
 ## Full Persona Pool
 
@@ -116,13 +115,14 @@ The following 9 personas cover both technical and non-technical information work
 
 Use `cache-memory` to load the exploration history and select personas.
 
-1. **Load history**: Read `/tmp/gh-aw/cache-memory/agent-persona-explorer/explored-personas.json` and check whether `/tmp/gh-aw/cache-memory/agent-persona-explorer/baseline-completed.json` exists.
-   - If the file does not exist, treat the explored list as empty.
-   - The stored value is a JSON object: `{ "explored": ["Backend Engineer", "DevOps Engineer", ...] }`
+1. **Load history**: Read `/tmp/gh-aw/cache-memory/skill-persona-explorer/explored-personas.json` and check whether `/tmp/gh-aw/cache-memory/skill-persona-explorer/baseline-completed.json` exists.
+   - If the file does not exist, treat both lists as empty.
+   - The stored value is a JSON object: `{ "explored": ["Backend Engineer"], "attempted": ["Backend Engineer", "DevOps Engineer"] }`. `explored` contains only personas with evaluated scenarios; `attempted` controls rotation.
+   - For older history without `attempted`, initialize it from `explored`.
 
 2. **Select personas**:
    - If `baseline-completed.json` does not exist, select Program Manager, Designer, and Legal / Compliance for the one-time baseline, regardless of the explored list.
-   - Otherwise, pick up to 3 personas from the Full Persona Pool that are **not** in the explored list. If 1 or 2 remain, select those before resetting the rotation; reset the explored list only when no personas remain.
+   - Otherwise, pick up to 3 personas from the Full Persona Pool that are **not** in the attempted list. If 1 or 2 remain, select those before resetting the rotation. When none remain, clear both lists and select from the full pool.
    - In normal rotation, prioritize non-technical personas (Program Manager, Designer, Legal / Compliance, Information Worker) when multiple options are available.
 
 3. **Store selected personas in working memory** for use in Phase 2 and beyond.
@@ -152,8 +152,11 @@ Otherwise, for each selected persona, generate **2 representative automation tas
 Persona: [Role Name]
 Task: [Brief task description - max 1 sentence]
 Context: [1-2 sentences max]
+Inputs: [Relevant repository paths/keys, labels, units, standards and numeric thresholds; state N/A where not applicable]
 Expected Workflow Type: [Issue automation / PR automation / Scheduled / On-demand]
 ```
+
+Name concrete inputs rather than relying on unstated assumptions. For accessibility scenarios, specify the WCAG criterion, conformance level, and threshold. Do not invent missing inputs; mark the scenario incomplete and do not score it until they are explicit.
 
 **Example scenarios by persona:**
 - Backend Engineer: "Automatically review PR database schema changes for migration safety"
@@ -162,7 +165,7 @@ Expected Workflow Type: [Issue automation / PR automation / Scheduled / On-deman
 - QA Tester: "Analyze test coverage changes in PRs and comment with recommendations"
 - Product Manager: "Weekly digest of completed features grouped by customer impact"
 - Program Manager: "Weekly cross-team milestone status digest with blocked items highlighted"
-- Designer: "Flag PRs that modify shared design tokens or component CSS without a matching Figma link"
+- Designer (DS-2): "For PRs changing `design-tokens.json` keys `color.*` or `spacing.*`, check for a linked Figma reference and assess target size against WCAG 2.5.8 AA's 24 × 24 CSS px minimum; use the `design-system` and `accessibility` labels."
 - Legal / Compliance: "Scan new dependencies added in PRs for non-permissive SPDX licenses"
 - Information Worker: "Weekly summary of stale documentation files not updated in the last 90 days"
 
@@ -177,9 +180,14 @@ Store all scenarios in cache memory.
 {
   "scenario_id": "persona-task-number",
   "invocation": {
-    "method": "claude-code-inline-sub-agent",
+    "method": "pi-subagent-tool",
     "status": "succeeded",
-    "error": null
+    "error": null,
+    "isolation_canary": {
+      "root_agents_md_context": "absent",
+      "skill_inventory_context": "absent",
+      "git_status_snapshot": "absent"
+    }
   },
   "recommendation": {
     "trigger": "suggested trigger",
@@ -200,17 +208,32 @@ Store all scenarios in cache memory.
 }
 ```
 
-Summarize the recommendation; do not include full YAML. For successful invocations, replace each score placeholder with an integer from 1 to 5. Set `invocation.method` to `claude-code-inline-sub-agent`. If invocation fails, set `invocation.status` to `failed`, record the error in `invocation.error`, and set both `recommendation` and `scores` to `null`. Never encode an invocation failure as a score.
+Summarize the recommendation; do not include full YAML. For successful invocations, replace each score placeholder with an integer from 1 to 5. Set `invocation.method` to `pi-subagent-tool`. If invocation fails, set `invocation.status` to `failed`; if its isolation canary fails or is incomplete, set it to `contaminated`. In either case, record the error and set both `recommendation` and `scores` to `null`. Never encode an invocation failure or contamination as a score.
 
 **Assessment questions:** Does the suggestion include appropriate triggers (`on:`)? Correct tools (github, web-fetch, playwright, etc.)? Proper safe-outputs? Security best practices (minimal permissions, network restrictions)? A clear, actionable prompt?
 
-{{#if experiments.sub_agent_strategy_prefix_v1 == 'batch' }}
-Invoke the inline `persona-evaluator` Claude Code sub-agent once with all 3-4 selected scenarios. Require one recommendation per scenario, and then record and score each response using the structured template above.
-{{else}}
-Invoke the inline `persona-evaluator` Claude Code sub-agent once per selected scenario, presenting it as a request from that persona. Record and score each response using the structured template above.
+{{#if experiments.skill_sub_agent_strategy_prefix_v1 == 'batch' }}
+Invoke the Pi `persona-evaluator` sub-agent with the `subagent` tool once for all 3-4 selected scenarios. Require one recommendation per scenario, and then record and score each response using the structured template above.
+{{#else}}
+Invoke the Pi `persona-evaluator` sub-agent with the `subagent` tool once per selected scenario, presenting it as a request from that persona. Record and score each response using the structured template above.
 {{/if}}
 
-The `persona-evaluator` is dynamically materialized as a Claude Code sub-agent from this workflow. It follows the repository's `agentic-workflows` custom-agent guidance; do not try to invoke the `agentic-workflows` CLI or MCP server with a freeform scenario because that interface only manages workflows and does not accept prompts.
+The `persona-evaluator` is dynamically materialized as a Pi inline sub-agent from this workflow. `engine.bare: true` disables ambient context and skill discovery; each `subagent` call starts an isolated, ephemeral child session. The child reads the selected `agentic-workflows` skill explicitly and follows its routed authoring guidance. Do not try to invoke the `agentic-workflows` CLI or MCP server with a freeform scenario because that interface only manages workflows and does not accept prompts.
+
+For every evaluator call, pass only its scenario, guidance mode and required
+response format. Do not pass parent analysis, prior responses, scores, ambient
+`AGENTS.md` content, git status or skill inventories.
+
+Before reading guidance or scoring, require the evaluator to return an
+`isolation_canary` with `root_agents_md_context`, `skill_inventory_context` and
+`git_status_snapshot`, each set to `absent`, `present` or `unknown`. These
+fields describe context/instructions visible to the evaluator, not files that
+exist in the checkout. Score only when all three are `absent` and the evaluator
+confirms it used only the guidance files allowed by its mode. A missing,
+`present` or `unknown` value, or an injected instruction it cannot exclude,
+makes the invocation `contaminated/unavailable`: discard its recommendation
+and scores. Do not infer a clean context from a recommendation or from the
+canary alone if guidance outside the allowed files is visible.
 
 **Important**: 
 - You are ONLY testing the agent's responses, NOT creating actual workflows
@@ -223,8 +246,9 @@ The `persona-evaluator` is dynamically materialized as a Claude Code sub-agent f
 Use one successfully evaluated scenario as the full-guidance baseline; request
 one additional, fresh isolated `persona-evaluator` invocation with
 `guidance_mode: prefix_8000` and the identical scenario. Pass no full-response
-rationale or shared conversation history. Do not add a scenario or alter the four initial
-baseline tasks. If none succeeded, report the probe unavailable without scores.
+rationale, ambient `AGENTS.md` content, skill inventories or shared conversation
+history. Do not add a scenario or alter the four initial baseline tasks. If none
+succeeded, report the probe unavailable without scores.
 
 For each guidance file used, measure UTF-8 bytes from the file's start, including
 metadata. Use the repository checker for structural measurements:
@@ -286,7 +310,7 @@ Review all captured responses and identify:
 
 Create a GitHub issue with a **concise** summary report. Use the `create issue` safe-output to publish your findings. Even if only 1-2 scenarios were tested, create the issue with partial results. Treat invocation failures as a standard partial-results outcome and explicitly mark scoring as unavailable where applicable.
 
-**Issue title**: "Agent Persona Exploration - [DATE]" (e.g., "Agent Persona Exploration - 2024-01-16")
+**Issue title**: "Skill Persona Exploration - [DATE]" (e.g., "Skill Persona Exploration - 2026-12-05")
 
 **Issue content structure**:
 
@@ -351,12 +375,12 @@ Distinguish static risks from observed regressions.]
 3. [Third priority idea]
 ```
 
-Store the structured records in `/tmp/gh-aw/cache-memory/agent-persona-explorer/results-${{ github.run_id }}.json` for historical comparison across runs.
+Store the structured records in `/tmp/gh-aw/cache-memory/skill-persona-explorer/results-${{ github.run_id }}.json` for historical comparison across skill runs.
 
-**Update the exploration history**: After publishing the issue, update `/tmp/gh-aw/cache-memory/agent-persona-explorer/explored-personas.json`:
-- Append the personas tested in this run to the existing explored list
-- If the updated list now contains all 9 personas, reset to an empty list (start a new rotation cycle)
-- Store as: `{ "explored": ["Persona A", "Persona B", ...] }`
+**Update the exploration history**: After publishing the issue, update `/tmp/gh-aw/cache-memory/skill-persona-explorer/explored-personas.json`:
+- Add each persona for which at least one scenario invocation was attempted to `attempted`, even if it failed or was contaminated. Do not count selected personas with no invocation.
+- Add a persona to `explored` only if at least one of its scenarios was successfully evaluated with a clean canary. Do not add failed or contaminated invocations.
+- Keep both lists deduplicated and store as `{ "explored": ["Persona A"], "attempted": ["Persona A", "Persona B"] }`. If the updated list now contains all 9 personas, reset to an empty list at the next selection; otherwise preserve both lists.
 - If this was the initial baseline and all four scenario invocations succeeded, write `{ "completed": true, "scenario_ids": ["PM-1", "DS-1", "LC-1", "LC-2"] }` to `baseline-completed.json`. If any invocation failed, leave the marker absent so the exact baseline is retried next run.
 
 **Output Efficiency Guidelines:**
@@ -394,16 +418,26 @@ Store the structured records in `/tmp/gh-aw/cache-memory/agent-persona-explorer/
 ---
 name: persona-evaluator
 description: Evaluates workflow scenarios using the repository's agentic-workflows authoring guidance
-model: inherit
 ---
-Act as the `agentic-workflows` custom agent. By default use full guidance:
-read `.github/agents/agentic-workflows.md` and follow ad hoc evaluation in
+Act as an isolated `agentic-workflows` skill evaluator. Use only the requested
+guidance mode and the files it allows; do not use ambient `AGENTS.md`, injected
+skill inventories or prior parent context. By default use full guidance:
+read `.github/skills/agentic-workflows/SKILL.md` and follow ad hoc evaluation in
 `.github/aw/create-agentic-workflow.md`. If `guidance_mode: prefix_8000`, use
 only the first 8,000 UTF-8 bytes of each guidance file, including metadata;
 follow only routes visible there and apply the same bound to linked guidance.
 Never read hidden tails or reconstruct them from other full-guidance results.
-Return guidance paths, byte counts and unavailable routes with the recommendation.
-Do not create/edit workflows or score your own response.
+Before reading guidance or evaluating the scenario, return an `isolation_canary`
+with `root_agents_md_context`, `skill_inventory_context` and
+`git_status_snapshot`, each `absent`, `present` or `unknown`. These values
+describe visible context/instructions, not files that exist in the checkout.
+If any is not `absent`, or if other ambient instructions cannot be excluded,
+stop and report contamination without a recommendation. Do not claim absence
+if the context cannot be inspected.
+If ambient instructions are injected and cannot be excluded, report the
+invocation as contaminated without a recommendation or score. Return guidance
+paths, byte counts and unavailable routes with the recommendation. Do not
+create/edit workflows or score your own response.
 
 Return one concise recommendation per scenario containing the trigger, tools, permissions, network access, safe outputs, and a prompt summary. If given multiple scenarios, keep their results separate and include each scenario identifier. Do not score your own recommendations; the parent evaluator will score completed responses. If you cannot evaluate a scenario, return its identifier and a concise invocation error without inventing a recommendation.
 
@@ -419,7 +453,7 @@ Your effectiveness is measured by:
 - **Concise documentation**: Report under 1000 words with progressive disclosure
 - **Consistency**: Maintain objective, research-focused methodology
 
-Execute all phases systematically and maintain an objective, research-focused approach to understanding the agentic-workflows custom agent's capabilities and limitations.
+Execute all phases systematically and maintain an objective, research-focused approach to understanding the agentic-workflows skill's capabilities and limitations.
 
 **CRITICAL**: You MUST call a safe-output tool before finishing. Choose one:
 1. Call `create issue` to publish findings (preferred — even partial results are valuable)

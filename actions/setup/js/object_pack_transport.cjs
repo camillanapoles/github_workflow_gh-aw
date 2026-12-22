@@ -9,9 +9,10 @@ const zlib = require("zlib");
 const { execLocalGitSync } = require("./git_helpers.cjs");
 const { fetchRecoveryObjects } = require("./object_pack_fetch.cjs");
 const { getObjectPackLimits } = require("./object_pack_limits.cjs");
-const { getPatchPathForBranchInRepo } = require("./git_patch_utils.cjs");
+const { getPatchPathForBranchInRepo, transportWritePath } = require("./git_patch_utils.cjs");
 const { getExcludedFiles, WORKFLOW_COMPILATION_NOTICE } = require("./workflow_file_exclusions.cjs");
-const { currentClaimAssignment, currentClaimHandle } = require("./work_queue_claim_scope.cjs");
+const { currentClaimAssignment, currentClaimHandle } = require("./work_queue_client.cjs");
+const { OBJECT_PACK_PREVIEW_HEADER } = require("./object_pack_constants.cjs");
 
 const MAGIC = Buffer.from("GH-AW-OBJECT-PACK 1\n");
 const oidPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -55,7 +56,9 @@ function isObjectPack(bytes) {
 function canRecoverPatch(result) {
   const eligible =
     !result.success &&
-    (["missing_base", "missing_pr_head", "shallow_history"].includes(result.errorCode) || /^Failed to generate (?:filtered )?patch:/.test(result.error || "") || /^Pinned commit failed to generate patch:/.test(result.error || ""));
+    (["missing_base", "missing_pr_head", "shallow_history", "patch_too_large"].includes(result.errorCode) ||
+      /^Failed to generate (?:filtered )?patch:/.test(result.error || "") ||
+      /^Pinned commit failed to generate patch:/.test(result.error || ""));
   traceObjectPack("patch-resolution", { eligible });
   return eligible;
 }
@@ -166,7 +169,7 @@ function inspectObjectPack(pack, objectFormat, limits = getObjectPackLimits()) {
     objects.set(oid, { type, bytes });
   }
   if (offset !== end) throw new Error("Unexpected recovery pack data");
-  const chunks = [Buffer.from("GH-AW object-pack recovery preview v1\n")];
+  const chunks = [Buffer.from(`${OBJECT_PACK_PREVIEW_HEADER}\n`)];
   for (const oid of [...objects.keys()].sort()) {
     const { type, bytes } = objects.get(oid);
     chunks.push(Buffer.from(`\nObject ${oid} ${type} ${bytes.length}\n`), bytes);
@@ -190,7 +193,7 @@ function createObjectPack(branch, repo, tip, options = {}) {
   const cwd = workspacePath.trim() ? path.resolve(workspace, workspacePath) : options.cwd || workspace;
   const relative = path.relative(workspace, cwd);
   if (workspacePath.trim() && (relative.startsWith("..") || path.isAbsolute(relative))) throw new Error("Object-pack workspace must stay under GITHUB_WORKSPACE");
-  const patchPath = getPatchPathForBranchInRepo(branch, repo);
+  const patchPath = transportWritePath(getPatchPathForBranchInRepo(branch, repo, options.artifactId));
   const bundlePath = patchPath.replace(/\.patch$/, ".bundle");
   let directory = "";
   try {
@@ -345,7 +348,7 @@ async function recoverObjectPackChecked(transport, paths, options) {
     `,
         require.resolve("./generate_git_patch.cjs"),
         require.resolve("./generate_git_bundle.cjs"),
-        require.resolve("./work_queue_claim_scope.cjs"),
+        require.resolve("./work_queue_client.cjs"),
         require.resolve("./git_helpers.cjs"),
       ],
       {
@@ -413,4 +416,4 @@ async function recoverObjectPackChecked(transport, paths, options) {
   }
 }
 
-module.exports = { createObjectPack, recoverObjectPack, canRecoverPatch, isObjectPack, recoveryToken, traceObjectPack, inspectObjectPack };
+module.exports = { OBJECT_PACK_PREVIEW_HEADER, createObjectPack, recoverObjectPack, canRecoverPatch, isObjectPack, recoveryToken, traceObjectPack, inspectObjectPack };

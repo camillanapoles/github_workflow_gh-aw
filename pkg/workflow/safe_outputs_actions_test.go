@@ -3,10 +3,13 @@
 package workflow
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -329,27 +332,95 @@ func TestBuildActionStepsFallbackPayload(t *testing.T) {
 }
 
 func TestFetchAndParseActionYAMLUsesMappedTargetMetadata(t *testing.T) {
-	cache := NewActionCache(t.TempDir())
+	cache := actioncache.NewActionCache(t.TempDir())
 	const targetSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	require.True(t, cache.Set("internal/script", "v1", targetSHA))
 	targetInputs := map[string]*ActionYAMLInput{"title": {Required: true}}
 	cache.SetInputs("internal/script", "v1", targetInputs)
 	cache.SetActionDescription("internal/script", "v1", "Mapped action")
 
-	data := &WorkflowData{
-		ActionCache:    cache,
-		ActionResolver: NewActionResolver(cache),
-		ActionPinMappings: map[string]string{
-			"actions/source@v1": "internal/script@v1",
-		},
-	}
+	data := &WorkflowData{}
+	compiler := newJobBuilderCompiler()
+	compiler.repositoryPins.actions = map[string]string{"actions/source@v1": "internal/script@v1"}
 	config := &SafeOutputActionConfig{Uses: "actions/source@v1"}
+	compiler.actionCache = cache
+	compiler.actionResolver = actioncache.NewActionResolver(cache)
 
-	err := NewCompiler().fetchAndParseActionYAML("mapped-tool", config, "workflow.md", data)
+	err := compiler.fetchAndParseActionYAML("mapped-tool", config, "workflow.md", data)
 	require.NoError(t, err)
 	assert.Equal(t, "internal/script@"+targetSHA+" # v1 "+exactPinMappingMarker, config.ResolvedRef)
 	assert.Equal(t, targetInputs, config.Inputs)
 	assert.Equal(t, "Mapped action", config.ActionDescription)
+}
+
+func TestFetchAndParseActionYAMLIsolatesMetadata(t *testing.T) {
+	contents := base64.StdEncoding.EncodeToString([]byte("description: Fetched action\ninputs:\n  title:\n    required: true\n"))
+	fakeGHBin(t, "echo "+contents)
+	cache := actioncache.NewActionCache(t.TempDir())
+	compiler := newJobBuilderCompiler()
+	compiler.actionCache = cache
+	compiler.actionResolver = actioncache.NewActionResolver(cache)
+
+	compiler.ghesArtifactCompat = true
+	config := &SafeOutputActionConfig{Uses: "actions/upload-artifact@v7.0.2"}
+	require.NoError(t, compiler.fetchAndParseActionYAML("upload", config, "workflow.md", &WorkflowData{}))
+	require.Equal(t, "Fetched action", config.ActionDescription)
+	_, found := cache.Get("actions/upload-artifact", "v7.0.2")
+	assert.False(t, found, "GHES override must not seed the explicit version")
+	overrideSHA := actioncache.ExtractSHAFromPinnedRef(config.ResolvedRef)
+	require.NotEmpty(t, overrideSHA)
+	version, _ := actioncache.ResolveAdvisoryActionVersion("actions/upload-artifact", overrideSHA, "v3.2.2", cache)
+	assert.Equal(t, "v3.2.2", version, "GHES metadata must not mask its trusted advisory version")
+	assert.Contains(t, compiler.actionResolver.GetUsedCacheKeys(), "actions/upload-artifact@"+overrideSHA)
+
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cache.SetActionMetadata("internal/tools", "v1", sha, &actioncache.ActionYAMLFile{
+		Inputs: map[string]*ActionYAMLInput{"other": {}}, Description: "Root action",
+	})
+	cache.Set("internal/tools/nested", "v1", sha)
+	data := &WorkflowData{}
+	compiler.repositoryPins.actions = map[string]string{"actions/source@v1": "internal/tools/nested@v1"}
+	config = &SafeOutputActionConfig{Uses: "actions/source@v1"}
+	require.NoError(t, compiler.fetchAndParseActionYAML("nested", config, "workflow.md", data))
+	assert.Contains(t, config.Inputs, "title")
+	assert.Equal(t, "Fetched action", config.ActionDescription)
+	nested, _ := cache.GetEntry("internal/tools/nested@v1")
+	assert.Equal(t, "Fetched action", nested.ActionDescription)
+	root, _ := cache.GetEntry("internal/tools@v1")
+	assert.Equal(t, "Root action", root.ActionDescription)
+}
+
+func TestFetchAndParseActionYAMLRefreshesUsedNestedMetadata(t *testing.T) {
+	contents := base64.StdEncoding.EncodeToString([]byte("description: New schema\ninputs:\n  title:\n    required: true\n"))
+	fakeGHBin(t, "echo "+contents)
+	const repo, nested, version = "actions/upload-artifact", "actions/upload-artifact/test-subdir", "v7.0.2"
+	const oldSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	newSHA, err := actioncache.NewOfflineActionResolver(actioncache.NewActionCache("")).ResolveSHA(t.Context(), repo, version)
+	require.NoError(t, err)
+	require.NotEqual(t, oldSHA, newSHA)
+	cache := actioncache.NewActionCache(t.TempDir())
+	require.True(t, cache.SetActionMetadata(nested, oldSHA, oldSHA, &actioncache.ActionYAMLFile{Description: "Old schema"}))
+	compiler := newJobBuilderCompiler()
+	compiler.actionCache = cache
+	for attempt := range 2 {
+		if attempt == 1 {
+			fakeGHBin(t, "exit 1")
+		}
+		compiler.actionResolver = actioncache.NewActionResolver(cache)
+		config := &SafeOutputActionConfig{Uses: nested + "@" + version}
+		require.NoError(t, compiler.fetchAndParseActionYAML("nested", config, "workflow.md", &WorkflowData{}))
+		assert.Equal(t, "New schema", config.ActionDescription)
+		assert.Equal(t, 1-attempt, PruneOrphanedEntries(cache, compiler.actionResolver.GetUsedCacheKeys()))
+	}
+	assert.Contains(t, compiler.actionResolver.GetUsedCacheKeys(), nested+"@"+newSHA)
+	entry, _ := cache.GetEntry(nested + "@" + newSHA)
+	assert.Equal(t, "New schema", entry.ActionDescription)
+	_, found := cache.Get(nested, version)
+	assert.False(t, found, "a metadata record must not become a nested tag pin")
+	_, found = cache.FindEntryBySHA(nested, newSHA)
+	assert.False(t, found, "commit metadata does not verify a tag")
+	_, _, found = cache.FindAnyEntryForRepo(nested)
+	assert.False(t, found, "a metadata record must not become an implicit pin")
 }
 
 // TestBuildActionStepsEmpty verifies no steps when no actions
@@ -400,7 +471,7 @@ func TestHandlerManagerStepIncludesActionsEnvVar(t *testing.T) {
 		},
 	}
 
-	steps, err := compiler.buildHandlerManagerStep(workflowData)
+	steps, err := compiler.standaloneSteps().buildHandlerManagerStep(workflowData)
 	require.NoError(t, err)
 	fullYAML := strings.Join(steps, "")
 
@@ -417,7 +488,7 @@ func TestHandlerManagerStepNoActionsEnvVar(t *testing.T) {
 		},
 	}
 
-	steps, err := compiler.buildHandlerManagerStep(workflowData)
+	steps, err := compiler.standaloneSteps().buildHandlerManagerStep(workflowData)
 	require.NoError(t, err)
 	fullYAML := strings.Join(steps, "")
 
@@ -431,7 +502,7 @@ func TestHasAnySafeOutputEnabledWithActions(t *testing.T) {
 			"my-action": {Uses: "owner/repo@v1"},
 		},
 	}
-	assert.True(t, hasAnySafeOutputEnabled(config), "Should detect actions as enabled safe outputs")
+	assert.True(t, safeoutputs.HasAnySafeOutputEnabled(config), "Should detect actions as enabled safe outputs")
 }
 
 // TestHasNonBuiltinSafeOutputsEnabledWithActions verifies Actions count as non-builtin
@@ -441,7 +512,7 @@ func TestHasNonBuiltinSafeOutputsEnabledWithActions(t *testing.T) {
 			"my-action": {Uses: "owner/repo@v1"},
 		},
 	}
-	assert.True(t, hasNonBuiltinSafeOutputsEnabled(config), "Actions should count as non-builtin safe outputs")
+	assert.True(t, safeoutputs.HasNonBuiltinSafeOutputsEnabled(config), "Actions should count as non-builtin safe outputs")
 }
 
 // TestActionOutputKey verifies the output key naming convention
@@ -696,8 +767,8 @@ func TestExtractSHAFromPinnedRef(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := extractSHAFromPinnedRef(tt.pinned)
-			assert.Equal(t, tt.expected, result, "extractSHAFromPinnedRef result should match")
+			result := actioncache.ExtractSHAFromPinnedRef(tt.pinned)
+			assert.Equal(t, tt.expected, result, "ExtractSHAFromPinnedRef result should match")
 		})
 	}
 }

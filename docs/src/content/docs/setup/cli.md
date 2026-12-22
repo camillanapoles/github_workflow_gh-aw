@@ -11,7 +11,7 @@ The `gh aw` CLI extension enables developers to create, manage, and execute AI-p
 
 | Command | Description | When to use |
 |---------|-------------|-------------|
-| [`gh aw init`](#init) | Set up your repository for agentic workflows | First time configuring a repo — creates skills, agents, and `.gitattributes` |
+| [`gh aw init`](#init) | Set up your repository for agentic workflows | Install the dispatcher skill and configure `.gitattributes` |
 | [`gh aw doctor`](#doctor) | Run repository and authentication diagnostics | Verifying `gh` auth, repo ownership, or local checkout state before setup work |
 | [`gh aw add-wizard`](#add-wizard) | Add workflows with interactive guided setup | Adding a community workflow and want guided prompts for secrets and auth |
 | [`gh aw add`](#add) | Add workflows from other repositories (non-interactive) | Scripted or CI-based workflow installation without interactive prompts |
@@ -28,24 +28,43 @@ The `gh aw` CLI extension enables developers to create, manage, and execute AI-p
 
 ### Timeout flag formats
 
-The `--timeout` flag uses different formats depending on the command:
+The `--timeout` flag accepts integer minutes or a Go duration. Bare integers with leading zeros are decimal. Limits and precision depend on the command:
 
 | Command | Accepted value | Default | Example | Meaning of `0` |
 |---------|----------------|---------|---------|----------------|
-| `audit` | Go duration | `0` | `--timeout 5m` | No additional deadline |
-| `health` | Go duration | `2m` | `--timeout 5m` | Disables its collection deadline |
-| `value` | Positive Go duration | `5m` | `--timeout 10m` | Rejected |
-| `connector test` | Go duration greater than zero and at most `20s` | `20s` | `--timeout 10s` | Rejected |
-| `logs episode` | Go duration | `5m` | `--timeout 10m` | Rejected |
-| `logs`, `forecast` | Integer minutes | `0` | `--timeout 5` | No timeout |
-| `trial` | Integer minutes | `30` | `--timeout 10` | No timeout |
+| `audit` | Integer minutes or Go duration | `0` | `--timeout 5m` | No additional deadline |
+| `health` | Integer minutes or Go duration | `2m` | `--timeout 5m` | Disables its collection deadline |
+| `value` | Positive integer minutes or Go duration | `5m` | `--timeout 10m` | Rejected |
+| `connector test` | Integer minutes or Go duration greater than zero and at most `20s` | `20s` | `--timeout 10s` | Rejected |
+| `logs episode` | Integer minutes or Go duration | `5m` | `--timeout 10` or `--timeout 10m` | Rejected |
+| `logs`, `forecast` | Integer minutes or whole-minute duration | `0` | `--timeout 5` or `--timeout 5m` | No timeout |
+| `trial` | Integer minutes or whole-minute duration | `30` | `--timeout 10` or `--timeout 10m` | No timeout |
+
+### Dry-run flag meanings
+
+`--dry-run` is command-specific, not a universal no-write guarantee:
+
+| Command | Behavior |
+|---------|----------|
+| `compile` | Emits specially configured lock files for development testing; does not dispatch them. |
+| `edit` | Validates and prints changed workflow content without writing or compiling. |
+| `env otel` | Validates inputs and checks GitHub access without contacting the exporter or changing settings. |
+| `fix` | Previews codemods without writing files, even when combined with `--write`. |
+| `run` | Previews dispatch without triggering a run; preparation can still compile, enable, or push workflows. |
+| `logs` (`--only-dry-run`) | Filters for dry-run workflow runs; does not preview log collection. |
+
+Other commands describe their own preview behavior in their help.
+
+> [!WARNING]
+> With `run --dry-run --enable-if-needed`, a disabled workflow is enabled on GitHub even though no run is dispatched. Restoration is attempted after preparation succeeds; an error during preparation can leave it enabled.
 
 ## Utility and advanced commands
 
 | Command | Description | When to use |
 |---------|-------------|-------------|
 | [`gh aw skill`](#skill) | Print the bundled agentic-workflows skill | Loading instructions into an agent without adding repository files |
-| [`gh aw work-queue`](#work-queue) | Experimental Git-backed DAG work queue | Managing queue policy, scheduling, and operator recovery |
+| [`gh aw parse`](#parse) | Return parsed workflow frontmatter as JSON | Reading authored configuration from a file or stdin without compiling |
+| [`gh aw work-queue`](#work-queue) | Experimental Git-backed priority-FIFO work queue with dependencies | Inspecting queue state and operator recovery |
 
 ## Installation
 
@@ -116,7 +135,7 @@ For invalid nested command paths, `gh aw` now fails explicitly instead of fallin
 
 ### The `--push` Flag
 
-`gh aw run --push` stages workflow files (including transitive imports), commits them, and pushes before dispatching the workflow. It refuses to proceed when unrelated files are already staged.
+`gh aw run --push` stages workflow files (including transitive imports), commits them, and pushes before dispatching the workflow. It refuses to proceed when unrelated files are already staged. When changes need committing, `--ref` must match the checked-out branch; `--push` does not switch branches.
 
 For `init`, `update`, and `upgrade`, use `--create-pull-request` instead.
 
@@ -171,16 +190,18 @@ The command works outside a Git repository, requires no authentication or networ
 
 #### `init`
 
-Initialize repository for agentic workflows. Configures `.gitattributes`, creates the dispatcher skill file (`.github/skills/agentic-workflows/SKILL.md`), and performs non-interactive setup. With the Copilot engine (`--engine copilot`), it also creates the Agentic Workflows custom agent (`.github/agents/agentic-workflows.md`) and enables MCP server integration by default (use `--no-mcp`/`--no-agent` to skip these Copilot-specific artifacts). Use `--no-skill` to skip dispatcher skill creation. Non-Copilot engines skip Copilot-specific artifacts; see [Initializing for non-Copilot engines](#initializing-for-non-copilot-engines).
+Initialize a repository for agentic workflows. Configures `.gitattributes` unless `--no-gitattributes` is set, and creates the dispatcher skill at `.github/skills/agentic-workflows/SKILL.md` unless `--no-skill` is set. It removes the legacy `.github/agents/agentic-workflows.md` and `.github/agents/agentic-workflows.agent.md` files for every engine, including when `--no-skill` is set, unless a workflow still references the agent. With `--engine copilot`, it also enables MCP server integration unless `--no-mcp` is set. See [Initializing for non-Copilot engines](#initializing-for-non-copilot-engines).
+
+The deprecated `--no-agent` flag remains accepted but does not prevent legacy agent cleanup.
 
 Initialization can use a token SAML-authorized for a different organization: if the public skill file-list API returns HTTP 403, `init` fetches the list from `raw.githubusercontent.com` without authentication. If that also fails, it warns and uses the bundled list. Creating a pull request still requires authorization for the target repository.
 
 ```bash wrap
 gh aw init                              # Initialize repository with defaults (non-interactive)
 gh aw init --engine claude              # Skip Copilot-specific artifacts
-gh aw init --no-mcp                     # Skip MCP server integration (Copilot engine)
+gh aw init --engine copilot --no-mcp    # Skip MCP server integration
 gh aw init --no-skill                   # Skip dispatcher skill creation
-gh aw init --no-agent                   # Skip custom agent creation (Copilot engine)
+gh aw init --no-gitattributes           # Skip .gitattributes configuration
 gh aw init --codespaces                 # Configure Codespaces for current repo only
 gh aw init --codespaces=repo1,repo2     # Configure Codespaces with additional repos
 gh aw init --completions                # Install shell completions
@@ -188,20 +209,20 @@ gh aw init --create-pull-request        # Initialize and open a pull request
 gh aw init --create-pull-request --auto-merge  # Initialize, open a PR, and enable auto-merge
 ```
 
-**Options:** `--engine/-e`, `--no-mcp`, `--no-skill`, `--no-agent`, `--codespaces`, `--completions`, `--create-pull-request`, `--pr-message` (see [pull request descriptions](#pull-request-descriptions)), `--auto-merge` (requires `--create-pull-request`; see [auto-merge requirements](#pull-request-auto-merge))
+**Options:** `--engine/-e`, `--no-mcp`, `--no-skill`, `--no-gitattributes`, `--codespaces`, `--completions`, `--create-pull-request`, `--pr-message` (see [pull request descriptions](#pull-request-descriptions)), `--auto-merge` (requires `--create-pull-request`; see [auto-merge requirements](#pull-request-auto-merge))
 
 ##### Initializing for non-Copilot engines
 
-With `--engine claude`, `--engine codex`, `--engine gemini`, or `--engine pi`, `init` still performs the engine-independent setup and only skips the Copilot-specific artifacts:
+With `--engine claude`, `--engine codex`, `--engine gemini`, `--engine pi`, or `--engine agy` (experimental), `init` still performs the engine-independent setup and only skips the Copilot-specific artifacts:
 
-| Artifact | Copilot engine | Other engines | Replacement for other engines |
+| Artifact | Explicit `--engine copilot` | Default or other engines | Notes |
 |---|:---:|:---:|---|
-| `.gitattributes` entries for compiled `.lock.yml` files | ✅ | ✅ | Not needed — created for every engine |
-| Dispatcher skill `.github/skills/agentic-workflows/SKILL.md` | ✅ | ✅ | Not needed — created for every engine; the instructions are plain Markdown that any agent can be pointed at |
-| Custom agent `.github/agents/agentic-workflows.md` | ✅ | ❌ | Use the dispatcher skill, or author an agent file in your own agent's format (Claude Code subagents, Codex prompts) from the same instructions |
-| MCP wiring: `.github/mcp.json` and `.github/workflows/copilot-setup-steps.yml` | ✅ | ❌ | Register `gh aw mcp-server` in your own MCP host configuration — see [GH-AW as an MCP Server](/gh-aw/reference/gh-aw-as-mcp-server/) |
+| `.gitattributes` entries for compiled `.lock.yml` files | ✅ | ✅ | Created for every engine unless `--no-gitattributes` is set |
+| Dispatcher skill `.github/skills/agentic-workflows/SKILL.md` | ✅ | ✅ | See [using the dispatcher skill](/gh-aw/reference/custom-agent-for-aw/) |
+| Legacy Agentic Workflows custom agent | Removed | Removed | Use the dispatcher skill |
+| MCP wiring: `.github/mcp.json` and `.github/workflows/copilot-setup-steps.yml` | ✅ | ❌ | Use `--no-mcp` to skip or [configure the MCP server manually](/gh-aw/reference/gh-aw-as-mcp-server/) |
 
-After `init`, the remaining steps are the same for every engine: pick the engine in workflow frontmatter (`engine: claude`, `engine: codex`, `engine: gemini`, `engine: pi`) and configure that engine's authentication secret. See [AI Engines](/gh-aw/reference/engines/) and [Authentication](/gh-aw/reference/auth/).
+After `init`, the remaining steps are the same for every engine: pick the engine in workflow frontmatter (`engine: claude`, `engine: codex`, `engine: gemini`, `engine: pi`, `engine: agy`) and configure that engine's authentication secret. See [AI Engines](/gh-aw/reference/engines/) and [Authentication](/gh-aw/reference/auth/).
 
 The engine chosen at `init` time does not restrict workflows: every workflow selects its own engine in frontmatter, and example workflows written for one engine can be adapted to another by changing `engine:` and its authentication secret.
 
@@ -244,6 +265,8 @@ gh aw add https://example.com/workflows/my-workflow.json             # Arbitrary
 ```
 
 **Options:** `--dir/-d`, `--create-pull-request`, `--pr-message` (see [pull request descriptions](#pull-request-descriptions)), `--auto-merge` (requires `--create-pull-request`; see [auto-merge requirements](#pull-request-auto-merge)), `--no-gitattributes`, `--append`, `--no-security-scanner`, `--engine/-e`, `--force/-f`, `--gh-aw-ref`, `--name/-n`, `--no-stop-after`, `--stop-after`
+
+For local workflows, copied `@include` paths must stay within the destination workflow directory. The `--dir` destination must stay within the repository.
 
 Repository-level packages can declare an [`aw.yml` manifest](/gh-aw/reference/aw-yml-package-manifest/) at the repository root or in a nested package folder to define installable files, package `README.md`, schema compatibility, and minimum supported CLI versions.
 
@@ -299,9 +322,10 @@ Create or update a repository secret (from stdin, flag, or environment variable)
 ```bash wrap
 gh aw secrets set MY_SECRET                                    # From stdin (current repo)
 gh aw secrets set MY_SECRET --repo myorg/myrepo                # Specify target repo
-gh aw secrets set MY_SECRET --value "secret123"                # From flag
 gh aw secrets set MY_SECRET --value-from-env MY_TOKEN          # From env var
 ```
+
+Avoid passing secret values with `--value`: command-line arguments can appear in shell history and process listings. Omit the flag to prompt securely or read from stdin.
 
 **Options:** `--repo/-r`, `--value`, `--value-from-env`, `--api-url`
 
@@ -350,7 +374,11 @@ For each assignment workflow, `doctor` also samples up to five completed runs cr
 
 Run evidence is historical and does not prove that the current credential still works or is still broken. No-op, staged, skipped, and filtered operations are not counted as new assignments. Unavailable logs, unsupported log formats, incomplete metadata, and API errors are reported as unknown or inconclusive rather than success. Inspection is bounded to 40 API requests and 90 seconds across all assignment workflows. `--json` exposes the sample window, limits, per-run evidence, and coverage errors in each workflow's `recent_runs`; raw logs are never included.
 
-Doctor also uses the AW/Actions expression ASTs to discover custom token secret references in workflow configuration and resolved imports. This includes `github-token` fields, token/PAT environment bindings and named token secrets, all named alternatives in fallback expressions, and the default assignment token references. Quoted reference-like text, YAML comments, and the runner-provided `GITHUB_TOKEN` are excluded. `--json` adds a `token_validations` list with discovered names, repository/organization/environment secret availability, and bounded existing-run credential evidence. A secret available in one environment is not necessarily available in every consuming job. Missing fallback alternatives do not necessarily mean a required credential is missing. Dynamic secret names cannot be enumerated.
+Doctor also uses the AW/Actions expression ASTs to discover custom token secret references in workflow configuration and resolved imports. This includes `github-token` fields, token/PAT environment bindings and named token secrets, all named alternatives in fallback expressions, and the default assignment token references. Quoted reference-like text, YAML comments, and the runner-provided `GITHUB_TOKEN` are excluded.
+
+For example, moving a plugin's `github-token` into an imported plugin declaration keeps the same secret name in the report. Doctor lists each name once per workflow. Static discovery identifies references, not which credential a plugin checkout will use or whether it works.
+
+`--json` adds a `token_validations` list with discovered names, repository/organization/environment secret availability, and bounded existing-run credential evidence. A secret available in one environment is not necessarily available in every consuming job. Missing fallback alternatives do not necessarily mean a required credential is missing. Dynamic secret names cannot be enumerated.
 
 Custom-token run inspection has its own shared 40-request and 90-second budget, with a streamed 1 MiB log limit per run across all inspected jobs; truncated inspection is **unknown**. Failed jobs take priority over successful jobs, with known assignment handlers first among otherwise equal jobs. It reuses health's failure inventory parsing and failure-first prioritization, listing at most two pages of failed runs from the past seven days and inspecting one representative per workflow. Workflows without listed failures still sample their latest completed run, so suppressed credential-like diagnostics in green runs can be detected. Available custom credentials take precedence over optional built-in fallbacks among otherwise equal candidates. Assignment diagnostics are reused when available, without promoting them to credential errors. All log-based credential diagnostics are reported as **unknown**, since workflow code can emit matching log text; raw logs and token values are never included. Historical failures do not identify every listed token as invalid, and absent failure evidence leaves validity **unverified**. Incomplete metadata, failure inventory, or run coverage is **unknown** and returns a nonzero exit status. Partial-coverage warnings do not hide already collected run evidence, including weak credential diagnostics found before later job logs exhaust the byte limit.
 
@@ -364,7 +392,7 @@ The Go secret-upload and Actions-variable storage paths enforce this separation 
 
 #### `fix`
 
-Auto-fix deprecated workflow fields using codemods. Runs in dry-run mode by default; use `--write` to apply changes.
+Auto-fix deprecated workflow fields using codemods. Runs in dry-run mode by default; use `--write` to apply changes. `--dry-run` overrides `--write`, and `--dry-run=false` alone does not enable writes.
 
 ```bash wrap
 gh aw fix                              # Check all workflows (dry-run)
@@ -373,16 +401,19 @@ gh aw fix my-workflow --write          # Fix specific workflow
 gh aw fix --list-codemods              # List available codemods
 ```
 
-**Options:** `--dir/-d`, `--disable-codemod`, `--list-codemods`, `--write`
+**Options:** `--dir/-d`, `--disable-codemod`, `--list-codemods`, `--write`, `--dry-run`
 
 Without `--write`, no files are modified. With `--write`, `fix` writes the updated
 workflow files, deletes the deprecated `.github/aw/schemas/agentic-workflow.json` and
-obsolete template files under `pkg/cli/templates/` when present, and removes old
-legacy files under `.github/agents/` (including `.agent.md` and `.md` files) and
-`.github/aw/upgrade-agentic-workflow.md` when present. It also refreshes
-`.github/skills/agentic-workflows/SKILL.md` and `.github/agents/agentic-workflows.md`
-when they differ from the bundled templates. The legacy agent-file cleanup and this
-refresh are skipped when instruction-file updates are disabled.
+obsolete template files under `pkg/cli/templates/` when present, and removes known
+legacy agent files and `.github/aw/upgrade-agentic-workflow.md`. It removes
+`.github/agents/agentic-workflows.md` and `.github/agents/agentic-workflows.agent.md`
+even if the repository has no workflows, unless a workflow still references the agent. Remove
+`engine.agent: agentic-workflows` and legacy agent imports, use the dispatcher skill, and recompile workflows before
+retrying cleanup. It also refreshes
+`.github/skills/agentic-workflows/SKILL.md` when it differs from the bundled
+template. The cleanup and skill refresh are skipped when instruction-file updates
+are disabled.
 
 Use `--disable-codemod` (repeatable) to skip specific codemod IDs by name. Unlike the `--no-X` flags used elsewhere in the CLI (which toggle boolean options), `--disable-codemod` takes a codemod ID as its value and can be specified multiple times, so the `--no-codemod` pattern does not apply here.
 
@@ -400,15 +431,16 @@ Run `gh aw fix --list-codemods` to see all available codemods.
 
 #### `format`
 
-Apply all available codemods and normalize YAML frontmatter. Formatting uses two-space indentation and deterministic field ordering while retaining comments and Markdown content. If no workflow is specified, all Markdown files in `.github/workflows` are formatted.
+Apply all available codemods and normalize YAML frontmatter. Formatting uses two-space indentation and deterministic field ordering while retaining comments and Markdown content. If no workflow is specified, all Markdown files in `.github/workflows` are formatted. Changes are written in place by default and may scaffold a shared Serena workflow. Use `--dry-run` to list affected files and codemods without writing files; it does not show a diff.
 
 ```bash wrap
 gh aw format                           # Format all workflows
 gh aw format my-workflow               # Format specific workflow
+gh aw format --dry-run                 # Preview affected files and codemods
 gh aw format --dir custom/workflows    # Format a different directory
 ```
 
-**Options:** `--dir/-d`
+**Options:** `--dir/-d`, `--dry-run`
 
 #### `edit`
 
@@ -428,7 +460,7 @@ The workflow argument accepts a workflow name, a Markdown filename, or a path. W
 
 **Options:** `--set`, `--unset`, `--add`, `--remove`, `--add-import`, `--remove-import`, `--add-skill`, `--remove-skill`, `--schedule`, `--dry-run`, `--dir/-d`
 
-The `--set`, `--unset`, `--add`, and `--remove` flags are repeatable and take a frontmatter path, such as `--set engine.model=small`. Use `--schedule off` to remove an existing schedule.
+The optional positional assignment uses `path: value`. The repeatable `--set`, `--add`, and `--remove` flags use `path=value`, such as `--set engine.model=small`; `--unset` takes a path without a value. Use `--schedule off` to remove an existing schedule.
 
 #### `compile`
 
@@ -446,16 +478,19 @@ gh aw compile --grant                      # License scan container images
 gh aw compile --yamllint                   # Lint generated YAML output
 gh aw compile --dependabot                 # Generate dependency manifests
 gh aw compile --actions-lock               # Update the standard Actions dependency lockfile
+gh aw compile --sbom                       # Emit a CycloneDX workflow inventory
 gh aw compile --purge                      # Remove orphaned .lock.yml files
 ```
 
-For `--zizmor` and `--poutine`, compilation automatically uses a binary on `PATH` when its version is at least 1.32.0 or 1.1.6, respectively. The version is checked with `zizmor --version` or `poutine version --disable-version-check`. If the binary is missing, too old, or its version cannot be determined, the scanner uses the pinned Docker image instead. Other Docker-based checks still require Docker.
+Scanners use pinned Docker images by default. To explicitly trust compatible local binaries on `PATH`, set `GH_AW_TRUST_LOCAL_SCANNERS=true` in the environment running `gh aw compile`. For `--zizmor` and `--poutine`, versions are checked with `zizmor --version` or `poutine version --disable-version-check`; a missing, outdated, or unrecognized binary falls back to the pinned Docker image. Other Docker-based checks still require Docker.
 
 If the repository root contains an [`aw.yml` manifest](/gh-aw/reference/aw-yml-package-manifest/), `gh aw compile` validates it before compiling workflows.
 
 Unlike `gh aw upgrade`, `gh aw compile` does not run codemods unless you pass `--fix`.
 
-**Options:** `--action-mode`, `--action-tag`, `--actionlint`, `--actions-lock`, `--actions-repo`, `--allow-action-refs`, `--allow-experimental`, `--approve`, `--dependabot`, `--dry-run`, `--dir/-d`, `--engine/-e`, `--environment`, `--fail-fast`, `--fix`, `--force/-f`, `--force-refresh-action-pins`, `--force-refresh-container-pins`, `--gh-aw-ref`, `--ghes`, `--grant`, `--grype`, `--json/-j`, `--logical-repo/-l`, `--models`, `--no-check-update`, `--no-emit`, `--no-lint`, `--no-logo`, `--poutine`, `--purge`, `--refresh-stop-time`, `--require-self-hosted-runners`, `--runner-guard`, `--schedule-seed`, `--shellcheck`, `--show-all`, `--staged`, `--stats`, `--strict`, `--syft`, `--trial`, `--validate`, `--validate-images`, `--watch/-w`, `--yamllint`, `--zizmor`
+**Options:** `--action-mode`, `--action-tag`, `--actionlint`, `--actions-lock`, `--actions-repo`, `--allow-action-refs`, `--allow-experimental`, `--approve`, `--dependabot`, `--dry-run`, `--dir/-d`, `--engine/-e`, `--environment`, `--fail-fast`, `--fix`, `--force/-f`, `--force-refresh-action-pins`, `--force-refresh-container-pins`, `--gh-aw-ref`, `--ghes`, `--grant`, `--grype`, `--json/-j`, `--logical-repo/-l`, `--models`, `--no-check-update`, `--no-emit`, `--no-lint`, `--no-logo`, `--poutine`, `--purge`, `--refresh-stop-time`, `--require-self-hosted-runners`, `--runner-guard`, `--sbom`, `--schedule-seed`, `--shellcheck`, `--show-all`, `--staged`, `--stats`, `--strict`, `--syft`, `--trial`, `--validate`, `--validate-images`, `--watch/-w`, `--workers`, `--yamllint`, `--zizmor`
+
+**`--workers <n>` flag:** `gh aw compile` and `gh aw compile --dir <path>` compile workflows in parallel by default. Omit the flag or use `0` to use Go's `GOMAXPROCS`. Use `--workers 4` to compile at most four files at once or `--workers 1` for sequential compilation. Negative values are invalid. Explicit file arguments, single files, watch mode, MCP progress reporting, and `--force-refresh-action-pins` stay sequential.
 
 **`--actions-lock` flag:** After successful compilation and companion workflow generation, run `gh actions-lock --no-narrow` from the repository root to update `.github/workflows/actions.lock`. The extension scans all workflows in its default directory, even when compiling specific files or using `--dir`. `--no-narrow` preserves SHA-pinned action references. Install the extension separately with `gh extension install github/gh-actions-lock`; compilation never installs it. Extension failures fail the command without rolling back compiled files. Extension output goes to stderr, preserving `--json` output on stdout. Cannot be combined with `--no-emit`, `--read-only` (a supported flag hidden from help), `--watch`, or `--dry-run`: the extension performs repository-wide post-processing beyond emitted compiler files. This integration does not replace `.github/aw/actions-lock.json` or change existing pin resolution.
 
@@ -490,6 +525,13 @@ Dry-run locks also omit daily credit accounting, retain existing per-run caps or
 With `--dry-run`, actionable workflow warnings invalidate only the affected workflow. Low-severity and built-in experimental-feature notices are nonblocking and remain visible; `--allow-experimental` additionally records explicit acknowledgement in `accepted_experimental_warnings`. Validation errors, unclassified compiler warnings, and scanner execution/parsing failures remain fatal. The JSON summary reports each scanner's baseline, existing, added, and ignored finding counts. Compiler/scanner diagnostics that cannot be attributed to one workflow appear as separate results with `scope: "batch"`; their `workflow` field identifies the diagnostic source rather than a workflow path. Any invalid result fails development compilation, even when individual workflows remain valid.
 
 **Dependabot Integration (`--dependabot`):** Generates dependency manifests and `.github/dependabot.yml` by analyzing runtime tools across all workflows. See [Dependabot Support reference](/gh-aw/reference/dependabot/).
+
+**CycloneDX inventory (`--sbom`):** Emits a deterministic `.lock.cdx.json` companion
+for each compiled workflow, bound to its lock-file SHA-256 and workflow body hash.
+No companion is emitted by default or with `--no-emit`. See
+[workflow inventories](/gh-aw/reference/compilation-process/#cyclonedx-workflow-inventories)
+for dependency coverage, unresolved entries, and validation behavior. This is
+separate from `--syft`, which scans container contents.
 
 **Strict Mode (`--strict`):** Enforces security best practices: no write permissions (use [safe-outputs](/gh-aw/reference/safe-outputs/)), explicit `network` config, no wildcard domains, pinned actions, no deprecated fields. See [Strict Mode reference](/gh-aw/reference/frontmatter/#strict-mode-strict).
 
@@ -549,9 +591,12 @@ gh aw lint --list-rules                             # List built-in AST rules
 gh aw lint --rules secret-leak                      # Check existing workflows for secret disclosures
 gh aw lint --rules secret-leak --json               # Emit structured diagnostics
 gh aw lint --rules secret-leak --debug --json       # Include incomplete-analysis warnings
+gh aw lint --advisories                             # Also check actions against GitHub Security Advisories
 ```
 
-**Options:** `--dir/-d`, `--shellcheck`, `--pyflakes`, `--rules`, `--list-rules`, `--json/-j`, `--debug`, `--javascript-module`, `--javascript-mode`, `--javascript-root`, `--javascript-runtime-path`
+**Options:** `--dir/-d`, `--shellcheck`, `--pyflakes`, `--rules`, `--list-rules`, `--json/-j`, `--debug`, `--advisories`, `--javascript-module`, `--javascript-mode`, `--javascript-root`, `--javascript-runtime-path`
+
+`--advisories` enables the online [`known-vulnerable-actions`](/gh-aw/reference/workflow-linters/#known-vulnerable-actions) rule, which uses `gh` authentication to query GitHub Security Advisories on github.com. On GHE.com and GitHub Enterprise Server, set `GH_AW_GITHUB_COM_TOKEN` to a github.com token or run `gh auth login --hostname github.com`; `GH_TOKEN` and `GITHUB_TOKEN` hold enterprise credentials there and are not sent to github.com, and these credentials also authenticate action pin resolution. See [GHE.com and GHES credentials](/gh-aw/reference/workflow-linters/#github-enterprise-cloud-with-data-residency-and-github-enterprise-server). `gh aw compile --validate` enables the same check. Lookup failures print a warning and skip the check.
 
 By default, shellcheck and pyflakes integrations are disabled to reduce noise for generated `run:` scripts. Built-in actionlint ignore patterns cover gh-aw-specific extensions such as `job.workflow_*` context properties and the `copilot-requests` permission scope.
 
@@ -582,7 +627,9 @@ gh aw trial ./workflow.md --dry-run                # Preview without executing
 
 Unlike `run --repo/-r`, `trial` has no `--repo/-r`: `--logical-repo/-l` sets the simulated `github.repository` context, while `--host-repo` selects where the trial actually runs. `--json/-j` is available for trial output.
 
-`--timeout` sets the execution timeout in integer minutes (default: `30`; `0` disables the timeout). For example, use `--timeout 10`, not `--timeout 10m`.
+`--auto-merge-prs` enables auto-merge for pull requests created by the trial workflow. It differs from `--auto-merge`, which applies to a pull request created by commands such as `update`.
+
+`--timeout` sets the execution timeout in minutes (default: `30`; `0` disables the timeout). Both `--timeout 10` and `--timeout 10m` are accepted. Durations must resolve to whole minutes; sub-minute values such as `30s` are rejected.
 
 By default, the host repository is retained after the trial. Specify
 `--delete-host-repo-after` to delete it when the trial completes, including an existing
@@ -599,7 +646,7 @@ gh aw run workflow                          # Run workflow
 gh aw run workflow1 workflow2               # Run multiple workflows
 gh aw run workflow --repeat 3               # Run 4 times total (1 initial + 3 repeats)
 gh aw run workflow --push                   # Commit, push, and dispatch the workflow
-gh aw run workflow --push --ref main        # Push to specific branch
+gh aw run workflow --push --ref main        # Commit, push, and dispatch from checked-out main
 gh aw run workflow --ref feature/my-change  # Run the branch's compiled workflow content
 gh aw run workflow --dry-run                # Preview without triggering workflow runs
 gh aw run workflow --json                   # Output triggered workflow results as JSON
@@ -608,8 +655,13 @@ gh aw run workflow --json                   # Output triggered workflow results 
 **Options:** `--repeat`, `--push` (see [--push flag](#the---push-flag)), `--ref`, `--enable-if-needed`, `--json/-j`, `--auto-merge-prs`, `--dry-run`, `--engine/-e`, `--raw-field`, `--repo/-r`, `--approve`
 
 When `--json` is set, a JSON array of triggered workflow results is written to stdout.
+`--auto-merge-prs` applies to pull requests created by the workflow, not to a pull request created by the CLI itself.
+Each result includes `run_identity`, which is `known` when the dispatch returns a run URL and `unknown` otherwise. For a known identity, `run_id` and `run_url` identify that dispatch; for an unknown identity, those fields are omitted. An unknown identity does not mean dispatch failed. Dry runs and errors also report an unknown identity unless a run was already dispatched. JSON mode does not infer an identity from the latest workflow run; if the identity is unknown, it cannot wait for that run or auto-merge its pull requests. A batch error retains the existing behavior of marking every result as `error`, including any run dispatched before the error. With `--repeat`, each iteration writes a separate JSON array to stdout.
+
+In JSON repeat mode, an error stops further iterations. If a dispatch succeeds but its identity is unknown, the command reports an error and stops rather than starting another iteration without waiting for the dispatched run.
 
 When `--push` is used, automatically recompiles outdated `.lock.yml` files, stages all transitive imports, and triggers workflow run after successful push. Without `--push`, warnings are displayed for missing or outdated lock files.
+`--approve` applies to safe-update checks during compilation with `--push`; it has no effect without `--push`. `--dry-run` skips dispatch, but preparation may still compile, enable, or push workflows.
 
 > [!NOTE]
 > Codespaces Permissions
@@ -720,6 +772,13 @@ artifact (token usage and run metadata) is downloaded. `--artifacts` replaces th
 firewall and network data. Use `--artifacts usage,agent` to download both compact usage
 and agent data. Results are cached for 10-100x speedup on subsequent runs.
 
+In `--json` output, `runs[].aic` is `null` when AI credit cost is unknown and a
+number when recorded, including zero. `runs[].aic_coverage` is `available` or
+`unavailable` accordingly. `summary.total_aic` is `null` unless every returned
+run has a recorded cost. `summary.aic_coverage` is `available` when all costs
+are recorded, `partial` when only some are recorded, and `unavailable` when none
+are recorded, including when there are no runs.
+
 ```bash wrap
 gh aw logs workflow                        # Download logs for workflow
 gh aw logs workflow --artifacts agent     # Download only detailed agent data
@@ -737,6 +796,10 @@ Episode grouping requires a nonempty `context.episode_id`; runs without it remai
 
 > [!NOTE]
 > A downstream warning that a workflow file returned HTTP 404 does not mean `gh aw logs` failed to download the run. The command downloads run artifacts by run ID; workflow source lookup is a separate operation performed by the consumer. GitHub's workflows API can retain entries for deleted or renamed files. Live-inventory consumers should ignore non-active workflows and paths absent from the repository contents listing. Historical consumers should use each JSON run's `repository`, `workflow_path`, and `sha` fields instead of the current default branch, and treat missing source as unavailable metadata rather than a failed log download.
+
+With `--repo [HOST/]OWNER/REPO`, `gh aw logs` looks up jobs and pull requests
+in the selected repository, even outside a Git checkout. The selection takes
+precedence over `GH_REPO` and the current checkout.
 
 Logs preserve each run's raw GitHub conclusion. `job_count: 0` means the Jobs API
 confirmed no jobs for that attempt; an absent `job_count` means unavailable evidence.
@@ -798,11 +861,11 @@ cat run-ids.txt | gh aw logs --stdin --repo owner/repo   # required for bare num
 gh aw logs --runtime cloud-hypervisor                    # Filter to runs using a specific sandbox agent runtime
 ```
 
-**Options:** `--additional-grader`, `--after-run-id`, `--artifacts`, `--audit`, `--before-run-id`, `--cache-before`, `--cached-jsonl`, `--count/-c`, `--delivery`, `--drain3-weights`, `--dry-run`, `--end-date`, `--engine/-e`, `--episodes`, `--evals`, `--exclude-staged`, `--filtered-integrity`, `--firewall`, `--format`, `--graders`, `--harbor`, `--ignore-workflow-runs`, `--json/-j`, `--last`, `--max-github-api-rate-limit`, `--max-storage`, `--no-dry-run`, `--no-firewall`, `--adoption`, `--adoption-dir`, `--output/-o`, `--parse`, `--prune-older-runs`, `--ref`, `--report-file`, `--repo/-r`, `--retained`, `--runtime`, `--safe-output`, `--start-date`, `--stdin`, `--summary-file`, `--timeout`, `--tool-graph`, `--train`
+**Options:** `--additional-grader`, `--after-run-id`, `--artifacts`, `--audit`, `--before-run-id`, `--cache-before`, `--cached-jsonl`, `--count/-c`, `--delivery`, `--drain3-weights`, `--only-dry-run`, `--end-date`, `--engine/-e`, `--episodes`, `--evals`, `--exclude-staged`, `--filtered-integrity`, `--firewall`, `--format`, `--graders`, `--harbor`, `--ignore-workflow-runs`, `--json/-j`, `--last`, `--max-github-api-rate-limit`, `--max-storage`, `--no-dry-run`, `--no-firewall`, `--adoption`, `--adoption-dir`, `--output/-o`, `--parse`, `--prune-older-runs`, `--ref`, `--report-file`, `--repo/-r`, `--retained`, `--runtime`, `--safe-output`, `--start-date`, `--stdin`, `--summary-file`, `--timeout`, `--tool-graph`, `--train`
 
 `logs` defaults `--artifacts` to `usage` for faster, compact downloads. When usage lacks `aw_info.json`, metadata is fetched from the compact `info` artifact before falling back to legacy activation artifacts. The `--last` flag is an alias for `--count/-c`.
-`--dry-run` selects only dry-run runs; `--no-dry-run` excludes them. These flags are mutually exclusive and work with workflow targets or `--stdin`. Older valid metadata without `dry_run` counts as a normal run; missing or malformed `aw_info.json` is excluded when either filter is active. Unified sessions preserve the flag as `workflow.info.data.dryRun`, and audit engine configuration exposes `dry_run`.
-When multiple targets run concurrently, `--count` limits the combined number of workflow runs and `--timeout` limits the total wall-clock download time across all targets. `--timeout` accepts integer minutes (for example, `--timeout 10`); the default `0` disables the timeout.
+`--only-dry-run` selects only dry-run runs; `--no-dry-run` excludes them. These filters are mutually exclusive and work with workflow targets or `--stdin`. The old `--dry-run` name remains available as a deprecated alias for `--only-dry-run`. Older valid metadata without `dry_run` counts as a normal run; missing or malformed `aw_info.json` is excluded when either filter is active. Unified sessions preserve the flag as `workflow.info.data.dryRun`, and audit engine configuration exposes `dry_run`.
+When multiple targets run concurrently, `--count` limits the combined number of workflow runs and `--timeout` limits the total wall-clock download time across all targets. `--timeout` accepts integer minutes or whole-minute durations (for example, `--timeout 10` or `--timeout 10m`); the default `0` disables the timeout.
 `--retained` refreshes due retained deliveries without discovering or downloading runs. It requires `--adoption` and `--repo`; `--count` limits delivery checks.
 
 `--evals` and `--graders` each pull in a matching artifact set automatically: `--evals` includes results from `evals.jsonl`, `--graders` includes deterministic grader results and their artifacts. `--audit` generates `audit.json` in each downloaded run's cache directory (comparisons use only the runs downloaded in that invocation). `--ignore-workflow-runs` excludes specific run IDs (or `slug/ID` values, where the slug is informational and matching uses the numeric ID) from an otherwise matching set.
@@ -862,7 +925,7 @@ Events are written without output buffering. Concurrent targets can interleave e
 gh aw logs --format jsonl | jq --unbuffered 'select(.type == "run") | .run'
 ```
 
-`--cached-jsonl` is independent of streaming stdout: it reuses compatible, schema-versioned run records and workflow-run discovery responses. It writes exactly one JSON value per line, appending every complete `gh run list` payload before downloading artifacts and available GitHub API rate-limit reports after collection. Each enriched `run` record includes job execution data, sanitized MCP tool-call metadata, and available engine, model, runtime, and component versions for downstream dashboards. Raw tool errors, arguments, responses, and artifact bodies are excluded. Discovered runs therefore remain available when a timeout or API limit interrupts processing. Records from incompatible schema versions are ignored. Use `gh aw json-schema logs-jsonl` to generate the schema for each cached JSON Lines item (not the stdout event stream).
+`--cached-jsonl` is independent of streaming stdout: it reuses compatible, schema-versioned run records and workflow-run discovery responses. It writes exactly one JSON value per line, appending every complete `gh run list` payload before downloading artifacts and available GitHub API rate-limit reports after collection. Each enriched `run` record includes job execution data, sanitized MCP tool-call metadata, and available engine, model, runtime, and component versions for downstream dashboards. Raw tool errors, arguments, responses, and artifact bodies are excluded. Discovered runs therefore remain available when a timeout or API limit interrupts processing. Records from incompatible schema versions are ignored. Use `gh aw json-schema logs-jsonl` to generate the schema for newly written cached JSON Lines items (not the stdout event stream). Existing caches may also contain compatible older-version items.
 
 Each safe-output entity recorded for a run (the same provider-neutral records surfaced in `usage/activity/summary.json`) is also appended as its own `safe_output_item` line immediately after the `run` record, carrying a `run_id` correlating it back to the run plus the entity's type, provider, durable ID, human-readable identifier, URL, and target/state metadata. These per-entity lines are informational projections of the `run` record's `safe_outputs` array and are ignored by the in-memory run cache used to skip already-downloaded runs.
 
@@ -888,9 +951,12 @@ gh aw logs episode 1234567890 --repo owner/repo \
 | `--start-date`, `--end-date` | Seven days ago, now | Candidate creation-time window, including explicitly recorded parents and roots. Accepts dates, RFC3339 timestamps, and relative dates. |
 | `--max-runs` | `100` | Distinct candidates examined, including the seed, nonmembers, and failed lookups. |
 | `--max-api-requests` | `500` | REST requests initiated by the collector, including metadata, discovery pages, artifact inventories, and archive downloads. Artifact-storage redirect transfers are excluded. |
-| `--timeout` | `5m` | Collection deadline, expressed as a duration. |
+| `--timeout` | `5m` | Positive collection deadline in integer minutes or as a Go duration. |
 | `--output/-o` | `.github/aw/logs` | Compact artifacts, isolated by host, repository, run, attempt, and immutable artifact ID. |
 | `--json/-j` | Disabled | Standard logs JSON plus `episode_retrieval` bounds, counters, stop reasons, and evidence gaps. |
+| `--delivery` | Disabled | Report safe-output delivery for episode members. |
+| `--adoption` | Disabled | Refresh adoption for episode members within the remaining retrieval bounds. |
+| `--adoption-dir` | None | Write outcome JSONL observations to this directory. Requires `--adoption`. |
 | `--view` | `summary` | Display `summary` or recorded `hops`; JSON includes both views' data. |
 | `--refresh` | Disabled | Recollect instead of reading the cached episode snapshot; immutable artifact downloads are still reused. |
 
@@ -1066,6 +1132,8 @@ Read native delivery, adoption, recorded grades and independently measured outco
 gh aw value weekly-research --repo owner/repo --json
 ```
 
+**Options:** `--start-date`, `--end-date` (snapshot dates at 12:00 UTC; `--start` and `--end` remain aliases), `--daily` (daily measurements), `--ref` (local history ref), `--timeout` (collection deadline), `--recipe` (report recipe), `--evidence` (typed observations), `--value-function` (value evaluator definition), `--logs-dir` (native lifecycle records), `--repo/-r`, `--json/-j`.
+
 See [Value report](/gh-aw/reference/value/) for collection, options and attribution limits.
 
 #### `graders`
@@ -1102,6 +1170,24 @@ built-ins, isolated custom JavaScript, and operational-value JavaScript, not
 Bash. Single-session legacy Bash replay remains available with a warning.
 
 **Options:** `--additional-grader`, `--logs-dir`, `--repo/-r`
+
+#### `logs --detector` and `audit --detector`
+
+Replay a native threshold detector over recorded numerical grader values:
+
+```bash
+gh aw logs weekly-research --count 200 --detector detector.json
+gh aw audit 12345 12346 12347 --detector detector.json
+```
+
+`logs` selects completed runs for one workflow; `audit` takes IDs or URLs from
+one workflow (or `--stdin`). Both commands emit a dedicated JSON report and
+do not rerun graders. See the
+[detector configuration and cohort rules](/gh-aw/specs/graders-specification/#historical-replay).
+Replay downloads and extracts only the grader-results and unified-session
+files it needs, with a 64 MiB per-run limit. `logs --detector` also accepts
+`--max-storage` to lower that limit; setting it to `0` leaves the hard limit
+in place.
 
 #### `logs --delivery` and `logs --adoption`
 
@@ -1164,29 +1250,45 @@ Observed models are aggregated from `summary.json` token usage, per-run token us
 Display workflow health metrics and success rates.
 
 ```bash wrap
-gh aw health                       # Summary of all workflows (last 7 days)
+gh aw health                       # Default-branch fleet report (last 7 days)
 gh aw health issue-monster         # Detailed metrics for specific workflow
 gh aw health --days 30             # Summary for last 30 days
 gh aw health --threshold 90        # Warn if below 90% success rate
 gh aw health --json                # Output in JSON format
 gh aw health --start-date -24h      # Evidence from the last 24 hours
 gh aw health --timeout 30s --json   # Return available evidence within a 30-second collection budget
+gh aw health --start-date=-24h --timeout 30s --checkpoint ./health-checkpoint.json --json
+gh aw health --checkpoint ./health-checkpoint.json --timeout 2m --json
 gh aw health --start-date 2026-10-14T04:49:11Z  # Evidence since a release timestamp
 gh aw health --start-date 2026-10-14 --end-date 2026-10-15  # Bounded window
 gh aw health issue-monster --days 90  # 90-day metrics for workflow
 ```
 
-**Options:** `--days`, `--start-date`, `--end-date`, `--logs-dir`, `--timeout`, `--threshold`, `--repo/-r`, `--json/-j`
+**Options:** `--days`, `--start-date`, `--end-date`, `--logs-dir`, `--timeout`, `--threshold`, `--repo/-r`, `--json/-j`, `--checkpoint`, `--full`, `--feature`
+
+Without a workflow name, `health` returns a compact report for active agentic workflows on the default branch, excluding pull request events. It inventories historical Actions conclusions first, including skipped runs, then checks sampled runs against the pinned workflow revision. Historical outcomes and current-revision verdicts are separate. Coverage reports which phases finished, what remains, and why collection stopped. `not_collected` means verification did not finish; it does not imply the workflow is healthy or that no matching run exists. If GitHub's search cap cannot be resolved even for a one-second window, coverage remains partial.
+
+`--checkpoint` creates a private local file or resumes from an existing one. Use the same path and repository on resume and omit date flags: the checkpoint preserves the original UTC window, default-branch commit, logs directory, completed inventory pages, and verification evidence. Omit `--logs-dir` on resume to reuse the saved directory, or specify the same directory. Use a new path to start a fresh scan. Keep checkpoint files private; they contain run evidence. Run conclusions can change while a scan is in progress, so its inventory reflects the results observed as pages were collected.
+
+Fleet JSON returns `scope`, `coverage`, `status_counts`, historical outcomes, top failures and clusters, and a typed `next_action` when available. `--full` adds per-workflow and complete cluster details, including per-run cache diagnostics in `details.cache_evidence`. Registry drift or a revision boundary that exceeds the bounded probe limit leaves coverage partial. The MCP `health` tool returns structured fleet results when `workflow_name` is omitted. Pass `full: true` for details or a returned `next_action.checkpoint` as `resume` in the same session. MCP checkpoints expire 30 minutes after creation and do not survive server restarts.
+
+For registry drift, `coverage.registry_issues` maps each unresolved lock path to `missing_registry_entry` (present at the pinned revision but absent from Actions) or `active_registry_only` (active in Actions but absent at the pin). An active registry-only entry is excluded if pinned history confirms its deletion before the scan window, or if pinned path history is empty and Actions reports no runs for that workflow on the default branch. Both cases require the observed default-branch head to match the pin. Use a new checkpoint path to refresh discovery after investigating a mismatch.
+
+`--feature NAME[=VALUE]` limits the fleet report to workflows whose default-branch Markdown source declares `features.NAME` (optionally with `VALUE`), for example `gh aw health --feature system-prompt=lazy`. Repeat it to require several features. Imported features are not considered. Fleet JSON reports `feature_filter` and `feature_excluded_workflows`; a checkpoint keeps its filter, so omit `--feature` on resume or pass the same values. The MCP `health` tool accepts the same values as `features`.
+
+`--checkpoint`, `--full`, and `--feature` apply only to the fleet report. Fleet JSON consumers should read `coverage` for completeness and `details.workflows` for per-workflow evidence. `details.failure_representatives` lists at most one job-backed Actions `failure` from each verified current-revision branch/event sample. It is not an exhaustive failure list. Use a named check for branch/event revision evidence or `gh aw logs` for broader run history.
 
 The `--days` flag accepts only 7, 30, or 90 (default: 7). Other values produce an error.
 
-`--timeout` bounds evidence collection (default: `2m`; `0` disables the deadline). The shared deadline cancels API quota checks, requests, local Git revision reads, and work-queue ledger reads. Expiry skips further cache reads and returns available evidence with `collection.partial: true`, `reason: "time_budget"`, and a warning, rather than discarding the report. JSON includes `timeout_seconds` when bounded and `elapsed_seconds`, measured after cache enrichment. An in-progress local cache read and report rendering may finish after the deadline. Partial results do not establish fleet health; increase the budget or narrow the workflow/time window to collect more evidence. `DEBUG=cli:health` logs request progress and elapsed times to stderr without logging response bodies.
+`--timeout` bounds evidence collection (default: `2m`; `0` disables the deadline). On expiry, fleet reports mark `coverage.partial` and named reports mark `collection.partial`, with reason `time_budget`. Partial results do not establish fleet health. Resume from a checkpoint, increase the budget, or narrow the scope. `DEBUG=cli:health` logs request progress and elapsed times to stderr without logging response bodies.
 
 `--start-date` and `--end-date` filter run creation times inclusively. Both accept `YYYY-MM-DD` dates, RFC3339 timestamps with time zones, and relative times such as `-24h`, `-1d`, or `-1w`. Dates use UTC; an end date includes that entire day. The end defaults to the current time. Without an explicit start, `--days` counts backward from the end. An explicit start replaces the default seven-day horizon and cannot be combined with an explicit `--days`.
 
-For release-scoped evidence, pass the release's publication timestamp as `--start-date`; this filters by time, not compiler version. Text output and JSON `collection.start_date` / `collection.end_date` show the resolved UTC window. Health still samples current workflow revisions toward five completed first-attempt runs per scope, subject to API limits; it does not enumerate every run or reconstruct historical branch heads. A narrow window can leave insufficient evidence.
+For release-scoped evidence, pass the release's publication timestamp as `--start-date`; this filters by time, not compiler version. Fleet JSON shows the resolved UTC window under `scope`; named JSON shows it under `collection`. A narrow window can leave insufficient evidence.
 
-Runs with `skipped` or `action_required` conclusions are excluded from health metrics, revision evidence, and failure clusters. Waiting and failed runs without jobs are also excluded when the Jobs API confirms their run attempt has no jobs, including runs whose approval expired. Job-backed waiting runs remain pending revision evidence. Successful job-presence lookups are reused per run ID and attempt within the collection, including across overlapping search windows. Collection continues past ignored runs to find executed runs within the requested window and API limits. An unavailable or malformed Jobs API response is reported as an error, not treated as evidence that no jobs ran.
+##### Named workflow evidence
+
+Named checks exclude `skipped` and `action_required` runs from metrics, revision evidence, and failure clusters. Waiting and failed runs are also excluded when the Jobs API confirms their attempt had no jobs. Job-backed waiting runs remain pending evidence. Successful presence lookups are reused per run ID and attempt. An unavailable or malformed Jobs API response is not evidence that no jobs ran.
 
 For confirmed jobless failures, health checks the attempt-specific GitHub run page for the annotation `This workflow run required approval but was not approved before it expired.` Confirmed approval expiries are also removed from `failure_candidates` and `potential_issues`, without counting as successes. JSON `collection.approval_expiry_evidence` and text `[health_approval_expiry]` entries retain the run URL, attempt, classification, and reason; JSON also retains the matched message and update time. Missing annotations, inaccessible pages, or unrecognized messages never establish approval expiry. These optional page requests use the configured host and repository, share the collection's request budget, and are capped at 20 per collection (`approval_requests`). Results are reused only for the same run attempt and update time. Other jobless failures remain approximate potential issues.
 
@@ -1206,7 +1308,7 @@ Within each branch pass, collection prioritizes early detection over exhaustive 
 
 Job-presence checks inspect only the jobs array, without decoding job/step fields. Current failure-first representatives separately fetch typed jobs in at most three 100-job pages per run attempt, without downloading artifacts. Only complete live inventories contribute job/step failure signals; incomplete runs remain metadata-only unless compatible cached evidence is available. Shared failed steps cluster across workflow names; conclusion-job aftermath remains separate from the original failure boundary. `collection.job_evidence` reports each representative's source, fetched job count, attempt, update time, and completeness. Failed or capped optional enrichment marks collection partial with a warning and preserves collected runs while sampling continues; primary inventory and presence errors remain errors, and quota or request-budget limits still stop collection. `job_requests` counts actual Jobs API requests within `api_requests`.
 
-JSON `collection.producer_version`, `report_schema_version`, `capabilities`, and `observed_at` identify the producer and supported evidence. The creation-time bounds do not make the API responses an atomic snapshot. Investigation representatives include branch, event, head SHA, attempt, and update time when known. `status_counts` partitions all workflow entries, including intentional-failure workflows. `healthy_workflows` counts non-intentional workflows with `healthy` or `recovery_observed` status that meet the threshold and have no observed sub-agent or threat-detection failures; an above-threshold rate alone does not establish health. `observed_failure_workflows` counts non-intentional workflows with sampled current-revision Actions failures, including insufficient samples. `degraded_workflows` counts non-intentional workflows with sub-agent or threat-detection failures; a workflow with both is counted once.
+JSON `collection.producer_version`, `report_schema_version`, `capabilities`, and `observed_at` identify the producer and supported evidence. The creation-time bounds do not make the API responses an atomic snapshot. Investigation representatives include branch, event, head SHA, attempt, and update time when known. An above-threshold rate alone does not establish health.
 
 For events whose head SHA identifies the executing workflow, health also compares the workflow's Markdown source at that SHA with the pushed source on the run's branch. Source blob SHAs are included as `revisions[].current.source_sha` and `previous.source_sha`. A source change stops older evidence collection for that branch/event and excludes superseded failures from current failure clusters and investigation targets, even if the lock file is unchanged. A pushed source with no matching runs has `no_current_revision_runs`, not a healthy or fixed status. Unrelated repository commits do not stop collection. Unavailable source revisions produce a warning and unknown revision evidence rather than proof of recovery.
 
@@ -1214,11 +1316,11 @@ Revision reads prefer committed Git objects in the current checkout when its ori
 
 Shows success/failure rates, trend indicators (↑ improving, → stable, ↓ degrading), execution duration, token usage, costs, and warnings when success rate drops below threshold.
 
-When a selected workflow's published default-branch lock file enables work-queue, health also reads and validates the repository's current `work-queue` ledger once. This includes workflows without recent runs. Text `[health_work_queue]` and JSON `collection.work_queue` report backlog, eligible and blocked work by pool, oldest available work, pauses, native reservations, and pending, verified, or failed delivery. Pauses and failed deliveries produce `attention_required`; an otherwise readable snapshot is `observed`, not proof of live worker health. Detection warnings do not change the status of a successfully read ledger. Missing or invalid definitions, policy, ledger, or credentials remain explicit, privacy-safe warnings rather than healthy results. Queue diagnostics are current ledger evidence independent of `--days` or date bounds, do not download artifacts, and do not mutate the queue or launch workers. Optional workflow detection runs after primary Actions collection, uses its remaining API budget, and reuses downloaded lock content. The ledger uses the authenticated, isolated Git transport without fetching into the checkout, and validates resource references against the selected GitHub host. Actions rates and fleet workflow counts remain unchanged.
+When a selected workflow's published default-branch lock file enables work-queue, health also reads and validates the repository's current `work-queue` ledger once. This includes workflows without recent runs. Text `[health_work_queue]` and JSON `collection.work_queue` report the detected workflows and `gh aw work-queue stats` counts: Work, Claims, and dispatches by state, cancellation reasons, and per-pool eligible, blocked, and next eligible Work. Work cancelled with `attempts_exhausted` produces `attention_required`; an otherwise readable ledger is `observed`, not proof of live worker health. Missing or invalid definitions, ledger, or credentials remain explicit, privacy-safe warnings rather than healthy results. Queue diagnostics are current ledger evidence independent of `--days` or date bounds, do not download artifacts, and do not mutate the queue or launch workers. Optional workflow detection runs after primary Actions collection and uses its remaining API budget. The ledger uses the authenticated, isolated Git transport without fetching into the checkout. Actions rates and fleet workflow counts remain unchanged.
 
-Health also reads matching `run_summary.json` files from `--logs-dir` (default: `.github/aw/logs`) for failed sub-agent invocations, including workflows whose Actions conclusion is `success`. An affected current revision has status `subagent_failures_observed` and is excluded from `healthy_workflows`; its Actions success/failure counts and success rate remain unchanged. JSON reports include `subagent_failure_count` (invocations), `subagent_failure_runs` (distinct runs), and per-workflow `subagent_failures` with run URLs, agent names, and requested models. Fleet JSON also includes `degraded_workflows`.
+Health also reads matching `run_summary.json` files from `--logs-dir` (default: `.github/aw/logs`) for failed sub-agent invocations, including workflows whose Actions conclusion is `success`. An affected current revision can have status `subagent_failures_observed`; its Actions counts and rate remain unchanged. Workflow evidence includes `subagent_failure_count` (invocations), `subagent_failure_runs` (distinct runs), and `subagent_failures` with run URLs, agent names, and requested models.
 
-Threat-detection failures, warnings, and detected threats also degrade the current revision, with status `detection_failures_observed`. JSON includes `detection_failure_runs` and per-workflow `detection_failures` with run URLs and findings; text reports include `[detection_failures]`. Actions success rates remain unchanged, and a workflow with both detection and sub-agent failures counts only once in `degraded_workflows`. Audit reports expose detection outcomes in findings and error or warning counts. Detection engine errors such as `parse_error` are tooling failures, not security findings. When older usage artifacts omit the outcome, audit and health can recover it from downloaded conclusion-job environment logs.
+Threat-detection failures, warnings, and detected threats can produce `detection_failures_observed`. Workflow JSON includes `detection_failure_runs` and `detection_failures` with run URLs and findings; named text reports include `[detection_failures]`. Actions success rates remain unchanged. Detection engine errors such as `parse_error` are tooling failures, not security findings. When older usage artifacts omit the outcome, audit and health can recover it from cached conclusion-job environment logs.
 
 This check does not download artifacts. Populate the cache with `gh aw logs --artifacts usage` or `gh aw audit <run-id>` before checking health. `collection.cache_evidence` reports per-run `compatible`, `missing`, `unreadable`, `invalid`, `stale`, or `version_mismatch_raw_jobs_only` status, with the cached producer version when readable. A producer-version mismatch permits reuse of raw Jobs API observations only, after checking run identity, repository URL, attempt, head SHA, workflow, status, conclusion, and update time. Derived usage, classification, and sub-agent metrics still require the current CLI version; cached producer metadata is never rewritten. Missing or rejected derived evidence does not establish failure-free delegation. Historical-revision failures do not degrade the current revision.
 
@@ -1261,7 +1363,7 @@ gh aw forecast --eval                       # Backtest forecast quality against 
 
 The `--days` flag accepts only `7` or `30` (default: `30`). Other values produce an error.
 
-`--timeout` gracefully stops computation after the specified number of integer minutes (for example, `--timeout 10`). The default `0` disables the timeout.
+`--timeout` gracefully stops computation after the specified number of minutes or whole-minute duration (for example, `--timeout 10` or `--timeout 10m`). The default `0` disables the timeout.
 
 #### `experiments`
 
@@ -1275,13 +1377,28 @@ gh aw experiments analyze my-workflow --json  # Analyze one experiment workflow 
 gh aw experiments analyze my-workflow --repo owner/repo  # Analyze experiments in another repository
 ```
 
-**Options:** all `experiments` commands accept `--repo/-r`, `--json/-j`
+**Options:** all `experiments` commands accept `--repo/-r`, `--json/-j`. `experiments analyze` also accepts `--adoption` to evaluate live adoption-backed metrics using additional GitHub API requests.
+
+#### `routing`
+
+Show or reset what [adaptive routing](/gh-aw/reference/adaptive-routing/) has recorded on `memory/adaptive-routing/*` branches. `routing status` lists every routing history, or shows one workflow's evidence: for each model and effort, its runs, expected and hopeful success rates, newest counted outcome (`Last OK`), average credits, bills, and tests, and why recent runs did not count. With `--json`, it also exports structured learning mode (`mode`), pause booleans (`unexplained_paused`, `save_coverage_pending`), `latest_selection_reason`, and a `window` summary of effective verdicts (`win`, `loss`, `excused_environment`, `other_uncounted`), per-pair tallies, and complete run records for the current generation above `reset_after_run`. Pass `--since <RFC3339>` to coarsely filter the window to runs recorded at or after that timestamp (history timestamps reflect save time, so callers needing strict executing-revision isolation after a tier-only edit should still verify run revisions separately). `routing reset` starts a workflow's history afresh in one commit that lands only if no run saved in the meantime; it keeps `runs.jsonl`, never deletes the branch, and needs write access.
+
+```bash wrap
+gh aw routing status                                             # List routing histories
+gh aw routing status issue-triage --json                         # Show one workflow's evidence as JSON
+gh aw routing status issue-triage --json --since 2026-12-01T00:00:00Z  # Filter window runs by save timestamp
+gh aw routing reset issue-triage                                 # Start that workflow's history afresh
+```
+
+**Options:** `routing status` accepts `--repo/-r`, `--json/-j`, and `--since` (with a workflow argument); `routing reset` accepts `--repo/-r`
 
 ### Management
 
 #### `enable`
 
 Enable one or more workflows by ID, or all workflows if no IDs provided.
+
+With `--repo [HOST/]owner/repo`, selection uses registered `.lock.yml` workflows in that exact repository and requires no local checkout. Omitting workflow IDs selects all registered agentic workflows, not ordinary Actions YAML files. IDs match exactly; `.md` and `.lock.yml` suffixes are accepted. These operations do not prompt.
 
 ```bash wrap
 gh aw enable                                # Enable all workflows
@@ -1296,6 +1413,8 @@ gh aw enable ci-doctor --repo owner/repo    # Enable in specific repository
 
 Disable one or more workflows and cancel any in-progress runs.
 
+Repository and workflow selection follow `enable`. All pages of targeted in-progress runs are fetched, and each cancellation must succeed before that workflow is disabled. Already-disabled workflows are checked for remaining runs too. Listing, cancellation, and disable failures return a nonzero exit status; a cancellation failure prevents the disable step for that workflow. Cancellation requests are acknowledged by GitHub, not polled until completion. Queued runs and runs started after discovery are not covered by this in-progress snapshot.
+
 ```bash wrap
 gh aw disable                               # Disable all workflows
 gh aw disable ci-doctor                     # Disable specific workflow
@@ -1304,6 +1423,20 @@ gh aw disable ci-doctor --repo owner/repo   # Disable in specific repository
 ```
 
 **Options:** `--repo/-r`
+
+#### Maintenance subprocess contracts
+
+| Operation | Noninteractive selection | Additional options |
+|---|---|---|
+| `update` | `--repo [HOST/]owner/repo`, optional exact workflow IDs or installed package URLs | `--yes`, `--create-pull-request` |
+| `upgrade` | `--repo [HOST/]owner/repo`; upgrades the repository's workflow directory | `--yes`, `--create-pull-request`, `--pre-releases` |
+| `enable`, `disable` | `--repo [HOST/]owner/repo`, optional exact workflow IDs | No confirmation flags needed |
+
+Update and upgrade already expose repository targeting and pull request creation; upgrade's prerelease option selects extension releases, not workflow source releases. Upgrade does not support selecting individual workflows or sources, and remote upgrade uses `.github/workflows` rather than a caller-local `--dir`. Remote update and upgrade require authenticated `gh` and `git`, a writable checkout workspace, and permissions to push and create pull requests when requested. Without `--create-pull-request`, remote changes remain in the maintenance checkout rather than being published.
+
+Update and upgrade propagate operation errors and prevent pull request creation after failure; upgrade no longer reports completion after failed codemods, action updates, compilation, artifact updates, or pin-file writes. Optional extension-release discovery and registry digest resolution remain best effort; update's rate-limit-only source skips are also non-fatal. A zero exit status therefore does not guarantee that every release, source, or digest refreshed. Digest and source skips appear in diagnostics or `--jsonl` events; extension-release lookup failures require `DEBUG=cli:update_extension_check`.
+
+Subprocess callers must consume stdout and stderr while the command runs, inspect the exit status, and propagate interruption or termination signals. Output already emitted and changes already applied are not rolled back on failure or cancellation. CAO remains responsible for its authorization, confirmation, and subprocess lifecycle checks; its `dashboard_actions.go` implementation is not part of this repository, so these contracts verify the available CLI and Go entry points rather than a pinned CAO revision.
 
 #### `remove`
 
@@ -1340,20 +1473,21 @@ gh aw update --no-release-bump            # Update workflows; only force-update 
 gh aw update --repo owner/repo            # Update workflows in another repository
 gh aw update --create-pull-request        # Update and open a pull request
 gh aw update --jsonl                      # Emit machine-readable update messages
+gh aw update --json                       # Emit update messages as a JSON array
 gh aw update --create-pull-request --auto-merge  # Update, open a PR, and enable auto-merge
 gh aw update --org my-org --create-pull-request --auto-merge --yes  # Enable auto-merge per repository
 gh aw update --org my-org --create-issue --yes  # Auto-accept per-repo confirmations (required in CI)
 ```
 
-**Options:** `--dir/-d`, `--no-merge`, `--major`, `--force/-f`, `--engine/-e`, `--no-stop-after`, `--stop-after`, `--no-release-bump`, `--no-security-scanner`, `--approve`, `--create-pull-request`, `--pr-message` (see [pull request descriptions](#pull-request-descriptions)), `--auto-merge` (requires `--create-pull-request`; see [auto-merge requirements](#pull-request-auto-merge)), `--create-issue`, `--org`, `--enterprise`, `--repos`, `--interactive/-i`, `--dry-run`, `--concurrency`, `--replace-existing`, `--yes/-y`, `--no-compile`, `--no-redirect`, `--cool-down`, `--repo/-r`, `--jsonl`
+**Options:** `--dir/-d`, `--no-merge`, `--major`, `--force/-f`, `--engine/-e`, `--no-stop-after`, `--stop-after`, `--no-release-bump`, `--no-security-scanner`, `--approve`, `--create-pull-request`, `--pr-message` (see [pull request descriptions](#pull-request-descriptions)), `--auto-merge` (requires `--create-pull-request`; see [auto-merge requirements](#pull-request-auto-merge)), `--create-issue`, `--org`, `--enterprise`, `--repos`, `--interactive/-i`, `--dry-run`, `--concurrency`, `--replace-existing`, `--yes/-y`, `--no-compile`, `--no-redirect`, `--cool-down`, `--repo/-r`, `--json/-j`, `--jsonl`
 
-`--jsonl` writes structured messages to standard output while keeping human-readable diagnostics on standard error. See the [Update and Upgrade JSONL Specification](/gh-aw/specs/update-upgrade-jsonl-specification/) for the message contract.
+`--jsonl` streams structured messages to standard output while `--json` writes the same messages as a single JSON array after the command completes. Both keep human-readable diagnostics on standard error and cannot be combined. See the [Update and Upgrade JSONL Specification](/gh-aw/specs/update-upgrade-jsonl-specification/) for the message contract.
 
 Org mode (`--org`) previews or creates workflow update pull requests across every repository in an organization. Use `--repos` to limit matches, `--create-issue` to open an issue in each repository with pending updates, and `--yes/-y` to auto-accept per-repository confirmations in CI.
 
 ##### Organization and enterprise rollouts
 
-Both `update` and `upgrade` accept `--org ORGANIZATION` or `--enterprise ENTERPRISE`, together with `--repos` glob filters. Enterprise discovery includes accessible organizations and requires permission to view the enterprise's organization inventory. Run from a Git checkout and authenticate `gh` for the target host. Workers use the checkout's origin host only for `github.com` by default; for GitHub Enterprise Server, set `GH_HOST` explicitly or opt in to using the origin host with `GH_AW_ALLOW_UNTRUSTED_GH_HOST=1`.
+Both `update` and `upgrade` accept `--org ORGANIZATION` or `--enterprise ENTERPRISE`, together with `--repos` glob filters. Enterprise discovery includes accessible organizations and requires permission to view the enterprise's organization inventory. Run from a Git checkout and authenticate `gh` for the target host. Workers use the checkout's origin host only for `github.com` by default; for GitHub Enterprise Server, set `GH_HOST` explicitly or opt in to using the origin host with `GH_AW_ALLOW_UNTRUSTED_GH_HOST=1`. See [GitHub Enterprise Server CLI Setup](/gh-aw/reference/enterprise-configuration/#github-enterprise-server-cli-setup) for GHES host configuration.
 
 ```bash wrap
 gh aw update ci-doctor --org my-org --dry-run
@@ -1392,15 +1526,42 @@ gh aw deploy ./my-workflow.md --org my-org --create-pull-request --auto-merge --
 
 Org mode (`--org`) deploys workflows across every repository in an organization instead of a single `--repo` target. Use `--repos` to limit org mode to repositories matching one or more glob patterns, and `--yes/-y` to auto-accept org-mode deploy confirmations (required in CI).
 
-The `--repo` flag accepts `owner/repo` form and is required unless `--org` is provided. The target repository is checked out under `.github/aw/updates/<sanitized-repo-id>` inside the current working tree, so the command must be run from inside a git repository. Workflows already present in the target with a `source` frontmatter field are refreshed through the update phase and skipped by the add phase to avoid duplicate-add errors. The pull request commit title is `chore: deploy agentic workflows`. The default `--cool-down` value is `7d`.
+The `--repo` flag accepts `[HOST/]owner/repo` form and is required unless `--org` is provided. The repository argument is passed to `gh repo clone`. The target repository is checked out under `.github/aw/updates/<sanitized-repo-id>` inside the current working tree, so the command must be run from inside a git repository. Workflows already present in the target with a `source` frontmatter field are refreshed through the update phase and skipped by the add phase to avoid duplicate-add errors. The pull request commit title is `chore: deploy agentic workflows`. The default `--cool-down` value is `7d`.
+
+##### Split deployment
+
+Use `compile --split` in the source repository to build a reusable lock with inlined imports. Split compilation generates its own `workflow_call` entry point, so it rejects workflows that already declare `workflow_call`, even alongside other triggers. Review and publish the Markdown and lock together before deploying callers. Use a release build with remote setup actions.
+
+```bash wrap
+gh aw compile --split triage
+# After publishing the central lock on the protected stable branch:
+gh aw deploy --split platform/ops/.github/workflows/triage.md@stable --repo team/app --split-events issues
+gh aw deploy --split platform/ops/.github/workflows/triage.md@stable --org team --repos '*-service' --yes
+```
+
+Recompiling a central workflow preserves split mode while its reusable lock exists. To restore ordinary triggers, run `gh aw compile --split=false triage`. Migrate callers first: the ordinary lock no longer exposes `workflow_call`.
+
+Split mode does not support `--ghes`, adaptive routing, or `request-continuation` with `route: dispatch`. Gateway dispatch requires the caller to keep the central workflow's filename.
+
+`--split` accepts one source with an explicit branch, tag or commit SHA. It installs only a caller lock and preserves the central workflow's display name. `--split-events` selects a comma-separated subset of compiled GitHub events (default: all). Organization mode includes active repositories without existing workflows and excludes the source.
+
+If an unrelated workflow already occupies the caller path, choose another filename with `--name`. Use `--force` only to intentionally replace a lock without local Markdown. Deployment can repair an identifiable split caller without `--force`.
+
+Rerunning the command skips unchanged callers, including comment-only changes. Before opening a PR, the CLI checks open deployment PRs targeting the same branch. It uses an XML comment in the PR description to locate candidates and verifies the caller at each PR's head commit. Keep the marker when editing the description so retries can find the PR.
+
+Protect mutable refs: advancing one changes the code that receives consumer permissions and secrets. Promote reviewed commits, keep a rollback SHA, and publish breaking contracts on a separate channel. Redeploy callers when their triggers or contract change. Pinning a SHA instead requires a consumer PR to change implementations.
+
+The CLI needs source read and target workflow and PR write access. Deployment stops if it cannot read the source visibility or, for nonpublic sources, the sharing level or target visibility. Check any unverified Actions policies before merging; a PAT cannot override them. Configure the forwarded secrets in each consumer. See the [split specification](https://github.com/github/gh-aw/blob/main/specs/split-compilation.md) for supported configurations and compatibility diagnostics.
+
+From the gh-aw source checkout, `make deploy-split-workflow-health SPLIT_HEALTH_REF=<published-commit-sha>` opens a PR in `githubnext/gh-aw-test` for the daily health check. The target receives only the scheduled caller; the prompt and jobs stay in the reusable workflow in `github/gh-aw`. The target does not merge the PR or dispatch the workflow.
 
 #### `upgrade`
 
-Upgrade repository with latest agent files and apply codemods to all workflows.
+Refresh repository setup and apply codemods to all workflows.
 
 ```bash wrap
-gh aw upgrade                              # Upgrade repository agent files and all workflows
-gh aw upgrade --no-fix                     # Update agent files only (skip codemods, actions, and compilation)
+gh aw upgrade                              # Refresh repository setup and upgrade workflows
+gh aw upgrade --no-fix                     # Refresh repository setup (skip codemods, actions, and compilation)
 gh aw upgrade --create-pull-request        # Upgrade and open a pull request
 gh aw upgrade --jsonl                     # Emit machine-readable upgrade messages
 gh aw upgrade --create-pull-request --auto-merge  # Upgrade, open a PR, and enable auto-merge
@@ -1412,11 +1573,11 @@ gh aw upgrade --audit --json               # Dependency audit in JSON format
 gh aw upgrade --org my-org --create-issue --yes  # Auto-accept per-repo confirmations (required in CI)
 ```
 
-**Options:** `--dir/-d`, `--engine/-e`, `--repo/-r`, `--no-fix`, `--no-actions`, `--no-compile`, `--no-agent`, `--no-mcp`, `--no-skill`, `--disable-codemod`, `--create-pull-request`, `--pr-message` (see [pull request descriptions](#pull-request-descriptions)), `--auto-merge` (requires `--create-pull-request`; see [auto-merge requirements](#pull-request-auto-merge)), `--create-issue`, `--org`, `--enterprise`, `--repos`, `--interactive/-i`, `--dry-run`, `--concurrency`, `--replace-existing`, `--yes/-y`, `--audit`, `--json/-j`, `--jsonl`, `--approve`, `--pre-releases`
+**Options:** `--dir/-d`, `--engine/-e`, `--repo/-r`, `--no-fix`, `--no-actions`, `--no-compile`, `--no-mcp`, `--no-skill`, `--disable-codemod`, `--create-pull-request`, `--pr-message` (see [pull request descriptions](#pull-request-descriptions)), `--auto-merge` (requires `--create-pull-request`; see [auto-merge requirements](#pull-request-auto-merge)), `--create-issue`, `--org`, `--enterprise`, `--repos`, `--interactive/-i`, `--dry-run`, `--concurrency`, `--replace-existing`, `--yes/-y`, `--audit`, `--json/-j`, `--jsonl`, `--approve`, `--pre-releases`
 
 `--jsonl` uses the same [structured message contract](/gh-aw/specs/update-upgrade-jsonl-specification/) as `update`; it is separate from the dependency audit's `--json` format.
 
-The dispatcher skill is updated by default. The Copilot custom agent and setup-steps workflow are created only when a workflow uses Copilot (including when the engine is omitted), or updated if the respective file already exists. An explicit `--engine` overrides workflow engine detection. Use `--no-agent`, `--no-mcp`, or `--no-skill` to skip the corresponding files, even when they already exist.
+The dispatcher skill is updated by default. Legacy agent cleanup runs when a workflow uses Copilot (including when the engine is omitted) or `.github/agents/agentic-workflows.md` exists. The Copilot setup-steps workflow is created when a workflow uses Copilot, or updated if it already exists. An explicit `--engine` overrides workflow engine detection. Use `--no-mcp` or `--no-skill` to skip the corresponding file. The deprecated `--no-agent` flag remains accepted and skips legacy agent cleanup.
 
 Org mode (`--org`) previews or creates upgrade pull requests across every repository in an organization. Use `--repos` to limit org mode to repositories matching one or more glob patterns, `--create-issue` to open an issue in each org repository with agentic workflows (requires `--org`), and `--yes/-y` to auto-accept org-mode upgrade confirmations (required in CI).
 
@@ -1478,11 +1639,13 @@ gh aw env otel --repo my-org/my-repo \
   --protocol http/protobuf --headers-stdin --yes < otlp-headers.txt
 ```
 
-**Options:** `--scope`, `--repo/-r`, `--org`, `--enterprise`, `--endpoint`, `--protocol`, `--metrics`, `--headers-stdin`, `--yes/-y`, `--visibility`, `--selected`
+**Options:** `--scope`, `--repo/-r`, `--org`, `--enterprise`, `--endpoint`, `--protocol`, `--metrics`, `--headers-stdin`, `--yes/-y`, `--dry-run`, `--visibility`, `--selected`
 
-Without target flags, the command uses the current repository. Repeat `--repo`, `--org`, or `--enterprise` for multiple targets; enterprise targets expand to visible organizations. `--visibility` defaults to `private` and is invalid for repository targets. With `selected` visibility, repeat `--selected owner/repo` for an organization or `--selected org` for an enterprise.
+Without target flags, the command uses the current repository. Repeat `--repo`, `--org`, or `--enterprise` for multiple targets; enterprise targets expand to visible organizations. `--visibility` defaults to `private` for this command, which configures secrets as well as variables, and is invalid for repository targets. In contrast, `env update` defaults to `all` for newly created variables. With `selected` visibility, repeat `--selected owner/repo` for an organization or `--selected org` for an enterprise.
 
 Interactive header input is hidden. Noninteractive use requires `--endpoint`, `--headers-stdin`, and `--yes`; keep header credentials out of command arguments. `--protocol` defaults to `http/json`, and metrics are enabled unless `--metrics=false` is set.
+
+With `--dry-run`, the command validates inputs and preflights GitHub access without probing the exporter or changing settings. It does not require `--yes`; noninteractive use still requires `--endpoint` and `--headers-stdin`.
 
 The probe verifies route and credential acceptance, not span ingestion or connectivity from GitHub runners. Settings updates are not transactional: a failed write can leave export disabled until the command is rerun. See [Configure defaults in one command](/gh-aw/reference/open-telemetry/#configure-defaults-in-one-command) for endpoint constraints, access requirements, override checks, and recovery.
 
@@ -1498,17 +1661,33 @@ gh aw connector linear setup --repo owner/repo --phase agent
 gh aw connector linear setup --input 'reader-secret="LINEAR_DEV_READ_KEY"'
 ```
 
-`setup` displays binding types, endpoints, credential names, scopes, and provisioning guidance without reading or writing secret values. It is offline by default. Unlike other commands' repository-targeting `--repo` flags, connector setup's `--repo/-r OWNER/REPO` is a read-only check of repository secret and variable names; it prints suggested provisioning commands but does not run them. Missing settings are informational, while an inventory failure returns an error. Setup does not select capabilities or establish provider authorization.
+`setup` displays binding types, endpoints, credential names, scopes, and provisioning guidance without reading or writing secret values. It is offline by default. Connector setup's `--repo/-r owner/repo` is a read-only check of repository secret and variable names and does not accept a host prefix; it prints suggested provisioning commands but does not run them. Missing settings are informational, while an inventory failure returns an error. Setup does not select capabilities or establish provider authorization.
 
 `test` requires `--phase` and `--capability`. Agent/context read tests contact the declared provider with that phase's configured credentials. Safe-output tests always stage without credentials or provider requests. Trigger tests project native fixture JSON offline without deploying or enrolling a receiver. Test arguments must satisfy the declaration's types and exact resource grants.
 
-**Binding options:** `--root`, `--file`, repeatable `--input name=JSON`, repeatable `--grant resource=JSON-array`. Each `--grant` replaces that resource's declared allowlist.
+**Binding options:** `--root` (default: detected Git root, otherwise current directory), `--file`, repeatable `--input name=JSON`, repeatable `--resource-grant resource=JSON-array`. Each `--resource-grant` replaces that resource's declared allowlist. The former `--grant` spelling is deprecated; use `--resource-grant` instead.
 
-**Setup options:** `--repo` (setup only), `--phase` (optional credential-phase filter).
+**Setup options:** `--repo` (setup only), `--phase` (optional credential-phase filter: `agent`, `context`, `safe-output`, or `inference`). The `inference` phase prints provisioning metadata; it is not supported by `test`.
 
 **Test options:** `--phase` (`agent`, `context`, `safe-output`, or `trigger`), `--capability`, `--args` (JSON object; default `{}`), `--remote-tool` (exact hosted MCP method), `--native-event` (trigger discriminator), `--node-runtime` (trusted matching shared Node runtime; required for annotated safe-output content), `--timeout` (duration greater than zero and at most `20s`; default `20s`).
 
 See [Local setup and conformance](/gh-aw/reference/connectors/#local-setup-and-conformance) for complete test examples and provisioning limits. The separate plural `gh aw connectors` command validates and inspects raw connector definitions and runs compiler-frozen plans in trusted hosts; use `gh aw connectors --help` and subcommand help for those low-level options.
+
+#### `connectors`
+
+Inspect experimental raw connector documents or run compiler-frozen plans in trusted hosts:
+
+| Command | Behavior |
+|---------|----------|
+| `connectors validate <file>...` | Validate local connector definitions; `--json/-j` emits results as JSON. |
+| `connectors schema <kind>` | Print the structural schema for `ConnectorSpec`, `ConnectorConnection`, or `ConnectorBinding`. |
+| `connectors plan <binding>` | Validate a binding and print its frozen plan digest; `--root` sets the repository root for definition and connection paths (default: current directory). |
+| `connectors serve` | Serve a compiler-frozen read-only connector over stdio MCP. |
+| `connectors invoke <context\|safe-output> <operation>` | Execute a compiler-frozen operation with JSON arguments on stdin. |
+
+Unlike `connector` setup and test, `connectors plan` defaults `--root` to the current directory even inside a Git repository. Set `--root` explicitly when running it from a subdirectory.
+
+`invoke --allow-writes` authorizes a safe-output effect in the trusted host. `invoke --stage` validates and returns a safe-output intent without resolving credentials or making requests; it requires the `safe-output` phase and cannot be combined with `--allow-writes`. Serving and invocation require a compiler-frozen plan and appropriate host configuration.
 
 #### `mcp`
 
@@ -1516,7 +1695,7 @@ Manage MCP (Model Context Protocol) servers in workflows. `mcp inspect` auto-det
 
 ```bash wrap
 gh aw mcp list workflow                    # List servers for workflow
-gh aw mcp list-tools --server github           # List tools for a server (all workflows)
+gh aw mcp list-tools --server github           # Find workflows that use the github MCP server
 gh aw mcp list-tools workflow --server github  # List tools for a server in a specific workflow
 gh aw mcp inspect                          # List workflows with MCP servers
 gh aw mcp inspect workflow                 # Inspect and test servers
@@ -1539,7 +1718,11 @@ gh aw mcp add workflow server --tool-id my-server  # Override the tool ID
 
 See [MCPs Guide](/gh-aw/guides/mcps/).
 
-#### `pr transfer`
+#### `pr`
+
+Pull request utilities. The `transfer` subcommand transfers a pull request between repositories. Running `gh aw pr` displays the group help.
+
+##### `pr transfer`
 
 Transfer pull request to another repository, preserving changes, title, and description.
 
@@ -1562,11 +1745,11 @@ gh aw mcp-server --validate-actor     # Enable actor validation
 
 **Options:** `--port/-p` (HTTP server port), `--cmd` (custom subprocess command), `--allow-write-tools` (enable workflow-writing tools for trusted clients), `--validate-actor` (enforce actor validation for logs, audit, audit-diff, and enabled workflow-writing tools)
 
-**Available Tools:** status, compile, logs, audit, checks, work-queue (read-only), mcp-inspect, add, update, fix
+**Available Tools:** status, health, compile, logs, audit, audit-diff, checks, work-queue (read-only), mcp-inspect, add, update, fix
 
 The `compile` tool uses a dedicated read-only mode with `--no-emit` by default; remote imports and nested body-level includes must already be cached, and container validation never pulls Docker images. Ordinary CLI `compile --no-emit` and `validate` retain import-cache population. Workflow-writing tools (`add`, `update`, and `fix`), emitted compilation, dry-run compilation, and external scanners require `--allow-write-tools`. Enable writes only for trusted MCP clients and workflow sources.
 
-When `--validate-actor` is enabled, logs and audit tools require write+ repository access via GitHub API (permissions cached for 1 hour). See [MCP Server Guide](/gh-aw/reference/gh-aw-as-mcp-server/).
+When `--validate-actor` is enabled, logs, audit, and audit-diff tools require write+ repository access via GitHub API (permissions cached for 1 hour). See [MCP Server Guide](/gh-aw/reference/gh-aw-as-mcp-server/).
 
 #### `domains`
 
@@ -1587,42 +1770,35 @@ When no workflow is specified, lists all workflows with a summary of allowed and
 
 #### `work-queue`
 
-This command is experimental. Inspect and publish the fair Git-backed DAG work queue. The alias `work` accepts the same subcommands and flags. Direct claims and operator finishes are not supported; `dispatch-next` grants scheduled work.
+This experimental command inspects and operates the [Git-backed work queue](/gh-aw/reference/work-queue/). The alias `work` accepts the same subcommands and flags. Dispatchers claim and launch Work; workers bind and finish their own Claims. Operator commands publish as the repository administrator.
 
 ```bash wrap
 gh aw work-queue state --repo owner/repo --json
-gh aw work-queue explain --repo owner/repo --work-id my-work
+gh aw work-queue inspect --repo owner/repo --work-id <work-id>
 gh aw work-queue stats --repo owner/repo
 ```
 
-**Persistent options:** `--branch` (queue branch, default `work-queue`), `--json/-j`, `--repo/-r` (explicit `owner/repo` for repository operations; no host prefix or current-repository default), `--request-id` (publication handle or committed request selector), `--storage` (`git` only).
+**Persistent options:** `--repo/-r` (`owner/repo`; defaults to the current repository), `--branch` (queue branch, default `work-queue`), `--json/-j`.
 
-**Subcommands:** `cancel-claim`, `cancel-work`, `clear`, `compact`, `control`, `deploy`, `dispatch`, `dispatch-next`, `evidence`, `explain`, `inspect`, `policy`, `reconcile`, `replay`, `reprioritize`, `state`, `stats`, `submit-work`, `submit-graph`, `sync-issues`, `trace`, `tui`. Use `gh aw work-queue <subcommand> --help` for all subcommand-specific options.
+**Subcommands:** `replay`, `stats`, `state`, `inspect`, `tui`, `submit-work`, `submit-graph`, `cancel-work`, `release`, `clear`, `compact`, `dispatch`, `graph`. Use `gh aw work-queue <subcommand> --help` for all subcommand-specific options.
 
 | Subcommand | Options and behavior |
 | --- | --- |
-| `sync-issues` | `--request-id ID` selects one committed terminal request for repair of eligible existing Issue mirrors. See [Synchronization and recovery](/gh-aw/reference/work-queue/#synchronization-and-recovery) for projection and authorization rules. |
-| `replay` (`read`) | `--run-id` or `--file` selects a captured snapshot. `--pool`, `--max-claims`, and `--max-dispatches` add a bounded scheduling prediction to a snapshot replay. |
-| `state` | `--graph`, `--pool`, `--state`, and `--search` filter rows; `--offset` and `--limit` paginate the result. |
-| `inspect` | Exactly one of `--work-id` or `--claim-id` selects the Work or Claim to inspect. |
-| `explain` | `--pool` predicts live eligibility; `--work-id` inspects one Work, `--before-claim ID` explains the exact predecessor state of a committed Claim, and `--request-id` selects a committed request. |
-| `trace` | Exactly one of `--request-id` or `--claim-id` selects history; `--offset` and `--limit` paginate events. |
-| `submit-work` | `--graph-id` sets a nonempty graph namespace (default: canonical payload SHA-256); `--node-key` sets a nonempty node identity within the graph (default: `root`). `--fairness-key` selects an entitled accounting key (default: one shared bucket). `--pool` selects an approved pool; `--priority` sets the entitled priority (1–5); `--worker-profile` selects an approved profile; `--execution-ref` pins an immutable worker SHA; `--expires-at` sets a Unix-millisecond deadline. |
-| `submit-graph` | `--pool`, `--max-claims`, and `--max-dispatches` set the pool and logical-Claim/native-dispatch budgets for an atomically admitted graph. |
-| `dispatch-next` | `--pool`, `--max-claims`, and `--max-dispatches` bound the pool's logical Claim grants and native dispatch reservations. `--max-bytes` limits assignment bytes (default: 49,152), subject to policy and host limits. Does not launch workflows. |
-| `dispatch <dispatcher>` | Starts a verified dispatcher at the repository's default-branch snapshot revision. `--dry-run` previews the route without granting Claims or launching workflows; `--wait` waits for the dispatcher, not verification of worker Results. |
-| `deploy` | `--from-config` is required; `--pool` and `--worker-profile` optionally limit deployment updates. |
-| `policy` | `--epoch` is required; choose `--from-config` or `--file` to supply the policy. |
-| `cancel-work --obsolete` | Selects one checked batch of obsolete worker-contract Work; `--limit` bounds the batch and `--dry-run` previews it without publishing. |
-| `cancel-claim` | `--claim-id` selects Claims to cancel; `--reason` is required. |
-| `reprioritize` | `--work-id` selects Work and `--priority` sets its new priority; `--reason` is required. |
-| `control` | `--name credential_generation` requires `--generation`, an opaque identifier for an equivalent-scope credential generation, never a secret. Pause controls (`admission_paused`, `grants_paused`) require explicit `--paused=true` or `--paused=false`. All controls require `--reason`. |
-| `reconcile` | `--cancel-reserved` requires `--dispatch-id` and cancels only when compare-and-set proves no launch-start marker exists. It cannot force-release a possible native run and cannot be combined with `--work-id`. |
-| `clear` | Requires maintain or admin permission and `--reason CODE`. `--dry-run` validates and previews without publishing; `--hard` resets a paused, fully settled ledger. All modes, including previews, refuse CI. Mutations require interactive confirmation. |
+| `replay` (`read`) | Validates the ledger and lists Work states. `--run-id` or `--file` replays a captured activation snapshot (read only). `--pool` adds a scheduling prediction; `--max-claims` (default: 1), `--max-dispatches` (default: 1), and `--concurrency` (default: 1) bound it. |
+| `stats` | Counts Work, Claims, and dispatches per pool. |
+| `state` | `--graph`, `--pool`, `--state`, and `--search` filter rows; `--offset` (default: 0) and `--limit` (1–256, default: 80) paginate the result. |
+| `inspect` | Exactly one of `--work-id` or `--claim-id` selects the Work or Claim; shows metadata, dependencies, dispatch, run, and effects. |
+| `tui` (`interactive`) | Keyboard-driven Work/Claim browser with checked operator actions. |
+| `submit-work` | `--file` reads the JSON payload object (`-` for stdin); `--worker-profile` (required) names the worker workflow. `--graph-id` sets the graph namespace (default: canonical payload SHA-256), `--node-key` the node identity (default: `root`), `--pool` the pool (default: `default`), and `--priority` 1–5 (default: 3; 1 is dispatched first). |
+| `submit-graph` | `--file` reads a JSON array of 1–256 complete `Work` operations, admitted atomically. |
+| `cancel-work` | `--work-id` selects available Work (comma-separated or repeated, maximum 256); `--reason` defaults to `operator`. Claimed Work must be released first. |
+| `release` | `--dispatch-id` selects a dispatch; `--reason` defaults to `operator`. Its open Claims' Work returns to the pool, or is cancelled after `max_attempts`. |
+| `clear` | Releases every non-closed dispatch and cancels all available Work with reason `operator`. `--dry-run` previews without publishing. Refuses CI, including previews; mutations require interactive confirmation. |
+| `compact` | Replaces the ledger with one Checkpoint commit; Git history keeps the prior log. `--min-lines` (default: 1) checkpoints only longer ledgers. |
+| `dispatch <dispatcher>` | Runs a dispatcher workflow to claim and launch the next Work. `--dry-run` previews without launching; `--wait` waits for the dispatcher run, not for workers. |
+| `graph` | `--pool` selects the pool (default: `default`). `--file` renders a local `work-queue.jsonl` (`-` for stdin) and needs no repository. |
 
-Normal `clear` cancels unfinished snapshot Work without pending deliveries and preserves completed Work, history, fairness debt, and native reservations. It neither stops native runs nor pauses admission or grants. `--hard` requires admission and grants already paused, all reservations released, and all effects settled; it forgets active identities and fairness debt while retaining Git ancestry, so old identities can be submitted again and repeat effects. See [clearing unfinished Work](/gh-aw/reference/work-queue/#clear-unfinished-work) for limits and operator procedures.
-
-Single-item selectors (`inspect --work-id`, `inspect --claim-id`, `explain --work-id`, `explain --before-claim`, and `trace --claim-id`) take one ID. `cancel-claim --claim-id` and `reprioritize --work-id` accept repeated or comma-separated IDs for batch operations.
+`clear` does not stop running workflows: a late worker finds its Claims closed and cannot complete them. Completed Work and ledger history are retained. See [clearing unfinished Work](/gh-aw/reference/work-queue/#clear-unfinished-work) for operator procedures.
 
 #### `version`
 
@@ -1688,6 +1864,24 @@ gh aw hash-frontmatter .github/workflows/audit-workflows.md
 
 Includes all frontmatter fields, imported workflow frontmatter (BFS traversal), template expressions containing `env.` or `vars.`, and version information (gh-aw, awf, agents).
 
+#### `parse`
+
+`gh aw parse <file|->` accepts one local Markdown file path, or `-` to read exact Markdown content from stdin. File paths are used literally; workflow names are not resolved.
+
+```bash wrap
+gh aw parse /path/to/repo/.github/workflows/example.md
+gh aw parse - < /path/to/repo/.github/workflows/example.md
+git -C /path/to/repo show <commit>:.github/workflows/example.md | gh aw parse -
+git -C /path/to/repo show <commit>:.github/workflows/example.md | gh aw parse - --base-dir /path/to/repo/.github/workflows
+gh aw parse /path/to/repo/.github/workflows/example.md --resolve-repositories
+```
+
+On success, stdout contains one JSON object followed by a newline: the existing Markdown parser's frontmatter, without an envelope or Markdown body. Nested objects and arrays, including `if`, `imports`, and `on.workflow_dispatch.inputs`, are preserved. When `imports` is present, `resolved-imports` is an array of the transitive workflow import paths in dependency-first order, with duplicates removed. By default, it is empty when there are no workflow imports. Strings, booleans, numbers, and null remain their corresponding JSON scalar types; quoted YAML strings remain strings. Object key order is not part of the contract.
+
+Missing fields remain absent. Missing or empty frontmatter returns `{}`. Top-level null frontmatter, malformed YAML, unclosed frontmatter, unreadable input, unresolved imports, import cycles, a conflicting `resolved-imports` field, and JSON output errors exit nonzero, with diagnostics on stderr. Parse, input, and import errors produce no JSON on stdout.
+
+Imports use the compiler's resolver, including remote fetches, import-input substitution, and import processing rules. Remote workflow references must resolve to a commit and are cached temporarily for this invocation. Repository-only imports remain in `imports` but by default are not fetched or included in `resolved-imports`; the workflow checks them out at runtime. With `--resolve-repositories`, their refs are resolved to commit SHAs using the same resolver as workflow imports, and deduplicated `owner/repo@<sha>` references are appended to `resolved-imports` after workflow imports. An omitted ref defaults to `main`; an empty or unresolvable ref is an error. This resolves refs only, not repository files, and does not verify an already full-length SHA exists. Local imports are resolved relative to the file's directory, or the current directory for stdin; `--base-dir` overrides this base. Stdin supplies only the root content: local imports come from the current filesystem, not the supplied Git revision. The command does not validate the workflow schema, load project configuration, compile lock files, install, or execute workflows. Unknown frontmatter fields are retained.
+
 #### `json-schema`
 
 Print the JSON Schema for structured command output.
@@ -1737,7 +1931,9 @@ gh aw logs workflow --repo github.enterprise.com/owner/repo      # Use with comm
 
 For GHE Cloud with data residency (`*.ghe.com`), see the dedicated [Debugging GHE Cloud guide](/gh-aw/troubleshooting/debug-ghe/).
 
-Commands that support `--create-pull-request`, including `gh aw add`, `gh aw init`, `gh aw update`, and `gh aw upgrade`, auto-detect the enterprise host from the git remote and route PR creation to the correct GHES instance. `gh aw audit` and `gh aw add-wizard` do the same, so running them inside a GHES repository usually does not require setting `GH_HOST` manually.
+Repository-scope `gh aw add` and `gh aw init` detect the enterprise host from the git remote when creating pull requests. This does not apply to org and enterprise `gh aw update` or `gh aw upgrade` rollouts: on GHES, set `GH_HOST` explicitly or opt in to using the checkout's origin host with `GH_AW_ALLOW_UNTRUSTED_GH_HOST=1`. See [Organization and enterprise rollouts](#organization-and-enterprise-rollouts) for details.
+
+`gh aw audit` and `gh aw add-wizard` also detect the enterprise host from the git remote, so running them inside a GHES repository usually does not require setting `GH_HOST` manually.
 
 #### Configuring `gh` CLI on GHES
 
@@ -1745,12 +1941,14 @@ The compiled agent job automatically runs `configure_gh_for_ghe.sh` before the a
 
 Custom workflow jobs and the safe-outputs job also derive `GH_HOST` from `GITHUB_SERVER_URL` at startup. On github.com this is a no-op; on GHES or GHEC it ensures `gh` targets the correct instance automatically.
 
-For custom `steps:` that require additional authentication setup (for example, when running `gh` commands without a `GH_TOKEN` in scope), the helper script is available:
+For custom `steps:` that need to configure `gh`, run the setup action earlier in the same job, then use the helper script:
 
 ```yaml wrap
 steps:
   - name: Configure gh for GHE
-    run: source /opt/gh-aw/actions/configure_gh_for_ghe.sh
+    env:
+      GH_TOKEN: ${{ github.token }}
+    run: source "${RUNNER_TEMP}/gh-aw/actions/configure_gh_for_ghe.sh"
 
   - name: Fetch repository data
     env:
@@ -1760,7 +1958,7 @@ steps:
       gh pr list --state open --limit 200 --json number,title
 ```
 
-The setup action installs the script at `/opt/gh-aw/actions/configure_gh_for_ghe.sh`. If `GH_TOKEN` is already set, the script skips `gh auth login` and only exports `GH_HOST`.
+By default, the setup action copies the script to `${RUNNER_TEMP}/gh-aw/actions/`. On enterprise hosts, the script requires `GH_TOKEN` and exports `GH_HOST`.
 
 > [!NOTE]
 > Custom steps run outside the agent firewall sandbox and have access to standard GitHub Actions environment variables including `GITHUB_SERVER_URL`, `GITHUB_TOKEN`, and `GH_TOKEN`.

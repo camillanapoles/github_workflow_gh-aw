@@ -4,11 +4,13 @@ tools:
     key: agentdb-${{ env.GH_AW_WORKFLOW_ID_SANITIZED }}
 steps:
   - name: Ensure AgentDB cache path
+    network:
+      allowed: []
     run: mkdir -p "/tmp/gh-aw/cache-memory/agentdb-${{ env.GH_AW_WORKFLOW_ID_SANITIZED }}"
 mcp-servers:
   agentdb:
     command: "npx"
-    args: ["agentdb@3.0.0-alpha.20", "mcp", "start"]
+    args: ["agentdb@3.0.0", "mcp", "start"]
     env:
       AGENTDB_PATH: "/tmp/gh-aw/cache-memory/agentdb-${{ env.GH_AW_WORKFLOW_ID_SANITIZED }}/discussions.rvf"
     allowed: ["*"]

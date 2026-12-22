@@ -10,21 +10,17 @@ import (
 
 	"github.com/github/gh-aw/pkg/connectors"
 	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/model"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 const (
-	// Match the conservative native Linear default, not arbitrary custom scripts:
-	// one attempted proposal per selected operation unless the workflow opts in.
-	connectorDefaultMax = 1
-	connectorMaximumMax = 100
+	connectorDefaultMax = model.ConnectorDefaultMax
+	connectorMaximumMax = model.ConnectorMaximumMax
 )
 
-// ConnectorOperationOptions holds workflow-owned delivery controls and replay data.
-type ConnectorOperationOptions struct {
-	Max     int              `json:"max"`
-	Staged  *TemplatableBool `json:"staged,omitempty"`
-	Samples []map[string]any `json:"samples,omitempty"`
-}
+type ConnectorOperationOptions = model.ConnectorOperationOptions
 
 func parseConnectorOperationOptions(value any) (ConnectorOperationOptions, error) {
 	options := ConnectorOperationOptions{Max: connectorDefaultMax}
@@ -71,19 +67,12 @@ func parseConnectorOperationOptions(value any) (ConnectorOperationOptions, error
 			default:
 				return options, errors.New("samples must be an object or an array of objects")
 			}
-			options.Samples = parseSamplesValue(samples)
+			options.Samples = safeoutputs.ParseSamples(samples)
 		default:
 			return options, fmt.Errorf("unknown connector operation option %q; allowed options are max, staged and samples", name)
 		}
 	}
 	return options, nil
-}
-
-func (config *WorkflowConnector) operationOptions(operation string) ConnectorOperationOptions {
-	if options, ok := config.SafeOutputOptions[operation]; ok {
-		return options
-	}
-	return ConnectorOperationOptions{Max: connectorDefaultMax}
 }
 
 // Read the already-frozen snapshot, not mutable declarations or agent arguments.
@@ -121,7 +110,7 @@ func connectorOperationSecrets(plan *connectors.Plan) (map[string][]string, erro
 // An empty condition means always live; false means no selected live consumer.
 // Expressions compare their string value exactly as isStagedMode does.
 func connectorCredentialLiveCondition(config *WorkflowConnector, secret string, global *TemplatableBool, forced bool) (string, bool, error) {
-	if forced || templatableBoolIsTrue(global) {
+	if forced || safeoutputs.TemplatableBoolIsTrue(global) {
 		return "", false, nil
 	}
 	operations, err := connectorOperationSecrets(config.SafeOutputs)
@@ -134,15 +123,15 @@ func connectorCredentialLiveCondition(config *WorkflowConnector, secret string, 
 		if !slices.Contains(operations[operation], secret) {
 			continue
 		}
-		staged := config.operationOptions(operation).Staged
-		if templatableBoolIsTrue(staged) {
+		staged := config.OperationOptions(operation).Staged
+		if safeoutputs.TemplatableBoolIsTrue(staged) {
 			continue
 		}
-		if staged == nil || !isExpression(staged.String()) {
+		if staged == nil || !conditions.IsExpression(staged.String()) {
 			alwaysLive = true
 			break
 		}
-		terms = append(terms, "format('{0}', "+stripExpressionWrapper(staged.String())+") != 'true'")
+		terms = append(terms, "format('{0}', "+conditions.StripExpressionWrapper(staged.String())+") != 'true'")
 	}
 	if !alwaysLive && len(terms) == 0 {
 		return "", false, nil
@@ -153,8 +142,8 @@ func connectorCredentialLiveCondition(config *WorkflowConnector, secret string, 
 		terms = slices.Compact(terms)
 		condition = "(" + strings.Join(terms, " || ") + ")"
 	}
-	if global != nil && isExpression(global.String()) {
-		globalCondition := "format('{0}', " + stripExpressionWrapper(global.String()) + ") != 'true'"
+	if global != nil && conditions.IsExpression(global.String()) {
+		globalCondition := "format('{0}', " + conditions.StripExpressionWrapper(global.String()) + ") != 'true'"
 		if condition == "" {
 			condition = globalCondition
 		} else {
@@ -176,7 +165,7 @@ func connectorStagedValue(value any) *TemplatableBool {
 	return &staged
 }
 
-func connectorCredentialMintCondition(c *Compiler, data *WorkflowData, config *WorkflowConnector, secret, phase string) (string, string, bool) {
+func (c *compilerInputs) connectorCredentialMintCondition(data *WorkflowData, config *WorkflowConnector, secret, phase string) (string, string, bool) {
 	if phase != "safe-output" {
 		return "", "", true
 	}

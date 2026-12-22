@@ -6,24 +6,10 @@ import (
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/engineconfig"
 )
 
 var copilotWebFetchCodemodLog = logger.New("cli:codemod_copilot_web_fetch")
-
-func getCopilotWebFetchRemovalCodemod() Codemod {
-	return Codemod{
-		ID:           "copilot-web-fetch-removal",
-		Name:         "Remove unsupported Copilot web-fetch tool",
-		Description:  "Removes tools.web-fetch when Copilot CLI runs in offline BYOK mode. Copilot SDK mode retains its proxy-aware custom fetch tool.",
-		IntroducedIn: "1.0.0",
-		Apply: func(content string, frontmatter map[string]any) (string, bool, error) {
-			return applyCopilotWebFetchRemoval(content, frontmatter, "")
-		},
-		ApplyWithContext: func(content string, frontmatter map[string]any, filePath string) (string, bool, error) {
-			return applyCopilotWebFetchRemoval(content, frontmatter, filePath)
-		},
-	}
-}
 
 func getCopilotWebSearchRemovalCodemod() Codemod {
 	return Codemod{
@@ -32,19 +18,18 @@ func getCopilotWebSearchRemovalCodemod() Codemod {
 		Description:  "Removes tools.web-search when Copilot runs in offline BYOK mode, including SDK mode.",
 		IntroducedIn: "1.0.0",
 		Apply: func(content string, frontmatter map[string]any) (string, bool, error) {
-			return applyCopilotWebToolRemoval(content, frontmatter, "", "web-search")
+			return applyCopilotWebToolRemoval(content, frontmatter, "", "web-search", false)
 		},
 		ApplyWithContext: func(content string, frontmatter map[string]any, filePath string) (string, bool, error) {
-			return applyCopilotWebToolRemoval(content, frontmatter, filePath, "web-search")
+			return applyCopilotWebToolRemoval(content, frontmatter, filePath, "web-search", false)
+		},
+		ApplyWithContextAndOptions: func(content string, frontmatter map[string]any, filePath string, readOnly bool) (string, bool, error) {
+			return applyCopilotWebToolRemoval(content, frontmatter, filePath, "web-search", readOnly)
 		},
 	}
 }
 
-func applyCopilotWebFetchRemoval(content string, frontmatter map[string]any, filePath string) (string, bool, error) {
-	return applyCopilotWebToolRemoval(content, frontmatter, filePath, "web-fetch")
-}
-
-func applyCopilotWebToolRemoval(content string, frontmatter map[string]any, filePath, tool string) (string, bool, error) {
+func applyCopilotWebToolRemoval(content string, frontmatter map[string]any, filePath, tool string, readOnly bool) (string, bool, error) {
 	tools, ok := frontmatter["tools"].(map[string]any)
 	if !ok {
 		return content, false, nil
@@ -61,9 +46,9 @@ func applyCopilotWebToolRemoval(content string, frontmatter map[string]any, file
 		return content, false, nil
 	}
 
-	compiler := workflow.NewCompiler()
 	var engineConfig *workflow.EngineConfig
 	if filePath != "" {
+		compiler := workflow.NewFileCompiler(workflow.CompilerOptions{ReadOnly: readOnly})
 		resolvedConfig, err := compiler.ResolveEffectiveEngineConfig(content, filePath)
 		if err != nil {
 			copilotWebFetchCodemodLog.Printf("Unable to resolve effective engine; preserving tools.%s: %v", tool, err)
@@ -71,12 +56,9 @@ func applyCopilotWebToolRemoval(content string, frontmatter map[string]any, file
 		}
 		engineConfig = resolvedConfig
 	} else {
-		if _, hasEngine := frontmatter["engine"]; !hasEngine {
-			return content, false, nil
-		}
-		_, engineConfig, _ = compiler.ExtractEngineConfig(frontmatter)
+		engineConfig = engineconfig.Read(frontmatter).Config
 	}
-	if engineConfig == nil || engineConfig.ID != "copilot" || (tool == "web-fetch" && engineConfig.CopilotSDK) {
+	if engineConfig == nil || engineConfig.ID != "copilot" {
 		return content, false, nil
 	}
 

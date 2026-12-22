@@ -9,6 +9,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/repoutil"
 	"github.com/goccy/go-yaml"
 )
@@ -16,7 +17,7 @@ import (
 var dispatchWorkflowValidationLog = logger.New("workflow:dispatch_workflow_validation")
 
 // validateDispatchWorkflow validates that the dispatch-workflow configuration is correct
-func (c *Compiler) validateDispatchWorkflow(data *WorkflowData, workflowPath string) error {
+func (c *compilerInputs) validateDispatchWorkflow(data *WorkflowData, workflowPath string) error {
 	dispatchWorkflowValidationLog.Print("Starting dispatch-workflow validation")
 
 	if data.SafeOutputs == nil || data.SafeOutputs.DispatchWorkflow == nil {
@@ -48,7 +49,7 @@ func (c *Compiler) validateDispatchWorkflow(data *WorkflowData, workflowPath str
 			}
 			continue
 		}
-		fileResult, err := findWorkflowFile(workflowName, workflowPath)
+		fileResult, err := findWorkflowFile(&c.workflowReads, workflowName, workflowPath)
 		if err != nil {
 			findErr := fmt.Errorf("dispatch-workflow: error finding workflow '%s': %w", workflowName, err)
 			if returnErr := collector.Add(findErr); returnErr != nil {
@@ -69,7 +70,7 @@ func (c *Compiler) validateDispatchWorkflow(data *WorkflowData, workflowPath str
 			continue
 		}
 
-		if err := validateDispatchWorkQueueTarget(data, workflowName, fileResult); err != nil {
+		if err := validateDispatchWorkQueueTarget(data, workflowName, fileResult, c.getSharedImportCache()); err != nil {
 			if returnErr := collector.Add(err); returnErr != nil {
 				return returnErr
 			}
@@ -100,7 +101,7 @@ func (c *Compiler) validateDispatchWorkflow(data *WorkflowData, workflowPath str
 				continue
 			}
 		} else {
-			mdHasDispatch, checkErr := mdHasWorkflowDispatch(fileResult.mdPath)
+			mdHasDispatch, checkErr := mdHasWorkflowDispatch(fileResult.mdPath, c.getSharedImportCache())
 			if checkErr != nil {
 				readErr := fmt.Errorf("dispatch-workflow: failed to read workflow source %s: %w", fileResult.mdPath, checkErr)
 				if returnErr := collector.Add(readErr); returnErr != nil {
@@ -153,20 +154,16 @@ func (c *Compiler) validateDispatchWorkflow(data *WorkflowData, workflowPath str
 	return collector.FormattedError("dispatch-workflow")
 }
 
-func validateDispatchWorkQueueTarget(data *WorkflowData, workflowName string, fileResult *findWorkflowFileResult) error {
+func validateDispatchWorkQueueTarget(data *WorkflowData, workflowName string, fileResult *findWorkflowFileResult, caches ...*parser.ImportCache) error {
 	if !isWorkQueueEnabled(data) || !fileResult.mdExists {
 		return nil
 	}
-	queueEnabled, err := mdHasWorkQueueTools(fileResult.mdPath)
+	queueEnabled, worker, err := mdWorkQueueDeclaration(fileResult.mdPath, caches...)
 	if err != nil {
 		return fmt.Errorf("dispatch-workflow: failed to inspect work-queue configuration for workflow '%s': %w", workflowName, err)
 	}
 	if !queueEnabled {
 		return nil
-	}
-	worker, err := mdHasWorkQueueWorker(fileResult.mdPath)
-	if err != nil {
-		return fmt.Errorf("dispatch-workflow: failed to inspect worker declaration for workflow '%s': %w", workflowName, err)
 	}
 	if !worker {
 		return fmt.Errorf("dispatch-workflow: workflow '%s' enables work-queue claims but is not declared as a worker; set tools.work-queue.worker: true", workflowName)
@@ -174,7 +171,7 @@ func validateDispatchWorkQueueTarget(data *WorkflowData, workflowName string, fi
 	return nil
 }
 
-func (c *Compiler) shouldSkipLocalDispatchWorkflowValidation(targetRepoSlug string) bool {
+func (c *compilerInputs) shouldSkipLocalDispatchWorkflowValidation(targetRepoSlug string) bool {
 	trimmed := strings.TrimSpace(targetRepoSlug)
 	if trimmed == "" {
 		return false
@@ -194,7 +191,7 @@ func (c *Compiler) shouldSkipLocalDispatchWorkflowValidation(targetRepoSlug stri
 		return false
 	}
 
-	currentOwner, currentRepo, ok := parseRepoSlugLiteral(strings.TrimSpace(c.GetRepositorySlug()))
+	currentOwner, currentRepo, ok := parseRepoSlugLiteral(strings.TrimSpace(c.currentInputs().repositorySlug))
 	if ok && strings.EqualFold(targetOwner, currentOwner) && strings.EqualFold(targetRepo, currentRepo) {
 		return false
 	}

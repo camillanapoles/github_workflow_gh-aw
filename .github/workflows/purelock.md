@@ -14,6 +14,8 @@ permissions:
   pull-requests: read
   copilot-requests: write
 model: router/economy
+model-routing:
+  adaptive: true
 engine:
   id: codex
   model-provider: github
@@ -70,6 +72,7 @@ jobs:
           set -euo pipefail
           BUNDLE=/tmp/purelock
           mkdir -p "$BUNDLE" "$BUNDLE/ci-coverage"
+          go test ./.github/scripts/purelock/ -count=1
           COVERAGE_SOURCE=none
 
           # Prefer coverage already computed by CI over re-running the suite.
@@ -280,7 +283,7 @@ Always — on pull request, noop, or exhausted list — write `/tmp/gh-aw/cache-
 
 ---
 description: Confirms purity and writes a maximum-coverage testify suite for a single pure Go function
-model: large
+model: medium
 ---
 
 You are a focused test writer for a single Go function. Your only job is to generate and validate the test suite for the function described in your input file, then write the result.

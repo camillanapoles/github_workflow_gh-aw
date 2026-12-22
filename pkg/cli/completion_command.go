@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/spf13/cobra"
@@ -20,7 +19,7 @@ func NewCompletionCommand() *cobra.Command {
 Tab completion provides:
 - Command name completion (add, compile, run, etc.)
 - Workflow name completion for commands that accept workflow arguments
-- Engine name completion for --engine flag (copilot, claude, codex, gemini, pi)
+- Engine name completion for --engine flag (` + engineFlagHelpList + `)
 - Directory path completion for --dir flag
 - Helpful descriptions for workflows when available
 
@@ -52,13 +51,13 @@ Supported shells: bash, zsh, fish, PowerShell`,
 
 			switch shell {
 			case "bash":
-				return cmd.Root().GenBashCompletion(os.Stdout)
+				return cmd.Root().GenBashCompletion(cmd.OutOrStdout())
 			case "zsh":
-				return cmd.Root().GenZshCompletion(os.Stdout)
+				return cmd.Root().GenZshCompletion(cmd.OutOrStdout())
 			case "fish":
-				return cmd.Root().GenFishCompletion(os.Stdout, true)
+				return cmd.Root().GenFishCompletion(cmd.OutOrStdout(), true)
 			case "powershell":
-				return cmd.Root().GenPowerShellCompletion(os.Stdout)
+				return cmd.Root().GenPowerShellCompletion(cmd.OutOrStdout())
 			default:
 				return fmt.Errorf("unsupported shell: %s", shell)
 			}

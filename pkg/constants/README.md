@@ -51,7 +51,7 @@ The package also acts as the authoritative source for the generated workflow con
 | `ExpressionBreakThreshold` | `LineLength` | `100` | Preferred break point for wrapping long expressions. |
 | `MaxExpressionLineLength` | `LineLength` | `120` | Maximum single-line expression length before wrapping. |
 | `DefaultEngine` | `EngineName` | `CopilotEngine` | Default engine when workflows do not specify one. |
-| `DefaultCopilotVersion` | `Version` | `"1.0.103"` | Default pinned version of the GitHub Copilot CLI. |
+| `DefaultCopilotVersion` | `Version` | `"1.0.115"` | Default pinned version of the GitHub Copilot CLI. |
 | `CopilotEngine` | `EngineName` | `"copilot"` | GitHub Copilot engine identifier. |
 | `ClaudeEngine` | `EngineName` | `"claude"` | Claude engine identifier. |
 | `CodexEngine` | `EngineName` | `"codex"` | Codex engine identifier. |
@@ -68,7 +68,7 @@ The package also acts as the authoritative source for the generated workflow con
 | `DangerouslyDisableSandboxAgentFeatureFlag` | `FeatureFlag` | `"dangerously-disable-sandbox-agent"` | Required to allow `sandbox.agent: false`. |
 | `DangerouslyAllowRolesReadAndPullRequestTargetFeatureFlag` | `FeatureFlag` | `"dangerously-allow-roles-read-and-pull-request-target"` | Suppresses the non-strict warning for `pull_request_target` with `on.roles` containing `read` or `all`. |
 | `DangerouslyAllowPullRequestTargetForksAllFeatureFlag` | `FeatureFlag` | `"dangerously-allow-pull-request-target-forks-all"` | Allows unrestricted `pull_request_target` fork admission in strict mode; the warning remains. |
-| `GHAWDetectionFeatureFlag` | `FeatureFlag` | `"gh-aw-detection"` | Enables the external threat-detection binary path by default; set to `false` for the legacy inline path. |
+| `GHAWDetectionFeatureFlag` | `FeatureFlag` | `"gh-aw-detection"` | Deprecated no-op; newly compiled workflows always use bundled threat detection. |
 | `AgentJobName` | `JobName` | `"agent"` | Built-in agent job identifier. |
 | `ActivationJobName` | `JobName` | `"activation"` | Built-in activation job identifier. |
 | `PreActivationJobName` | `JobName` | `"pre_activation"` | Built-in pre-activation job identifier. |
@@ -99,6 +99,11 @@ The package also acts as the authoritative source for the generated workflow con
 | `DocsPermissionsURL` | `DocURL` | `"https://github.com/github/gh-aw/blob/main/docs/src/content/docs/reference/permissions.md"` | Permissions reference URL. |
 | `DocsNetworkURL` | `DocURL` | `"https://github.com/github/gh-aw/blob/main/docs/src/content/docs/reference/network.md"` | Network reference URL. |
 | `DocsSandboxURL` | `DocURL` | `"https://github.com/github/gh-aw/blob/main/docs/src/content/docs/reference/sandbox.md"` | Sandbox reference URL. |
+| `AWFHomeMinVersion` | `Version` | `"v0.29.15"` | Minimum AWF version supporting the `--home` flag. |
+| `AWFSteeringWithoutBudgetMinVersion` | `Version` | `"v0.29.12"` | First AWF version enabling credit and timeout notices when no per-run credit budget is set. |
+| `StructuralDiffsJobName` | `JobName` | `"structural_diffs"` | Built-in structural-diffs job identifier. |
+| `UnifiedSessionArtifactName` | `ArtifactName` | `"uas.jsonl"` | Unarchived unified session artifact downloaded by the conclusion job. |
+| `WorkQueueScheduleJobName` | `JobName` | `"work_queue_schedule"` | Built-in work queue schedule job identifier. |
 
 ### Additional exported constant families
 
@@ -114,7 +119,11 @@ surface; consumers should use the named values rather than duplicate paths.
 `AWFCliProxyGHListMinVersion`, `AWFCliProxyMinVersion`,
 `AWFCloudHypervisorCommand`, `AWFCloudHypervisorFilesystemAllowWriteMinVersion`,
 `AWFCloudHypervisorMinVersion`, `AWFCloudHypervisorModelRoutingMinVersion`,
-`AWFCloudHypervisorPrimaryEnclaveMinVersion`, `AWFConfigFilePath`,
+`AWFCloudHypervisorPrimaryEnclaveMinVersion`,
+`AWFDatabricksOIDCMinVersion`, `AWFModelRoutingFallbackMinVersion`,
+`AWFPrivateHostSocketDirsMinVersion`, `AWFRoutingSupportedEffortsMinVersion`,
+`AWFCopilotProviderHostAllowlistMinVersion`,
+`AWFConfigFilePath`,
 `AWFConfigFilePathExpr`, `AWFContainerImagesMinVersion`,
 `AWFDefaultAiCreditsPricingMinVersion`, `AWFDefaultCommand`,
 `AWFDefaultLogLevel`, `AWFDockerEnclaveSetupMinVersion`,
@@ -133,6 +142,15 @@ surface; consumers should use the named values rather than duplicate paths.
 `AWFRouterReleaseImageMinVersion`, `AWFRoutingCandidateModelsMinVersion`,
 `AWFSessionStateDirMinVersion`, and `AWFTokenSteeringMinVersion`.
 
+| Version gate | Value | Contract |
+|--------------|-------|----------|
+| `AWFPrivateHostSocketDirsMinVersion` | `v0.29.21` | First AWF release that verifies private host socket isolation. |
+| `AWFDatabricksOIDCMinVersion` | `v0.29.21` | First AWF release supporting Databricks OIDC and static authentication schemes. |
+| `AWFModelRoutingFallbackMinVersion` | `v0.29.21` | First AWF release supporting deterministic eligible-model fallback and routing endpoint filtering. |
+| `AWFRoutingSupportedEffortsMinVersion` | `v0.29.22` | First AWF release accepting `apiProxy.routing.supportedEfforts` and `allowNoEffort`. |
+| `AWFAdaptiveRoutingMinVersion` | `v0.29.24` | First AWF release running the simplified adaptive selector with the `last_ok` incumbent guard and minimal `v: 2` summaries. |
+| `AWFSubagentModelRoutingMinVersion` | `v0.29.25` | First AWF release supporting host-staged sub-agent startup classification (`apiProxy.routing.subagentsFile`) and role-aware router-backed `POST /select-model`. |
+
 The `Default*` constants supply compiler and runtime defaults for engines,
 images, dependency pins, timeouts, MCP and router settings, resource limits,
 and workspace mounts:
@@ -142,7 +160,9 @@ and workspace mounts:
 `DefaultBunVersion`, `DefaultClaudeCodeVersion`, `DefaultCopilotVersion`,
 `DefaultCloudHypervisorMemoryMiB`, `DefaultCloudHypervisorVCPUs`,
 `DefaultCodexVersion`, `DefaultCopilotChecksumsSHA256`,
-`DefaultCopilotSDKPort`, `DefaultCopilotSDKVersion`, `DefaultDenoVersion`,
+`DefaultCopilotSDKPort`, `DefaultCopilotSDKVersion`, `DefaultCopilotSDKNPMVersion`,
+`DefaultCopilotSDKNPMCLIVersion`, `DefaultCopilotSDKNPMCLIChecksumsSHA256`,
+`DefaultDenoVersion`,
 `DefaultDetectionJobTimeout`, `DefaultDetectionMaxAICredits`,
 `DefaultDotNetVersion`, `DefaultElixirVersion`, `DefaultFirewallRegistry`,
 `DefaultFirewallVersion`, `DefaultGeminiVersion`, `DefaultGhAwMount`,
@@ -159,8 +179,7 @@ and workspace mounts:
 `DefaultPiVersion`, `DefaultPlaywrightCLIVersion`, `DefaultPythonAlpineLTSImage`,
 `DefaultPythonVersion`, `DefaultRateLimitMax`, `DefaultRateLimitWindow`,
 `DefaultRouterRegistry`, `DefaultRouterVersion`, `DefaultRubyVersion`,
-`DefaultSafeOutputsMount`, `DefaultThreatDetectArtifactBaseURL`,
-`DefaultThreatDetectVersion`, `DefaultTmpGhAwMount`, `DefaultToolTimeout`,
+`DefaultSafeOutputsMount`, `DefaultTmpGhAwMount`, `DefaultToolTimeout`,
 and `DefaultWorkspaceMount`.
 
 The `EnvVar*` constants name runtime settings and model selections; the
@@ -181,6 +200,7 @@ contract values and should remain stable:
 `CheckRateLimitStepID`,
 `CheckSkipBotsStepID`, `CheckSkipIfCheckFailingStepID`, `CheckSkipIfMatchStepID`,
 `CheckSkipIfNoMatchStepID`, `CheckSkipRolesStepID`, `CheckStopTimeStepID`,
+`CheckWorkQueueBackoffStepID`,
 `ClaudeCLIModelEnvVar`, `ClaudeLLMGatewayPort`, `CodexAPIKey`, `CodexDefaultModel`,
 `CodexLLMGatewayPort`, `CodexMcpConfigTomlPath`, `CommandPositionOkOutput`,
 `CooldownOkOutput`, `CopilotBYOKDefaultModel`, `CopilotBYOKDummyAPIKey`,
@@ -204,6 +224,7 @@ contract values and should remain stable:
 `EnvVarPrompt`, `EnvVarSafeOutputs`, `EnvVarStartupTimeout`, `EnvVarToolTimeout`,
 `EvalsArtifactName`, `EvalsBranchPrefix`, `EvalsResultFilename`,
 `EvalsStatusFilename`, `ExperimentArtifactName`, `FilePermExecutable`,
+`FilePermOwnerReadOnly`,
 `FilePermPublic`, `FilePermSensitive`, `FirewallAuditArtifactName`,
 `GeminiAPIKey`, `GeminiCLIModelEnvVar`, `GeminiLLMGatewayPort`,
 `GetTriggerLabelStepID`, `GhAwRootDir`, `GhAwRootDirShell`,
@@ -212,7 +233,8 @@ contract values and should remain stable:
 `GraderResultsFilename`, `GradersArtifactName`, `GradersDir`, `GradersDirName`,
 `GradersDirSlash`, `GradersJobName`, `HomebrewPrefix`, `InfoArtifactName`,
 `IsTeamMemberOutput`, `LegacyDetectionArtifactName`,
-`MCPGDynamicRepositoryDelegationMinVersion`, `MCPGEnclaveAgentToolsMinVersion`,
+`MCPGAzureOIDCMinVersion`, `MCPGDynamicRepositoryDelegationMinVersion`,
+`MCPGEnclaveAgentToolsMinVersion`,
 `MCPGEnclaveGitHubIssuesMinVersion`, `MCPGIntegrityReactionsMinVersion`,
 `MCPSessionTimeoutMin`, `MCPToolTimeoutMax`, `MCPToolTimeoutMin`,
 `MatchedCommandOutput`, `MaxNetworkPort`, `MaxSymlinkDepth`,
@@ -220,8 +242,10 @@ contract values and should remain stable:
 `OpenAIAPIKey`, `OtelJsonlFilename`, `OtlpExportErrorsFilename`,
 `ParseMCPGatewayStepID`, `ParseTokenUsageStepID`, `PiCLIModelEnvVar`,
 `PreActivationAppTokenStepID`, `PreAgentAuditFilePath`,
-`PushEvalsStateJobName`, `PushExperimentsStateJobName`, `PushLedgerChangesJobName`,
-`PushRepoMemoryJobName`, `RateLimitOkOutput`, `RemoveTriggerLabelStepID`,
+`PushEvalsStateJobName`, `PushExperimentsStateJobName`, `ReportExperimentsJobName`,
+`PushLedgerChangesJobName`,
+`PushRepoMemoryJobName`, `PushRoutingHistoryJobName`, `RateLimitOkOutput`,
+`RemoveTriggerLabelStepID`,
 `SafeOutputArtifactName`, `SafeOutputErrorsFilename`, `SafeOutputItemsArtifactName`,
 `SafeOutputsFilename`, `SarifArtifactDownloadPath`, `SarifArtifactName`,
 `SarifFileName`, `ShellMcpConfigDir`, `ShellMcpServersJsonPath`,
@@ -230,7 +254,7 @@ contract values and should remain stable:
 `StopTimeOkOutput`, `TemporaryIdMapFilename`, `ThreatDetectionDir`,
 `ThreatDetectionExecutionStepName`, `ThreatDetectionInputDir`,
 `ThreatDetectionLogPath`, `ThreatDetectionResultPath`,
-`ThreatDetectionStepSummaryPath`, `TmpAwBundleGlob`, `TmpAwMcpLogsDir`,
+`TmpAwBundleGlob`, `TmpAwMcpLogsDir`,
 `TmpAwPatchGlob`, `TmpCommentMemoryDir`, `TmpDIFCProxyTLSCACert`,
 `TmpGeminiClientErrorGlob`, `TmpGhAwAgentDir`, `TmpGhAwAssetsDir`,
 `TmpGhAwAssetsDirSlash`, `TmpGhAwDir`, `TmpGhAwDirSlash`, `TmpMcpConfigDir`,
@@ -239,8 +263,8 @@ contract values and should remain stable:
 `TmpPiAgentDir`, `TmpProxyLogsDir`, `TmpProxyTLSCACert`, `TmpProxyTLSDir`,
 `TmpRepoMemoryDir`, `TmpSandboxAgentLogsDir`, `TokenUsageFilename`,
 `UpdateCacheMemoryJobName`, `UpdateDriveMemoryJobName`, `UsageArtifactName`,
-`UsrLocalPrefix`, `WorkQueueAuthorizationPath`, `WorkQueueClaimArtifactsPath`,
-`WorkQueueDeliveryReceiptPath`, `WorkQueueFinishIntentDir`,
+`UsrLocalPrefix`, `WorkQueueBackoffOkOutput`, `WorkQueueClaimArtifactsPath`, `WorkQueueEffectsPath`,
+`WorkQueueFinishIntentDir`,
 `WorkQueueFinishIntentMount`, `WorkQueueFinishIntentPath`, `WorkQueueIntentPath`,
 `WorkQueueSnapshotMount`, `WorkQueueSnapshotPath`, `WorkflowsDir`,
 `WorkflowsDirSlash`, `WorkflowsLockYmlGitAttributesEntry`,
@@ -252,7 +276,7 @@ read-only as described in [Thread Safety](#thread-safety):
 `AllowedExpressionsSet`, `CopilotBotNames`, `DangerousPropertyNames`,
 `DangerousPropertyNamesSet`, `DefaultAllowedDomains`,
 `DefaultAllowedMemoryExtensions`, `DefaultBashTools`, `DefaultGitHubToolsRemote`,
-`DefaultThreatDetectSHA256`, `IgnoredFrontmatterFields`, `KnownBuiltInJobNames`,
+`IgnoredFrontmatterFields`, `KnownBuiltInJobNames`,
 `MaintenanceJobDependencies`, `PriorityJobFields`, `PriorityStepFields`,
 `PriorityWorkflowFields`, `SafeWorkflowEvents`, and `SharedWorkflowForbiddenFields`.
 

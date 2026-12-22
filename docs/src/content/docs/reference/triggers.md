@@ -13,6 +13,10 @@ on:
     types: [opened]
 ```
 
+Declared triggers are the events you write under `on:`. Effective triggers are the events the compiler uses after expanding shorthands or adding events such as `workflow_dispatch` for a dry run.
+
+Only event names count. For example, changing a `workflow_dispatch` input description from "Enter a number" to "Enter a workflow_call number" keeps the same manual concurrency group. To make the workflow reusable, declare `workflow_call` under `on:`.
+
 ## Trigger Types
 
 GitHub Agentic Workflows supports all standard GitHub Actions triggers plus additional enhancements for reactions, cost control, and advanced filtering.
@@ -114,7 +118,7 @@ on:
 | | `daily around 3pm utc-5` | `33 19 * * *` | With UTC offset (3 PM EST → 8 PM UTC) |
 | **Weekly (Fuzzy)** | `weekly` or `weekly on monday` | `43 5 * * 1` | Compiler assigns scattered time |
 | | `weekly on friday around 5pm` | `18 16 * * 5` | Scattered within ±1 hour |
-| **Intervals** | `every 10 minutes` | `*/10 * * * *` | Minimum 5 minutes |
+| **Intervals** | `every 10 minutes` | `*/10 * * * *` | Minimum 5 minutes; minute intervals divide 60 and hour intervals divide 24 |
 | | `every 2h` | `53 */2 * * *` | Fuzzy: scattered minute offset |
 | | `0 */2 * * *` | `0 */2 * * *` | Cron syntax for fixed times |
 
@@ -156,6 +160,48 @@ on:
 ```
 
 Compilation accepts this activity type; event delivery depends on GitHub's availability of the preview.
+
+Use `status-ids` to select particular statuses and `status-categories` to select
+categories before agent activation:
+
+```yaml wrap
+on:
+  issues:
+    types: [status_changed]
+    status-ids: [4, 8]
+    status-categories: [started]
+```
+
+Both filters require explicit `types` containing `status_changed`. Entries
+within a filter are alternatives; when both filters are present, both must
+match. Categories are `backlog`, `planned`, `started`, `completed`,
+`not_planned`, and `duplicate`. Matching uses the captured
+`github.event.status`, not the display name or `github.event.issue.status`.
+The latter is a delivery-time snapshot and can already describe a later
+transition. Missing or malformed captured status cannot pass a configured
+filter. Other explicitly selected activity types are unaffected by these
+filters.
+
+> [!WARNING]
+> An unrestricted `issues` trigger also receives `status_changed`, including
+> automatic changes after creation, assignment, closing, reopening, or linked
+> pull request changes. Select explicit `types` to avoid extra agent runs.
+
+Deliveries can repeat or arrive out of order. Status filters select captured
+transitions; they do not deduplicate deliveries or establish the latest state.
+The agent context preserves captured, previous, and issue-snapshot statuses.
+Fetch the current issue before deciding on a mutation; do not infer current
+state from arrival order. Status mutations re-read current state and treat an
+already-applied status as a no-op, but this is not exactly-once processing.
+
+GitHub MCP issue reads and searches support native statuses when available.
+Use `status:` search qualifiers (the category spelling is `not-planned` in
+search); retain returned status IDs, names, and categories when summarizing
+issues. A null or absent status is not Backlog and does not prove that the
+repository supports status mutations.
+Search results can omit the status object even when `status:` filtering works.
+Read individual issues with `issue_read` when status details are needed; do not
+reconstruct a status ID or name from the search qualifier.
 
 #### Issue Locking (`lock-for-agent:`)
 
@@ -271,6 +317,8 @@ Non-stacked PRs and non-`pull_request`/`pull_request_review` events are unaffect
 
 The triggers `issue_comment:`, `pull_request_review_comment:`, and `discussion_comment:` activate workflows when comments are created or edited.
 
+When checkout and contents read access are available, `issue_comment`, `pull_request_review_comment`, `pull_request_review`, and slash commands enable pull request checkout instructions. In trial mode, `issues` and `issue_comment` add a required `issue_number` input for manual runs. Mentioning an event in an input name, description, or YAML comment does not enable either behavior.
+
 Note that `issue_comment` events also fire for comments on pull requests (GitHub models PR comments as issue comments). When a comment is on a pull request, the coding agent has access to both the PR branch and the default branch.
 
 ```yaml wrap
@@ -328,6 +376,8 @@ Workflows with `workflow_run` triggers include automatic security protections: `
 #### Conclusion Filtering (`conclusion:`)
 
 Use `conclusion:` to restrict the trigger to specific workflow run outcomes. Accepts a single value or a list. Compiles into a guarded `if:` condition — other events in the same `on:` block are unaffected.
+
+When a top-level `if:` depends on an `on.steps` result, the conclusion filter still runs before pre-activation. A nonmatching upstream run skips the job. For a matching run, activation checks the step result after the steps finish.
 
 ```yaml wrap
 on:
@@ -538,9 +588,13 @@ on:
 
 The `[bot]` suffix is optional — `github-actions` matches `github-actions[bot]` automatically.
 
+The allowlist applies only to GitHub accounts of type `Bot`. The actor's account type is taken from the event `sender` (or looked up through the users API when the sender is a different account), and a `User` account is never authorized through `on.bots:` even if its login matches an allowlisted entry; it must instead satisfy `on.roles:`. If the account type cannot be verified, the actor falls through to the role check.
+
 Allowlisted bots must be installed on the repository, which is verified through the repository collaborator API. The built-in Copilot coding agent identities (`Copilot` and `copilot-swe-agent`, including `copilot-swe-agent[bot]`) are an exception: when explicitly allowlisted, they do not require a collaborator lookup. Other GitHub App identities are not collaborators, so that lookup finds nothing for them. On `repository_dispatch` the check is therefore relaxed: the lookup is still performed, and an allowlisted App is authorized when it conclusively reports that the actor is not a collaborator, because sending the event already requires `contents: write` access to the repository. A lookup that fails (for example during an API outage or when rate limited) is still denied. This is how an App-triggered `repository_dispatch` is admitted — `on.roles:` is matched against repository collaborator roles and never matches an App sender.
 
 For PR branch checkout after an `issue_comment`, `pull_request_review_comment`, or `pull_request_review`, an allowlisted Bot sender may bypass the collaborator check only when it authored the comment or review and the PR head and base are both in the workflow repository. Fork PRs and other actors still require write-or-higher collaborator permission.
+
+This exception also applies to [centralized command routing](/gh-aw/reference/command-triggers/#centralized-trigger-strategy). For a command routed through `workflow_dispatch`, the exception requires an allowlisted bot, a same-repository PR, and GitHub API verification that the bot authored the comment or review on that PR. The propagated actor name alone does not grant checkout access.
 
 ### Filtering by Author Associations (`on.skip-author-associations`)
 
@@ -653,6 +707,12 @@ on:
   status-comment: false    # disable the status comment
 ```
 
+Command workflows can set `status-comment: failure-only` to post a run link only
+when an accepted command run fails. The notification waits for downstream jobs,
+including safe outputs and custom jobs, and uses the activation job's environment
+and GitHub credentials. It does not change reactions or replace other configured
+failure reporting.
+
 For all other triggers, `status-comment` must be explicitly set to `true`. Use an object to selectively disable specific targets (each field defaults to `true`):
 
 ```yaml wrap
@@ -730,7 +790,8 @@ on:
 Automatically disable workflow triggering after a deadline to control costs.
 
 ```yaml wrap
-on: weekly on monday
+on:
+  schedule: weekly on monday
   stop-after: "+25h"  # 25 hours from compilation time
 ```
 
@@ -759,18 +820,22 @@ Environment approval or a maintainer command does not by itself bind a later che
 Conditionally skip workflow execution when a GitHub search query has matches. Useful for preventing duplicate scheduled runs or waiting for prerequisites.
 
 ```yaml wrap
-on: daily
+on:
+  schedule: daily
   skip-if-match: 'is:issue is:open in:title "[daily-report]"'  # Skip if any match
 ```
 
 ```yaml wrap
-on: weekly on monday
+on:
+  schedule: weekly on monday
   skip-if-match:
     query: "is:pr is:open label:urgent"
     max: 3  # Skip if 3 or more PRs match
 ```
 
 A pre-activation check runs the query against the current repository. If matches reach or exceed the threshold (default `max: 1`), the workflow is skipped. All standard GitHub search qualifiers are supported (`is:`, `label:`, `in:title`, `author:`, etc.).
+
+To spare the search API's low rate limit, simple single-repository queries are evaluated with GraphQL or REST list endpoints instead. A query qualifies when it uses only `is:`/`type:`/`state:` (`issue`, `pr`, `open`, `closed`, `merged`), `label:` (no comma lists), `author:`, `assignee:`, `mentions:`, `sort:`, and one `repo:`. The check reads current rate limits, prefers GraphQL, then REST, then search, demotes any API with less than 10% quota remaining, and falls back to the next API on error. Free text, negations, `in:`, `org:`, and other qualifiers always use the search API.
 
 Use `scope: none` to remove the automatic repo qualifier and search org-wide. For cross-repo or org-wide searches that need elevated permissions, configure `github-token` or `github-app` at the top-level `on:` section — the same token is shared across all skip-if checks and the activation job:
 
@@ -799,7 +864,8 @@ on:
 Conditionally skip workflow execution when a GitHub search query has **no matches** (or fewer than the minimum required). This is the opposite of `skip-if-match`.
 
 ```yaml wrap
-on: weekly on monday
+on:
+  schedule: weekly on monday
   skip-if-no-match: 'is:pr is:open label:ready-to-deploy'  # Skip if no matches
 ```
 

@@ -5,13 +5,144 @@ package workflow
 import (
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/apptoken"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGitHubAppWorkloadFederation(t *testing.T) {
+	jobs := compileContinueOnErrorTestWorkflow(t, `safe-outputs:
+  github-app:
+    client-id: ${{ vars.APP_CLIENT_ID }}
+    workload-federation: true
+    ignore-if-missing: true
+  create-issue:
+`)
+	for _, name := range []string{"safe_outputs", "conclusion"} {
+		require.Contains(t, jobs, name)
+		assert.Contains(t, jobs[name]["permissions"], "id-token")
+		assert.Equal(t, "write", jobs[name]["permissions"].(map[string]any)["id-token"], name)
+	}
+	assert.NotContains(t, jobs["agent"]["permissions"], "id-token")
+	for _, raw := range jobs["safe_outputs"]["steps"].([]any) {
+		step := raw.(map[string]any)
+		if step["id"] != "safe-outputs-app-token" {
+			continue
+		}
+		assert.Equal(t, "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e", step["uses"])
+		assert.Contains(t, step["if"], "vars.APP_CLIENT_ID != ''")
+		with := step["with"].(map[string]any)
+		assert.Equal(t, "${{ vars.APP_CLIENT_ID }}", with["client-id"])
+		assert.NotContains(t, with, "private-key")
+		assert.Equal(t, "write", with["permission-issues"])
+		assert.NotContains(t, with, "permission-id-token")
+		assert.Equal(t, false, with["skip-token-revoke"])
+		return
+	}
+	t.Fatal("missing federated token mint")
+}
+
+func TestGitHubAppWorkloadFederationCommentMemory(t *testing.T) {
+	jobs := compileContinueOnErrorTestWorkflow(t, `tools:
+  comment-memory:
+    target: 42
+    target-repo: octo/private
+    github-app:
+      client-id: ${{ vars.MEMORY_CLIENT_ID }}
+      workload-federation: true
+safe-outputs:
+  noop:
+`)
+	job := jobs["safe_outputs"]
+	require.NotNil(t, job)
+	assert.Equal(t, "write", job["permissions"].(map[string]any)["id-token"])
+	for _, raw := range job["steps"].([]any) {
+		step := raw.(map[string]any)
+		if step["id"] == "comment-memory-app-token" {
+			with := step["with"].(map[string]any)
+			assert.NotContains(t, with, "private-key")
+			assert.Equal(t, "write", with["permission-issues"])
+			assert.Equal(t, "octo", with["owner"])
+			assert.Equal(t, "private", with["repositories"])
+			return
+		}
+	}
+	t.Fatal("missing comment-memory token mint")
+}
+
+func TestGitHubAppWorkloadFederationMixedCredentials(t *testing.T) {
+	jobs := compileContinueOnErrorTestWorkflow(t, `tools:
+  github:
+    toolsets: [repos]
+    github-app:
+      client-id: ${{ vars.READ_APP_CLIENT_ID }}
+      workload-federation: true
+safe-outputs:
+  github-app:
+    client-id: ${{ vars.WRITE_APP_CLIENT_ID }}
+    private-key: ${{ secrets.WRITE_APP_KEY }}
+  create-issue:
+`)
+	assert.Equal(t, "write", jobs["agent"]["permissions"].(map[string]any)["id-token"])
+	assert.NotContains(t, jobs["safe_outputs"]["permissions"], "id-token")
+	for _, raw := range jobs["safe_outputs"]["steps"].([]any) {
+		step := raw.(map[string]any)
+		if step["id"] == "safe-outputs-app-token" {
+			assert.Equal(t, "actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc", step["uses"])
+			assert.Equal(t, "${{ secrets.WRITE_APP_KEY }}", step["with"].(map[string]any)["private-key"])
+			return
+		}
+	}
+	t.Fatal("missing key-based token mint")
+}
+
+func TestInvalidGitHubAppWorkloadFederation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "denied.md")
+	content := `---
+on: workflow_dispatch
+safe-outputs:
+  id-token: none
+  github-app:
+    client-id: ${{ vars.APP_CLIENT_ID }}
+    workload-federation: true
+  create-issue:
+---
+Test
+`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+	require.ErrorContains(t, NewCompiler().CompileWorkflow(path), "requires id-token: write")
+
+	path = filepath.Join(t.TempDir(), "conclusion-permissions.md")
+	content = `---
+on: workflow_dispatch
+engine: copilot
+strict: false
+safe-outputs:
+  github-app:
+    client-id: ${{ vars.APP_CLIENT_ID }}
+    workload-federation: true
+  create-issue:
+jobs:
+  conclusion:
+    permissions:
+      id-token: none
+---
+Test
+`
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+	require.ErrorContains(t, NewCompiler().CompileWorkflow(path), "requires id-token: write")
+
+	for _, fields := range []string{"app-id: legacy", "client-id: test\n  private-key: ${{ secrets.APP_KEY }}", "client-id: ' '"} {
+		path := filepath.Join(t.TempDir(), "invalid.md")
+		content := "---\non: workflow_dispatch\ngithub-app:\n  workload-federation: true\n  " + fields + "\n---\nTest\n"
+		require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+		require.ErrorContains(t, NewCompiler().CompileWorkflow(path), "github-app")
+	}
+}
 
 func TestGeneratedAppTokenPostJobRevocation(t *testing.T) {
 	app := &GitHubAppConfig{
@@ -20,7 +151,7 @@ func TestGeneratedAppTokenPostJobRevocation(t *testing.T) {
 		IgnoreIfMissing: true,
 	}
 	compiler := NewCompiler()
-	permissions := NewPermissionsFromMap(map[PermissionScope]PermissionLevel{PermissionContents: PermissionRead})
+	permissions := tokenperms.NewFromMap(map[PermissionScope]PermissionLevel{PermissionContents: PermissionRead})
 	for _, tc := range []struct {
 		name  string
 		steps []string
@@ -31,7 +162,7 @@ func TestGeneratedAppTokenPostJobRevocation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			output := strings.Join(tc.steps, "")
-			assert.Contains(t, output, "uses: "+getActionPin("actions/create-github-app-token"))
+			assert.Contains(t, output, "uses: "+privateKeyAppTokenPin)
 			assert.Contains(t, output, "skip-token-revoke: false\n")
 			assert.Contains(t, output, "env.GH_AW_IGNORE_IF_MISSING_APP_ID != ''")
 			assert.Contains(t, output, "env.GH_AW_IGNORE_IF_MISSING_PRIVATE_KEY != ''")
@@ -115,7 +246,8 @@ Test workflow with minimal app configuration.
 }
 
 func TestSafeOutputsAppIgnoreIfMissing(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	host := NewCompiler(WithVersion("1.0.0"))
+	compiler := withTestJobs(host)
 
 	markdown := `---
 on: issues
@@ -135,7 +267,7 @@ safe-outputs:
 	err := os.WriteFile(testFile, []byte(markdown), 0644)
 	require.NoError(t, err, "Failed to write test file")
 
-	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	workflowData, err := host.ParseWorkflowFile(testFile)
 	require.NoError(t, err, "Failed to parse markdown content")
 	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
 	require.NotNil(t, workflowData.SafeOutputs.GitHubApp, "GitHub app configuration should be parsed")
@@ -145,7 +277,7 @@ safe-outputs:
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 	// Both credentials use secrets.* context, so the ignore-if-missing guard must
 	// check step-local env aliases instead of emitting secrets.* directly in if:.
 	assert.NotContains(t, stepsStr, "if: ${{ secrets.")
@@ -153,33 +285,6 @@ safe-outputs:
 	assert.Contains(t, stepsStr, "GH_AW_IGNORE_IF_MISSING_PRIVATE_KEY: ${{ secrets.GH_AW_APP_PRIVATE_KEY }}")
 	assert.Contains(t, stepsStr, "if: ${{ env.GH_AW_IGNORE_IF_MISSING_APP_ID != '' && env.GH_AW_IGNORE_IF_MISSING_PRIVATE_KEY != '' }}")
 	assert.Contains(t, stepsStr, "github-token: ${{ steps.safe-outputs-app-token.outputs.token || secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}")
-}
-
-func TestSafeOutputsAppIgnoreIfMissingInvalidType(t *testing.T) {
-	app := parseAppConfig(map[string]any{
-		"client-id":         "${{ vars.APP_ID }}",
-		"private-key":       "${{ secrets.APP_PRIVATE_KEY }}",
-		"ignore-if-missing": "not-a-bool",
-	})
-
-	require.NotNil(t, app)
-	assert.False(t, app.IgnoreIfMissing)
-	assert.False(t, app.shouldIgnoreMissingKey())
-}
-
-func TestParseAppConfigClonesTypedCollections(t *testing.T) {
-	repositories := []string{"gh-aw"}
-	permissions := map[string]string{"members": "read"}
-
-	app := parseAppConfig(map[string]any{
-		"repositories": repositories,
-		"permissions":  permissions,
-	})
-	app.Repositories[0] = "other"
-	app.Permissions["members"] = "write"
-
-	assert.Equal(t, []string{"gh-aw"}, repositories)
-	assert.Equal(t, map[string]string{"members": "read"}, permissions)
 }
 
 func TestBuildIgnoreIfMissingCondition(t *testing.T) {
@@ -196,8 +301,8 @@ func TestBuildIgnoreIfMissingCondition(t *testing.T) {
 			expected: ignoreIfMissingGuard{
 				Condition: "${{ env.GH_AW_IGNORE_IF_MISSING_APP_ID != '' && env.GH_AW_IGNORE_IF_MISSING_PRIVATE_KEY != '' }}",
 				EnvAssignments: []stepEnvAssignment{
-					{Name: ignoreIfMissingAppIDEnvVar, Value: "${{ secrets.GH_AW_APP_ID }}"},
-					{Name: ignoreIfMissingPrivateKeyEnvVar, Value: "${{ secrets.GH_AW_APP_PRIVATE_KEY }}"},
+					{Name: apptoken.MissingAppIDEnvVar, Value: "${{ secrets.GH_AW_APP_ID }}"},
+					{Name: apptoken.MissingPrivateKeyEnvVar, Value: "${{ secrets.GH_AW_APP_PRIVATE_KEY }}"},
 				},
 			},
 		},
@@ -208,7 +313,7 @@ func TestBuildIgnoreIfMissingCondition(t *testing.T) {
 			expected: ignoreIfMissingGuard{
 				Condition: "${{ vars.APP_CLIENT_ID != '' && env.GH_AW_IGNORE_IF_MISSING_PRIVATE_KEY != '' }}",
 				EnvAssignments: []stepEnvAssignment{
-					{Name: ignoreIfMissingPrivateKeyEnvVar, Value: "${{ secrets.APP_PRIVATE_KEY }}"},
+					{Name: apptoken.MissingPrivateKeyEnvVar, Value: "${{ secrets.APP_PRIVATE_KEY }}"},
 				},
 			},
 		},
@@ -243,8 +348,8 @@ func TestBuildIgnoreIfMissingCondition(t *testing.T) {
 			expected: ignoreIfMissingGuard{
 				Condition: "${{ env.GH_AW_IGNORE_IF_MISSING_APP_ID != '' && env.GH_AW_IGNORE_IF_MISSING_PRIVATE_KEY != '' }}",
 				EnvAssignments: []stepEnvAssignment{
-					{Name: ignoreIfMissingAppIDEnvVar, Value: "${{ jobs.build.outputs['app-id'] }}"},
-					{Name: ignoreIfMissingPrivateKeyEnvVar, Value: "${{ jobs.build.outputs['private-key'] }}"},
+					{Name: apptoken.MissingAppIDEnvVar, Value: "${{ jobs.build.outputs['app-id'] }}"},
+					{Name: apptoken.MissingPrivateKeyEnvVar, Value: "${{ jobs.build.outputs['private-key'] }}"},
 				},
 			},
 		},
@@ -255,7 +360,7 @@ func TestBuildIgnoreIfMissingCondition(t *testing.T) {
 			expected: ignoreIfMissingGuard{
 				Condition: "${{ env.GH_AW_IGNORE_IF_MISSING_APP_ID != '' && vars.APP_KEY != '' }}",
 				EnvAssignments: []stepEnvAssignment{
-					{Name: ignoreIfMissingAppIDEnvVar, Value: "${{ vars.APP_ID || secrets.FALLBACK_ID }}"},
+					{Name: apptoken.MissingAppIDEnvVar, Value: "${{ vars.APP_ID || secrets.FALLBACK_ID }}"},
 				},
 			},
 		},
@@ -311,7 +416,8 @@ Test workflow without safe outputs.
 // When any permission-* input is specified, the action scopes the token to ONLY those permissions,
 // so omitting permission-discussions would exclude discussions access from the minted token.
 func TestSafeOutputsAppTokenDiscussionsPermission(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	host := NewCompiler(WithVersion("1.0.0"))
+	compiler := withTestJobs(host)
 
 	markdown := `---
 on: issues
@@ -334,7 +440,7 @@ Test workflow with discussions permission.
 	err := os.WriteFile(testFile, []byte(markdown), 0644)
 	require.NoError(t, err, "Failed to write test file")
 
-	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	workflowData, err := host.ParseWorkflowFile(testFile)
 	require.NoError(t, err, "Failed to parse markdown content")
 	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
 	require.NotNil(t, workflowData.SafeOutputs.CreateDiscussions, "CreateDiscussions should not be nil")
@@ -345,7 +451,7 @@ Test workflow with discussions permission.
 	require.NotNil(t, job, "Job should not be nil")
 
 	// Convert steps to string for easier assertion
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	// permission-discussions must be present because when any permission-* input is set,
 	// actions/create-github-app-token scopes the token to only those permissions.
@@ -360,7 +466,8 @@ Test workflow with discussions permission.
 // The safe_outputs job also includes the built-in report_incomplete issue path, so the
 // least-privilege token must be able to write issues, not just read them.
 func TestSafeOutputsAppTokenUpdateProjectIssuesWritePermission(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	host := NewCompiler(WithVersion("1.0.0"))
+	compiler := withTestJobs(host)
 
 	markdown := `---
 on: issues
@@ -382,7 +489,7 @@ Test workflow with update-project permissions.
 	err := os.WriteFile(testFile, []byte(markdown), 0644)
 	require.NoError(t, err, "Failed to write test file")
 
-	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	workflowData, err := host.ParseWorkflowFile(testFile)
 	require.NoError(t, err, "Failed to parse markdown content")
 	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
 	require.NotNil(t, workflowData.SafeOutputs.UpdateProjects, "UpdateProjects should not be nil")
@@ -391,7 +498,7 @@ Test workflow with update-project permissions.
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	assert.Contains(t, stepsStr, "permission-organization-projects: write", "GitHub App token should include organization projects write permission")
 	assert.Contains(t, stepsStr, "permission-issues: write", "GitHub App token should include issues write permission for issue-backed project items and built-in report_incomplete issue creation")
@@ -403,7 +510,8 @@ Test workflow with update-project permissions.
 // The safe_outputs job also includes the built-in report_incomplete issue path, so the
 // least-privilege token must be able to write issues, not just read them.
 func TestSafeOutputsAppTokenCreateProjectWithItemURLIssuesWritePermission(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	host := NewCompiler(WithVersion("1.0.0"))
+	compiler := withTestJobs(host)
 
 	markdown := `---
 on: issues
@@ -425,7 +533,7 @@ Test workflow with create-project item_url permissions.
 	err := os.WriteFile(testFile, []byte(markdown), 0644)
 	require.NoError(t, err, "Failed to write test file")
 
-	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	workflowData, err := host.ParseWorkflowFile(testFile)
 	require.NoError(t, err, "Failed to parse markdown content")
 	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
 	require.NotNil(t, workflowData.SafeOutputs.CreateProjects, "CreateProjects should not be nil")
@@ -434,7 +542,7 @@ Test workflow with create-project item_url permissions.
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	assert.Contains(t, stepsStr, "permission-organization-projects: write", "GitHub App token should include organization projects write permission")
 	assert.Contains(t, stepsStr, "permission-issues: write", "GitHub App token should include issues write permission for issue-backed project items and built-in report_incomplete issue creation")
@@ -449,7 +557,8 @@ Test workflow with create-project item_url permissions.
 // but configures add-comment (issues: true) and add-labels — both needing issues: write.
 // The compiled App token MUST emit `permission-issues: write`, not `read`.
 func TestSafeOutputsAppTokenAddCommentAddLabelsIssuesWrite(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	host := NewCompiler(WithVersion("1.0.0"))
+	compiler := withTestJobs(host)
 
 	markdown := `---
 on:
@@ -479,7 +588,7 @@ Test workflow
 	testFile := tmpDir + "/test.md"
 	require.NoError(t, os.WriteFile(testFile, []byte(markdown), 0644), "Failed to write test file")
 
-	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	workflowData, err := host.ParseWorkflowFile(testFile)
 	require.NoError(t, err, "Failed to parse markdown content")
 	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
 	require.NotNil(t, workflowData.SafeOutputs.GitHubApp, "GitHubApp should not be nil")
@@ -488,7 +597,7 @@ Test workflow
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	// The workflow declares `issues: read` but the handlers require `issues: write`.
 	// The App token permissions MUST come from handler-computed scope, NOT the
@@ -501,12 +610,13 @@ Test workflow
 		"App token must not include contents:read for output-only handlers")
 
 	// The job-level permissions YAML must also reflect the handler-computed scope.
-	assert.Contains(t, job.Permissions, "issues: write",
+	assert.Contains(t, job.Permissions.RenderToYAML(), "issues: write",
 		"Job-level permissions must be handler-computed (issues:write)")
 }
 
 func TestSafeOutputsAppTokenAddLabelsPullRequestsOptOut(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	host := NewCompiler(WithVersion("1.0.0"))
+	compiler := withTestJobs(host)
 
 	markdown := `---
 on:
@@ -532,7 +642,7 @@ Test workflow
 	testFile := tmpDir + "/test.md"
 	require.NoError(t, os.WriteFile(testFile, []byte(markdown), 0644), "Failed to write test file")
 
-	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	workflowData, err := host.ParseWorkflowFile(testFile)
 	require.NoError(t, err, "Failed to parse markdown content")
 	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
 	require.NotNil(t, workflowData.SafeOutputs.GitHubApp, "GitHubApp should not be nil")
@@ -541,20 +651,21 @@ Test workflow
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	assert.Contains(t, stepsStr, "permission-issues: write",
 		"App token must keep issues:write for issue label operations")
 	assert.NotContains(t, stepsStr, "permission-pull-requests: write",
 		"App token must omit pull-requests:write when add-labels disables pull request targets")
-	assert.Contains(t, job.Permissions, "issues: write",
+	assert.Contains(t, job.Permissions.RenderToYAML(), "issues: write",
 		"Job-level permissions must preserve issues:write")
-	assert.NotContains(t, job.Permissions, "pull-requests: write",
+	assert.NotContains(t, job.Permissions.RenderToYAML(), "pull-requests: write",
 		"Job-level permissions must omit pull-requests:write when opted out")
 }
 
 func TestSafeOutputsAppTokenRemoveLabelsPullRequestsOptOut(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	host := NewCompiler(WithVersion("1.0.0"))
+	compiler := withTestJobs(host)
 
 	markdown := `---
 on:
@@ -579,26 +690,26 @@ Test workflow
 	testFile := tmpDir + "/test.md"
 	require.NoError(t, os.WriteFile(testFile, []byte(markdown), 0644), "Failed to write test file")
 
-	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	workflowData, err := host.ParseWorkflowFile(testFile)
 	require.NoError(t, err, "Failed to parse markdown content")
 
 	job, _, err := compiler.buildConsolidatedSafeOutputsJob(workflowData, "agent", testFile)
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 	assert.Contains(t, stepsStr, "permission-issues: write")
 	assert.NotContains(t, stepsStr, "permission-pull-requests: write")
-	assert.Contains(t, job.Permissions, "issues: write")
-	assert.NotContains(t, job.Permissions, "pull-requests: write")
+	assert.Contains(t, job.Permissions.RenderToYAML(), "issues: write")
+	assert.NotContains(t, job.Permissions.RenderToYAML(), "pull-requests: write")
 }
 
 func TestSafeOutputsAppTokenRemoveLabelsIssuesOptOut(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	issuesFalse := false
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			GitHubApp: &GitHubAppConfig{
 				AppID:      "${{ vars.GLOBAL_APP_ID }}",
@@ -620,7 +731,7 @@ func TestSafeOutputsAppTokenRemoveLabelsIssuesOptOut(t *testing.T) {
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 	assert.Contains(t, stepsStr, "id: remove-labels-app-token")
 	assert.NotContains(t, stepsStr, "permission-issues: write")
 	assert.Contains(t, stepsStr, "permission-pull-requests: write")
@@ -631,7 +742,8 @@ func TestSafeOutputsAppTokenRemoveLabelsIssuesOptOut(t *testing.T) {
 // add-comment + add-labels + update-project co-presence case reported after github/gh-aw#30437.
 // update-project must not downgrade issues permission from write to read in the minted GitHub App token.
 func TestSafeOutputsAppTokenUpdateProjectDoesNotDowngradeIssuesWrite(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	host := NewCompiler(WithVersion("1.0.0"))
+	compiler := withTestJobs(host)
 
 	markdown := `---
 on:
@@ -664,7 +776,7 @@ Test workflow
 	testFile := tmpDir + "/test.md"
 	require.NoError(t, os.WriteFile(testFile, []byte(markdown), 0644), "Failed to write test file")
 
-	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	workflowData, err := host.ParseWorkflowFile(testFile)
 	require.NoError(t, err, "Failed to parse markdown content")
 	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
 	require.NotNil(t, workflowData.SafeOutputs.GitHubApp, "GitHubApp should not be nil")
@@ -673,13 +785,13 @@ Test workflow
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	assert.Contains(t, stepsStr, "permission-issues: write",
 		"App token must preserve issues:write required by add-comment/add-labels when update-project is present")
 	assert.Contains(t, stepsStr, "permission-organization-projects: write",
 		"App token must include organization-projects:write for update-project")
-	assert.Contains(t, job.Permissions, "issues: write",
+	assert.Contains(t, job.Permissions.RenderToYAML(), "issues: write",
 		"Job-level permissions must preserve handler-computed issues:write")
 }
 
@@ -687,10 +799,10 @@ Test workflow
 // overrides take effect in the minted token. Users can supply GitHub App-only scopes
 // (e.g. members: read) not expressible via standard safe-output handler declarations.
 func TestSafeOutputsAppTokenPermissionsOverride(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			GitHubApp: &GitHubAppConfig{
 				AppID:      "${{ vars.APP_ID }}",
@@ -707,7 +819,7 @@ func TestSafeOutputsAppTokenPermissionsOverride(t *testing.T) {
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	// The override must add permission-members: read to the minted token.
 	assert.Contains(t, stepsStr, "permission-members: read",
@@ -719,11 +831,11 @@ func TestSafeOutputsAppTokenPermissionsOverride(t *testing.T) {
 // When target is not configured, only checks: write is required.
 // When target is configured, pull-requests: read is added for PR head SHA resolution.
 func TestSafeOutputsCreateCheckRunAppTokenMinimalPermissions(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	t.Run("no target - only checks: write", func(t *testing.T) {
 		workflowData := &WorkflowData{
-			Name: "Test Workflow",
+			DisplayName: "Test Workflow",
 			SafeOutputs: &SafeOutputsConfig{
 				CreateCheckRun: &CreateCheckRunConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -740,7 +852,7 @@ func TestSafeOutputsCreateCheckRunAppTokenMinimalPermissions(t *testing.T) {
 		require.NoError(t, err, "Failed to build safe_outputs job")
 		require.NotNil(t, job, "Job should not be nil")
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 
 		assert.Contains(t, stepsStr, "id: create-check-run-app-token",
 			"Per-handler app token step must be present")
@@ -754,7 +866,7 @@ func TestSafeOutputsCreateCheckRunAppTokenMinimalPermissions(t *testing.T) {
 
 	t.Run("with target - checks: write and pull-requests: read", func(t *testing.T) {
 		workflowData := &WorkflowData{
-			Name: "Test Workflow",
+			DisplayName: "Test Workflow",
 			SafeOutputs: &SafeOutputsConfig{
 				CreateCheckRun: &CreateCheckRunConfig{
 					Target: "triggering",
@@ -772,7 +884,7 @@ func TestSafeOutputsCreateCheckRunAppTokenMinimalPermissions(t *testing.T) {
 		require.NoError(t, err, "Failed to build safe_outputs job")
 		require.NotNil(t, job, "Job should not be nil")
 
-		stepsStr := strings.Join(job.Steps, "")
+		stepsStr := strings.Join(job.stepFragments(), "")
 
 		assert.Contains(t, stepsStr, "id: create-check-run-app-token",
 			"Per-handler app token step must be present")
@@ -789,10 +901,10 @@ func TestSafeOutputsCreateCheckRunAppTokenMinimalPermissions(t *testing.T) {
 // github-app override, a dedicated token step is minted using only issues:write, and the
 // handler config references that per-handler token (not the global token).
 func TestSafeOutputsPerHandlerGitHubAppAddComment(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			GitHubApp: &GitHubAppConfig{
 				AppID:      "${{ vars.GLOBAL_APP_ID }}",
@@ -813,7 +925,7 @@ func TestSafeOutputsPerHandlerGitHubAppAddComment(t *testing.T) {
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	// Per-handler token step must be present with the correct step ID
 	assert.Contains(t, stepsStr, "id: add-comment-app-token",
@@ -836,10 +948,10 @@ func TestSafeOutputsPerHandlerGitHubAppAddComment(t *testing.T) {
 // its own github-app override, a dedicated token step is minted with actions:write
 // and the handler config references that token.
 func TestSafeOutputsPerHandlerGitHubAppDispatchWorkflow(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			GitHubApp: &GitHubAppConfig{
 				AppID:      "${{ vars.GLOBAL_APP_ID }}",
@@ -861,7 +973,7 @@ func TestSafeOutputsPerHandlerGitHubAppDispatchWorkflow(t *testing.T) {
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	// Per-handler token step must be present with the correct step ID
 	assert.Contains(t, stepsStr, "id: dispatch-workflow-app-token",
@@ -881,10 +993,10 @@ func TestSafeOutputsPerHandlerGitHubAppDispatchWorkflow(t *testing.T) {
 // Each handler must mint its own token with only its required permissions.
 // The global token step must not appear when all handlers have per-handler overrides.
 func TestSafeOutputsPerHandlerGitHubAppMultipleHandlers(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			AddComments: &AddCommentConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -910,7 +1022,7 @@ func TestSafeOutputsPerHandlerGitHubAppMultipleHandlers(t *testing.T) {
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	// Both per-handler token steps must be present
 	assert.Contains(t, stepsStr, "id: add-comment-app-token",
@@ -939,7 +1051,7 @@ func TestSafeOutputsPerHandlerGitHubAppReportIncomplete(t *testing.T) {
 	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			ReportIncomplete: &ReportIncompleteConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -952,7 +1064,7 @@ func TestSafeOutputsPerHandlerGitHubAppReportIncomplete(t *testing.T) {
 		},
 	}
 
-	steps, err := compiler.buildHandlerManagerStep(workflowData)
+	steps, err := compiler.standaloneSteps().buildHandlerManagerStep(workflowData)
 	require.NoError(t, err)
 	stepsStr := strings.Join(steps, "")
 	assert.Contains(t, stepsStr, "id: report-incomplete-app-token")
@@ -961,10 +1073,10 @@ func TestSafeOutputsPerHandlerGitHubAppReportIncomplete(t *testing.T) {
 }
 
 func TestSafeOutputsPerHandlerGitHubAppCloseHandlers(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			CloseIssues: &CloseIssuesConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -988,7 +1100,7 @@ func TestSafeOutputsPerHandlerGitHubAppCloseHandlers(t *testing.T) {
 	job, _, err := compiler.buildConsolidatedSafeOutputsJob(workflowData, "agent", "test.md")
 	require.NoError(t, err)
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 	assert.Contains(t, stepsStr, "id: close-issue-app-token")
 	assert.Contains(t, stepsStr, "steps.close-issue-app-token.outputs.token")
 	assert.Contains(t, stepsStr, "id: close-discussion-app-token")
@@ -999,7 +1111,7 @@ func TestSafeOutputsPerHandlerGitHubAppDispatchRepository(t *testing.T) {
 	compiler := NewCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			DispatchRepository: &DispatchRepositoryConfig{
 				Tools: map[string]*DispatchRepositoryToolConfig{
@@ -1016,7 +1128,7 @@ func TestSafeOutputsPerHandlerGitHubAppDispatchRepository(t *testing.T) {
 		},
 	}
 
-	steps, err := compiler.buildHandlerManagerStep(workflowData)
+	steps, err := compiler.standaloneSteps().buildHandlerManagerStep(workflowData)
 	require.NoError(t, err)
 	stepsStr := strings.Join(steps, "")
 	assert.Contains(t, stepsStr, "id: dispatch-repository-trigger_ci-app-token")
@@ -1024,53 +1136,14 @@ func TestSafeOutputsPerHandlerGitHubAppDispatchRepository(t *testing.T) {
 	assert.Contains(t, stepsStr, "steps.dispatch-repository-trigger_ci-app-token.outputs.token")
 }
 
-func TestGetHandlerGitHubAppRegisteredHandlers(t *testing.T) {
-	config := &SafeOutputsConfig{}
-	configValue := reflect.ValueOf(config).Elem()
-	appFieldType := reflect.TypeFor[*GitHubAppConfig]()
-
-	for _, handler := range safeOutputHandlers {
-		if handler.StructField == "" {
-			continue
-		}
-
-		field := configValue.FieldByName(handler.StructField)
-		if !field.IsValid() || field.Kind() != reflect.Pointer || !field.CanSet() {
-			continue
-		}
-
-		handlerValue := reflect.New(field.Type().Elem())
-		inner := handlerValue.Elem()
-		expected := &GitHubAppConfig{AppID: "app-id", PrivateKey: "private-key"}
-
-		switch {
-		case inner.FieldByName("GitHubApp").IsValid() && inner.FieldByName("GitHubApp").Type() == appFieldType:
-			inner.FieldByName("GitHubApp").Set(reflect.ValueOf(expected))
-		case inner.FieldByName("BaseSafeOutputConfig").IsValid():
-			baseField := inner.FieldByName("BaseSafeOutputConfig")
-			appField := baseField.FieldByName("GitHubApp")
-			if !appField.IsValid() || appField.Type() != appFieldType {
-				continue
-			}
-			appField.Set(reflect.ValueOf(expected))
-		default:
-			continue
-		}
-
-		field.Set(handlerValue)
-		assert.Same(t, expected, getHandlerGitHubApp(config, handler.StructField), handler.StructField)
-		field.Set(reflect.Zero(field.Type()))
-	}
-}
-
 // TestSafeOutputsPerHandlerGitHubAppAddLabels tests that add-labels with its own nested
 // github-app mints a dedicated token step with issues:write and pull-requests:write (defaults),
 // and the handler config references that per-handler token (not the global token).
 func TestSafeOutputsPerHandlerGitHubAppAddLabels(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			GitHubApp: &GitHubAppConfig{
 				AppID:      "${{ vars.GLOBAL_APP_ID }}",
@@ -1091,7 +1164,7 @@ func TestSafeOutputsPerHandlerGitHubAppAddLabels(t *testing.T) {
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	// Per-handler token step must be present with the correct step ID
 	assert.Contains(t, stepsStr, "id: add-labels-app-token",
@@ -1116,11 +1189,11 @@ func TestSafeOutputsPerHandlerGitHubAppAddLabels(t *testing.T) {
 // nested github-app and pull-requests: false mints a token with only issues:write.
 // The per-handler app credentials are used, not the global app.
 func TestSafeOutputsPerHandlerGitHubAppAddLabelsIssuesOnly(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	compiler := newJobBuilderCompiler(WithVersion("1.0.0"))
 
 	prFalse := false
 	workflowData := &WorkflowData{
-		Name: "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{
 			GitHubApp: &GitHubAppConfig{
 				AppID:      "${{ vars.GLOBAL_APP_ID }}",
@@ -1142,7 +1215,7 @@ func TestSafeOutputsPerHandlerGitHubAppAddLabelsIssuesOnly(t *testing.T) {
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	// Per-handler token step must be present
 	assert.Contains(t, stepsStr, "id: add-labels-app-token",
@@ -1167,7 +1240,8 @@ func TestSafeOutputsPerHandlerGitHubAppAddLabelsIssuesOnly(t *testing.T) {
 // parses a markdown workflow with github-app nested directly inside add-labels (no global app).
 // Verifies that the per-handler token step is emitted and the handler references it.
 func TestSafeOutputsAppTokenAddLabelsNestedGitHubApp(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	host := NewCompiler(WithVersion("1.0.0"))
+	compiler := withTestJobs(host)
 
 	markdown := `---
 on:
@@ -1193,7 +1267,7 @@ Test workflow
 	testFile := tmpDir + "/test.md"
 	require.NoError(t, os.WriteFile(testFile, []byte(markdown), 0644), "Failed to write test file")
 
-	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	workflowData, err := host.ParseWorkflowFile(testFile)
 	require.NoError(t, err, "Failed to parse markdown content")
 	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
 	require.NotNil(t, workflowData.SafeOutputs.AddLabels, "AddLabels should not be nil")
@@ -1206,7 +1280,7 @@ Test workflow
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 
 	// Per-handler token step must be emitted
 	assert.Contains(t, stepsStr, "id: add-labels-app-token",
@@ -1229,31 +1303,6 @@ Test workflow
 	// Handler config must reference the per-handler token step
 	assert.Contains(t, stepsStr, "steps.add-labels-app-token.outputs.token",
 		"Handler config must reference the per-handler token step output")
-}
-
-func TestResolveHandlerGitHubTokenFallbackForHandlersWithoutPerHandlerMinting(t *testing.T) {
-	app := &GitHubAppConfig{AppID: "app-id", PrivateKey: "private-key"}
-	const fallback = "${{ secrets.FALLBACK_TOKEN }}"
-
-	for _, handlerKey := range []string{"missing-tool", "missing-data", "upload-asset", "upload-artifact"} {
-		t.Run(handlerKey, func(t *testing.T) {
-			assert.Equal(t, fallback, resolveHandlerGitHubToken(app, handlerKey, fallback))
-			assert.Empty(t, resolveHandlerGitHubToken(app, handlerKey, ""))
-		})
-	}
-}
-
-func TestResolveHandlerGitHubTokenUsesDedicatedMintStepForSupportedHandlers(t *testing.T) {
-	app := &GitHubAppConfig{AppID: "app-id", PrivateKey: "private-key"}
-
-	assert.Equal(t,
-		"${{ steps.report-incomplete-app-token.outputs.token }}",
-		resolveHandlerGitHubToken(app, "report-incomplete", "${{ secrets.FALLBACK_TOKEN }}"),
-	)
-	assert.Equal(t,
-		"${{ steps.close-issue-app-token.outputs.token }}",
-		resolveHandlerGitHubToken(app, "close-issue", "${{ secrets.FALLBACK_TOKEN }}"),
-	)
 }
 
 // TestStagedSafeOutputsWithGitHubAppDoesNotEmitDanglingAppTokenReference verifies that a
@@ -1289,7 +1338,7 @@ Test workflow.
 
 	assert.False(t, safeOutputsGlobalAppTokenMinted(workflowData.SafeOutputs),
 		"Staged handlers must not trigger global GitHub App token minting")
-	assert.Empty(t, compiler.buildPreambleTokenSteps(workflowData, map[string]string{}),
+	assert.Empty(t, compiler.standaloneSteps().buildPreambleTokenSteps(workflowData, map[string]string{}),
 		"No preamble token steps should be built when all handlers are staged")
 
 	lockContent, _, _, err := compiler.generateYAML(workflowData, testFile)

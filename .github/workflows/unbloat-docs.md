@@ -96,6 +96,8 @@ timeout-minutes: 30
 # Pre-agent steps: deterministic precomputation before the AI engine starts
 pre-agent-steps:
   - name: Pre-flight checks
+    network:
+      allowed: []
     run: |
       mkdir -p /tmp/gh-aw/agent
       mkdir -p /tmp/gh-aw/cache-memory
@@ -114,6 +116,7 @@ pre-agent-steps:
 
       # Check 2: count editable markdown files
       TOTAL=$(find docs/src/content/docs -path '*/blog*' -prune \
+        -o -path '*/specs' -prune \
         -o -name '*.md' -type f ! -name 'frontmatter-full.md' -print0 \
         | xargs -0 grep -rL 'disable-agentic-editing: true' 2>/dev/null \
         | wc -l)
@@ -154,6 +157,7 @@ pre-agent-steps:
 
       # All checks passed — write candidate file list and preflight result
       find docs/src/content/docs -path '*/blog*' -prune \
+        -o -path '*/specs' -prune \
         -o -name '*.md' -type f ! -name 'frontmatter-full.md' -print0 \
         | xargs -0 grep -rL 'disable-agentic-editing: true' 2>/dev/null \
         > /tmp/gh-aw/agent/candidate-files.txt
@@ -253,14 +257,16 @@ Use `search` to semantically search for documentation files that may contain blo
 - Query for areas known to accumulate bloat: `search("verbose documentation long examples repeated patterns")`
 - Query for specific topics recently added: `search("recently added feature documentation")`
 - Read the returned file paths to assess their content
+- Ignore files under `docs/src/content/docs/specs/`; specifications are not candidates for unbloating.
 
 Then scan the `docs/` directory for all markdown files, excluding code-generated files and blog posts:
 ```bash
-find docs/src/content/docs -path 'docs/src/content/docs/blog' -prune -o -name '*.md' -type f ! -name 'frontmatter-full.md' -print
+find docs/src/content/docs -path '*/blog' -prune -o -path '*/specs' -prune -o -name '*.md' -type f ! -name 'frontmatter-full.md' -print
 ```
 
 **IMPORTANT**: Exclude these directories and files:
 - `docs/src/content/docs/blog/` - Blog posts have a different writing style and purpose
+- `docs/src/content/docs/specs/` - Specification files are not candidates for unbloating
 - `frontmatter-full.md` - Automatically generated from the JSON schema by `scripts/generate-schema-docs.js` and should not be manually edited
 - **Files with `disable-agentic-editing: true` in frontmatter** - These files are protected from automated editing
 
@@ -282,6 +288,7 @@ Focus on markdown files in the `docs/` directory that appear in the PR's changed
 
 **NEVER select these directories or code-generated files**:
 - `docs/src/content/docs/blog/` - Blog posts have a different writing style and should not be unbloated
+- `docs/src/content/docs/specs/` - Specification files should not be unbloated
 - `docs/src/content/docs/reference/frontmatter-full.md` - Auto-generated from JSON schema
 - **Files with `disable-agentic-editing: true` in frontmatter** - These files are explicitly protected from automated editing
 
@@ -444,7 +451,7 @@ A successful run:
 Begin by scanning the docs directory and selecting the best candidate for improvement!
 ## agent: `file-bloat-analyzer`
 ---
-model: small
+model: router/economy
 description: Reads a single documentation file and returns a structured inventory of bloat indicators
 ---
 You are a documentation bloat analysis agent. The file path to analyze is provided as the first line of your input (or as the argument you are invoked with). Read that file using the `bash` tool (`cat <file_path>`) and return a structured JSON inventory of bloat indicators.

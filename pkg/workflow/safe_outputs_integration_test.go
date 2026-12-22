@@ -284,10 +284,10 @@ func TestConsolidatedSafeOutputsJobIntegration(t *testing.T) {
 				t.Skip("Known issue: This safe output type doesn't generate a consolidated job when configured alone.")
 			}
 
-			c := NewCompiler()
+			c := newJobBuilderCompiler()
 
 			workflowData := &WorkflowData{
-				Name:        "test-workflow",
+				DisplayName: "test-workflow",
 				Source:      "test-source",
 				SafeOutputs: tt.configBuilder(),
 			}
@@ -307,7 +307,7 @@ func TestConsolidatedSafeOutputsJobIntegration(t *testing.T) {
 			}
 
 			// Convert steps to string for verification
-			stepsContent := strings.Join(job.Steps, "")
+			stepsContent := strings.Join(job.stepFragments(), "")
 
 			// For consolidated job, GH_AW_WORKFLOW_ID should be at job level, not in steps
 			// Check job.Env for this variable
@@ -349,11 +349,11 @@ func TestConsolidatedSafeOutputsJobIntegration(t *testing.T) {
 }
 
 func TestConsolidatedSafeOutputsJobWithCustomEnv(t *testing.T) {
-	c := NewCompiler()
+	c := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:   "test-workflow",
-		Source: "test-source",
+		DisplayName: "test-workflow",
+		Source:      "test-source",
 		SafeOutputs: &SafeOutputsConfig{
 			NoOp: &NoOpConfig{
 				BaseSafeOutputConfig: BaseSafeOutputConfig{
@@ -390,7 +390,7 @@ func TestConsolidatedSafeOutputsJobWithCustomEnv(t *testing.T) {
 	}
 
 	// Convert steps to string for verification
-	stepsContent := strings.Join(job.Steps, "")
+	stepsContent := strings.Join(job.stepFragments(), "")
 
 	// Verify custom environment variables are present
 	expectedEnvVars := map[string]string{

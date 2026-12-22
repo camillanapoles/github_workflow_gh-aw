@@ -18,6 +18,7 @@ import (
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 var mcpValidationLog = logger.New("cli:mcp_validation")
@@ -168,7 +169,7 @@ func validateServerSecrets(config parser.RegistryMCPServerConfig, verbose bool, 
 		mcpValidationLog.Printf("Found %d missing secrets", len(missingSecrets))
 		fmt.Fprintln(os.Stderr, console.FormatWarningMessage(fmt.Sprintf("%d required secret(s) not found:", len(missingSecrets))))
 		for _, secret := range missingSecrets {
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage("  ✗ "+secret.Name))
+			fmt.Fprintln(os.Stderr, console.FormatListItem(secret.Name))
 		}
 	}
 
@@ -205,7 +206,7 @@ func validateMCPServerConfiguration(ctx context.Context, cmdPath string, env []s
 	} else {
 		mcpValidationLog.Print("Using default gh aw command with proper token handling")
 		// Use default gh aw command with proper token handling
-		cmd = workflow.ExecGHContext(ctx, "aw", "status")
+		cmd = ghcli.ExecGHContext(ctx, "aw", "status")
 	}
 	if env != nil {
 		cmd.Env = append([]string(nil), env...)

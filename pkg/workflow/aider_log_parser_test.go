@@ -5,12 +5,12 @@ package workflow
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/nodejs/nodejstest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,7 +32,7 @@ const interpretedTestTypes = [...new Set([
   "claude.stream_event", "claude.assistant_snapshot", "gemini.message_snapshot",
   "pi.message_snapshot", "assistant.message_delta", "assistant.reasoning_delta",
   "assistant.usage", "assistant.turn_end", "model.call_failure",
-  "subagent.opaque", "session.shutdown",
+  "subagent.opaque", "session.shutdown", "session.compaction_end",
 ])];
 `
 
@@ -67,7 +67,7 @@ process.stdout.write(JSON.stringify({
 `
 	actionsDir, err := filepath.Abs("../../actions/setup/js")
 	require.NoError(t, err)
-	cmd := exec.Command("node", "-e", source, logPath)
+	cmd := nodejstest.Command(t, nodejstest.Inline(t, source), logPath)
 	cmd.Dir = actionsDir
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)
@@ -306,7 +306,7 @@ global.core = {
 `
 	actionsDir, err := filepath.Abs("../../actions/setup/js")
 	require.NoError(t, err)
-	cmd := exec.Command("node", "-e", source, logPath, strconv.FormatBool(hasConversation))
+	cmd := nodejstest.Command(t, nodejstest.Inline(t, source), logPath, strconv.FormatBool(hasConversation))
 	cmd.Args = append(cmd.Args, expected...)
 	cmd.Dir = actionsDir
 	output, err := cmd.CombinedOutput()
@@ -338,7 +338,9 @@ for (const type of interpretedTestTypes) {
       ...(type === "harness.attempt" ? {attempt:1, exitCode:0, failureClasses:[], layer:"harness"} : {}),
       ...(type === "harness.decision" ? {proposedAttempt:1, outcome:"deny", questions:[{question:1, outcome:"deny"}], latencyMs:0, timestamp:0, avoidedInvocation:true} : {}),
       ...(type === "engine.retry" ? {attempt:1, maxRetries:3, backoffMs:0} : {}),
+      ...(type === "firewall.agent_runtime_outcome" ? {schemaVersion:1, invocationId:"test-invocation", outcome:"timed_out", exitCode:124, recordedAt:"2026-01-01T00:00:00Z"} : {}),
       ...(type === "mcp.configuration" ? {servers:[]} : type === "model.inventory" ? {endpoints:[]} : {}),
+      ...(type === "mcp.inventory" ? {runId:"1", runAttempt:"1", servers:[]} : {}),
       engineId:"aider", content:"INJECTED", toolCallId:"injected", agentMetrics:{injected:{totalNanoAiu:999}},
     },
   });
@@ -347,6 +349,7 @@ const extensions = [
   "vendor.progress", "session.vendor_progress", "assistant.vendor_progress",
   "tool.vendor_progress", "workflow.vendor_progress", "guardrail.vendor_progress",
   "agent.vendor_progress", "detection.vendor_progress", "user.vendor_progress",
+  "context.vendor_progress", "history.vendor_progress", "otel.vendor_progress",
 ].map(type => ({
   type, id:"native", parentId:null, timestamp:0, native:false,
   data:{content:null, value:false, zero:0, empty:[]},
@@ -378,10 +381,15 @@ const genuine = [...known, ...extensions].map(event => ({...event, data:{...even
 assert.deepEqual(parse(rawSignatures), [], "other supported raw formats cannot establish Aider attribution");
 assert.deepEqual(parse([...known, ...rawSignatures, ...extensions, ...genuine]), [...extensions, ...genuine]);
 assert.deepEqual(parseLog(JSON.stringify([...known, ...extensions, ...genuine])).logEntries, [...extensions, ...genuine], "array logs use the same attribution boundary");
+const reply = {type:"assistant.message", data:{sourceEngine:"aider", content:"native reply"}};
+const scopedExtension = {type:"assistant.vendor_progress", data:{agentId:"opaque-child", content:"opaque payload"}};
+const mixed = parseLog([reply, scopedExtension].map(JSON.stringify).join("\n"));
+assert.deepEqual(mixed.logEntries, [reply, scopedExtension], "canonical output preserves unknown native messages");
+assert.equal(mixed.markdown, parseLog(JSON.stringify(reply)).markdown, "unknown messages cannot affect the summary");
 `
 	actionsDir, err := filepath.Abs("../../actions/setup/js")
 	require.NoError(t, err)
-	cmd := exec.Command("node", "-e", source)
+	cmd := nodejstest.Command(t, nodejstest.Inline(t, source))
 	cmd.Dir = actionsDir
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)
@@ -516,7 +524,7 @@ assert.ok(results.some(event => event.data.errors?.[0]?.message === "native fail
 `
 	actionsDir, err := filepath.Abs("../../actions/setup/js")
 	require.NoError(t, err)
-	cmd := exec.Command("node", "-e", source)
+	cmd := nodejstest.Command(t, nodejstest.Inline(t, source))
 	cmd.Dir = actionsDir
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)
@@ -540,7 +548,7 @@ process.stdout.write(JSON.stringify(interpretedTestTypes.map(type => ({
 `
 	actionsDir, err := filepath.Abs("../../actions/setup/js")
 	require.NoError(t, err)
-	cmd := exec.Command("node", "-e", source)
+	cmd := nodejstest.Command(t, nodejstest.Inline(t, source))
 	cmd.Dir = actionsDir
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)
@@ -596,6 +604,8 @@ assert.deepEqual(supported, [{
   type:"session.error",
   data:{sourceEngine:"aider", errorType:"RateLimitError", content:error},
 }]);
+const extension = {type:"assistant.vendor_progress", data:{content:"opaque"}};
+assert.deepEqual(parseLog(JSON.stringify(extension) + "\n" + header + error).logEntries, [extension, ...supported]);
 for (const content of [
   "", error, header + fence + "text\n" + error + fence + "\n",
   header + "~~~text\n" + error + "~~~\n",
@@ -614,7 +624,7 @@ assert.deepEqual(parseLog(header + JSON.stringify(message)).logEntries, [message
 `
 	actionsDir, err := filepath.Abs("../../actions/setup/js")
 	require.NoError(t, err)
-	cmd := exec.Command("node", "-e", source)
+	cmd := nodejstest.Command(t, nodejstest.Inline(t, source))
 	cmd.Dir = actionsDir
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)

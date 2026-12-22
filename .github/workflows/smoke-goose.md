@@ -39,7 +39,7 @@ network:
     - go
 runtimes:
   go:
-    version: "1.27.4"
+    version: "1.27.5"
 tools:
   cache-memory: true
   github:
@@ -143,7 +143,7 @@ safe-outputs:
     expires: 2h
     close-older-issues: true
     close-older-key: "smoke-goose"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
   add-labels:
     allowed: [smoke-goose]
   messages:
@@ -152,8 +152,6 @@ safe-outputs:
     run-success: "🪿 [{workflow_name}]({run_url}) Goose delivered."
     run-failure: "⚠️ [{workflow_name}]({run_url}) {status}. Goose encountered unexpected challenges..."
 timeout-minutes: 10
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf

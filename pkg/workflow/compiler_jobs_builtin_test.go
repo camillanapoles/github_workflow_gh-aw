@@ -8,6 +8,10 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/feature/activationfeedback"
+	"github.com/github/gh-aw/pkg/workflow/feature/commands"
+	"github.com/github/gh-aw/pkg/workflow/feature/rungating"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 // ========================================
@@ -16,17 +20,17 @@ import (
 
 // TestBuildPreActivationJobWithPermissionCheck tests building a pre-activation job with permission checks
 func TestBuildPreActivationJobWithPermissionCheck(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:    "Test Workflow",
-		Command: []string{"test"},
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{Commands: commands.Config{Slash: commands.SlashConfig{Names: []string{"test"}}}},
 		SafeOutputs: &SafeOutputsConfig{
 			CreateIssues: &CreateIssuesConfig{},
 		},
 	}
 
-	job, err := compiler.buildPreActivationJob(workflowData, true)
+	job, err := compiler.buildPreActivationJob(compiler.engineBinding, workflowData, true)
 	if err != nil {
 		t.Fatalf("buildPreActivationJob() returned error: %v", err)
 	}
@@ -46,28 +50,28 @@ func TestBuildPreActivationJobWithPermissionCheck(t *testing.T) {
 	}
 
 	// Check steps exist
-	if len(job.Steps) == 0 {
+	if len(job.stepFragments()) == 0 {
 		t.Error("Expected job to have steps")
 	}
 }
 
 // TestBuildPreActivationJobWithStopTime tests building a pre-activation job with stop-time
 func TestBuildPreActivationJobWithStopTime(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
-		StopTime:    "2024-12-31T23:59:59Z",
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{RunGating: rungating.Resolved{StopAfter: "2024-12-31T23:59:59Z"}},
 		SafeOutputs: &SafeOutputsConfig{},
 	}
 
-	job, err := compiler.buildPreActivationJob(workflowData, false)
+	job, err := compiler.buildPreActivationJob(compiler.engineBinding, workflowData, false)
 	if err != nil {
 		t.Fatalf("buildPreActivationJob() returned error: %v", err)
 	}
 
 	// Check that steps include stop-time check
-	stepsContent := strings.Join(job.Steps, "")
+	stepsContent := strings.Join(job.stepFragments(), "")
 	if !strings.Contains(stepsContent, "Check stop-time limit") {
 		t.Error("Expected 'Check stop-time limit' step")
 	}
@@ -75,14 +79,14 @@ func TestBuildPreActivationJobWithStopTime(t *testing.T) {
 
 // TestBuildActivationJob tests building an activation job
 func TestBuildActivationJob(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	if err != nil {
 		t.Fatalf("buildActivationJob() returned error: %v", err)
 	}
@@ -92,7 +96,7 @@ func TestBuildActivationJob(t *testing.T) {
 	}
 
 	// Check for timestamp check step
-	stepsContent := strings.Join(job.Steps, "")
+	stepsContent := strings.Join(job.stepFragments(), "")
 	if !strings.Contains(stepsContent, "Check workflow lock file") {
 		t.Error("Expected 'Check workflow lock file' step")
 	}
@@ -100,17 +104,20 @@ func TestBuildActivationJob(t *testing.T) {
 
 // TestBuildActivationJobWithReaction tests building an activation job with AI reaction
 func TestBuildActivationJobWithReaction(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
-	statusCommentTrue := true
 	workflowData := &WorkflowData{
-		Name:          "Test Workflow",
-		AIReaction:    "rocket",
-		StatusComment: &statusCommentTrue,
-		SafeOutputs:   &SafeOutputsConfig{},
+		DisplayName: "Test Workflow",
+		Triggers: TriggerSummary{
+			ActivationFeedback: activationfeedback.Config{
+				Reaction:      activationfeedback.ReactionConfig{Type: activationfeedback.ReactionRocket},
+				StatusComment: activationfeedback.StatusCommentConfig{Mode: activationfeedback.StatusCommentEnabled},
+			},
+		},
+		SafeOutputs: &SafeOutputsConfig{},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "test.lock.yml")
 	if err != nil {
 		t.Fatalf("buildActivationJob() returned error: %v", err)
 	}
@@ -121,7 +128,7 @@ func TestBuildActivationJobWithReaction(t *testing.T) {
 	}
 
 	// Check for comment step (not reaction, since reaction moved to pre-activation)
-	stepsContent := strings.Join(job.Steps, "")
+	stepsContent := strings.Join(job.stepFragments(), "")
 	if !strings.Contains(stepsContent, "Add comment with workflow run link") {
 		t.Error("Expected comment step in activation job")
 	}
@@ -130,20 +137,20 @@ func TestBuildActivationJobWithReaction(t *testing.T) {
 // TestBuildActivationJobLockFilename tests that lock filenames are passed through
 // unchanged to the activation job environment.
 func TestBuildActivationJobLockFilename(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
+		DisplayName: "Test Workflow",
 		SafeOutputs: &SafeOutputsConfig{},
 	}
 
-	job, err := compiler.buildActivationJob(workflowData, false, "", "example.workflow.lock.yml")
+	job, _, err := compiler.buildActivationJob(workflowData, false, "", "example.workflow.lock.yml")
 	if err != nil {
 		t.Fatalf("buildActivationJob() returned error: %v", err)
 	}
 
 	// Check that GH_AW_WORKFLOW_FILE uses the lock filename exactly
-	stepsContent := strings.Join(job.Steps, "")
+	stepsContent := strings.Join(job.stepFragments(), "")
 	if !strings.Contains(stepsContent, `GH_AW_WORKFLOW_FILE: "example.workflow.lock.yml"`) {
 		t.Errorf("Expected GH_AW_WORKFLOW_FILE to be 'example.workflow.lock.yml', got steps content:\n%s", stepsContent)
 	}
@@ -155,18 +162,18 @@ func TestBuildActivationJobLockFilename(t *testing.T) {
 
 // TestBuildMainJobWithActivation tests building the main job with activation dependency
 func TestBuildMainJobWithActivation(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	// Initialize stepOrderTracker
 	compiler.stepOrderTracker = NewStepOrderTracker()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
-		AI:          "copilot",
+		DisplayName: "Test Workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
 		RunsOn:      "runs-on: ubuntu-latest",
-		Permissions: "permissions:\n  contents: read",
+		Permissions: permissions.NewContentsRead(),
 	}
 
-	job, err := compiler.buildMainJob(workflowData, true)
+	job, _, err := compiler.buildMainJob(workflowData, activationResult{hasActivation: true})
 	if err != nil {
 		t.Fatalf("buildMainJob() returned error: %v", err)
 	}
@@ -214,14 +221,13 @@ func TestBuildMainJobSkipsBuiltInJobCustomizationsFromNeeds(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler()
-			compiler.stepOrderTracker = NewStepOrderTracker()
+			compiler := newJobBuilderCompiler()
 
 			workflowData := &WorkflowData{
-				Name:        "Test Workflow",
-				AI:          "copilot",
+				DisplayName: "Test Workflow",
+				Engine:      &EngineConfig{ID: "copilot"},
 				RunsOn:      "runs-on: ubuntu-latest",
-				Permissions: "permissions:\n  contents: read",
+				Permissions: permissions.NewContentsRead(),
 				Jobs: map[string]any{
 					tt.jobName: map[string]any{
 						"pre-steps": []any{
@@ -234,7 +240,7 @@ func TestBuildMainJobSkipsBuiltInJobCustomizationsFromNeeds(t *testing.T) {
 				},
 			}
 
-			job, err := compiler.buildMainJob(workflowData, true)
+			job, _, err := compiler.buildMainJob(workflowData, activationResult{hasActivation: true})
 			if err != nil {
 				t.Fatalf("buildMainJob() returned error: %v", err)
 			}

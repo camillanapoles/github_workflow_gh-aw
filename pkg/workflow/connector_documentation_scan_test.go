@@ -4,11 +4,12 @@ package workflow
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/nodejs/nodejstest"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/stretchr/testify/require"
 )
@@ -50,22 +51,8 @@ func TestConnectorDocumentationDeclarations(t *testing.T) {
 			content, err := os.ReadFile(path)
 			require.NoError(t, err)
 			commentedConnectorDocumentation(t, string(content))
-			command := exec.Command("node", "-e", `
-global.core = {info() {}, warning() {}, debug() {}};
-global.fetch = () => { throw new Error("Network access is forbidden"); };
-const fs = require("fs");
-fs.writeFileSync = fs.mkdirSync = () => { throw new Error("Runtime writes are forbidden"); };
-const {processRuntimeImport} = require(process.env.AW_TEST_RUNTIME);
-(async () => {
-  const content = fs.readFileSync(process.env.AW_TEST_WORKSPACE + "/" + process.env.AW_TEST_FILE, "utf8");
-  const documentationLine = content.slice(0, content.indexOf("<connector-documentation")).split("\n").length;
-  for (const range of [[], [documentationLine, documentationLine + 12]]) {
-    const prompt = await processRuntimeImport(process.env.AW_TEST_FILE, false, process.env.AW_TEST_WORKSPACE, ...range);
-    require("node:assert/strict").equal(prompt.trim(), "", "full and partial connector imports must not contribute instructions");
-  }
-})()
-  .catch(error => { console.error(error); process.exitCode = 1; });
-`)
+			command := nodejstest.Command(t, nodejstest.Fixture(t, "connector_documentation_scan_connector_documentation_declarations.cjs"))
+
 			command.Env = []string{
 				"AW_TEST_RUNTIME=" + runtimePath, "AW_TEST_WORKSPACE=" + workspace,
 				"AW_TEST_FILE=.github/workflows/connectors/" + filepath.Base(path),
@@ -177,11 +164,52 @@ func TestConnectorDocumentationImportScannerRejectsUnsafeContent(t *testing.T) {
 					require.NoError(t, os.WriteFile(path, content, 0600))
 				}
 				cache.SetReadOnly(true)
-				err := scanImportedMarkdownFiles([]string{spec}, workflows, cache)
+				err := scanImportedMarkdownFiles(diagnosticSink{}, []string{spec}, workflows, cache)
 				require.ErrorContains(t, err, "failed security scan")
 				require.ErrorContains(t, err, spec)
 				require.ErrorContains(t, err, "HTML comment contains suspicious content")
 			})
 		}
+	}
+}
+
+func TestScanImportedMarkdownFilesWarningFormatting(t *testing.T) {
+	for name, importPath := range map[string]string{
+		"unresolvable": "missing.md",
+		"unreadable":   "directory.md",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			workflows := filepath.Join(root, ".github", "workflows")
+			require.NoError(t, os.MkdirAll(workflows, 0700))
+			if name == "unreadable" {
+				require.NoError(t, os.Mkdir(filepath.Join(workflows, importPath), 0700))
+			}
+
+			var scanErr error
+			stderr := captureStderrOutput(t, func() {
+				scanErr = scanImportedMarkdownFiles(diagnosticSink{}, []string{importPath}, workflows, parser.NewImportCache(root))
+			})
+			require.NoError(t, scanErr)
+
+			warningPrefix := strings.TrimSuffix(console.FormatWarningMessage("warning"), "warning")
+			var line string
+			for candidate := range strings.SplitSeq(stderr, "\n") {
+				if strings.HasPrefix(candidate, warningPrefix) {
+					line = candidate
+					break
+				}
+			}
+			require.NotEmpty(t, line, "warning should use the console warning prefix: %q", stderr)
+			var message string
+			if name == "unreadable" {
+				message = "Skipping security scan for unreadable import '" + importPath + "' (resolved path: " + filepath.Join(workflows, importPath) + "): "
+			} else {
+				message = "Skipping security scan for unresolvable import '" + importPath + "': "
+			}
+			require.True(t, strings.HasPrefix(line, warningPrefix+message), "unexpected warning: %q", line)
+			require.NotEmpty(t, strings.TrimPrefix(line, warningPrefix+message), "warning should include the underlying error")
+			require.NotContains(t, line, "WARNING")
+		})
 	}
 }

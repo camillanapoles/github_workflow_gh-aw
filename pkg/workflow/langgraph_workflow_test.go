@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/nodejs/nodejstest"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,7 +36,7 @@ func runPipInstallationStep(t *testing.T, engine *BehaviorDefinedEngine) string 
 	t.Helper()
 	install := engine.pipInstallation()
 	require.NotNil(t, install)
-	rendered := engine.buildPipInstallationSteps(install, &WorkflowData{})
+	rendered := engine.buildPipInstallationSteps(install, NewMainEngineRun(&WorkflowData{}))
 	require.NotEmpty(t, rendered)
 	var steps []struct {
 		Run string            `yaml:"run"`
@@ -45,6 +46,7 @@ func runPipInstallationStep(t *testing.T, engine *BehaviorDefinedEngine) string 
 	require.Len(t, steps, 1)
 	cmd := exec.Command("bash", "-c", steps[0].Run)
 	cmd.Env = os.Environ()
+	cmd.Env = append(cmd.Env, "RUNNER_TEMP="+t.TempDir())
 	for name, value := range steps[0].Env {
 		cmd.Env = append(cmd.Env, name+"="+value)
 	}
@@ -78,8 +80,12 @@ func TestLangGraphSampleExecution(t *testing.T) {
 	assert.True(t, def.Experimental)
 	assert.False(t, engine.GetCapabilities().MCP)
 	assert.True(t, engine.GetCapabilities().MaxTurns)
+	args := strings.Join(def.Behaviors.Execution.Args, "\n")
+	assert.Contains(t, args, "including any terminal safe output required by")
+	assert.Contains(t, args, "workflow's requested incomplete output instead.")
+	assert.Contains(t, args, "If already complete, do not repeat any safe output")
 	var installation strings.Builder
-	for _, step := range engine.GetInstallationSteps(&WorkflowData{}) {
+	for _, step := range engine.GetInstallationSteps(NewMainEngineRun(&WorkflowData{})) {
 		installation.WriteString(strings.Join(step, "\n") + "\n")
 	}
 	assert.Contains(t, installation.String(), "--require-hashes")
@@ -90,8 +96,8 @@ func TestLangGraphSampleExecution(t *testing.T) {
 		{"anthropic/claude-sonnet-4-5", "anthropic"},
 	} {
 		t.Run(test.model, func(t *testing.T) {
-			data := &WorkflowData{Name: "LangGraph", Model: test.model, EngineConfig: &EngineConfig{Version: def.Version}}
-			steps := engine.GetExecutionSteps(data, "/tmp/gh-aw/agent-stdio.log")
+			data := &WorkflowData{DisplayName: "LangGraph", Model: test.model, Engine: &EngineConfig{Version: def.Version}}
+			steps := engine.GetExecutionSteps(NewMainEngineRun(data), "/tmp/gh-aw/agent-stdio.log")
 			require.NotEmpty(t, steps)
 			execution := strings.Join(steps[len(steps)-1], "\n")
 			assert.Contains(t, execution, "GH_AW_LANGGRAPH_SELECTED_MODEL: "+test.model)
@@ -99,6 +105,7 @@ func TestLangGraphSampleExecution(t *testing.T) {
 			assert.Contains(t, execution, "AWF_REFLECT_ENABLED: 1")
 			assert.Contains(t, execution, "langgraph_harness.cjs")
 			assert.Contains(t, execution, "StateGraph(MessagesState)")
+			assert.NotContains(t, execution, "print(json.dumps(snapshot)")
 		})
 	}
 }
@@ -112,9 +119,13 @@ func langGraphHarnessCommand(t *testing.T, dir string, args ...string) *exec.Cmd
 	encodedPath, err := json.Marshal(reflectPath)
 	require.NoError(t, err)
 	source := "module.exports = { ...require(" + string(encodedPath) + `),
-fetchAWFReflect: async () => JSON.parse(process.env.LANGGRAPH_TEST_REFLECT) };`
+fetchAWFReflect: async options => {
+  const response = JSON.parse(process.env.LANGGRAPH_TEST_REFLECT);
+  if (options.outputPath) require("node:fs").writeFileSync(options.outputPath, JSON.stringify(response.reflectData));
+  return response;
+} };`
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "awf_reflect.cjs"), []byte(source), 0o600))
-	cmd := exec.Command("node", append([]string{harness}, args...)...)
+	cmd := nodejstest.Command(t, harness, args...)
 	cmd.Env = append(os.Environ(),
 		"GH_AW_LANGGRAPH_SELECTED_MODEL=copilot/test-model", "GH_AW_LLM_PROVIDER=github",
 		"GH_AW_MAX_TURNS=20", "AWF_REFLECT_ENABLED=1",
@@ -194,6 +205,7 @@ func TestLangGraphHarnessFailures(t *testing.T) {
 func TestLangGraphHarnessEnvironment(t *testing.T) {
 	cmd := langGraphHarnessCommand(t, t.TempDir(), "node", "-e", `console.log(JSON.stringify(process.env))`)
 	cmd.Env = append(cmd.Env,
+		"GH_AW_PHASE=agent", "GH_AW_LANGGRAPH_TRAJECTORY=/tmp/gh-aw/agent/langgraph.traj.json",
 		"AWF_CLI_PROXY_URL=http://cli-proxy:11000",
 		"GH_TOKEN=do-not-inherit", "OPENAI_API_KEY=do-not-inherit", "LANGSMITH_API_KEY=do-not-inherit",
 		"FUTURE_SECRET=do-not-inherit", "PYTHONPATH=do-not-inherit")
@@ -202,6 +214,7 @@ func TestLangGraphHarnessEnvironment(t *testing.T) {
 	var env map[string]string
 	require.NoError(t, json.Unmarshal(output, &env))
 	assert.Equal(t, "http://cli-proxy:11000", env["AWF_CLI_PROXY_URL"])
+	assert.Equal(t, "/tmp/gh-aw/agent/langgraph.traj.json", env["GH_AW_LANGGRAPH_TRAJECTORY"])
 	for _, name := range []string{"GH_TOKEN", "OPENAI_API_KEY", "LANGSMITH_API_KEY", "FUTURE_SECRET", "PYTHONPATH"} {
 		assert.NotContains(t, env, name)
 	}
@@ -223,6 +236,7 @@ func TestLangGraphPinnedPackageSmoke(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "prompt with spaces.md"), []byte(prompt), 0o600))
 	var mu sync.Mutex
 	var bodies []string
+	var stopAfterCheck bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
 			http.NotFound(w, r)
@@ -237,6 +251,7 @@ func TestLangGraphPinnedPackageSmoke(t *testing.T) {
 		mu.Lock()
 		bodies = append(bodies, string(encoded))
 		call := len(bodies)
+		stop := stopAfterCheck
 		mu.Unlock()
 		message := map[string]any{"role": "assistant", "content": "Done: LANGGRAPH_LOCAL_SMOKE printed."}
 		finish := "stop"
@@ -244,6 +259,14 @@ func TestLangGraphPinnedPackageSmoke(t *testing.T) {
 			message = map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
 				"id": "call_1", "type": "function",
 				"function": map[string]string{"name": "run_shell", "arguments": `{"command":"printf 'LANGGRAPH_LOCAL_SMOKE\\n'"}`},
+			}}}
+			finish = "tool_calls"
+		} else if call == 2 {
+			message = map[string]any{"role": "assistant", "content": "I'll continue investigating."}
+		} else if call == 3 && !stop {
+			message = map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
+				"id": "call_2", "type": "function",
+				"function": map[string]string{"name": "run_shell", "arguments": `{"command":"printf 'CONTINUED\\n'"}`},
 			}}}
 			finish = "tool_calls"
 		}
@@ -266,12 +289,17 @@ func TestLangGraphPinnedPackageSmoke(t *testing.T) {
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, "%s", output)
 	assert.Contains(t, string(output), "LangGraph exit status: Completed")
+	assert.NotContains(t, string(output), prompt)
+	assert.NotContains(t, string(output), `"messages"`)
+	assert.NotContains(t, string(output), "exit code: 0")
 
 	mu.Lock()
-	require.Len(t, bodies, 2)
+	require.Len(t, bodies, 4)
 	assert.Contains(t, bodies[0], prompt)
 	assert.Contains(t, bodies[0], `"run_shell"`)
 	assert.Contains(t, bodies[1], "LANGGRAPH_LOCAL_SMOKE")
+	assert.Contains(t, bodies[2], "If already complete, do not repeat any safe output")
+	assert.Contains(t, bodies[3], "CONTINUED")
 	mu.Unlock()
 
 	info, err := os.Stat(trajectory)
@@ -299,5 +327,49 @@ func TestLangGraphPinnedPackageSmoke(t *testing.T) {
 		mu.Lock()
 		assert.Len(t, bodies, 1)
 		mu.Unlock()
+	})
+
+	t.Run("completion check respects remaining turns", func(t *testing.T) {
+		mu.Lock()
+		bodies = nil
+		mu.Unlock()
+		cmd := langGraphHarnessCommand(t, dir, append([]string{"python3"}, def.Behaviors.Execution.Args...)...)
+		cmd.Env = append(cmd.Env,
+			"GH_AW_MAX_TURNS=3",
+			"GH_AW_ENGINE_VERSION="+def.Version,
+			"GH_AW_PYTHON_PACKAGES="+packages,
+			"GH_AW_LANGGRAPH_TRAJECTORY="+trajectory,
+			fmt.Sprintf(`LANGGRAPH_TEST_REFLECT={"ok":true,"reflectData":{"endpoints":[{"provider":"github","configured":true,"models_url":"%s/v1/models"}]}}`, server.URL))
+		output, err := cmd.CombinedOutput()
+		require.Error(t, err, "%s", output)
+		assert.Contains(t, string(output), "LangGraph exit status: LimitsExceeded")
+		mu.Lock()
+		assert.Len(t, bodies, 3)
+		mu.Unlock()
+	})
+
+	t.Run("tool-free completion without safe output is incomplete", func(t *testing.T) {
+		mu.Lock()
+		bodies = nil
+		stopAfterCheck = true
+		mu.Unlock()
+		safeOutputs := filepath.Join(dir, "safeoutputs.jsonl")
+		cmd := langGraphHarnessCommand(t, dir, append([]string{"python3"}, def.Behaviors.Execution.Args...)...)
+		cmd.Env = append(cmd.Env,
+			"GH_AW_SAFE_OUTPUTS="+safeOutputs,
+			"GH_AW_ENGINE_VERSION="+def.Version,
+			"GH_AW_PYTHON_PACKAGES="+packages,
+			"GH_AW_LANGGRAPH_TRAJECTORY="+trajectory,
+			fmt.Sprintf(`LANGGRAPH_TEST_REFLECT={"ok":true,"reflectData":{"endpoints":[{"provider":"github","configured":true,"models_url":"%s/v1/models"}]}}`, server.URL))
+		output, err := cmd.CombinedOutput()
+		require.Error(t, err, "%s", output)
+		assert.Contains(t, string(output), "LangGraph exit status: Incomplete")
+		mu.Lock()
+		require.Len(t, bodies, 3)
+		assert.Contains(t, bodies[2], "terminal safe output")
+		mu.Unlock()
+		contents, err := os.ReadFile(trajectory)
+		require.NoError(t, err)
+		assert.Contains(t, string(contents), `"exit_status": "Incomplete"`)
 	})
 }

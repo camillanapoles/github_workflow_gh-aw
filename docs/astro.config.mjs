@@ -6,7 +6,8 @@ import starlightLinksValidator from "starlight-links-validator";
 import starlightGitHubAlerts from "starlight-github-alerts";
 import starlightBlog from "starlight-blog";
 import mermaid from "astro-mermaid";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { unified } from "@astrojs/markdown-remark";
 import remarkStripEmojis from "./src/lib/remark/stripEmojis.js";
 import remarkTableDataLabels from "./src/lib/remark/tableDataLabels.js";
@@ -14,8 +15,12 @@ import remarkInlineMarkdownInHtml from "./src/lib/remark/inlineMarkdownInHtml.js
 import remarkAgenticsWorkflow from "./src/lib/remark/agenticsWorkflow.js";
 import rehypeDeduplicateTitle from "./src/lib/rehype/deduplicateTitle.js";
 import rehypeTableWrapper from "./src/lib/rehype/tableWrapper.js";
-import cracktroMetadata from "./src/lib/cracktro/integration.js";
 import redirectFragments from "./src/lib/redirect-fragments.js";
+import { ensureCracktro, prepareCracktro } from "../.github/scripts/prepare_cracktro.mjs";
+
+const cracktro = ensureCracktro();
+prepareCracktro(cracktro);
+const { default: cracktroMetadata } = await import(/* @vite-ignore */ pathToFileURL(join(cracktro, "build/integration.js")).href);
 
 const agenticsWorkflowsDirectory = process.env.AGENTICS_WORKFLOWS_DIR ?? fileURLToPath(new URL("../../agentics/workflows/", import.meta.url));
 
@@ -39,6 +44,8 @@ export default defineConfig({
   site: "https://github.github.com",
   base: "/gh-aw/",
   trailingSlash: "always",
+  // Starlight 0.43 defaults to Astro's "attribute" scoping; keep the previous "where" strategy so custom CSS specificity is unchanged.
+  scopedStyleStrategy: "where",
   markdown: {
     processor: unified({
       remarkPlugins: [remarkStripEmojis, remarkTableDataLabels, remarkInlineMarkdownInHtml, [remarkAgenticsWorkflow, { sourceDirectory: agenticsWorkflowsDirectory }]],
@@ -294,7 +301,7 @@ export default defineConfig({
         },
       },
     },
-    // Adds the slide list from .github/skills/cracktro/slides.md to the talk page's JSON-LD.
+    // Adds the slide list from docs/src/cracktro/slides.md to the talk page's JSON-LD.
     cracktroMetadata(),
     redirectFragments(),
     sitemap(),
@@ -476,6 +483,7 @@ export default defineConfig({
             { label: "Safe Rollout in Organizations", link: "/guides/safe-rollout/" },
             { label: "Sharing Workflows in Organizations", link: "/guides/sharing-workflows/" },
             { label: "Measuring Impact", link: "/guides/measuring-impact/" },
+            { label: "Migrating to GenAI Semantic Conventions", link: "/guides/opentelemetry-genai-migration/" },
             {
               label: "Agentic Automation Workshop",
               link: "https://githubnext.github.io/gh-aw-workshop/",
@@ -531,7 +539,7 @@ export default defineConfig({
             { label: "Enterprise Configuration (Compiler Controls)", link: "/reference/compiler-enterprise-environment-controls/" },
             { label: "Environment Variables", link: "/reference/environment-variables/" },
             { label: "FAQ", link: "/reference/faq/" },
-            { label: "GH-AW Agent", link: "/reference/custom-agent-for-aw/" },
+            { label: "GH-AW Skill", link: "/reference/custom-agent-for-aw/" },
             { label: "GH-AW as MCP Server", link: "/reference/gh-aw-as-mcp-server/" },
             { label: "GitHub (Checkout)", link: "/reference/checkout/" },
             { label: "GitHub (Read Tools)", link: "/reference/github-tools/" },
@@ -566,6 +574,7 @@ export default defineConfig({
             { label: "Sandbox (Network Access)", link: "/reference/network/" },
             { label: "Self-Hosted Runners", link: "/reference/self-hosted-runners/" },
             { label: "Self-Hosted Runners (ARC DinD)", link: "/reference/arc-dind-copilot-agent/" },
+            { label: "Secure Software Development (SSDF)", link: "/reference/ssdf/" },
             { label: "Threat Detection", link: "/reference/threat-detection/" },
             { label: "Tools", link: "/reference/tools/" },
             { label: "Tools (Cache Memory)", link: "/reference/cache-memory/" },

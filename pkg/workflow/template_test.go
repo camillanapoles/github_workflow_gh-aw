@@ -13,10 +13,10 @@ import (
 // expression mappings (same EnvVar) are only emitted once in the env section,
 // preventing runtime errors when import and main workflow reference the same variable.
 func TestGenerateInterpolationAndTemplateStep_DeduplicatesEnvVars(t *testing.T) {
-	compiler := &Compiler{}
+	compiler := withTestJobs(&Compiler{})
 	data := &WorkflowData{
-		MarkdownContent: "hello",
-		ParsedTools:     NewTools(map[string]any{}),
+		Prompt: PromptConfig{MarkdownContent: "hello"},
+		Tools:  NewTools(map[string]any{}),
 	}
 
 	// Simulate the same variable referenced in both imported content and main workflow
@@ -27,7 +27,7 @@ func TestGenerateInterpolationAndTemplateStep_DeduplicatesEnvVars(t *testing.T) 
 	}
 
 	var yaml strings.Builder
-	compiler.generateInterpolationAndTemplateStep(&yaml, expressionMappings, data, false)
+	compiler.generateInterpolationAndTemplateStep(compiler.engineBinding, &yaml, expressionMappings, data, false)
 
 	result := yaml.String()
 
@@ -43,14 +43,14 @@ func TestGenerateInterpolationAndTemplateStep_DeduplicatesEnvVars(t *testing.T) 
 // when there are no expression mappings, no template patterns, no GitHub context tool, and
 // no runtime-import macros (i.e. inline/Wasm compilation mode where no self-import is emitted).
 func TestGenerateInterpolationAndTemplateStep_SkipPath(t *testing.T) {
-	compiler := &Compiler{}
+	compiler := withTestJobs(&Compiler{})
 	data := &WorkflowData{
-		MarkdownContent: "hello world",
-		ParsedTools:     NewTools(map[string]any{}),
+		Prompt: PromptConfig{MarkdownContent: "hello world"},
+		Tools:  NewTools(map[string]any{}),
 	}
 
 	var yaml strings.Builder
-	compiler.generateInterpolationAndTemplateStep(&yaml, nil, data, false)
+	compiler.generateInterpolationAndTemplateStep(compiler.engineBinding, &yaml, nil, data, false)
 
 	assert.Empty(t, yaml.String(), "step YAML should be empty when MarkdownContent has no expressions or template patterns")
 }
@@ -58,14 +58,14 @@ func TestGenerateInterpolationAndTemplateStep_SkipPath(t *testing.T) {
 // TestGenerateInterpolationAndTemplateStep_GeneratePath tests that the step is generated
 // when the markdown content contains a template pattern.
 func TestGenerateInterpolationAndTemplateStep_GeneratePath(t *testing.T) {
-	compiler := &Compiler{}
+	compiler := withTestJobs(&Compiler{})
 	data := &WorkflowData{
-		MarkdownContent: "{{#if github.event.issue.number}}do something{{/if}}",
-		ParsedTools:     NewTools(map[string]any{}),
+		Prompt: PromptConfig{MarkdownContent: "{{#if github.event.issue.number}}do something{{/if}}"},
+		Tools:  NewTools(map[string]any{}),
 	}
 
 	var yaml strings.Builder
-	compiler.generateInterpolationAndTemplateStep(&yaml, nil, data, false)
+	compiler.generateInterpolationAndTemplateStep(compiler.engineBinding, &yaml, nil, data, false)
 
 	result := yaml.String()
 	assert.Contains(t, result, "Interpolate variables and render templates", "step name should be present when template patterns exist")
@@ -76,17 +76,17 @@ func TestGenerateInterpolationAndTemplateStep_GeneratePath(t *testing.T) {
 
 // TestGenerateInterpolationAndTemplateStep_WithInlineSubAgent ensures inline sub-agent
 // workflows still run interpolate_prompt.cjs even when github context templates are absent.
-// ParsedTools uses an empty map (no github key) so hasGitHubTool returns false,
+// The tools config has no GitHub tool, so hasGitHubTool returns false,
 // confirming that the inline sub-agent marker alone is sufficient to trigger the step.
 func TestGenerateInterpolationAndTemplateStep_WithInlineSubAgent(t *testing.T) {
-	compiler := &Compiler{}
+	compiler := withTestJobs(&Compiler{})
 	data := &WorkflowData{
-		MarkdownContent: "Main prompt\n\n## agent: `planner`\nDo planning.",
-		ParsedTools:     NewTools(map[string]any{}),
+		Prompt: PromptConfig{MarkdownContent: "Main prompt\n\n## agent: `planner`\nDo planning."},
+		Tools:  NewTools(map[string]any{}),
 	}
 
 	var yaml strings.Builder
-	compiler.generateInterpolationAndTemplateStep(&yaml, nil, data, false)
+	compiler.generateInterpolationAndTemplateStep(compiler.engineBinding, &yaml, nil, data, false)
 
 	result := yaml.String()
 	assert.Contains(t, result, "Interpolate variables and render templates", "step should be present when inline sub-agents are defined")
@@ -96,17 +96,32 @@ func TestGenerateInterpolationAndTemplateStep_WithInlineSubAgent(t *testing.T) {
 func TestGenerateInterpolationAndTemplateStep_WithPreservedDefinitions(t *testing.T) {
 	for _, kind := range []string{"agent", "skill"} {
 		t.Run(kind, func(t *testing.T) {
-			compiler := &Compiler{}
+			compiler := withTestJobs(&Compiler{})
 			data := &WorkflowData{
-				MarkdownContent: "Main prompt",
-				PromptMarkdown:  "Main prompt\n\n## " + kind + ": `helper`\nHelp.",
-				ParsedTools:     NewTools(map[string]any{}),
+				Prompt: PromptConfig{MarkdownContent: "Main prompt", PromptMarkdown: "Main prompt\n\n## " + kind + ": `helper`\nHelp."},
+				Tools:  NewTools(map[string]any{}),
 			}
 			var yaml strings.Builder
-			compiler.generateInterpolationAndTemplateStep(&yaml, nil, data, false)
+			compiler.generateInterpolationAndTemplateStep(compiler.engineBinding, &yaml, nil, data, false)
 			assert.Contains(t, yaml.String(), "interpolate_prompt.cjs", "a preserved definition alone must trigger extraction")
 		})
 	}
+}
+
+func TestGenerateInterpolationAndTemplateStep_SystemPromptOptIn(t *testing.T) {
+	compiler := withTestJobs(&Compiler{})
+	data := &WorkflowData{Tools: NewTools(map[string]any{})}
+	var yaml strings.Builder
+	compiler.generateInterpolationAndTemplateStep(compiler.engineBinding, &yaml, nil, data, true)
+	assert.Contains(t, yaml.String(), "await main();")
+	assert.NotContains(t, yaml.String(), "GH_AW_SYSTEM_PROMPT_MODE")
+
+	data.WorkflowPolicy.Features = map[string]any{systemPromptFeature: "eager"}
+	yaml.Reset()
+	compiler.generateInterpolationAndTemplateStep(compiler.engineBinding, &yaml, nil, data, false)
+	assert.Contains(t, yaml.String(), "GH_AW_SYSTEM_PROMPT_OPT_IN: \"true\"")
+	assert.Contains(t, yaml.String(), "await main({ systemPromptOptIn: process.env.GH_AW_SYSTEM_PROMPT_OPT_IN === 'true' });")
+	assert.Contains(t, yaml.String(), "steps.create-system-prompt.outputs.mode")
 }
 
 // TestGenerateInterpolationAndTemplateStep_WithRuntimeImport ensures the interpolation step
@@ -115,16 +130,16 @@ func TestGenerateInterpolationAndTemplateStep_WithPreservedDefinitions(t *testin
 // This is the scenario from the bug report: github: false + no expressions = skipped step,
 // but the compiler always emits a self-import macro that requires interpolate_prompt.cjs.
 func TestGenerateInterpolationAndTemplateStep_WithRuntimeImport(t *testing.T) {
-	compiler := &Compiler{}
+	compiler := withTestJobs(&Compiler{})
 	data := &WorkflowData{
-		// Plain body with no expressions, no {{#if}}, no github tool — previously caused the step
-		// to be skipped even though the compiled prompt always contains a runtime-import macro.
-		MarkdownContent: "Do some work.",
-		ParsedTools:     NewTools(map[string]any{}),
+		// A plain body still needs the step for the compiled runtime-import macro.
+
+		Prompt: PromptConfig{MarkdownContent: "Do some work."},
+		Tools:  NewTools(map[string]any{}),
 	}
 
 	var yaml strings.Builder
-	compiler.generateInterpolationAndTemplateStep(&yaml, nil, data, true)
+	compiler.generateInterpolationAndTemplateStep(compiler.engineBinding, &yaml, nil, data, true)
 
 	result := yaml.String()
 	assert.Contains(t, result, "Interpolate variables and render templates",

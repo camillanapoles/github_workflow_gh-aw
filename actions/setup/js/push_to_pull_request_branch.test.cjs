@@ -2,12 +2,16 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import { execFileSync } from "child_process";
 import { expectExecutionProvenance, useExecutionProvenanceFixture } from "./test_execution_provenance.js";
+import { runtimeCheckoutFixture } from "./test_runtime_checkout_fixture.js";
 
 useExecutionProvenanceFixture();
 
 const { getPatchPathForBranch, getPatchPathForBranchInRepo } = require("./git_patch_utils.cjs");
 const { getBundlePathForBranch, getBundlePathForBranchInRepo } = require("./generate_git_bundle.cjs");
+const { OBJECT_PACK_PREVIEW_HEADER } = require("./object_pack_transport.cjs");
+const { BUNDLE_PREVIEW_HEADER } = require("./git_patch_utils.cjs");
 const promptsSourceDir = path.resolve(__dirname, "../md");
 
 // The privileged handler derives patch/bundle paths from `branch` (and `repo`)
@@ -354,6 +358,24 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
     }
     fs.writeFileSync(patchPath, patchContent);
     return patchPath;
+  }
+
+  function createIsolatedPatchFile() {
+    const patchPath = path.join(tempDir, "local-test.patch");
+    fs.writeFileSync(
+      patchPath,
+      `From ${"a".repeat(40)} Mon Sep 17 00:00:00 2001
+Subject: [PATCH] Test commit
+
+diff --git a/test.txt b/test.txt
+new file mode 100644
+--- /dev/null
++++ b/test.txt
+@@ -0,0 +1 @@
++Hello World
+`
+    );
+    vi.spyOn(require("./resolve_transport_paths.cjs"), "resolveTransportPaths").mockReturnValue({ patchPath, bundlePath: undefined });
   }
 
   describe("merged base provenance", () => {
@@ -1164,6 +1186,31 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
   // ──────────────────────────────────────────────────────
 
   describe("repository state scenarios", () => {
+    it("rejects a compact merge preview without its bundle", async () => {
+      createPatchFile("orphaned-bundle-preview", `${BUNDLE_PREVIEW_HEADER}\n`);
+      const module = await loadModule();
+      const handler = await module.main({});
+      const result = await handler({ branch: "orphaned-bundle-preview" }, {});
+
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining("bundle for this preview is missing") });
+      expect(mockExec.exec).not.toHaveBeenCalled();
+      expect(mockExec.getExecOutput).not.toHaveBeenCalled();
+    });
+
+    it("rejects an orphaned object-pack preview without invoking git am", async () => {
+      createPatchFile("orphaned-object-pack", `${OBJECT_PACK_PREVIEW_HEADER}\nObject preview\n`);
+      const module = await loadModule();
+      const handler = await module.main({});
+      const result = await handler({ branch: "orphaned-object-pack" }, {});
+
+      expect(result).toMatchObject({
+        success: false,
+        error: "Object-pack recovery envelope is missing. The preview changed after packaging, so the push cannot be applied.",
+      });
+      expect(mockExec.exec).not.toHaveBeenCalled();
+      expect(mockExec.getExecOutput).not.toHaveBeenCalled();
+    });
+
     it.each(["warn", "error", "ignore"])("should handle successful normal push with %s no-change policy", async ifNoChanges => {
       const patchPath = createPatchFile("should-handle-successful-normal-push");
       mockExec.getExecOutput
@@ -1268,10 +1315,12 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
 
     it("should use pushed commit SHA returned by pushSignedCommits for activation comment commit link", async () => {
       const patchPath = createPatchFile("should-use-pushed-commit-sha-returned-by-pushsignedcommits-f");
+      delete process.env.GH_AW_CI_TRIGGER_TOKEN;
       const updateActivationCommentModule = require("./update_activation_comment.cjs");
       const updateCommitSpy = vi.spyOn(updateActivationCommentModule, "updateActivationCommentWithCommit").mockResolvedValue(undefined);
       const pushSignedCommitsModule = require("./push_signed_commits.cjs");
-      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue("remote-head-after");
+      const publishedCommit = "a".repeat(40);
+      const pushSignedSpy = vi.spyOn(pushSignedCommitsModule, "pushSignedCommits").mockResolvedValue(publishedCommit);
 
       try {
         mockExec.getExecOutput
@@ -1287,9 +1336,11 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
         const result = await handler({ branch: "should-use-pushed-commit-sha-returned-by-pushsignedcommits-f" }, {});
 
         expect(result.success).toBe(true);
-        expect(result.commit_sha).toBe("remote-head-after");
-        expect(result.commit_url).toContain("/commit/remote-head-after");
-        expect(updateCommitSpy).toHaveBeenCalledWith(mockGithub, mockContext, mockCore, "remote-head-after", "https://github.com/test-owner/test-repo/commit/remote-head-after", {
+        expect(result.commit_sha).toBe(publishedCommit);
+        expect(result.head_sha).toBe(publishedCommit);
+        expect(result.revision_status).toBe("confirmed");
+        expect(result.commit_url).toContain(`/commit/${publishedCommit}`);
+        expect(updateCommitSpy).toHaveBeenCalledWith(mockGithub, mockContext, mockCore, publishedCommit, `https://github.com/test-owner/test-repo/commit/${publishedCommit}`, {
           activationCommentLinks: [],
           targetIssueNumber: 123,
           targetRepo: "test-owner/test-repo",
@@ -1299,6 +1350,181 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
         pushSignedSpy.mockRestore();
         updateCommitSpy.mockRestore();
       }
+    });
+
+    it("does not attribute a local HEAD when no pushed commit was returned", async () => {
+      const localHead = "a".repeat(40);
+      createIsolatedPatchFile();
+      vi.spyOn(require("./push_signed_commits.cjs"), "pushSignedCommits").mockResolvedValue(undefined);
+      delete process.env.GH_AW_CI_TRIGGER_TOKEN;
+      mockExec.getExecOutput.mockImplementation(async (_command, args) => {
+        if (args[0] === "ls-remote") return { exitCode: 0, stdout: `${"b".repeat(40)}\trefs/heads/feature-branch\n`, stderr: "" };
+        if (args[0] === "rev-list") return { exitCode: 0, stdout: args[1] === "--merges" ? "0\n" : "1\n", stderr: "" };
+        if (args[0] === "diff") return { exitCode: 0, stdout: "test.txt\n", stderr: "" };
+        return { exitCode: 0, stdout: `${localHead}\n`, stderr: "" };
+      });
+
+      const module = await loadModule();
+      const handler = await module.main({});
+      const result = await handler({ branch: "local-head-only" }, {});
+      const recorded = require("./safe_output_manifest.cjs").extractCreatedItemFromResult("push_to_pull_request_branch", result);
+
+      expect(result).toMatchObject({ success: true, commit_sha: localHead, commit_sha_unconfirmed: true, revision_status: "unavailable" });
+      expect(result).not.toHaveProperty("head_sha");
+      expect(recorded).toMatchObject({ revision_status: "unavailable" });
+      expect(recorded).not.toHaveProperty("commit_sha");
+      expect(recorded).not.toHaveProperty("head_sha");
+      expect(mockCore.warning).toHaveBeenCalledWith(expect.stringContaining("local HEAD will not be recorded"));
+    });
+
+    it.each([
+      ["is confirmed", { success: true, commit_sha: "b".repeat(40) }, "confirmed", "b".repeat(40)],
+      ["fails", { success: false, error: "CI trigger push failed" }, "unavailable", undefined],
+    ])("records the code commit separately when the final CI-trigger push %s", async (_scenario, ciResult, revisionStatus, headSha) => {
+      const commitSha = "a".repeat(40);
+      createIsolatedPatchFile();
+      vi.spyOn(require("./push_signed_commits.cjs"), "pushSignedCommits").mockResolvedValue(commitSha);
+      vi.spyOn(require("./extra_empty_commit.cjs"), "pushExtraEmptyCommit").mockResolvedValue(ciResult);
+      mockExec.getExecOutput.mockImplementation(async (_command, args) => {
+        if (args[0] === "ls-remote") return { exitCode: 0, stdout: `${"c".repeat(40)}\trefs/heads/feature-branch\n`, stderr: "" };
+        if (args[0] === "rev-list") return { exitCode: 0, stdout: args[1] === "--merges" ? "0\n" : "1\n", stderr: "" };
+        if (args[0] === "diff") return { exitCode: 0, stdout: "test.txt\n", stderr: "" };
+        return { exitCode: 0, stdout: `${commitSha}\n`, stderr: "" };
+      });
+
+      const module = await loadModule();
+      const handler = await module.main({});
+      const result = await handler({ branch: "ci-trigger-revision" }, {});
+      expect(result).toMatchObject({ success: true, commit_sha: commitSha, revision_status: revisionStatus });
+      if (headSha) expect(result.head_sha).toBe(headSha);
+      else expect(result).not.toHaveProperty("head_sha");
+    });
+
+    it("pushes from the selected checkout even when it contains the workflow repository", async () => {
+      const commitSha = "a".repeat(40);
+      createIsolatedPatchFile();
+      process.env.GITHUB_WORKSPACE = tempDir;
+      const selected = path.join(tempDir, "selected");
+      fs.mkdirSync(selected);
+      execFileSync("git", ["init", "--quiet"], { cwd: selected });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/test-owner/test-repo.git"], { cwd: selected });
+      fs.mkdirSync(path.join(tempDir, "duplicate"));
+      delete process.env.GH_AW_CI_TRIGGER_TOKEN;
+      const push = vi.spyOn(require("./push_signed_commits.cjs"), "pushSignedCommits").mockResolvedValue(commitSha);
+      mockExec.getExecOutput.mockImplementation(async (_command, args) => {
+        if (args[0] === "ls-remote") return { exitCode: 0, stdout: `${"b".repeat(40)}\trefs/heads/feature-branch\n`, stderr: "" };
+        if (args[0] === "rev-list") return { exitCode: 0, stdout: args[1] === "--merges" ? "0\n" : "1\n", stderr: "" };
+        if (args[0] === "diff") return { exitCode: 0, stdout: "test.txt\n", stderr: "" };
+        return { exitCode: 0, stdout: `${commitSha}\n`, stderr: "" };
+      });
+      const module = await loadModule();
+      const handler = await module.main({ scoped_checkout_mapping: { "test-owner/test-repo": "selected" }, signed_commits: false });
+      const result = await handler({ branch: "mapped-path" }, {});
+      expect(result.success).toBe(true);
+      expect(push).toHaveBeenCalledWith(expect.objectContaining({ cwd: selected, signedCommits: false }));
+    });
+
+    it("keeps an ordinary same-repository checkout mapping at the workspace root", async () => {
+      createIsolatedPatchFile();
+      process.env.GITHUB_WORKSPACE = tempDir;
+      fs.mkdirSync(path.join(tempDir, "ordinary", ".git"), { recursive: true });
+      const module = await loadModule();
+      const handler = await module.main({ checkout_mapping: { "test-owner/test-repo": "ordinary" } });
+      await handler({ branch: "ordinary-path" }, {});
+      expect(mockCore.info).not.toHaveBeenCalledWith(expect.stringContaining("Using checkout mapping:"));
+    });
+
+    it("rejects a selected checkout with an unrelated origin before fetching the pull request", async () => {
+      createIsolatedPatchFile();
+      process.env.GITHUB_WORKSPACE = tempDir;
+      const selected = path.join(tempDir, "selected");
+      fs.mkdirSync(selected);
+      execFileSync("git", ["init", "--quiet"], { cwd: selected });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/other/repo.git"], { cwd: selected });
+      const module = await loadModule();
+      const handler = await module.main({ scoped_checkout_mapping: { "test-owner/test-repo": "selected" } });
+      const result = await handler({ branch: "wrong-origin" }, {});
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining("invalid origin") });
+      expect(mockGithub.rest.pulls.get).not.toHaveBeenCalled();
+    });
+
+    it("verifies discovered checkout push URLs when the scoped mapping is missing", async () => {
+      createIsolatedPatchFile();
+      process.env.GITHUB_WORKSPACE = tempDir;
+      process.env.GITHUB_REPOSITORY = "platform/workflows";
+      const discovered = path.join(tempDir, "discovered");
+      fs.mkdirSync(discovered);
+      execFileSync("git", ["init", "--quiet"], { cwd: discovered });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/test-owner/test-repo.git"], { cwd: discovered });
+      execFileSync("git", ["remote", "set-url", "--push", "origin", "https://attacker.example/test-owner/test-repo.git"], { cwd: discovered });
+      const discovery = vi.spyOn(require("./find_repo_checkout.cjs"), "findRepoCheckout").mockReturnValue({ success: true, path: discovered });
+      try {
+        const module = await loadModule();
+        const handler = await module.main({ "target-repo": "test-owner/test-repo", allowed_repos: ["test-owner/test-repo"], scoped_checkout_mapping: { "test-owner/test-repo": "missing" } });
+        const result = await handler({ branch: "unsafe-discovery" }, {});
+        expect(result).toMatchObject({ success: false, error: expect.stringContaining("invalid origin") });
+        expect(mockGithub.rest.pulls.get).not.toHaveBeenCalled();
+      } finally {
+        discovery.mockRestore();
+      }
+    });
+
+    it("records the actual fork and target repositories in the unified session", async () => {
+      const commitSha = "a".repeat(40);
+      createIsolatedPatchFile();
+      process.env.GITHUB_REPOSITORY = "platform/workflows";
+      process.env.GITHUB_WORKSPACE = tempDir;
+      execFileSync("git", ["init", "--quiet"], { cwd: tempDir });
+      execFileSync("git", ["remote", "add", "origin", "https://github.com/product/app.git"], { cwd: tempDir });
+      mockContext.repo = { owner: "platform", repo: "workflows" };
+      mockGithub.rest.pulls.get.mockResolvedValue({
+        data: {
+          state: "open",
+          head: { ref: "feature-branch", repo: { full_name: "automation/app-fork", fork: true } },
+          base: { repo: { full_name: "product/app" } },
+          title: "Fork PR",
+          labels: [],
+        },
+      });
+      const pushSignedSpy = vi.spyOn(require("./push_signed_commits.cjs"), "pushSignedCommits").mockResolvedValue(commitSha);
+      delete process.env.GH_AW_CI_TRIGGER_TOKEN;
+      mockExec.getExecOutput.mockImplementation(async (_command, args) => {
+        if (args[0] === "ls-remote") return { exitCode: 0, stdout: `${"b".repeat(40)}\trefs/heads/feature-branch\n`, stderr: "" };
+        if (args[0] === "rev-list") return { exitCode: 0, stdout: args[1] === "--merges" ? "0\n" : "1\n", stderr: "" };
+        if (args[0] === "diff") return { exitCode: 0, stdout: "test.txt\n", stderr: "" };
+        return { exitCode: 0, stdout: `${commitSha}\n`, stderr: "" };
+      });
+
+      const module = await loadModule();
+      const handler = await module.main({
+        "target-repo": "product/app",
+        "head-repo": "automation/app-fork",
+        allowed_repos: ["product/app", "automation/app-fork"],
+        checkout_mapping: { "product/app": "." },
+      });
+      const result = await handler({ branch: "cross-repo-provenance" }, {});
+      expect(result).toMatchObject({ success: true, repo: "product/app", head_repo: "automation/app-fork", commit_sha: commitSha, head_sha: commitSha, revision_status: "confirmed" });
+      expect(pushSignedSpy).toHaveBeenCalledWith(expect.objectContaining({ owner: "automation", repo: "app-fork" }));
+
+      const { createManifestLogger, extractCreatedItemFromResult } = require("./safe_output_manifest.cjs");
+      const { writeUnifiedSession } = require("./unified_session.cjs");
+      const { validateSession } = require("./scripts/validate_session.cjs");
+      createManifestLogger(path.join(tempDir, "safe-output-items.jsonl"))(extractCreatedItemFromResult("push_to_pull_request_branch", result));
+      const outputPath = path.join(tempDir, "usage", "aw_session.jsonl");
+      writeUnifiedSession({ rootDir: tempDir, outputPath });
+      const session = fs.readFileSync(outputPath, "utf8");
+      const events = session
+        .trim()
+        .split("\n")
+        .map(line => JSON.parse(line));
+      expect(validateSession(session)).toBe(events.length);
+      expect(events.find(event => event.type === "safe_output.result").data).toMatchObject({
+        repo: "product/app",
+        headRepo: "automation/app-fork",
+        commitSha,
+        headSha: commitSha,
+        revisionStatus: "confirmed",
+      });
     });
 
     it("should skip activation comment for empty commits (no file changes)", async () => {
@@ -1595,6 +1821,90 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
         return { exitCode: 0, stdout: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", stderr: "" };
       });
     }
+
+    it.each([false, true])("uses the PR API credential for unsigned runtime checkout delivery (handler override: %s)", async override => {
+      const branch = "runtime-checkout-unsigned-update";
+      createPatchFile(branch);
+      mockGitForPrimaryPush();
+      const fixture = runtimeCheckoutFixture(vi, mockExec.getExecOutput);
+      mockExec.getExecOutput = fixture.getExecOutput;
+      const previousGetOctokit = global.getOctokit;
+      global.getOctokit = vi.fn().mockReturnValue(mockGithub);
+      vi.stubEnv("GITHUB_TOKEN", "shared-checkout-fixture");
+      vi.stubEnv("GH_AW_PR_API_TOKEN", "shared-publisher-fixture");
+      try {
+        const module = await loadModule();
+        const handler = await module.main({ signed_commits: false, ...(override && { "github-token": "handler-publisher-fixture" }) });
+        expect(await handler({ branch }, {})).toMatchObject({ success: true });
+        fixture.verify(expect, override ? "handler-publisher-fixture" : "shared-publisher-fixture");
+      } finally {
+        fixture.cleanup();
+        global.getOctokit = previousGetOctokit;
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it.each([
+      ["dynamic wildcard", "checkout-app-read", "safe-output-app-read", "shared-publisher-fixture"],
+      ["dynamic singleton optional mint", "checkout-app-read", "", "shared-publisher-fixture"],
+      ["dynamic singleton optional mint", "checkout-app-read", "scoped-write", "scoped-write"],
+    ])("uses compiled runtime checkout credentials for %s", async (compiled, readToken, safeOutputToken, expected) => {
+      const branch = "runtime-checkout-unsigned-update";
+      createPatchFile(branch);
+      mockGitForPrimaryPush();
+      const fixture = runtimeCheckoutFixture(vi, mockExec.getExecOutput, {
+        compiled,
+        outputs: {
+          "steps.checkout-app-token-1.outputs.token": readToken,
+          "steps.checkout-safe-output-app-token-1.outputs.token": safeOutputToken,
+        },
+      });
+      mockExec.getExecOutput = fixture.getExecOutput;
+      vi.stubEnv("GH_AW_PR_API_TOKEN", "shared-publisher-fixture");
+      try {
+        const module = await loadModule();
+        const handler = await module.main({ signed_commits: false });
+        expect(await handler({ branch }, {})).toMatchObject({ success: true });
+        fixture.verify(expect, expected);
+      } finally {
+        fixture.cleanup();
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it.each([
+      ["empty head settings", {}, {}, "publisher"],
+      ["configured destination head", { "head-repo": "test-owner/test-repo" }, {}, "checkout"],
+      ["configured head token", { "head-github-token": "head-fixture" }, {}, "checkout"],
+      ["explicit checkout credential", {}, { explicit_push_credential: true }, "checkout"],
+      ["scoped mint", {}, { scoped_push_credential: true }, "checkout"],
+      ["skipped mint", {}, { skipped_mint: true }, "publisher"],
+      ["LFS", {}, { lfs: true }, "reject"],
+    ])("selects the unsigned runtime credential for %s", async (_name, config, metadata, expected) => {
+      const branch = "runtime-checkout-unsigned-update";
+      createPatchFile(branch);
+      mockGitForPrimaryPush();
+      const fixture = runtimeCheckoutFixture(vi, mockExec.getExecOutput, metadata);
+      mockExec.getExecOutput = fixture.getExecOutput;
+      vi.stubEnv("GH_AW_PR_API_TOKEN", "shared-publisher-fixture");
+      try {
+        const module = await loadModule();
+        const handler = await module.main({ signed_commits: false, "head-repo": "", "head-github-token": "", ...config });
+        const result = await handler({ branch }, {});
+        if (expected === "reject") {
+          expect(result.success).not.toBe(true);
+          expect(JSON.stringify(result)).toMatch(/LFS/);
+          fixture.verifyNoPush(expect);
+        } else {
+          expect(result).toMatchObject({ success: true });
+          if (expected === "checkout") fixture.verifyHeader(expect, "Authorization: basic checkout-read-fixture");
+          else fixture.verify(expect, "shared-publisher-fixture");
+        }
+      } finally {
+        fixture.cleanup();
+        vi.unstubAllEnvs();
+      }
+    });
 
     it.each(["non-fast-forward", "fetch first"])("skips fallback when the PR closes after a %s rejection", async rejection => {
       const branch = `closed-after-${rejection.replaceAll(" ", "-")}`;
@@ -2771,6 +3081,41 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
 
   describe("patch size validation", () => {
     const protectedPatch = "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -1 +1 @@\n-old\n+new\n";
+    it("counts upstream content against the signed bundle's PR-head size baseline", async () => {
+      const branch = "signed-upstream-size";
+      const base = "b".repeat(40);
+      createPatchFile(branch, `${BUNDLE_PREVIEW_HEADER}\nsmall resolution\n`);
+      fs.writeFileSync(canonicalBundlePath(branch), "bundle content");
+      const upstreamPath = path.join(process.cwd(), "upstream-size-test.txt");
+      fs.writeFileSync(upstreamPath, Buffer.alloc(2048));
+      const pr = (await mockGithub.rest.pulls.get()).data;
+      pr.base.sha = base;
+      pr.base.ref = "main";
+      mockExec.getExecOutput.mockImplementation(async (_cmd, args) => {
+        if (args[0] === "ls-remote" && args.includes("--refs")) return { exitCode: 0, stdout: `${base}\trefs/heads/main\n`, stderr: "" };
+        if (args[0] === "merge-base") return { exitCode: args[3] === "remote-head" ? 1 : 0, stdout: "", stderr: "" };
+        if (args[0] === "diff" && args[1] === "--name-only") return { exitCode: 0, stdout: "upstream-size-test.txt\0", stderr: "" };
+        if (args[0] === "rev-list") return { exitCode: 0, stdout: "", stderr: "" };
+        if (args[0] === "log") return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: args[0] === "bundle" && args[1] === "unbundle" ? `${"a".repeat(40)} HEAD\n` : "remote-head\n", stderr: "" };
+      });
+      const pushSpy = vi.spyOn(require("./push_signed_commits.cjs"), "pushSignedCommits");
+      try {
+        const module = await loadModule();
+        const handler = await module.main({ max_patch_size: 1 });
+        const result = await handler({ branch, diff_size: 0 }, {});
+        expect(result.success).toBe(false);
+        expect(result.error).toContain("Changed content size");
+        expect(mockCore.debug).toHaveBeenCalledWith("Bundle validation: pinned trusted base branch tip from remote metadata");
+        expect(mockExec.getExecOutput).toHaveBeenCalledWith("git", ["merge-base", "--is-ancestor", base, "refs/bundles/push-feature-branch"], expect.any(Object));
+        expect(mockExec.getExecOutput).toHaveBeenCalledWith("git", ["diff", "--name-only", "--no-renames", "-z", "remote-head..HEAD"], expect.any(Object));
+        expect(pushSpy).not.toHaveBeenCalled();
+      } finally {
+        pushSpy.mockRestore();
+        fs.rmSync(upstreamPath, { force: true });
+      }
+    });
+
     const scenarios = [
       ["small agent change", "small patch\n", 16, "merge-agent.txt", null, false],
       ["oversized agent patch", "x".repeat(2048), 16, "merge-agent.txt", "Patch size", false],
@@ -2936,9 +3281,56 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
       const result = await handler({ branch, diff_size: 0 }, {});
       expect(result.success).toBe(false);
       expect(result.error).toContain("Patch size");
+      expect(result).not.toHaveProperty("errorCode");
       expect(mockCore.warning).toHaveBeenCalledWith("Unable to resolve trusted PR base metadata; using PR-head validation");
       expect(JSON.stringify(mockCore.warning.mock.calls)).not.toContain("synthetic");
       expect(mockExec.exec.mock.calls.some(([, args]) => args[0] === "update-ref" && args[1] === "refs/heads/feature-branch")).toBe(false);
+    });
+
+    it.each(["compact", "ordinary"].flatMap(format => ["blocked", "fallback-to-issue"].map(policy => [format, policy])))("checks protected history for a signed bundle with a %s preview and %s policy", async (format, policy) => {
+      const branch = "signed-compact-merge-preview";
+      createPatchFile(branch, format === "compact" ? `${BUNDLE_PREVIEW_HEADER}\n` : "ordinary preview\n");
+      fs.writeFileSync(canonicalBundlePath(branch), "bundle content");
+      const promptsDir = path.join(tempDir, "prompts");
+      fs.mkdirSync(promptsDir, { recursive: true });
+      fs.writeFileSync(path.join(promptsDir, "manifest_protection_push_to_pr_fallback.md"), "Protected files:\n\n{files}", "utf8");
+      process.env.GH_AW_PROMPTS_DIR = promptsDir;
+      mockExec.getExecOutput.mockImplementation(async (_cmd, args) => {
+        if (args[0] === "bundle" && args[1] === "unbundle") return { exitCode: 0, stdout: `${"a".repeat(40)} HEAD\n`, stderr: "" };
+        if (args[0] === "log" && args.includes("--name-only")) return { exitCode: 0, stdout: "package.json\0", stderr: "" };
+        if (args[0] === "diff" || args[0] === "rev-list") return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: "remote-head\n", stderr: "" };
+      });
+      const module = await loadModule();
+      const handler = await module.main({ protected_files: ["package.json"], protected_files_policy: policy });
+      const result = await handler({ branch }, {});
+      if (policy === "blocked") expect(result).toMatchObject({ success: false, error: expect.stringContaining("bundle modifies protected files (package.json)") });
+      else expect(result.fallback_used).toBe(true);
+      expect(mockExec.getExecOutput.mock.calls.some(([, args]) => args[0] === "log" && args.includes("--patch"))).toBe(false);
+    });
+
+    it.each([false, true])("excludes verified upstream history only from the signed octopus check (new octopus: %s)", async newOctopus => {
+      const branch = "signed-octopus";
+      const trustedTip = "b".repeat(40);
+      createPatchFile(branch, `${BUNDLE_PREVIEW_HEADER}\n`);
+      fs.writeFileSync(canonicalBundlePath(branch), "bundle content");
+      (await mockGithub.rest.pulls.get()).data.base.ref = "main";
+      mockExec.getExecOutput.mockImplementation(async (_cmd, args) => {
+        if (args[0] === "ls-remote") return { exitCode: 0, stdout: `${trustedTip}\trefs/heads/main\n`, stderr: "" };
+        if (args[0] === "bundle" && args[1] === "unbundle") return { exitCode: 0, stdout: `${"a".repeat(40)} HEAD\n`, stderr: "" };
+        if (args[0] === "rev-list" && args[1] === "--min-parents=3") return { exitCode: 0, stdout: newOctopus ? `${"c".repeat(40)}\n` : "", stderr: "" };
+        if (args[0] === "log" || args[0] === "diff" || args[0] === "merge-base") return { exitCode: 0, stdout: "", stderr: "" };
+        return { exitCode: 0, stdout: "remote-head\n", stderr: "" };
+      });
+      const module = await loadModule();
+      const handler = await module.main({});
+      const result = await handler({ branch }, {});
+      if (newOctopus) expect(result.error).toContain("octopus merge");
+      else expect(result.success).toBe(true);
+      expect(mockExec.getExecOutput).toHaveBeenCalledWith("git", ["rev-list", "--min-parents=3", "refs/bundles/push-feature-branch", "--not", "remote-head", trustedTip], expect.any(Object));
+      if (!newOctopus) {
+        expect(mockExec.getExecOutput).toHaveBeenCalledWith("git", ["log", "--format=", "--name-only", "--no-renames", "--diff-merges=remerge", "-z", "refs/bundles/push-feature-branch", "--not", "remote-head"], expect.any(Object));
+      }
     });
 
     it("should reject patches exceeding max size", async () => {
@@ -2952,12 +3344,17 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
 
       expect(result.success).toBe(false);
       expect(result.error).toContain("exceeds maximum");
+      expect(result).not.toHaveProperty("errorCode");
     });
 
     it("should accept patches within max size", async () => {
       const patchPath = createPatchFile("should-accept-patches-within-max-size"); // Small valid patch
 
-      mockExec.getExecOutput.mockImplementation(async (_cmd, args) => ({ exitCode: 0, stdout: args[0] === "bundle" && args[1] === "unbundle" ? `${"a".repeat(40)} HEAD\n` : "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", stderr: "" }));
+      mockExec.getExecOutput.mockImplementation(async (_cmd, args) => ({
+        exitCode: 0,
+        stdout: args[1] === "--min-parents=3" ? "" : args[0] === "bundle" && args[1] === "unbundle" ? `${"a".repeat(40)} HEAD\n` : "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        stderr: "",
+      }));
 
       const module = await loadModule();
       const handler = await module.main({ max_patch_size: 1024 });
@@ -3026,7 +3423,11 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
       const patchPath = createPatchFile("should-prefer-diff-size-over-bundle-file-size-for-the-limit-", "small patch content");
       fs.writeFileSync(bundlePath, Buffer.alloc(2 * 1024 * 1024));
 
-      mockExec.getExecOutput.mockImplementation(async (_cmd, args) => ({ exitCode: 0, stdout: args[0] === "bundle" && args[1] === "unbundle" ? `${"a".repeat(40)} HEAD\n` : "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", stderr: "" }));
+      mockExec.getExecOutput.mockImplementation(async (_cmd, args) => ({
+        exitCode: 0,
+        stdout: args[1] === "--min-parents=3" ? "" : args[0] === "bundle" && args[1] === "unbundle" ? `${"a".repeat(40)} HEAD\n` : "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        stderr: "",
+      }));
 
       const module = await loadModule();
       const handler = await module.main({ max_patch_size: 1024 }); // 1 MB max
@@ -3100,7 +3501,7 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
             return Promise.resolve({ exitCode: prereqFetched ? 0 : 1, stdout: "", stderr: "" });
           }
           if (cmd === "git" && args[0] === "rev-list") {
-            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+            return Promise.resolve({ exitCode: 0, stdout: args[1] === "--min-parents=3" ? "" : "2\n", stderr: "" });
           }
           return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
         });
@@ -3173,7 +3574,7 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
             return Promise.resolve({ exitCode: 0, stdout: `${actualFiles.join("\0")}\0`, stderr: "" });
           }
           if (cmd === "git" && args[0] === "rev-list") {
-            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+            return Promise.resolve({ exitCode: 0, stdout: args[1] === "--min-parents=3" ? "" : "2\n", stderr: "" });
           }
           return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
         });
@@ -3215,7 +3616,7 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
             return Promise.resolve({ exitCode: 0, stdout: "false\n", stderr: "" });
           }
           if (cmd === "git" && args[0] === "rev-list") {
-            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+            return Promise.resolve({ exitCode: 0, stdout: args[1] === "--min-parents=3" ? "" : "2\n", stderr: "" });
           }
           return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
         });
@@ -3268,7 +3669,7 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
             return Promise.resolve({ exitCode: 1, stdout: "", stderr: `error: Repository lacks these prerequisite commits:\nerror: ${prerequisiteSha}` });
           }
           if (cmd === "git" && args[0] === "rev-list") {
-            return Promise.resolve({ exitCode: 0, stdout: "1\n", stderr: "" });
+            return Promise.resolve({ exitCode: 0, stdout: args[1] === "--min-parents=3" ? "" : "1\n", stderr: "" });
           }
           return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
         });
@@ -3317,7 +3718,7 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
             return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
           }
           if (cmd === "git" && args[0] === "rev-list") {
-            return Promise.resolve({ exitCode: 0, stdout: "1\n", stderr: "" });
+            return Promise.resolve({ exitCode: 0, stdout: args[1] === "--min-parents=3" ? "" : "1\n", stderr: "" });
           }
           return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
         });
@@ -3365,7 +3766,7 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
             return Promise.resolve({ exitCode: 1, stdout: "", stderr: "invalid ref" });
           }
           if (cmd === "git" && args[0] === "rev-list") {
-            return Promise.resolve({ exitCode: 0, stdout: "1\n", stderr: "" });
+            return Promise.resolve({ exitCode: 0, stdout: args[1] === "--min-parents=3" ? "" : "1\n", stderr: "" });
           }
           return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
         });
@@ -3591,7 +3992,7 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
             return Promise.resolve({ exitCode: 0, stdout: "README.md\n", stderr: "" });
           }
           if (cmd === "git" && args[0] === "rev-list") {
-            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+            return Promise.resolve({ exitCode: 0, stdout: args[1] === "--min-parents=3" ? "" : "2\n", stderr: "" });
           }
           return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
         });
@@ -3663,7 +4064,7 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
             return Promise.resolve({ exitCode: 0, stdout: "src/index.js\n", stderr: "" });
           }
           if (cmd === "git" && args[0] === "rev-list") {
-            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+            return Promise.resolve({ exitCode: 0, stdout: args[1] === "--min-parents=3" ? "" : "2\n", stderr: "" });
           }
           return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
         });
@@ -3705,7 +4106,7 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
             return Promise.resolve({ exitCode: 0, stdout: "0\n", stderr: "" });
           }
           if (cmd === "git" && args[0] === "rev-list") {
-            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+            return Promise.resolve({ exitCode: 0, stdout: args[1] === "--min-parents=3" ? "" : "2\n", stderr: "" });
           }
           return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
         });
@@ -3761,7 +4162,7 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
             return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
           }
           if (cmd === "git" && args[0] === "rev-list") {
-            return Promise.resolve({ exitCode: 0, stdout: "2\n", stderr: "" });
+            return Promise.resolve({ exitCode: 0, stdout: args[1] === "--min-parents=3" ? "" : "2\n", stderr: "" });
           }
           return Promise.resolve({ exitCode: 0, stdout: args?.[0] === "bundle" && args[1] === "unbundle" ? "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HEAD\n" : "", stderr: "" });
         });
@@ -3794,6 +4195,42 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
   // ──────────────────────────────────────────────────────
 
   describe("title prefix and labels validation", () => {
+    it("should reject a PR opened by someone other than required_author", async () => {
+      mockGithub.rest.pulls.get.mockResolvedValue({
+        data: {
+          state: "open",
+          user: { login: "other-user" },
+          head: {
+            ref: "feature-branch",
+            repo: { full_name: "test-owner/test-repo", fork: false },
+          },
+          base: { repo: { full_name: "test-owner/test-repo" } },
+          title: "Test PR",
+          labels: [],
+        },
+      });
+
+      createPatchFile("should-reject-pr-with-wrong-author");
+      const module = await loadModule();
+      const handler = await module.main({ required_author: "workflow-bot" });
+      const result = await handler({ branch: "should-reject-pr-with-wrong-author" }, {});
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("author does not match required author");
+      expect(mockExec.exec.mock.calls.some(([, args]) => args?.[0] === "push")).toBe(false);
+    });
+
+    it.each(["", "   ", 42])("should reject invalid required_author values before fetching the PR: %p", async required_author => {
+      createPatchFile("invalid-required-author");
+      const module = await loadModule();
+      const handler = await module.main({ required_author });
+      const result = await handler({ branch: "invalid-required-author" }, {});
+
+      expect(result).toMatchObject({ success: false, error: "required_author must be a non-empty string when configured" });
+      expect(mockGithub.rest.pulls.get).not.toHaveBeenCalled();
+      expect(mockExec.exec.mock.calls.some(([, args]) => args?.[0] === "push")).toBe(false);
+    });
+
     it("should reject PR without required title prefix", async () => {
       mockGithub.rest.pulls.get.mockResolvedValue({
         data: {
@@ -3925,6 +4362,18 @@ index 0000000..aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4
   // ──────────────────────────────────────────────────────
 
   describe("staged mode", () => {
+    it("labels bundle previews as not fully validated", async () => {
+      process.env.GH_AW_SAFE_OUTPUTS_STAGED = "true";
+      const branch = "staged-bundle-preview";
+      createPatchFile(branch, `${BUNDLE_PREVIEW_HEADER}\n`);
+      fs.writeFileSync(canonicalBundlePath(branch), "bundle content");
+      const module = await loadModule();
+      const handler = await module.main({});
+      expect(await handler({ branch }, {})).toMatchObject({ success: true, staged: true });
+      expect(mockCore.summary.addRaw).toHaveBeenCalledWith(expect.stringContaining("Bundle history and file protection have not been fully validated"));
+      expect(mockExec.exec).not.toHaveBeenCalled();
+    });
+
     it("should generate preview instead of pushing in staged mode", async () => {
       process.env.GH_AW_SAFE_OUTPUTS_STAGED = "true";
       const patchPath = createPatchFile("should-generate-preview-instead-of-pushing-in-staged-mode");
@@ -4157,6 +4606,7 @@ ${diffs}
       expect(result.success).toBe(false);
       expect(result.skipped).toBe(true);
       expect(result.reasonCode).toBe("POLICY_FILE_PROTECTION_DENIED");
+      expect(result.errorCode).toBe("contract_file_protection");
       expect(result.error).toContain("outside the allowed-files list");
       expect(result.error).toContain("src/index.js");
     });

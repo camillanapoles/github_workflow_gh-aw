@@ -86,6 +86,70 @@ func TestUpdateJSONLLocalNoopAndError(t *testing.T) {
 	}
 }
 
+func TestUpdateJSONOutput(t *testing.T) {
+	initUpdateJSONLRepo(t)
+	for _, tc := range []struct {
+		args   []string
+		status string
+	}{
+		{[]string{"-j", "--no-compile"}, "success"},
+		{[]string{"--json", "--no-compile", "missing"}, "error"},
+		{[]string{"--json", "--jsonl"}, "error"},
+	} {
+		cmd := NewUpdateCommand(validateEngineStub)
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(tc.args)
+		err := cmd.Execute()
+		if tc.status == "success" {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+		}
+		var events []updateJSONLEvent
+		require.NoError(t, json.Unmarshal(output.Bytes(), &events))
+		require.GreaterOrEqual(t, len(events), 2)
+		assert.Equal(t, "command_started", events[0].Event)
+		assert.Equal(t, "command_completed", events[len(events)-1].Event)
+		assert.Equal(t, tc.status, events[len(events)-1].Status)
+	}
+}
+
+func TestUpdateJSONOutputWriterError(t *testing.T) {
+	t.Parallel()
+
+	cmd := NewUpdateCommand(validateEngineStub)
+	cmd.SetOut(&failUpdateJSONLWriter{fail: 1})
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--json", "--auto-merge"})
+	require.ErrorIs(t, cmd.Execute(), io.ErrClosedPipe)
+}
+
+func TestUpdateJSONOutputActualChange(t *testing.T) {
+	dir := initUpdateJSONLRepo(t)
+	path := filepath.Join(dir, ".github", "workflows", "review.md")
+	require.NoError(t, os.WriteFile(path, []byte("---\non: push\nengine: claude\nsource: owner/repo/review.md@v1.0.0\n---\nOld\n"), 0600))
+	resolveBefore, downloadBefore := resolveLatestRefFn, downloadWorkflowContentFn
+	t.Cleanup(func() { resolveLatestRefFn, downloadWorkflowContentFn = resolveBefore, downloadBefore })
+	resolveLatestRefFn = func(context.Context, string, string, bool, bool, time.Duration) (latestRefResolution, error) {
+		return latestRefResolution{Ref: "v2.0.0"}, nil
+	}
+	downloadWorkflowContentFn = func(context.Context, string, string, string, bool) ([]byte, error) {
+		return []byte("---\non: push\nengine: claude\n---\nNew\n"), nil
+	}
+	cmd := NewUpdateCommand(validateEngineStub)
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--json", "--no-merge", "--no-compile", "--no-security-scanner", "review"})
+	require.NoError(t, cmd.Execute())
+	var events []updateJSONLEvent
+	require.NoError(t, json.Unmarshal(output.Bytes(), &events))
+	assert.Contains(t, events, updateJSONLEvent{SchemaVersion: 1, Command: "update", Event: "change", Kind: "source", Operation: "modified", Path: ".github/workflows/review.md", Before: "owner/repo/review.md@v1.0.0", After: "owner/repo/review.md@v2.0.0"})
+	assert.GreaterOrEqual(t, *events[len(events)-1].ChangedFiles, 1)
+}
+
 func TestUpdateJSONLUsesStdoutWhenRootRedirectsHumanOutput(t *testing.T) {
 	initUpdateJSONLRepo(t)
 	var commandErr error
@@ -226,6 +290,8 @@ func (w *failUpdateJSONLWriter) Write(data []byte) (int, error) {
 }
 
 func TestUpdateJSONLWriterFailure(t *testing.T) {
+	t.Parallel()
+
 	for _, fail := range []int{1, 2} {
 		cmd := NewUpdateCommand(validateEngineStub)
 		writer := &failUpdateJSONLWriter{fail: fail}
@@ -288,6 +354,8 @@ func TestUpdateJSONLSnapshotsWithoutGitAndExternalTargets(t *testing.T) {
 }
 
 func TestUpdateJSONLChangedFilesDeduplicatePaths(t *testing.T) {
+	t.Parallel()
+
 	var output bytes.Buffer
 	reporter := &updateJSONLReporter{writer: &output, command: "update"}
 	ctx := context.WithValue(context.Background(), updateJSONLKey{}, reporter)
@@ -362,6 +430,8 @@ func TestUpdateJSONLWorkerCommandAndAggregation(t *testing.T) {
 }
 
 func TestUpdateJSONLRelaunchForwarding(t *testing.T) {
+	t.Parallel()
+
 	for _, invalid := range []string{"not json\n", `{"schema_version":2,"command":"upgrade","event":"change"}` + "\n",
 		`{"schema_version":1,"command":"upgrade","event":"command_completed"}` + "\n"} {
 		forwarder := &updateJSONLForwarder{ctx: context.Background()}
@@ -390,6 +460,8 @@ func TestUpdateJSONLRelaunchForwarding(t *testing.T) {
 }
 
 func TestUpdateJSONLCreatedIssueResponse(t *testing.T) {
+	t.Parallel()
+
 	var output bytes.Buffer
 	ctx := context.WithValue(context.Background(), updateJSONLKey{}, &updateJSONLReporter{writer: &output, command: "update"})
 	require.NoError(t, reportCreatedOrgIssue(ctx, "acme/repo", []byte(`{"html_url":"https://github.com/acme/repo/issues/42"}`)))
@@ -549,6 +621,8 @@ func TestUpdateJSONLWorkerSubprocess(t *testing.T) {
 }
 
 func TestOrgRolloutOutputPreservesLargeResultFrame(t *testing.T) {
+	t.Parallel()
+
 	const limit = 1024
 	payload := strings.Repeat("x", 8*1024*1024+1)
 	resultData, err := json.Marshal(orgRolloutResult{
@@ -567,6 +641,8 @@ func TestOrgRolloutOutputPreservesLargeResultFrame(t *testing.T) {
 }
 
 func TestUpdateJSONLCommandReuseRestoresContext(t *testing.T) {
+	t.Parallel()
+
 	var calls int
 	cmd := &cobra.Command{Use: "update", RunE: func(cmd *cobra.Command, _ []string) error {
 		calls++

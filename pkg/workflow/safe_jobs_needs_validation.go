@@ -2,7 +2,7 @@ package workflow
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
@@ -10,6 +10,7 @@ import (
 	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/typeutil"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 var safeJobsNeedsValidationLog = logger.New("workflow:safe_jobs_needs_validation")
@@ -116,7 +117,7 @@ func computeValidSafeJobNeeds(data *WorkflowData) map[string]struct {
 	}
 
 	// unlock job exists when lock-for-agent is enabled
-	if data.LockForAgent {
+	if data.Triggers.ActivationFeedback.LockForAgent {
 		valid[string(constants.UnlockJobName)] = struct {
 		}{}
 	}
@@ -152,7 +153,7 @@ func consolidatedSafeOutputsJobWillExist(safeOutputs *SafeOutputsConfig) bool {
 	stripped.Scripts = nil
 	stripped.Actions = nil
 	stripped.Steps = nil
-	return hasAnySafeOutputEnabled(&stripped)
+	return safeoutputs.HasAnySafeOutputEnabled(&stripped)
 }
 
 // formatValidNeedsTargets returns a human-readable, sorted list of valid need targets.
@@ -162,7 +163,7 @@ func formatValidNeedsTargets(validIDs map[string]struct {
 	for id := range validIDs {
 		targets = append(targets, "  - "+id)
 	}
-	sort.Strings(targets)
+	slices.Sort(targets)
 	return strings.Join(targets, "\n")
 }
 

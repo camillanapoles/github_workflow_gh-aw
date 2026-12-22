@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,8 +20,9 @@ import (
 )
 
 var (
-	errLifecycleEvidenceIncomplete = errors.New("safe-output session collection is incomplete")
-	errLifecycleIdentityMissing    = errors.New("lifecycle session is missing its format or execution identity")
+	errLifecycleEvidenceIncomplete  = errors.New("safe-output session collection is incomplete")
+	errLifecycleIdentityMissing     = errors.New("lifecycle session is missing its format or execution identity")
+	errLifecycleWorkflowInfoMissing = errors.New("lifecycle session is missing workflow.info")
 )
 
 func nameForLifecycleInvocation(dir, root string) string {
@@ -36,6 +38,12 @@ func readLifecycleItems(ctx context.Context, run ProcessedRun) ([]CreatedItemRep
 		return nil, false, err
 	}
 	sessionItems, sessionFound, err := readSessionLifecycleItems(ctx, run.Run)
+	if errors.Is(err, errLifecycleWorkflowInfoMissing) {
+		if !found {
+			return nil, false, errLifecycleIdentityMissing
+		}
+		err = fmt.Errorf("%w: %w", errLifecycleEvidenceIncomplete, err)
+	}
 	if err != nil && !errors.Is(err, errLifecycleEvidenceIncomplete) {
 		return nil, false, err
 	}
@@ -180,8 +188,11 @@ func readSessionLifecycleItems(ctx context.Context, run WorkflowRun) (items []Cr
 			break
 		}
 	}
-	if !headerSeen || !identitySeen {
+	if !headerSeen {
 		return nil, false, errLifecycleIdentityMissing
+	}
+	if !identitySeen {
+		return nil, false, errLifecycleWorkflowInfoMissing
 	}
 	if incomplete {
 		return items, len(items) > 0 || safeOutputsSkipped, errLifecycleEvidenceIncomplete
@@ -201,9 +212,27 @@ func lifecycleFromItem(run WorkflowRun, item CreatedItemReport, repository, host
 	sourceRepository, _ := repoutil.NormalizeRepoForAPI(repository)
 	targetRepository, _ = repoutil.NormalizeRepoForAPI(targetRepository)
 	targetURL := item.URL
-	if number := resolveItemNumber(item); number > 0 {
+	outputType := item.Type
+	if outputType == "create_pull_request" && item.Metadata["fallback_used"] == true {
+		outputType = "create_pull_request_fallback_issue"
+	}
+	number := resolveItemNumber(item)
+	if outputType == "create_pull_request_fallback_issue" {
+		if item.URL == "" {
+			return lifecycle.Record{}, errors.New("delivered fallback issue requires an execution result URL")
+		}
+		if number <= 0 {
+			return lifecycle.Record{}, errors.New("delivered fallback issue requires a valid issue number")
+		}
+		canonicalURL, ok := canonicalFallbackIssueURL(item.URL, host, targetRepository, number)
+		if !ok {
+			return lifecycle.Record{}, errors.New("delivered proposal URL conflicts with its repository or number")
+		}
+		targetURL = canonicalURL
+	}
+	if number > 0 && outputType != "create_pull_request_fallback_issue" {
 		kind := ""
-		switch item.Type {
+		switch outputType {
 		case "create_issue":
 			kind = "issues"
 		case "create_pull_request":
@@ -229,13 +258,32 @@ func lifecycleFromItem(run WorkflowRun, item CreatedItemReport, repository, host
 	record, err := lifecycle.Delivered(lifecycle.Identity{
 		Host: strings.ToLower(host), Repository: sourceRepository, Workflow: run.WorkflowPath,
 		RunID: run.DatabaseID, RunAttempt: attempt, InvocationID: invocation, EvidenceID: item.EvidenceID,
-		Type: item.Type, TargetURL: targetURL, TargetRepository: targetRepository,
+		Type: outputType, TargetURL: targetURL, TargetRepository: targetRepository,
 	}, at, time.Now(), source)
 	if err != nil {
 		return record, err
 	}
 	record.Execution = retainedLifecycleExecution(item)
 	return record, nil
+}
+
+func canonicalFallbackIssueURL(rawURL, host, targetRepository string, number int) (string, bool) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil ||
+		!strings.EqualFold(parsed.Host, host) || parsed.RawQuery != "" || parsed.ForceQuery ||
+		parsed.Fragment != "" || parsed.RawFragment != "" || !strings.HasPrefix(parsed.Path, "/") {
+		return "", false
+	}
+	parts := strings.Split(strings.TrimPrefix(parsed.Path, "/"), "/")
+	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] != "issues" || parts[3] != strconv.Itoa(number) {
+		return "", false
+	}
+	targetSlug, _ := repoutil.NormalizeRepoForAPI(targetRepository)
+	if !strings.EqualFold(strings.Join(parts[:2], "/"), targetSlug) {
+		return "", false
+	}
+	parsed.Host = host
+	return parsed.String(), true
 }
 
 func lifecycleStorePath(runDir string) string {

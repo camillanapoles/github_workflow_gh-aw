@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/github/gh-aw/pkg/workflow/actions"
-	"github.com/goccy/go-yaml"
 )
 
 // resolveActions bridges existing jobs to the typed graph. Existing YAML remains
@@ -53,7 +51,7 @@ func (jm *JobManager) resolveActions() error {
 			}
 			job.Outputs[string(key)] = rendered
 		}
-		if typed := original.Actions; typed != nil {
+		if typed := original.actionsContribution(); typed != nil {
 			if err := lowerActionsContribution(&job, typed, irJob.ID, resolved); err != nil {
 				return fmt.Errorf("lowering Actions workflow job %q: %w", name, err)
 			}
@@ -68,6 +66,16 @@ func (jm *JobManager) resolveActions() error {
 		lowered[name] = &job
 	}
 	jm.jobs = lowered
+	return nil
+}
+
+func (job *Job) actionsContribution() *actions.Job {
+	if job.Actions != nil {
+		return job.Actions
+	}
+	if job.steps.HasTypedSteps() {
+		return &actions.Job{}
+	}
 	return nil
 }
 
@@ -88,7 +96,7 @@ func jobToActions(original *Job) (*actions.Job, error) {
 		// typed consumers validate and depend on them.
 		job.Outputs[actions.OutputName(key)] = actions.Literal(value)
 	}
-	typed := original.Actions
+	typed := original.actionsContribution()
 	if typed == nil {
 		return job, nil
 	}
@@ -107,14 +115,8 @@ func jobToActions(original *Job) (*actions.Job, error) {
 		}
 		job.Outputs[key] = value
 	}
-	if len(original.Steps) > 0 {
-		var steps []map[string]any
-		if err := yaml.Unmarshal([]byte(strings.Join(original.Steps, "")), &steps); err != nil {
-			return nil, fmt.Errorf("indexing legacy steps in job %q: %w", name, err)
-		}
-		for _, fields := range steps {
-			job.Steps = append(job.Steps, actions.RawStep{Fields: fields})
-		}
+	if err := original.steps.Index(job); err != nil {
+		return nil, err
 	}
 	job.Steps = append(job.Steps, typed.Steps...)
 	return job, nil
@@ -196,19 +198,7 @@ func lowerActionsContribution(job *Job, typed *actions.Job, id actions.JobID, re
 		}
 		job.Env[key] = rendered
 	}
-	job.Steps = slices.Clone(job.Steps)
-	for _, step := range typed.Steps {
-		fields, err := actions.LowerStep(step, id, resolved)
-		if err != nil {
-			return err
-		}
-		rendered, err := ConvertStepToYAML(fields)
-		if err != nil {
-			return err
-		}
-		job.Steps = append(job.Steps, rendered)
-	}
-	return nil
+	return job.steps.Lower(job.Name, typed.Steps, resolved, convertStepToYAML)
 }
 
 func renderActionsScalar(value actions.Expression, id actions.JobID, resolved *actions.Workflow) (string, error) {

@@ -11,6 +11,8 @@ permissions:
   models: read
 
 model: router/economy
+model-routing:
+  adaptive: true
 engine:
   id: copilot
   bare: true
@@ -33,7 +35,7 @@ safe-outputs:
     close-older-discussions: true
     expires: 7d
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: discussion-created
     question: Did the agent create a constraint solving problem of the day discussion?

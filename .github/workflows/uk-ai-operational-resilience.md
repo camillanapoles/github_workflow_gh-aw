@@ -46,7 +46,7 @@ safe-outputs:
   create-issue:
     expires: 2d
     max: 2
-    labels: [security, high-priority, ai-generated, cookie]
+    labels: [security, high-priority, ai-generated, cookie, "backlog:security"]
     title-prefix: "[uk-ai-resilience] "
 pre-agent-steps:
   - name: Pre-compute recent changes governance context
@@ -68,8 +68,7 @@ pre-agent-steps:
 
       gh api --paginate "repos/${REPO}/commits?since=${SINCE}&per_page=100" | jq -s 'add // []' > /tmp/gh-aw/agent/recent-commits.json
       gh api --paginate "repos/${REPO}/issues?state=open&labels=security&per_page=100" | jq -s 'add // []' > /tmp/gh-aw/agent/open-security-issues.json
-      gh api --paginate "repos/${REPO}/code-scanning/alerts?state=open&per_page=100" | jq -s 'add // []' > /tmp/gh-aw/agent/open-code-scanning-alerts.json || echo "[]" >/tmp/gh-aw/agent/open-code-scanning-alerts.json
-      gh api --paginate "repos/${REPO}/secret-scanning/alerts?state=open&per_page=100" | jq -s 'add // []' > /tmp/gh-aw/agent/open-secret-scanning-alerts.json || echo "[]" >/tmp/gh-aw/agent/open-secret-scanning-alerts.json
+      SCAN_EVIDENCE_DIR="$(node .github/scripts/uk_ai_scan_evidence.cjs)"
 
       jq -r '
         [.[].commit.message]
@@ -89,8 +88,9 @@ pre-agent-steps:
         echo "- Commits in window: $(jq 'length' /tmp/gh-aw/agent/recent-commits.json)"
         echo "- Security-signal commits: $(jq 'length' /tmp/gh-aw/agent/security-signal-commits.json)"
         echo "- Open security issues: $(jq 'length' /tmp/gh-aw/agent/open-security-issues.json)"
-        echo "- Open code scanning alerts: $(jq 'length' /tmp/gh-aw/agent/open-code-scanning-alerts.json)"
-        echo "- Open secret scanning alerts: $(jq 'length' /tmp/gh-aw/agent/open-secret-scanning-alerts.json)"
+        printf -- '- Scan evidence directory: %s\n' "$SCAN_EVIDENCE_DIR"
+        jq -r '.sources[] | "- \(.source): status=\(.status), observed_at=\(.observed_at // "unknown"), checked_at=\(.checked_at // "unknown"), count=\(.count // "unknown")"' "$SCAN_EVIDENCE_DIR/scan-evidence.json"
+        echo "- Scan coverage: $(jq -r '.status' "$SCAN_EVIDENCE_DIR/scan-evidence.json")"
       } > /tmp/gh-aw/agent/uk-ai-governance-context.md
 imports:
   - shared/mcp-pagination.md
@@ -100,6 +100,8 @@ imports:
       expires: 3d
   - shared/otlp.md
   - shared/reporting.md
+features:
+  system-prompt: lazy
 ---
 {{#runtime-import? .github/shared-instructions.md}}
 
@@ -118,10 +120,41 @@ Read these files first:
 - `/tmp/gh-aw/agent/recent-commits.json`
 - `/tmp/gh-aw/agent/security-signal-commits.json`
 - `/tmp/gh-aw/agent/open-security-issues.json`
-- `/tmp/gh-aw/agent/open-code-scanning-alerts.json`
-- `/tmp/gh-aw/agent/open-secret-scanning-alerts.json`
 
-If all of these are empty/zero and this is not a forced full scan, call `noop` with a brief summary.
+In the `Scan evidence directory` recorded in the governance context, read
+`open-code-scanning-alerts.json`, `open-secret-scanning-alerts.json`, and
+`scan-evidence.json`. Use only that directory for this run's scan evidence.
+
+The scan files are evidence objects, not raw alert arrays. They contain per-source
+`status`, `checked_at`, and `observed_at`; `count` and `alert_numbers` exist only
+after a complete successful read. Never infer zero from an absent count.
+Use alert numbers for references; never fetch or reproduce secret values.
+
+Before any clean/no-op decision, require both scan sources to be `available` with
+valid `observed_at` timestamps no more than 24 hours old (and not in the future).
+Missing, unavailable, partial, malformed or stale required evidence makes the audit
+**incomplete**, even when other signals are zero. Never call `noop` or describe the run as clean
+in that case. Call `report_incomplete` with the affected sources. Publish an
+incomplete discussion report identifying each affected source, status and
+timestamps, and mention the named human reviewer **@dsyme**.
+Reserve one of the two issue slots for this high-priority coverage gap, mentioning
+@dsyme and linking the report; if an open duplicate exists, link it in the report
+and still alert @dsyme there. Restrict only the clean-run decision, not source access.
+
+Only when coverage is complete and fresh, all commit/issue arrays and both scan
+counts are empty/zero, and this is not a forced full scan, call `noop`.
+
+### Maintainer retry and escalation
+
+@dsyme is the audit-maintainer review contact. Assign an audit-maintainer owner
+within two business days and target remediation within seven calendar days.
+For an affected source, check its GitHub scanning availability and the workflow
+credential's read access without logging tokens, API response bodies or raw errors.
+Do not silently expand permissions or substitute a personal credential. Once the
+underlying problem is resolved, a maintainer may rerun the audit to collect fresh,
+fully paginated evidence. A failed retry, partial response or evidence older than
+24 hours remains incomplete; escalate to @dsyme in the linked coverage issue and
+keep the clean-run decision restricted until both sources are verified fresh.
 
 ## Strategy
 

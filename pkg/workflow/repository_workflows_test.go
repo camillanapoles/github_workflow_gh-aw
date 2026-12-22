@@ -8,13 +8,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIssueTriageScheduledSafeOutputTargets(t *testing.T) {
 	t.Chdir(filepath.Join("..", ".."))
 	compiler := NewCompiler(WithVersion("integration"), WithWorkflowIdentifier("issue-triage-agent"), WithNoEmit(true))
-	compiler.SetQuiet(true)
+	compiler.quiet = true
 	data, err := compiler.ParseWorkflowFile(filepath.Join(".github", "workflows", "issue-triage-agent.md"))
 	require.NoError(t, err)
 	require.NotNil(t, data.SafeOutputs)
@@ -25,7 +26,7 @@ func TestIssueTriageScheduledSafeOutputTargets(t *testing.T) {
 	require.NotNil(t, data.SafeOutputs.AddComments.PullRequests)
 	require.False(t, *data.SafeOutputs.AddComments.PullRequests)
 
-	configJSON, err := generateSafeOutputsConfig(data)
+	configJSON, err := generateSafeOutputsConfig(data, nil)
 	require.NoError(t, err)
 	var config map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal([]byte(configJSON), &config))
@@ -43,21 +44,22 @@ func TestIssueTriageScheduledSafeOutputTargets(t *testing.T) {
 }
 
 func TestRepositoryWorkflowsCompileWithoutEmitting(t *testing.T) {
-	// Resolve remote imports from the checked-in repository cache, not pkg/workflow.
-	t.Chdir(filepath.Join("..", ".."))
-	sources, err := filepath.Glob(filepath.Join(".github", "workflows", "*.md"))
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	require.NoError(t, err)
+	sources, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.md"))
 	require.NoError(t, err)
 	require.NotEmpty(t, sources, "should discover repository agentic workflows")
 
 	for _, source := range sources {
 		name := strings.TrimSuffix(filepath.Base(source), ".md")
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			compiler := NewCompiler(
 				WithVersion("integration"),
 				WithWorkflowIdentifier(name),
 				WithNoEmit(true),
 			)
-			compiler.SetQuiet(true)
+			compiler.quiet = true
 
 			require.NoError(t, compiler.CompileWorkflow(source), "repository workflow should compile without emitting lock files")
 		})
@@ -66,46 +68,46 @@ func TestRepositoryWorkflowsCompileWithoutEmitting(t *testing.T) {
 
 func TestWindowsGrowerProbePermissions(t *testing.T) {
 	t.Chdir(filepath.Join("..", ".."))
-	compilers := make(map[string]*Compiler)
+	locks := make(map[string]string)
 	for _, name := range []string{"windows", "windows-grower"} {
 		compiler := NewCompiler(
 			WithVersion("integration"),
 			WithWorkflowIdentifier(name),
 			WithNoEmit(true),
 		)
-		compiler.SetQuiet(true)
-		require.NoError(t, compiler.CompileWorkflow(filepath.Join(".github", "workflows", name+".md")))
-		compilers[name] = compiler
+		compiler.quiet = true
+		path := filepath.Join(".github", "workflows", name+".md")
+		data, err := compiler.ParseWorkflowFile(path)
+		require.NoError(t, err)
+		locks[name], err = compiler.CompileToYAML(data, path)
+		require.NoError(t, err)
 	}
 
-	required := NewPermissions()
-	for _, job := range compilers["windows"].jobManager.GetAllJobs() {
-		required.Merge(NewPermissionsParser(job.Permissions).ToPermissions())
+	required := permissions.New()
+	for _, job := range lockJobs(t, locks["windows"]) {
+		if rawPermissions, ok := job["permissions"]; ok {
+			required.Merge(permissions.NewParserFromValue(rawPermissions).ToPermissions())
+		}
 	}
 	require.NotEmpty(t, required.RenderToYAML(), "the Windows callee must declare job permissions")
 
-	grower := compilers["windows-grower"].jobManager
-	probe, exists := grower.GetJob("windows_probe")
+	grower := lockJobs(t, locks["windows-grower"])
+	probe, exists := grower["windows_probe"]
 	require.True(t, exists)
-	require.Equal(t, "./.github/workflows/windows.lock.yml", probe.Uses)
-	require.Equal(t, []string{"activation"}, probe.Needs)
-	require.True(t, probe.SecretsInherit)
-	require.Equal(t, required.RenderToYAML(), probe.Permissions,
+	require.Equal(t, "./.github/workflows/windows.lock.yml", probe["uses"])
+	require.Equal(t, []string{"activation"}, parseNeedsField(probe["needs"]))
+	require.Equal(t, "inherit", probe["secrets"])
+	require.Equal(t, required.RenderToYAML(), permissions.NewParserFromValue(probe["permissions"]).ToPermissions().RenderToYAML(),
 		"the reusable caller must grant exactly the union of the callee's job permissions")
 
-	var rendered strings.Builder
-	grower.renderJobTo(&rendered, probe)
-	require.Contains(t, rendered.String(), "    "+required.RenderToYAML(),
-		"reusable calls must retain their job-scoped permissions in the emitted workflow")
-
-	agent, exists := grower.GetJob("agent")
+	agent, exists := grower["agent"]
 	require.True(t, exists)
-	agentPermissions := NewPermissionsParser(agent.Permissions).ToPermissions()
+	agentPermissions := permissions.NewParserFromValue(agent["permissions"]).ToPermissions()
 	require.Equal(t, map[PermissionScope]PermissionLevel{
 		PermissionActions:         PermissionRead,
 		PermissionContents:        PermissionRead,
 		PermissionCopilotRequests: PermissionWrite,
 		PermissionIssues:          PermissionRead,
-	}, agentPermissions.permissions,
+	}, agentPermissions.Permissions,
 		"probe permissions must not broaden the OpenAI-backed grower agent's token")
 }

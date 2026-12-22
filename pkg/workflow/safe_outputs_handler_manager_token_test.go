@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -193,11 +194,11 @@ func TestHandlerManagerGitHubTokenEnvVarForCrossRepo(t *testing.T) {
 			compiler := NewCompiler()
 
 			workflowData := &WorkflowData{
-				Name:        "test-workflow",
+				DisplayName: "test-workflow",
 				SafeOutputs: compiler.extractSafeOutputsConfig(tt.frontmatter),
 			}
 
-			steps, err := compiler.buildHandlerManagerStep(workflowData)
+			steps, err := compiler.standaloneSteps().buildHandlerManagerStep(workflowData)
 			require.NoError(t, err)
 			yamlStr := strings.Join(steps, "")
 
@@ -355,12 +356,12 @@ func TestHandlerManagerProjectGitHubTokenEnvVar(t *testing.T) {
 
 			// Parse frontmatter
 			workflowData := &WorkflowData{
-				Name:        "test-workflow",
+				DisplayName: "test-workflow",
 				SafeOutputs: compiler.extractSafeOutputsConfig(tt.frontmatter),
 			}
 
 			// Build the handler manager step
-			steps, err := compiler.buildHandlerManagerStep(workflowData)
+			steps, err := compiler.standaloneSteps().buildHandlerManagerStep(workflowData)
 			require.NoError(t, err)
 			yamlStr := strings.Join(steps, "")
 
@@ -396,9 +397,11 @@ func TestHandlerManagerGitHubTokenIsolationAcrossSafeOutputHandlers(t *testing.T
 		"create_project":               true,
 	}
 
-	handlerNames := make([]string, 0, len(handlerRegistry))
-	for handlerName := range handlerRegistry {
-		handlerNames = append(handlerNames, handlerName)
+	handlerNames := []string{safeoutputs.ReportIncompleteIssueHandlerName}
+	for name, canonical := range safeoutputs.KnownSafeOutputTools {
+		if name == canonical {
+			handlerNames = append(handlerNames, name)
+		}
 	}
 	sort.Strings(handlerNames)
 
@@ -411,11 +414,11 @@ func TestHandlerManagerGitHubTokenIsolationAcrossSafeOutputHandlers(t *testing.T
 
 			compiler := NewCompiler()
 			workflowData := &WorkflowData{
-				Name:        "test-workflow",
+				DisplayName: "test-workflow",
 				SafeOutputs: safeOutputs,
 			}
 
-			steps, err := compiler.buildHandlerManagerStep(workflowData)
+			steps, err := compiler.standaloneSteps().buildHandlerManagerStep(workflowData)
 			require.NoError(t, err)
 
 			yamlStr := strings.Join(steps, "")

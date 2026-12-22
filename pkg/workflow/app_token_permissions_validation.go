@@ -1,88 +1,48 @@
 package workflow
 
 import (
-	"errors"
 	"fmt"
-	"os"
+	"maps"
+	"strconv"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/console"
+	"github.com/github/gh-aw/pkg/workflow/actionrefs"
+	"github.com/github/gh-aw/pkg/workflow/apptoken"
 )
 
 type appTokenStepKey struct {
 	jobName, id, clientID, privateKey string
 }
 
-func validateRepoMemoryAppConfig(memory RepoMemoryEntry) error {
-	for _, config := range []struct {
-		field string
-		app   *GitHubAppConfig
-	}{
-		{"github-app", memory.GitHubApp},
-		{"github-app-read", memory.GitHubAppRead},
-		{"github-app-write", memory.GitHubAppWrite},
-	} {
-		if config.app == nil {
-			continue
-		}
-		if !config.app.IgnoreIfMissing && !config.app.hasRequiredCredentials() {
-			return fmt.Errorf("tools.repo-memory.%s requires client-id (or app-id) and private-key; configure both credentials or set ignore-if-missing: true", config.field)
-		}
-		if len(config.app.Permissions) > 0 {
-			return fmt.Errorf("tools.repo-memory.%s does not support permissions; repo-memory requests only contents permission", config.field)
-		}
-	}
-	return nil
-}
+type appTokenOrigins map[appTokenStepKey]bool
 
-func validateRepoMemoryAppTarget(memory RepoMemoryEntry) error {
-	if (memory.githubApp(PermissionRead) == nil && memory.githubApp(PermissionWrite) == nil) || memory.TargetRepo == "" {
-		return nil
-	}
-	if !strings.Contains(memory.TargetRepo, "${{") {
-		if !repoMemoryTargetPattern.MatchString(memory.TargetRepo) {
-			return errors.New("tools.repo-memory.target-repo must use owner/repo format when github-app is configured")
-		}
-		return nil
-	}
-	for _, app := range []*GitHubAppConfig{memory.githubApp(PermissionRead), memory.githubApp(PermissionWrite)} {
-		if app == nil {
-			continue
-		}
-		if app.Owner != "" && !repoMemoryTargetPartPattern.MatchString(app.Owner) {
-			return errors.New("tools.repo-memory.github-app.owner must be a literal owner for expression target-repo authorization")
-		}
-		for _, repository := range app.Repositories {
-			if !repoMemoryTargetPartPattern.MatchString(repository) {
-				return errors.New("tools.repo-memory.github-app.repositories must contain literal repository names for expression target-repo authorization")
-			}
-		}
-	}
-	return nil
-}
-
-func (c *Compiler) hasGeneratedWildcardAppTokenStep(jobName string, step, with map[string]any, seen map[appTokenStepKey]bool) bool {
+func (origins appTokenOrigins) consume(jobName string, step, with map[string]any) bool {
 	id, ok := step["id"].(string)
 	if !ok {
 		return false
 	}
-	clientID, ok := with["client-id"].(string)
-	if !ok {
-		return false
+	clientID, _ := with["client-id"].(string)
+	// The YAML reader decodes an unquoted decimal App ID as an unsigned integer.
+	if number, ok := with["client-id"].(uint64); ok {
+		clientID = strconv.FormatUint(number, 10)
 	}
-	privateKey, ok := with["private-key"].(string)
-	if !ok {
-		return false
+	var privateKey string
+	if raw, present := with["private-key"]; present {
+		privateKey, ok = raw.(string)
+		if !ok || privateKey == "" {
+			return false
+		}
 	}
 	key := appTokenStepKey{jobName: jobName, id: id, clientID: clientID, privateKey: privateKey}
-	if id == "" || clientID == "" || privateKey == "" || !c.wildcardAppTokenSteps[key] || seen[key] {
+	if id == "" || clientID == "" || !origins[key] {
 		return false
 	}
-	seen[key] = true
+	delete(origins, key)
 	return true
 }
 
-func (c *Compiler) recordGeneratedWildcardAppTokenStep(jobName string, app *GitHubAppConfig, stepID string) {
+func (origins *appTokenOrigins) record(jobName string, app *GitHubAppConfig, stepID string) {
 	if jobName == "" || app == nil || len(app.Repositories) != 1 {
 		return
 	}
@@ -91,15 +51,44 @@ func (c *Compiler) recordGeneratedWildcardAppTokenStep(jobName string, app *GitH
 			return
 		}
 	}
-	if c.wildcardAppTokenSteps == nil {
-		c.wildcardAppTokenSteps = make(map[appTokenStepKey]bool)
+	if *origins == nil {
+		*origins = make(appTokenOrigins)
 	}
-	c.wildcardAppTokenSteps[appTokenStepKey{jobName: jobName, id: stepID, clientID: app.AppID, privateKey: app.PrivateKey}] = true
+	(*origins)[appTokenStepKey{jobName: jobName, id: stepID, clientID: app.AppID, privateKey: app.PrivateKey}] = true
 }
 
-func (c *Compiler) buildGitHubAppTokenMintStepForJob(jobName string, app *GitHubAppConfig, permissions *Permissions, fallbackRepoExpr string, ownerSourceRepository string, stepName string, stepID string, conditions ...string) []string {
-	steps := c.buildGitHubAppTokenMintStepWithMeta(app, permissions, fallbackRepoExpr, ownerSourceRepository, stepName, stepID, conditions...)
-	c.recordGeneratedWildcardAppTokenStep(jobName, app, stepID)
+func (origins *appTokenOrigins) merge(other appTokenOrigins) {
+	if *origins == nil {
+		*origins = other
+		return
+	}
+	maps.Copy(*origins, other)
+}
+
+type jobActionRefs struct {
+	actionrefs.References
+	federatedPin func() string // Must match the build's pin used by wireCreateTokenJobs.
+}
+
+func (c *compilation) jobRefs() jobActionRefs {
+	return jobActionRefs{References: c.references().generated, federatedPin: c.federatedAppTokenPin}
+}
+
+func (refs jobActionRefs) mint(origins *appTokenOrigins, job string, app *GitHubAppConfig, perms *Permissions, opts appTokenMintOptions) []string {
+	steps := apptoken.Render(app, perms, opts.mintOptions(), refs.federatedPin)
+	origins.record(job, app, opts.id)
+	return steps
+}
+
+func (c *compilation) buildGitHubAppTokenMintStepForJob(jobName string, app *GitHubAppConfig, permissions *Permissions, fallbackRepoExpr string, ownerSourceRepository string, stepName string, stepID string, conditions ...string) []string {
+	return c.buildAppTokenMintForJob(jobName, app, permissions, appTokenMintOptions{
+		name: stepName, id: stepID, fallbackRepoExpr: fallbackRepoExpr, ownerSourceRepository: ownerSourceRepository, conditions: conditions,
+	})
+}
+
+func (c *compilation) buildAppTokenMintForJob(jobName string, app *GitHubAppConfig, permissions *Permissions, opts appTokenMintOptions) []string {
+	steps := c.renderAppTokenMint(app, permissions, opts)
+	c.compileState.wildcardAppTokenSteps.record(jobName, app, opts.id)
 	return steps
 }
 
@@ -154,12 +143,13 @@ func hasAppTokenRevocation(with map[string]any) bool {
 
 // validateAppTokenPermissions checks the compiled jobs, including imported and
 // compiler-generated steps, for scope and mandatory gateway token cleanup.
-func (c *Compiler) validateAppTokenPermissions(workflow map[string]any, strict bool, requireRevocation bool) error {
+func (c *compilerInputs) validateAppTokenPermissions(workflow map[string]any, strict bool, requireRevocation bool, generated appTokenOrigins) error {
 	jobs, ok := workflow["jobs"].(map[string]any)
 	if !ok {
 		return nil
 	}
-	seenGeneratedWildcardSteps := make(map[appTokenStepKey]bool)
+	// An authored lookalike cannot reuse a generated step's exemption.
+	origins := maps.Clone(generated)
 	for jobName, jobValue := range jobs {
 		job, ok := jobValue.(map[string]any)
 		if !ok {
@@ -188,13 +178,12 @@ func (c *Compiler) validateAppTokenPermissions(workflow map[string]any, strict b
 			if requireRevocation && !hasAppTokenRevocation(with) {
 				return fmt.Errorf("gateway-dispatch requires actions/create-github-app-token in job %q to revoke its token; remove skip-token-revoke or set it to false", jobName)
 			}
-			if !hasExplicitAppTokenRepositories(with) && !c.hasGeneratedWildcardAppTokenStep(jobName, step, with, seenGeneratedWildcardSteps) {
+			if !hasExplicitAppTokenRepositories(with) && !origins.consume(jobName, step, with) {
 				msg := fmt.Sprintf("actions/create-github-app-token in job %q has no explicit repositories input; add repositories: ${{ github.repository }} to scope the token to the current repository", jobName)
 				if strict {
 					return fmt.Errorf("strict mode: %s", msg)
 				}
-				fmt.Fprintln(os.Stderr, console.FormatWarningMessage(msg))
-				c.IncrementWarningCount()
+				c.emitCountedWarning(console.FormatWarningMessage(msg))
 			}
 			if hasExplicitAppTokenPermission(with) {
 				continue
@@ -207,8 +196,7 @@ func (c *Compiler) validateAppTokenPermissions(workflow map[string]any, strict b
 			if strict {
 				return fmt.Errorf("strict mode: %s", msg)
 			}
-			fmt.Fprintln(os.Stderr, console.FormatWarningMessage(msg))
-			c.IncrementWarningCount()
+			c.emitCountedWarning(console.FormatWarningMessage(msg))
 		}
 	}
 	return nil

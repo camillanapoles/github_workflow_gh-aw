@@ -24,8 +24,6 @@ jobs:
   agent:
     timeout-minutes: 10
 max-ai-credits: 50
-features:
-  gh-aw-detection: false
 engine:
   id: agy
   env:
@@ -46,7 +44,7 @@ safe-outputs:
   timeout-minutes: 2
   noop:
     report-as-issue: false
-  missing-tool:
+  report-missing-tool:
     create-issue: false
 imports:
   - shared/agy-conformance.md

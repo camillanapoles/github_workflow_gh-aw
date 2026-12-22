@@ -29,6 +29,49 @@ func TestInitAutoMergeRequiresPR(t *testing.T) {
 	require.ErrorContains(t, InitRepository(InitOptions{AutoMerge: true}), "--auto-merge requires --create-pull-request")
 }
 
+func TestInitCommandNoGitattributes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		skip     bool
+		existing bool
+	}{
+		{name: "default"},
+		{name: "skip missing", skip: true},
+		{name: "skip existing", skip: true, existing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			chdirForTest(t, dir)
+			require.NoError(t, exec.Command("git", "init").Run())
+			t.Setenv("CI", "true")
+			path := filepath.Join(dir, ".gitattributes")
+			if tc.existing {
+				require.NoError(t, os.WriteFile(path, []byte("existing\n"), 0o644))
+			}
+			cmd := NewInitCommand()
+			args := []string{"--no-skill", "--no-agent", "--no-mcp"}
+			if tc.skip {
+				args = append(args, "--no-gitattributes")
+			}
+			cmd.SetArgs(args)
+			require.NoError(t, cmd.Execute())
+			switch {
+			case tc.existing:
+				content, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.Equal(t, "existing\n", string(content))
+			case tc.skip:
+				require.NoFileExists(t, path)
+			default:
+				content, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.Contains(t, string(content), ".lock.yml")
+			}
+			require.FileExists(t, filepath.Join(dir, ".vscode", "settings.json"))
+		})
+	}
+}
+
 func TestInitCommandAutoMergePropagation(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -266,7 +309,7 @@ func TestInitCommandHelp(t *testing.T) {
 	}
 
 	if !strings.Contains(helpText, ".github/agents/agentic-workflows.md") {
-		t.Error("Expected help text to mention the Agentic Workflows custom agent")
+		t.Error("Expected help text to mention removal of the legacy agent")
 	}
 
 	if !strings.Contains(helpText, ".github/skills/agentic-workflows/SKILL.md") {
@@ -280,6 +323,13 @@ func TestInitCommandHelp(t *testing.T) {
 	if !strings.Contains(helpText, "non-interactive repository setup") {
 		t.Error("Expected help text to mention non-interactive setup")
 	}
+
+	exampleStart := strings.Index(cmd.Example, "gh aw add ")
+	require.NotEqual(t, -1, exampleStart)
+	fields := strings.Fields(cmd.Example[exampleStart:])
+	require.GreaterOrEqual(t, len(fields), 4)
+	_, err := parseWorkflowSpec(fields[3])
+	require.NoError(t, err)
 
 	if strings.Contains(helpText, "Usage:") {
 		t.Error("Expected init long help text to not embed a Usage section")
@@ -368,12 +418,8 @@ func TestInitCommandRequiresCopilotEngineForCopilotArtifacts(t *testing.T) {
 		t.Fatalf("init --engine copilot failed: %v", err)
 	}
 
-	agentContent, err := os.ReadFile(agentPath)
-	if err != nil {
-		t.Fatalf("Expected Agentic Workflows custom agent file to be created at %s: %v", agentPath, err)
-	}
-	if !strings.Contains(string(agentContent), "name: Agentic Workflows") {
-		t.Error("Expected Agentic Workflows custom agent file to use the Agentic Workflows name")
+	if _, err := os.Stat(agentPath); !os.IsNotExist(err) {
+		t.Errorf("Expected legacy custom agent to remain absent with --engine copilot, got err=%v", err)
 	}
 	if _, err := os.Stat(filepath.Join(".github", "skills", "agentic-workflows", "SKILL.md")); err != nil {
 		t.Errorf("Expected dispatcher skill file with --engine copilot: %v", err)
@@ -453,20 +499,7 @@ func TestInitRepositoryBasic(t *testing.T) {
 		t.Errorf("Expected dispatcher skill file to be created at %s", skillPath)
 	}
 
-	agentPath := filepath.Join(".github", "agents", "agentic-workflows.md")
-	agentContent, err := os.ReadFile(agentPath)
-	if err != nil {
-		t.Fatalf("Expected Agentic Workflows custom agent file to be created at %s: %v", agentPath, err)
-	}
-	if !strings.Contains(string(agentContent), "name: Agentic Workflows") {
-		t.Error("Expected Agentic Workflows custom agent file to use the Agentic Workflows name")
-	}
-	if !strings.Contains(string(agentContent), ".github/aw/create-agentic-workflow.md") {
-		t.Error("Expected Agentic Workflows custom agent file to include routing instructions")
-	}
-	if strings.Contains(string(agentContent), ".github/skills/agentic-workflows/SKILL.md") {
-		t.Error("Expected Agentic Workflows custom agent file to avoid skill cross-references")
-	}
+	assert.NoFileExists(t, filepath.Join(".github", "agents", "agentic-workflows.md"))
 }
 
 func TestInitRepositoryWithMCP(t *testing.T) {
@@ -561,9 +594,7 @@ func TestInitRepositoryWithNoMCP(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(".github", "skills", "agentic-workflows", "SKILL.md")); os.IsNotExist(err) {
 		t.Error("Expected dispatcher skill file to still be created with --no-mcp flag")
 	}
-	if _, err := os.Stat(filepath.Join(".github", "agents", "agentic-workflows.md")); os.IsNotExist(err) {
-		t.Error("Expected Agentic Workflows custom agent file to still be created with --no-mcp flag")
-	}
+	assert.NoFileExists(t, filepath.Join(".github", "agents", "agentic-workflows.md"))
 }
 
 func TestInitRepositoryWithNoSkill(t *testing.T) {
@@ -596,9 +627,7 @@ func TestInitRepositoryWithNoSkill(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(".github", "skills", "agentic-workflows", "SKILL.md")); err == nil {
 		t.Error("Expected dispatcher skill file to NOT be created with skill disabled")
 	}
-	if _, err := os.Stat(filepath.Join(".github", "agents", "agentic-workflows.md")); os.IsNotExist(err) {
-		t.Error("Expected Agentic Workflows custom agent file to still be created with skill disabled")
-	}
+	assert.NoFileExists(t, filepath.Join(".github", "agents", "agentic-workflows.md"))
 }
 
 func TestInitRepositoryWithNoAgent(t *testing.T) {
@@ -723,6 +752,76 @@ func TestInitRepositoryRemovesLegacyDispatcherAgentFile(t *testing.T) {
 	if _, err := os.Stat(skillPath); os.IsNotExist(err) {
 		t.Fatalf("Expected dispatcher skill file to be created at %s", skillPath)
 	}
+}
+
+func TestInitCommandRetiresDispatcherAgents(t *testing.T) {
+	withMockAWMarkdownFileList(t, []string{"create-agentic-workflow.md"}, nil)
+
+	for _, tt := range []struct {
+		name string
+		args []string
+	}{
+		{name: "default"},
+		{name: "copilot", args: []string{"--engine", "copilot"}},
+		{name: "claude", args: []string{"--engine", "claude"}},
+		{name: "opt-outs", args: []string{"--engine", "copilot", "--no-skill", "--no-agent"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			chdirForTest(t, dir)
+			t.Setenv("CI", "true")
+			require.NoError(t, exec.Command("git", "init", "--quiet").Run())
+
+			agentsDir := filepath.Join(dir, ".github", "agents")
+			require.NoError(t, os.MkdirAll(agentsDir, 0o755))
+			for _, name := range []string{"agentic-workflows.md", "agentic-workflows.agent.md", "other-agent.md"} {
+				require.NoError(t, os.WriteFile(filepath.Join(agentsDir, name), []byte("existing agent\n"), 0o644))
+			}
+
+			for range 2 {
+				cmd := NewInitCommand()
+				cmd.SetArgs(append([]string{"--no-mcp"}, tt.args...))
+				require.NoError(t, cmd.Execute())
+				assert.NoFileExists(t, filepath.Join(agentsDir, "agentic-workflows.md"))
+				assert.NoFileExists(t, filepath.Join(agentsDir, "agentic-workflows.agent.md"))
+				content, err := os.ReadFile(filepath.Join(agentsDir, "other-agent.md"))
+				require.NoError(t, err)
+				assert.Equal(t, "existing agent\n", string(content))
+			}
+		})
+	}
+}
+
+func TestInitCommandReportsLegacyAgentRemovalFailure(t *testing.T) {
+	dir := t.TempDir()
+	chdirForTest(t, dir)
+	t.Setenv("CI", "true")
+	require.NoError(t, exec.Command("git", "init", "--quiet").Run())
+	agentPath := filepath.Join(dir, ".github", "agents", "agentic-workflows.md")
+	require.NoError(t, os.MkdirAll(agentPath, 0o755))
+
+	cmd := NewInitCommand()
+	cmd.SetArgs([]string{"--no-mcp", "--no-skill"})
+	require.ErrorContains(t, cmd.Execute(), "failed to remove legacy agent")
+	assert.DirExists(t, agentPath)
+}
+
+func TestInitCommandRejectsLegacyAgentOutsideRepository(t *testing.T) {
+	dir := t.TempDir()
+	chdirForTest(t, dir)
+	t.Setenv("CI", "true")
+	require.NoError(t, exec.Command("git", "init", "--quiet").Run())
+
+	outside := t.TempDir()
+	outsideAgent := filepath.Join(outside, "agentic-workflows.md")
+	require.NoError(t, os.WriteFile(outsideAgent, []byte("outside\n"), 0o644))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, ".github"), 0o755))
+	require.NoError(t, os.Symlink(outside, filepath.Join(dir, ".github", "agents")))
+
+	cmd := NewInitCommand()
+	cmd.SetArgs([]string{"--no-mcp", "--no-skill"})
+	require.ErrorContains(t, cmd.Execute(), "failed to inspect legacy agent")
+	assert.FileExists(t, outsideAgent)
 }
 
 func TestInitRepositoryWithMCPBackwardCompatibility(t *testing.T) {

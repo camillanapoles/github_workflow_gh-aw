@@ -55,7 +55,7 @@ tools:
   playwright:
 runtimes:
   go:
-    version: "1.27.4"
+    version: "1.27.5"
 safe-outputs:
     allowed-domains: [default-safe-outputs]
     add-comment:
@@ -67,7 +67,7 @@ safe-outputs:
       group: true
       close-older-issues: true
       close-older-key: "smoke-copilot-arm"
-      labels: [automation, testing]
+      labels: [automation, testing, "backlog:smoke-tests"]
     create-discussion:
       category: announcements
       labels: [ai-generated]
@@ -122,8 +122,6 @@ safe-outputs:
       run-success: "[{workflow_name}]({run_url}) ARM64 smoke test completed successfully."
       run-failure: "[{workflow_name}]({run_url}) ARM64 smoke test {status}. Check the logs for details."
 timeout-minutes: 15
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf

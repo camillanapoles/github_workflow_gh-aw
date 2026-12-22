@@ -105,6 +105,71 @@ function emptyHistoryDiagnostics() {
   return global.core.info.mock.calls.filter(([message]) => message.startsWith(prefix)).map(([message]) => JSON.parse(message.slice(prefix.length)));
 }
 
+describe("concurrent daily AIC resolution", () => {
+  it("uses at most five workers and retains listing order despite out-of-order completion", async () => {
+    const f = fixture(Array.from({ length: 7 }, (_, index) => run(index + 1)));
+    const second = Promise.withResolvers();
+    const others = Promise.withResolvers();
+    f.getRunAIC.mockImplementation(async (_client, id) => {
+      if (id === 2) await second.promise;
+      else if (id <= 5) await others.promise;
+      return id;
+    });
+
+    const pending = scanDailyAIC(f);
+    await vi.waitFor(() => expect(f.getRunAIC).toHaveBeenCalledTimes(5));
+    second.resolve();
+    await vi.waitFor(() => expect(f.getRunAIC).toHaveBeenCalledTimes(7));
+    // Runs 1, 3, 4 and 5 are still blocked. Only worker 2 can take on more work.
+    others.resolve();
+    expect((await pending).countedRuns.map(({ id }) => id)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect([...readScanCache(fs.readFileSync(cachePath, "utf8"), repository, 7, now).keys()][0]).toBe(2);
+  });
+
+  it.each(["quota", "headerless quota", "fatal"])("stops scheduling on a %s error and persists in-flight successes", async kind => {
+    const f = fixture(Array.from({ length: 7 }, (_, index) => run(index + 1)));
+    const fail = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const propagate = Promise.withResolvers();
+    f.getRunAIC.mockImplementation(async (_client, id) => {
+      if (id === 1) {
+        await fail.promise;
+        if (kind === "fatal") throw apiError(404, {}, "required evidence not found");
+        try {
+          await f.budget.request(async () => {
+            if (kind === "headerless quota") throw apiError(403, {}, "API rate limit exceeded for installation");
+            return { ...response({}), headers: { "x-ratelimit-remaining": "100" } };
+          });
+        } catch (error) {
+          // Other workers must stop taking runs even before this error reaches the pool.
+          await propagate.promise;
+          throw error;
+        }
+      }
+      await finish.promise;
+      return id;
+    });
+
+    const pending = scanDailyAIC(f);
+    const rejected = expect(pending).rejects.toThrow(kind === "fatal" ? "required evidence not found" : kind === "quota" ? "preserve GitHub API quota" : "API rate limit exceeded for installation");
+    await vi.waitFor(() => expect(f.getRunAIC).toHaveBeenCalledTimes(5));
+    fail.resolve();
+    await new Promise(setImmediate);
+    if (kind !== "fatal") {
+      const read = vi.fn(async () => response({}));
+      await expect(f.budget.request(read)).rejects.toBe(f.budget.quotaStop);
+      expect(read).not.toHaveBeenCalled();
+    }
+    finish.resolve();
+    await new Promise(setImmediate);
+    propagate.resolve();
+    await rejected;
+    expect(f.getRunAIC.mock.calls.map(([, id]) => id)).toEqual([1, 2, 3, 4, 5]);
+    const saved = readScanCache(fs.readFileSync(cachePath, "utf8"), repository, 7, now);
+    expect([...saved.keys()].sort()).toEqual([2, 3, 4, 5]);
+  });
+});
+
 describe("empty daily AIC history", () => {
   it.each(["restored observations", "unfiltered history"])("fails activation with unknown usage when %s contradict an empty listing", async evidence => {
     const f = fixture([]);
@@ -335,7 +400,15 @@ describe("complete daily AIC phase recovery", () => {
       sourceRunCount: 3,
       lookupMode: "workflow_id",
     });
-    f.getRunAIC.mockResolvedValueOnce(2).mockRejectedValueOnce(quotaFailure()).mockResolvedValueOnce(4).mockResolvedValueOnce(6);
+    f.getRunAIC
+      .mockResolvedValueOnce(2)
+      .mockImplementationOnce(() =>
+        f.budget.request(async () => {
+          throw quotaFailure();
+        })
+      )
+      .mockResolvedValueOnce(4)
+      .mockResolvedValueOnce(6);
     const result = await scanDailyAIC({ ...f, recovery });
     expect(recovery.sleep).toHaveBeenCalledOnce();
     expect(f.github.rest.actions.getWorkflowRun).toHaveBeenCalledTimes(2);
@@ -432,7 +505,7 @@ describe("complete daily AIC phase recovery", () => {
     };
     await restore(cachePath);
     expect(global.github.rest.actions.listWorkflowRuns).toHaveBeenCalledOnce();
-    expect(global.github.rest.actions.listWorkflowRuns).toHaveBeenCalledWith(expect.objectContaining({ per_page: 10 }));
+    expect(global.github.rest.actions.listWorkflowRuns).toHaveBeenCalledWith(expect.objectContaining({ per_page: 50 }));
     expect(listWorkflowRunArtifacts).toHaveBeenCalledTimes(2);
     expect(listWorkflowRunArtifacts.mock.calls.map(([params]) => params.run_id)).toEqual([0, 1]);
     expect(fs.existsSync(cachePath)).toBe(false);
@@ -979,10 +1052,10 @@ describe("complete daily AIC scan observations", () => {
   });
 
   it.each([401, 403, 404, 429])("never estimates or continues historical accounting after HTTP %i", async status => {
-    const f = fixture([run(1), run(2)]);
+    const f = fixture(Array.from({ length: 7 }, (_, index) => run(index + 1)));
     f.getRunAIC.mockRejectedValue(apiError(status, {}, "denied"));
     await expect(scanDailyAIC(f)).rejects.toMatchObject({ status });
-    expect(f.getRunAIC).toHaveBeenCalledOnce();
+    expect(f.getRunAIC).toHaveBeenCalledTimes(5);
     expect(global.core.warning).not.toHaveBeenCalled();
   });
 
@@ -992,7 +1065,7 @@ describe("complete daily AIC scan observations", () => {
     const headers = kind === "reserve" ? { "x-ratelimit-remaining": "100" } : { "retry-after": "120" };
     f.github.rest.actions.listJobsForWorkflowRun.mockRejectedValue(apiError(502, headers, "Server Error"));
     await expect(scanDailyAIC(f)).rejects.toMatchObject({ status: 502 });
-    expect(f.github.rest.actions.listJobsForWorkflowRun).toHaveBeenCalledOnce();
+    expect(f.github.rest.actions.listJobsForWorkflowRun).toHaveBeenCalledTimes(2);
     expect(global.core.warning).not.toHaveBeenCalled();
   });
 
@@ -1085,13 +1158,13 @@ describe("complete daily AIC scan observations", () => {
     }
   });
 
-  it.each([401, 403, 404, 429])("stops after the first %i failure and persists only resolved observations", async status => {
+  it.each([401, 403, 404, 429])("fails closed on HTTP %i and persists successful in-flight observations", async status => {
     const f = fixture();
     f.getRunAIC.mockResolvedValueOnce(2).mockRejectedValueOnce(apiError(status, {}, "synthetic failure"));
     await expect(scanDailyAIC(f)).rejects.toMatchObject({ status });
-    expect(f.getRunAIC).toHaveBeenCalledTimes(2);
+    expect(f.getRunAIC).toHaveBeenCalledTimes(3);
     const saved = readScanCache(fs.readFileSync(cachePath, "utf8"), repository, 7, now);
-    expect([...saved.keys()]).toEqual([1]);
+    expect([...saved.keys()].sort()).toEqual([1, 3]);
   });
 
   it("refuses a truncated listing and never inspects its incomplete candidate set", async () => {
@@ -1412,7 +1485,10 @@ describe("trusted artifact fallback without writable Actions cache", () => {
     const current = { workflow_id: 7, path: ".github/workflows/example.yml" };
     const producer = { ...current, id: 50, event: "push", head_branch: "main", repository: { full_name: repository }, head_repository: { full_name: repository } };
     const listWorkflowRunsForRepo = vi.fn(async ({ page }) =>
-      response({ workflow_runs: page === 1 ? Array.from({ length: 100 }, (_, id) => ({ ...producer, id: id + 100, path: "other.yml" })) : [{ ...producer, id: 51, workflow_id: 8 }, { ...producer, id: 52, head_branch: "topic" }, producer] })
+      response({
+        workflow_runs:
+          page === 1 ? Array.from({ length: 100 }, (_, id) => ({ ...producer, id: id + 100, conclusion: "skipped", run_attempt: 1 })) : [{ ...producer, id: 51, workflow_id: 8 }, { ...producer, id: 52, head_branch: "topic" }, producer],
+      })
     );
     const listWorkflowRunArtifacts = vi.fn(async () => response({ artifacts: [{ id: 100, name: "aic-usage-scan-v2", expired: false }] }));
     global.context = { repo: { owner: "example", repo: "project" }, runId: 99, payload: { repository: { default_branch: "main" } } };
@@ -1434,7 +1510,7 @@ describe("trusted artifact fallback without writable Actions cache", () => {
       return { downloadPath: options.path };
     });
     await restore(cachePath, { createArtifactClient: () => ({ downloadArtifact }) });
-    expect(global.github.rest.actions.listWorkflowRuns).toHaveBeenCalledWith({ owner: "example", repo: "project", workflow_id: 7, status: "completed", created: ">=2025-02-01T12:00:00.000Z", per_page: 10 });
+    expect(global.github.rest.actions.listWorkflowRuns).toHaveBeenCalledWith({ owner: "example", repo: "project", workflow_id: 7, status: "completed", created: ">=2025-02-01T12:00:00.000Z", per_page: 50 });
     expect(listWorkflowRunsForRepo).toHaveBeenCalledTimes(2);
     expect(global.core.info).toHaveBeenCalledWith('[daily-aic-cache] Evaluated repository history page: {"page":1,"listedRuns":100,"trustedCandidates":0}');
     expect(global.core.info).toHaveBeenCalledWith('[daily-aic-cache] Evaluated repository history page: {"page":2,"listedRuns":3,"trustedCandidates":1}');
@@ -1581,7 +1657,7 @@ describe("trusted artifact fallback without writable Actions cache", () => {
     // An old prefix cache may exist; it does not suppress the verified artifact.
     writeEntries([{ run_id: 1, aic: 1 }]);
     await restore(cachePath, { createArtifactClient: () => ({ downloadArtifact }) });
-    expect(global.github.rest.actions.listWorkflowRuns).toHaveBeenCalledWith({ owner: "example", repo: "project", workflow_id: 7, status: "completed", created: ">=2025-02-01T12:00:00.000Z", per_page: 10 });
+    expect(global.github.rest.actions.listWorkflowRuns).toHaveBeenCalledWith({ owner: "example", repo: "project", workflow_id: 7, status: "completed", created: ">=2025-02-01T12:00:00.000Z", per_page: 50 });
     expect(global.github.rest.actions.listWorkflowRunArtifacts).toHaveBeenCalledOnce();
     expect(global.github.rest.actions.listWorkflowRunArtifacts).toHaveBeenCalledWith({ owner: "example", repo: "project", run_id: 50, per_page: 100 });
     expect(global.core.info).toHaveBeenCalledWith(expect.stringContaining("Querying workflow-specific run history"));
@@ -1641,7 +1717,82 @@ describe("trusted artifact fallback without writable Actions cache", () => {
     expect(isTrustedProducer({ ...producer, event: "workflow_dispatch" }, current, repository, "main")).toBe(true);
   });
 
-  it.each(["issues", "issue_comment"])("requires complete default-branch provenance for %s producers", event => {
+  it.each(["workflow", "repository"])("restores a skipped workflow_run rerun behind 30 skipped first attempts using %s history", async historySource => {
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const current = { workflow_id: 7, path: ".github/workflows/example.yml", event: "workflow_run" };
+    const producer = { ...current, id: 50, conclusion: "skipped", run_attempt: 2, repository: { full_name: repository }, head_repository: { full_name: repository }, head_branch: "main" };
+    const skipped = Array.from({ length: 30 }, (_, index) => ({ ...producer, id: 80 - index, run_attempt: 1 }));
+    const history = [...skipped, producer, { ...producer, id: 49 }];
+    const listWorkflowRuns = vi.fn(async ({ per_page }) => {
+      if (historySource === "repository") throw apiError(404);
+      return response({ workflow_runs: history.slice(0, per_page) });
+    });
+    const listWorkflowRunsForRepo = vi.fn(async () => response({ workflow_runs: history }));
+    const listWorkflowRunArtifacts = vi.fn(async ({ run_id }) => response({ artifacts: run_id === producer.id ? [{ id: 100, name: "aic-usage-scan-v2", expired: false }] : [] }));
+    global.context = { repo: { owner: "example", repo: "project" }, runId: 99, payload: { repository: { default_branch: "main" } } };
+    global.github = {
+      auth: async () => ({ token: "synthetic" }),
+      rest: {
+        actions: { getWorkflowRun: async () => response(current), listWorkflowRuns, listWorkflowRunsForRepo, listWorkflowRunArtifacts },
+      },
+    };
+    const downloadArtifact = vi.fn(async (_id, options) => {
+      const entries = [1, 2, 4].map(id => scanCacheEntry(run(id), 100, repository, 7, now));
+      fs.writeFileSync(path.join(options.path, path.basename(AIC_SCAN_CACHE_FILE_PATH)), entries.map(entry => JSON.stringify(entry)).join("\n"));
+      return { downloadPath: options.path };
+    });
+
+    await restore(cachePath, { createArtifactClient: () => ({ downloadArtifact }) });
+
+    expect(listWorkflowRunArtifacts).toHaveBeenCalledExactlyOnceWith({ owner: "example", repo: "project", run_id: producer.id, per_page: 100 });
+    expect(listWorkflowRuns).toHaveBeenCalledOnce();
+    expect(listWorkflowRuns).toHaveBeenCalledWith(expect.objectContaining({ per_page: 50 }));
+    expect(listWorkflowRunsForRepo).toHaveBeenCalledTimes(historySource === "repository" ? 1 : 0);
+    expect(downloadArtifact).toHaveBeenCalledOnce();
+    const f = fixture([run(1), run(2, { run_attempt: 2 }), run(3), run(4, { updated_at: new Date(now).toISOString() })]);
+    const result = await scanDailyAIC(f);
+    expect(result.cacheHits).toBe(1);
+    expect(result.countedRuns).toMatchObject([
+      { id: 1, aic: 100 },
+      { id: 2, aic: 0 },
+      { id: 3, aic: 6 },
+      { id: 4, aic: 8 },
+    ]);
+    expect(f.getRunAIC).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["workflow", "repository"])("bounds skipped rerun and unknown-attempt artifact lookups using %s history", async historySource => {
+    const current = { workflow_id: 7, path: ".github/workflows/example.yml", event: "workflow_run" };
+    const producer = { ...current, conclusion: "skipped", repository: { full_name: repository }, head_repository: { full_name: repository }, head_branch: "main" };
+    const history = [
+      { ...producer, id: 50 },
+      { ...producer, id: 51, run_attempt: 2 },
+      { ...producer, id: 52, run_attempt: 3 },
+    ];
+    const listWorkflowRunArtifacts = vi.fn(async () => response({ artifacts: [] }));
+    global.context = { repo: { owner: "example", repo: "project" }, runId: 99, payload: { repository: { default_branch: "main" } } };
+    global.github = {
+      auth: async () => ({ token: "synthetic" }),
+      rest: {
+        actions: {
+          getWorkflowRun: async () => response(current),
+          listWorkflowRuns: async () => {
+            if (historySource === "repository") throw apiError(404);
+            return response({ workflow_runs: history });
+          },
+          listWorkflowRunsForRepo: async () => response({ workflow_runs: history }),
+          listWorkflowRunArtifacts,
+        },
+      },
+    };
+
+    await restore(cachePath);
+
+    expect(listWorkflowRunArtifacts.mock.calls.map(([params]) => params.run_id)).toEqual([50, 51]);
+    expect(fs.existsSync(cachePath)).toBe(false);
+  });
+
+  it.each(["issues", "issue_comment", "workflow_run"])("requires complete default-branch provenance for %s producers", event => {
     const current = { workflow_id: 7, path: ".github/workflows/example.yml" };
     const producer = { ...current, event, repository: { full_name: repository }, head_repository: { full_name: repository }, head_branch: "main" };
     expect(isTrustedProducer(producer, current, repository, "main")).toBe(true);

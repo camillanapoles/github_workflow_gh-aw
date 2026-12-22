@@ -38,6 +38,7 @@ import (
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
 
 var templateValidationLog = logger.New("workflow:template_validation")
@@ -105,13 +106,12 @@ func validateNoIncludesInTemplateRegions(markdown string) error {
 		regionContent := match[1]
 
 		// Check for import directives in this region
-		lines := strings.Split(regionContent, "\n")
-		for lineNum, line := range lines {
+		for line := range strings.SplitSeq(regionContent, "\n") {
 			// Trim leading/trailing whitespace before checking
 			trimmedLine := strings.TrimSpace(line)
 			directive := parser.ParseImportDirective(trimmedLine)
 			if directive != nil {
-				importErr := fmt.Errorf("import directives cannot be used inside template regions ({{#if...}}{{/if}}): found '%s' at line %d within template block", directive.Original, lineNum+1)
+				importErr := fmt.Errorf("import directives cannot be used inside template regions ({{#if...}}{{/if}}): found '%s'. Move the directive outside the template region, before {{#if ...}} or after {{/if}}", directive.Original)
 				errs = append(errs, importErr)
 			}
 		}
@@ -140,8 +140,8 @@ func validateNoPreExpandedExperimentPlaceholders(markdown string) error {
 	}
 
 	// Collect conditions from both {{#if ...}} and all elseif variants
-	ifConditions := (conditionalPattern{TemplateIfPattern}).FindAllStringSubmatch(markdown, -1)
-	elseifConditions := (conditionalPattern{TemplateElseIfPattern}).FindAllStringSubmatch(markdown, -1)
+	ifConditions := (conditionalPattern{conditions.TemplateIfPattern}).FindAllStringSubmatch(markdown, -1)
+	elseifConditions := (conditionalPattern{conditions.TemplateElseIfPattern}).FindAllStringSubmatch(markdown, -1)
 	allConditions := append(ifConditions, elseifConditions...)
 	templateValidationLog.Printf("Found %d template condition(s) to validate", len(allConditions))
 
@@ -184,8 +184,8 @@ func detectDoubleQuotedExperimentComparisons(markdown string) []string {
 		return nil
 	}
 
-	ifConditions := (conditionalPattern{TemplateIfPattern}).FindAllStringSubmatch(markdown, -1)
-	elseifConditions := (conditionalPattern{TemplateElseIfPattern}).FindAllStringSubmatch(markdown, -1)
+	ifConditions := (conditionalPattern{conditions.TemplateIfPattern}).FindAllStringSubmatch(markdown, -1)
+	elseifConditions := (conditionalPattern{conditions.TemplateElseIfPattern}).FindAllStringSubmatch(markdown, -1)
 	allConditions := append(ifConditions, elseifConditions...)
 
 	var warnings []string

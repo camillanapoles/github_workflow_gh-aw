@@ -3,29 +3,30 @@ package workflow
 import (
 	"fmt"
 
-	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 // SafeOutputStepConfig holds configuration for building a single safe output step
 // within the consolidated safe-outputs job
 type SafeOutputStepConfig struct {
-	StepName                   string            // Human-readable step name (e.g., "Create Issue")
-	StepID                     string            // Step ID for referencing outputs (e.g., "create_issue")
-	Script                     string            // JavaScript script to execute (for inline mode)
-	ScriptName                 string            // Name of the script in the registry (for file mode)
-	CustomEnvVars              []string          // Environment variables specific to this step
-	Condition                  ConditionNode     // Step-level condition (if clause)
-	Token                      string            // GitHub token for this step
-	UseCopilotRequestsToken    bool              // Whether to use Copilot requests token preference chain
-	UseCopilotCodingAgentToken bool              // Whether to use Copilot coding agent token preference chain
-	PreSteps                   []string          // Optional steps to run before the script step
-	PostSteps                  []string          // Optional steps to run after the script step
-	Outputs                    map[string]string // Outputs from this step
-	ContinueOnError            bool              // Whether to continue the job even if this step fails (continue-on-error: true)
+	StepName                   string                   // Human-readable step name (e.g., "Create Issue")
+	StepID                     string                   // Step ID for referencing outputs (e.g., "create_issue")
+	Script                     string                   // JavaScript script to execute (for inline mode)
+	ScriptName                 string                   // Name of the script in the registry (for file mode)
+	CustomEnvVars              []string                 // Environment variables specific to this step
+	Condition                  conditions.ConditionNode // Step-level condition (if clause)
+	Token                      string                   // GitHub token for this step
+	UseCopilotRequestsToken    bool                     // Whether to use Copilot requests token preference chain
+	UseCopilotCodingAgentToken bool                     // Whether to use Copilot coding agent token preference chain
+	PreSteps                   []string                 // Optional steps to run before the script step
+	PostSteps                  []string                 // Optional steps to run after the script step
+	Outputs                    map[string]string        // Outputs from this step
+	ContinueOnError            bool                     // Whether to continue the job even if this step fails (continue-on-error: true)
 }
 
 //nolint:largefunc // Existing handler configuration assembly remains centralized and sequential.
-func (c *Compiler) addHandlerManagerConfigEnvVar(steps *[]string, data *WorkflowData) {
+func (c *compilerInputs) addBoundHandlerManagerConfigEnvVar(engines engineBinding, steps *[]string, data *WorkflowData) {
 	if data.SafeOutputs == nil {
 		safeOutputsConfigLog.Print("No safe-outputs configuration, skipping handler manager config")
 		return
@@ -34,7 +35,7 @@ func (c *Compiler) addHandlerManagerConfigEnvVar(steps *[]string, data *Workflow
 	safeOutputsConfigLog.Print("Building handler manager configuration for safe-outputs")
 	// config holds both per-handler configs (keyed by handler name, e.g. "add_comment") and
 	// global runtime knobs (e.g. "mentions") that safe_output_handler_manager.cjs forwards to
-	// specific handlers at startup. Handler names are the reserved keys defined in handlerRegistry;
+	// specific handlers at startup. Handler names are the reserved keys from the handler table;
 	// non-handler keys ("mentions") are documented in safe_outputs_config_generation.go.
 	config := make(map[string]any)
 	if usesTokenBrokerTasks(data) {
@@ -45,14 +46,15 @@ func (c *Compiler) addHandlerManagerConfigEnvVar(steps *[]string, data *Workflow
 	// Collect engine-specific manifest files and path prefixes (AgentFileProvider interface).
 	// These are merged with the global runtime-derived lists so that engine-specific
 	// instruction files (e.g. CLAUDE.md, .claude/, AGENTS.md) are automatically protected.
-	extraManifestFiles, extraPathPrefixes := c.getEngineAgentFileInfo(data)
-	fullManifestFiles := getAllManifestFiles(extraManifestFiles...)
-	fullPathPrefixes := getProtectedPathPrefixes(extraPathPrefixes...)
+	extraManifestFiles, extraPathPrefixes := engines.getEngineAgentFileInfo(data)
+	protection := safeoutputs.ProtectedFiles{
+		Files: getAllManifestFiles(extraManifestFiles...), Prefixes: getProtectedPathPrefixes(extraPathPrefixes...), Exclusions: c.protectedFileExclusions(),
+	}
 
 	// For workflow_call relay workflows, inject the resolved platform repo and ref into the
 	// dispatch_workflow handler config so dispatch targets the host repo, not the caller's.
 	safeOutputs := data.SafeOutputs
-	if hasWorkflowCallTrigger(data.On) && safeOutputs.DispatchWorkflow != nil {
+	if hasWorkflowCallTrigger(data.Triggers.YAML) && safeOutputs.DispatchWorkflow != nil {
 		if safeOutputs.DispatchWorkflow.TargetRepoSlug == "" {
 			safeOutputs = safeOutputsWithDispatchTargetRepo(safeOutputs, activationTargetRepoExpr)
 			safeOutputsConfigLog.Print("Injecting target_repo into dispatch_workflow config for workflow_call relay")
@@ -63,60 +65,22 @@ func (c *Compiler) addHandlerManagerConfigEnvVar(steps *[]string, data *Workflow
 		}
 	}
 
-	// Build configuration for each handler using the registry
-	for handlerName, builder := range handlerRegistry {
-		handlerConfig := builder(safeOutputs)
-		// Include handler if:
-		// 1. It returns a non-nil config (explicitly enabled, even if empty)
-		// 2. For auto-enabled handlers, include even with empty config
-		if handlerConfig != nil {
-			if safeOutputs.BodyFooter != "" {
-				handlerBodyFooter, isString := handlerConfig["body_footer"].(string)
-				if !isString {
-					handlerBodyFooter = ""
-				}
-				handlerConfig["body_footer"] = appendBodyFooters(handlerBodyFooter, safeOutputs.BodyFooter)
-			}
-			injectCurrentCheckoutPatchWorkspacePath(handlerName, handlerConfig, data)
-			injectCheckoutMapping(handlerName, handlerConfig, data)
-			// Augment protected-files protection with engine-specific files for handlers that use it.
-			if _, hasProtected := handlerConfig["protected_files"]; hasProtected {
-				// Extract per-handler exclusions set by the handler builder (sentinel key).
-				// These are compile-time overrides and must not be forwarded to the runtime.
-				excludeFiles := ParseStringArrayFromConfig(handlerConfig, "_protected_files_exclude", nil)
-				delete(handlerConfig, "_protected_files_exclude")
-
-				excludeNames, excludePaths := splitProtectedFilesExcludes(excludeFiles)
-				excludePaths = append(excludePaths, data.RepoProtectedFilesExclude...)
-				handlerConfig["protected_files"] = sliceutil.Exclude(fullManifestFiles, excludeNames...)
-				if len(excludePaths) > 0 {
-					handlerConfig["protected_files_path_exclude"] = excludePaths
-				}
-				filteredPrefixes := sliceutil.Exclude(fullPathPrefixes, excludeNames...)
-				if len(filteredPrefixes) > 0 {
-					handlerConfig["protected_path_prefixes"] = filteredPrefixes
-				} else {
-					delete(handlerConfig, "protected_path_prefixes")
-				}
-				// Compute which top-level dot-folder prefixes are excluded so the runtime
-				// dot-folder check can skip them.
-				if dotFolderExcludes := getDotFolderExcludes(excludeNames); len(dotFolderExcludes) > 0 {
-					handlerConfig["protected_dot_folder_excludes"] = dotFolderExcludes
-				}
-			}
-			safeOutputsConfigLog.Printf("Adding %s handler configuration", handlerName)
-			config[handlerName] = handlerConfig
-		}
+	// Build configuration for each runtime handler.
+	for handlerName, settings := range safeoutputs.RuntimeSettings(safeOutputs) {
+		handlerConfig := protection.TrustedHandler(settings, safeOutputs.BodyFooter)
+		injectCheckoutMapping(handlerName, handlerConfig, data)
+		safeOutputsConfigLog.Printf("Adding %s handler configuration", handlerName)
+		config[handlerName] = handlerConfig
 	}
-	if handlerConfig := buildCommentMemoryHandlerConfig(data.CommentMemoryConfig, safeOutputs.Footer, safeOutputs.BodyFooter); handlerConfig != nil {
-		config[commentMemoryHandlerKey] = handlerConfig
+	if handlerConfig := buildCommentMemoryHandlerConfig(data.EffectiveTools().Memory.Comment, safeOutputs.Footer, safeOutputs.BodyFooter); handlerConfig != nil {
+		config[safeoutputs.CommentMemoryHandlerKey] = handlerConfig
 	}
-	if handlerConfig := buildLedgerMutationHandlerConfig(data.RepoMemoryConfig); handlerConfig != nil {
-		config[ledgerMutationHandlerKey] = handlerConfig
+	if handlerConfig := buildLedgerMutationHandlerConfig(data.EffectiveTools().Memory.Repo); handlerConfig != nil {
+		config[safeoutputs.LedgerMutationHandlerKey] = handlerConfig
 	}
-	addStandaloneLedgerConfigs(config, data.LedgerConfig)
+	addStandaloneLedgerConfigs(config, data.EffectiveTools().Memory.Ledger)
 	addConnectorThreatWarningPolicies(config, safeOutputs.Scripts)
-	addSafeOutputAuthorizationRuntimeConfig(config, safeOutputs)
+	safeoutputs.AddSafeOutputAuthorizationRuntimeConfig(config, safeOutputs)
 
 	// Include top-level mentions configuration so the handler manager can pass it to
 	// markdown-producing handlers that call sanitizeContent with allowed aliases.
@@ -130,7 +94,7 @@ func (c *Compiler) addHandlerManagerConfigEnvVar(steps *[]string, data *Workflow
 	// Only add the env var if there are handlers to configure
 	if len(config) > 0 {
 		safeOutputsConfigLog.Printf("Marshaling handler config with %d handlers", len(config))
-		configJSON, err := marshalSafeOutputsConfig(config)
+		configJSON, err := safeoutputs.MarshalSafeOutputsConfig(config)
 		if err != nil {
 			safeOutputsConfigLog.Printf("Failed to marshal handler config: %v", err)
 			return
@@ -165,7 +129,7 @@ func buildMentionsHandlerConfig(m *MentionsConfig) map[string]any {
 		cfg["allowedTeams"] = m.AllowedTeams
 	}
 	if m.Max != nil {
-		if n := templatableIntValue(m.Max); n > 0 {
+		if n := safeoutputs.TemplatableIntValue(m.Max); n > 0 {
 			cfg["max"] = n
 		} else {
 			cfg["max"] = *m.Max
@@ -199,13 +163,13 @@ func safeOutputsWithDispatchTargetRef(cfg *SafeOutputsConfig, targetRef string) 
 // getEngineAgentFileInfo returns the engine-specific manifest filenames and path prefixes
 // by type-asserting the active engine to AgentFileProvider.  Returns empty slices when
 // the engine is not set or does not implement the interface.
-func (c *Compiler) getEngineAgentFileInfo(data *WorkflowData) (manifestFiles []string, pathPrefixes []string) {
-	if data == nil || data.EngineConfig == nil {
+func (c engineBinding) getEngineAgentFileInfo(data *WorkflowData) (manifestFiles []string, pathPrefixes []string) {
+	if data == nil || data.Engine == nil {
 		return nil, nil
 	}
-	engine, err := c.engineRegistry.GetEngine(data.EngineConfig.ID)
+	engine, err := c.getAgenticEngine(data.Engine.ID)
 	if err != nil {
-		safeOutputsConfigLog.Printf("Engine lookup failed for %q: %v — skipping agent manifest file injection", data.EngineConfig.ID, err)
+		safeOutputsConfigLog.Printf("Engine lookup failed for %q: %v — skipping agent manifest file injection", data.Engine.ID, err)
 		return nil, nil
 	}
 	if engine == nil {
@@ -216,6 +180,6 @@ func (c *Compiler) getEngineAgentFileInfo(data *WorkflowData) (manifestFiles []s
 		return nil, nil
 	}
 	safeOutputsConfigLog.Printf("Engine %s provides AgentFileProvider: files=%v, prefixes=%v",
-		data.EngineConfig.ID, provider.GetAgentManifestFiles(), provider.GetAgentManifestPathPrefixes())
+		data.Engine.ID, provider.GetAgentManifestFiles(), provider.GetAgentManifestPathPrefixes())
 	return provider.GetAgentManifestFiles(), provider.GetAgentManifestPathPrefixes()
 }

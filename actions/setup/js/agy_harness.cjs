@@ -2,13 +2,14 @@
 "use strict";
 
 const { JsonlParser } = require("./jsonl_helpers.cjs");
-const { spawn, spawnSync } = require("node:child_process");
-const { createHash } = require("node:crypto");
+const { spawn } = require("node:child_process");
+const { installAgy } = require("./agy_install.cjs");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { fetchAWFReflect, deriveBaseUrlFromModelsURL } = require("./awf_reflect.cjs");
 const { resolveEngineModel } = require("./resolve_model_alias.cjs");
+const { runRetryingHarness } = require("./harness_generic_retry.cjs");
 const [command, ...commandArgs] = process.argv.slice(2);
 const log = message => process.stderr.write(`[agy-harness] ${message}\n`);
 const reportError = error => {
@@ -17,14 +18,7 @@ const reportError = error => {
   process.stdout.write(JSON.stringify({ type: "session.error", data: { error: message } }) + "\n");
 };
 const maxPendingRecordLength = 16 * 1024 * 1024; // UTF-16 code units, including the record terminator.
-const checksums = {
-  "1.3.1": "0e313b309ea58c71431ce86bb820936a3700e17e44eabce7bf2264617dc822db",
-  "1.3.3": "8ee3ca32574c431285efbf4d4732f7f8d53e959370bc4a61646e4fa496f7f2b6",
-  "1.3.6": "e88ed835cbc4af504f64dfe20175f5572dc2a425dbfa2fcf55c0358bb444d80c",
-};
-const fail = (result, action) => {
-  if (result.error || result.signal || result.status !== 0) throw new Error(`${action} failed`);
-};
+const outputTailLength = 64 * 1024;
 
 const NATIVE_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 
@@ -54,7 +48,6 @@ const resolveAgyModel = async options => {
 
 const main = async () => {
   const version = process.env.GH_AW_ENGINE_VERSION;
-  if (!version || !Object.hasOwn(checksums, version)) throw new Error("Agy requires a verified 1.3.1, 1.3.3 or 1.3.6 release");
   if (!command) throw new Error("Agy command is required");
   const workspace = process.env.GITHUB_WORKSPACE;
   const promptPath = process.env.GH_AW_PROMPT;
@@ -63,38 +56,7 @@ const main = async () => {
   if (!configuredModel) throw new Error("Agy requires a native model slug, not provider/model syntax");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "gh-aw-agy-"));
   try {
-    let binary = command;
-    if (command === "agy") {
-      if (process.platform !== "linux" || process.arch !== "x64") throw new Error("Experimental Agy installation supports Linux x64 only");
-      const archive = path.join(root, "agy.tar.gz");
-      fail(
-        spawnSync(
-          "curl",
-          [
-            "--fail",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "--max-time",
-            "120",
-            "--output",
-            archive,
-            `https://github.com/google-antigravity/antigravity-cli/releases/download/${version}/agy_cli_linux_x64.tar.gz`,
-          ],
-          { stdio: ["ignore", "ignore", "inherit"], timeout: 125000 }
-        ),
-        "Agy download"
-      );
-      if (createHash("sha256").update(fs.readFileSync(archive)).digest("hex") !== checksums[version]) throw new Error("Agy archive checksum did not match");
-      fail(spawnSync("tar", ["-xzf", archive, "-C", root, "--", "antigravity"], { stdio: ["ignore", "ignore", "inherit"], timeout: 60000 }), "Agy extraction");
-      binary = path.join(root, "antigravity");
-    }
-    const verification = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 10000 });
-    fail(verification, "Agy version verification");
-    if (verification.stdout.trim() !== version) throw new Error("Agy executable does not match engine.version");
+    const binary = installAgy(command, version, root);
 
     const env = { ...process.env };
     /** @type {any} */
@@ -146,7 +108,6 @@ const main = async () => {
     const prompt = fs.readFileSync(promptPath, "utf8");
     const args = [...commandArgs, "--input-format", "stream-json", "--output-format", "stream-json", "--print-timeout", "5m", "--model", model, "--dangerously-skip-permissions"];
     log(`verified experimental Agy ${version}`);
-    const decisionEnabled = Boolean(process.env.GH_AW_SKIP_IF_DECISION);
     const runAttempt = () =>
       new Promise(
         /** @param {(value: import("./harness_retry_runner.cjs").HarnessAttemptResult) => void} resolve */ (resolve, reject) => {
@@ -154,6 +115,7 @@ const main = async () => {
           const parser = new JsonlParser({ maxPendingRecordLength });
           let outputFailure = "";
           let stderrTail = "",
+            stdoutTail = "",
             result,
             invalid = false,
             denied = false,
@@ -238,10 +200,11 @@ const main = async () => {
           child.stdout.setEncoding("utf8").on("data", chunk => {
             if (outputFailure) return;
             process.stdout.write(chunk);
+            stdoutTail = (stdoutTail + chunk).slice(-outputTailLength);
             consumeEvents(parser.push(chunk));
           });
           child.stderr.setEncoding("utf8").on("data", chunk => {
-            stderrTail = (stderrTail + chunk).slice(-4096);
+            stderrTail = (stderrTail + chunk).slice(-outputTailLength);
             if (/soft[- ]denied|permission[^\n]*denied|requires approval/i.test(stderrTail)) denied = true;
             process.stderr.write(chunk);
           });
@@ -260,12 +223,13 @@ const main = async () => {
             process.removeListener("SIGTERM", onTerminate);
           };
           const failAttempt = (error, code) => {
-            if (!decisionEnabled || interrupted) {
+            if (interrupted) {
               reject(error);
               return;
             }
             reportError(error);
-            resolve({ exitCode: Number.isSafeInteger(code) && code !== 0 ? code : 1, output: "", hasOutput: true });
+            const output = [stdoutTail, stderrTail, result?.error ? JSON.stringify(result.error) : ""].filter(Boolean).join("\n");
+            resolve({ exitCode: Number.isSafeInteger(code) && code !== 0 ? code : 1, output, hasOutput: true });
           };
           child.once("error", () => {
             if (settled) return;
@@ -297,12 +261,8 @@ const main = async () => {
           child.stdin.end(JSON.stringify({ event: "user", message: { content: prompt } }) + "\n");
         }
       );
-    if (decisionEnabled) {
-      const run = await require("./harness_retry_runner.cjs").runSingleHarnessInvocation({ runAttempt, harnessName: "Agy harness", log });
-      process.exitCode = run.exitCode;
-    } else {
-      await runAttempt();
-    }
+    const run = await runRetryingHarness({ runAttempt, harnessName: "Agy harness", log });
+    process.exitCode = run.exitCode;
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

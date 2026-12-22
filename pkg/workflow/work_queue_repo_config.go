@@ -4,188 +4,152 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"os"
 	"path/filepath"
-	"slices"
 
-	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/parser"
+	workqueueslice "github.com/github/gh-aw/pkg/workflow/feature/workqueue"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/github/gh-aw/pkg/workqueue"
 )
 
 var workQueueRepoConfigLog = logger.New("workflow:work_queue_repo_config")
 
-func (c *Compiler) applyRepositoryWorkQueueOptions(data *WorkflowData) error {
-	if !isWorkQueueEnabled(data) || data.workQueueRepoIssuesConfigured {
-		return nil
+// workQueueRepositoryTemplate is bound by Actions at run time; worker effects stay in the run's repository.
+const workQueueRepositoryTemplate = "${{ github.repository }}"
+
+// PrepareWorkQueuePolicy is shared by compilation and init. Repository
+// conflicts precede declaration validation, which precedes worker discovery.
+func (c *compilerInputs) PrepareWorkQueuePolicy(data *WorkflowData, markdownPath string) (workqueueslice.Bound, error) {
+	var bound workqueueslice.Bound
+	var settings workqueue.Settings
+	if isWorkQueueEnabled(data) {
+		config, err := c.loadRepoConfig()
+		if err != nil {
+			return bound, fmt.Errorf("work-queue: cannot resolve %s: %w", RepoConfigFileName, err)
+		}
+		settings, err = workqueue.ParseSettings(config.WorkQueue)
+		if err != nil {
+			return bound, fmt.Errorf("%s: %w", RepoConfigFileName, err)
+		}
+		var fields struct {
+			Issues any `json:"issues"`
+		}
+		if len(config.WorkQueue) != 0 {
+			if err := json.Unmarshal(config.WorkQueue, &fields); err != nil {
+				return bound, fmt.Errorf("%s work_queue: %w", RepoConfigFileName, err)
+			}
+		}
+		bound, err = workqueueslice.Bind(data.EffectiveTools().WorkQueue, fields.Issues, RepoConfigFileName)
+		if err != nil {
+			return bound, err
+		}
+		if fields.Issues == nil {
+			c.warnLegacyWorkQueueIssues(data)
+		}
 	}
-	config, err := c.loadRepoConfig()
+	if err := validateWorkQueueConfiguration(data); err != nil {
+		return bound, err
+	}
+	if !isWorkQueueParticipant(data) || !data.EffectiveTools().WorkQueue.HasPolicy() {
+		return bound, nil
+	}
+	workers, err := discoverWorkQueueWorkers(&c.workflowReads, markdownPath, isWorkQueueWorker(data), c.getSharedImportCache())
 	if err != nil {
-		return fmt.Errorf("work-queue: cannot resolve %s: %w", RepoConfigFileName, err)
+		return bound, err
 	}
-	if _, err := workqueue.ParseSettings(config.WorkQueue); err != nil {
-		return fmt.Errorf("%s: %w", RepoConfigFileName, err)
+	workQueueRepoConfigLog.Printf("Configuring work queue policy: path=%s, workers=%d", markdownPath, len(workers))
+	if workQueueRuntimeRole(data) == "dispatcher" {
+		bound.ApprovalReads, err = c.workQueueApprovalReads(markdownPath, workers)
+		if err != nil {
+			return bound, err
+		}
 	}
-	if len(config.WorkQueue) == 0 {
-		c.warnLegacyWorkQueueIssues(data)
-		return nil
-	}
-	if _, local := data.RawFrontmatter["work-queue-policy"]; local {
-		return fmt.Errorf("work-queue-policy conflicts with %s work_queue; move global queue configuration to aw.json and retain AW dispatch targets in the workflow", RepoConfigFileName)
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(config.WorkQueue, &fields); err != nil {
-		return fmt.Errorf("%s work_queue: %w", RepoConfigFileName, err)
-	}
-	issues, configured := fields["issues"]
-	if !configured {
-		workQueueRepoConfigLog.Printf("%s work_queue has no issues section; keeping workflow-level settings", RepoConfigFileName)
-		c.warnLegacyWorkQueueIssues(data)
-		return nil
-	}
-	tool, ok := data.Tools["work-queue"].(map[string]any)
-	if !ok {
-		tool = map[string]any{}
-	}
-	if _, local := tool["issues"]; local {
-		return fmt.Errorf("tools.work-queue.issues conflicts with %s work_queue.issues; configure Issues and labels only in aw.json", RepoConfigFileName)
-	}
-	tool = maps.Clone(tool)
-	if tool == nil {
-		tool = map[string]any{}
-	}
-	var value any
-	if err := json.Unmarshal(issues, &value); err != nil {
-		return fmt.Errorf("%s work_queue.issues: %w", RepoConfigFileName, err)
-	}
-	workQueueRepoConfigLog.Printf("Applying work_queue.issues from %s to tools.work-queue", RepoConfigFileName)
-	tool["issues"] = value
-	data.Tools["work-queue"] = tool
-	data.workQueueRepoIssuesConfigured = true
-	return nil
+	bound.PolicyJSON, err = renderWorkQueuePolicy(data, settings, workers, bound.Issues)
+	return bound, err
 }
 
-func (c *Compiler) warnLegacyWorkQueueIssues(data *WorkflowData) {
-	tool, ok := data.Tools["work-queue"].(map[string]any)
-	if !ok {
+func (c *compilerInputs) warnLegacyWorkQueueIssues(data *WorkflowData) {
+	if data == nil || !data.EffectiveTools().WorkQueue.Config.WorkflowIssuesDeclared {
 		return
 	}
-	if _, configured := tool["issues"]; configured {
-		fmt.Fprintln(os.Stderr, formatCompilerMessage(RepoConfigFileName, "warning", "tools.work-queue.issues is deprecated; move global Issue projection and label settings to aw.json work_queue.issues"))
-		c.IncrementWarningCount()
-	}
+	c.emitCountedWarning(formatCompilerMessage(RepoConfigFileName, "warning", "tools.work-queue.issues is deprecated; move global Issue projection and label settings to aw.json work_queue.issues"))
 }
 
-func (c *Compiler) configureAWWorkQueue(data *WorkflowData, markdownPath string) error {
-	if !isWorkQueueEnabled(data) || !isWorkQueueParticipant(data) {
-		return nil
-	}
-	if err := configureWorkQueueWorkerContract(data, markdownPath, c.getSharedImportCache()); err != nil {
-		return err
-	}
-	config, err := c.loadRepoConfig()
+func renderWorkQueuePolicy(data *WorkflowData, settings workqueue.Settings, workers []string, issues *workqueue.IssuesSettings) (string, error) {
+	env, err := workqueue.BuildPolicyEnv(settings, workQueueRepositoryTemplate, workers)
 	if err != nil {
-		return fmt.Errorf("work-queue: cannot resolve scheduling from %s: %w", RepoConfigFileName, err)
+		return "", fmt.Errorf("%s %w", RepoConfigFileName, err)
 	}
-	workQueueRepoConfigLog.Printf("Configuring AW work queue: path=%s", markdownPath)
-	if hasWorkQueuePolicyProposal(data) {
-		workQueueRepoConfigLog.Print("Legacy work-queue-policy proposal present; skipping aw.json scheduling")
-		if len(config.WorkQueue) > 0 {
-			return fmt.Errorf("work-queue-policy conflicts with %s work_queue; move scheduling to work_queue and keep worker targets in safe-outputs.dispatch-workflow.workflows", RepoConfigFileName)
+	env.Issues = nil
+	if issues != nil {
+		env.Issues = &workqueue.IssuesEnv{Label: issues.Label, TitlePrefix: issues.TitlePrefix, OrphanedAfterDays: issues.OrphanedAfterDays}
+	}
+	if isScheduledWorkQueueWorker(data) {
+		pool := workQueueSchedulePool(data)
+		if _, configured := env.Pools[pool]; !configured {
+			return "", fmt.Errorf("tools.work-queue.schedule-pool: pool %q is not configured in %s work_queue.pools", pool, RepoConfigFileName)
 		}
-		fmt.Fprintln(os.Stderr, formatCompilerMessage(markdownPath, "warning", "work-queue-policy is deprecated; move scheduling to .github/workflows/aw.json work_queue and use AW dispatch targets instead of producer or worker identities"))
-		c.IncrementWarningCount()
-		return nil
 	}
-	settings, err := workqueue.ParseSettings(config.WorkQueue)
+	if err := workqueue.ValidatePolicyEnv(bindWorkQueuePolicyValidationRepository(env)); err != nil {
+		return "", fmt.Errorf("work-queue: invalid compiled policy: %w", err)
+	}
+	encoded, err := json.Marshal(env)
 	if err != nil {
-		return fmt.Errorf("%s: %w", RepoConfigFileName, err)
+		return "", fmt.Errorf("work-queue: encode compiled policy: %w", err)
 	}
-	policy := data.WorkQueuePolicy.Policy
-	policy.Authorization = "aw"
-	policy.Producers = map[string]workqueue.ProducerRule{}
-	profiles, err := approvedAWQueueProfiles(markdownPath, isWorkQueueWorker(data), c.getSharedImportCache())
-	if err != nil {
-		return err
-	}
-	if isWorkQueueWorker(data) {
-		name := GetWorkflowIDFromPath(markdownPath)
-		profile := profiles[name]
-		profile.LogicalContract = data.WorkQueuePolicy.WorkerContract
-		profiles[name] = profile
-	}
-	pool := policy.Pools["default"]
-	pool.Profiles = profiles
-	pool.DefaultProfile = slices.Min(slices.Collect(maps.Keys(profiles)))
-	policy.Pools["default"] = pool
-	policy, err = settings.Apply(policy)
-	if err != nil {
-		return fmt.Errorf("%s work_queue: %w", RepoConfigFileName, err)
-	}
-	data.WorkQueuePolicy.Policy = policy
-	return workqueue.ValidatePolicy(bindWorkQueuePolicyValidationTemplates(policy))
+	return string(encoded), nil
 }
 
-func configureWorkQueueWorkerContract(data *WorkflowData, markdownPath string, cache *parser.ImportCache) error {
-	if !isWorkQueueWorker(data) {
-		return nil
-	}
-	var contract string
-	var err error
-	if data.RawMarkdown != "" {
-		source := data.RawMarkdown
-		if data.FrontmatterYAML != "" {
-			source = "---\n" + data.FrontmatterYAML + "\n---\n" + source
+// Dispatchers read approval Issues only for workers with an issue continuation route.
+func (c *compilerInputs) workQueueApprovalReads(markdownPath string, workers []string) (bool, error) {
+	for _, worker := range workers {
+		path := filepath.Join(filepath.Dir(markdownPath), worker+".md")
+		route, err := c.workQueueWorkerContinuationRoute(path)
+		if err != nil {
+			return false, fmt.Errorf("work-queue: resolve request-continuation route of worker %s: %w", worker, err)
 		}
-		contract, err = workQueueLogicalContractFromContentWithCache(markdownPath, source, cache)
-	} else {
-		contract, err = workQueueLogicalContractWithCache(markdownPath, cache)
+		if route == safeoutputs.RequestContinuationRouteIssue {
+			workQueueRepoConfigLog.Printf("Worker %s uses issue-gated continuations; dispatcher reads approval Issues", worker)
+			return true, nil
+		}
 	}
-	if err != nil {
-		return err
-	}
-	data.WorkQueuePolicy.WorkerContract = contract
-	return nil
+	return false, nil
 }
 
-func approvedAWQueueProfiles(markdownPath string, worker bool, cache *parser.ImportCache) (map[string]workqueue.WorkerProfile, error) {
+// bindWorkQueuePolicyValidationRepository binds the run-time repository
+// template on a copy so the closed policy shape can be validated at compile time.
+func bindWorkQueuePolicyValidationRepository(env workqueue.PolicyEnv) workqueue.PolicyEnv {
+	if env.EffectScope == workQueueRepositoryTemplate {
+		env.EffectScope = "owner/repo"
+	}
+	return env
+}
+
+// discoverWorkQueueWorkers returns the workflow IDs in the workflow's directory
+// that declare tools.work-queue.worker: true, including the compiled workflow itself.
+func discoverWorkQueueWorkers(reads *workflowReadRecorder, markdownPath string, worker bool, caches ...*parser.ImportCache) ([]string, error) {
 	paths, err := filepath.Glob(filepath.Join(filepath.Dir(markdownPath), "*.md"))
 	if err != nil {
-		return nil, fmt.Errorf("work-queue: discover AW workers: %w", err)
+		return nil, fmt.Errorf("work-queue: discover workers: %w", err)
 	}
-	profiles := map[string]workqueue.WorkerProfile{}
-	template := workqueue.DefaultPolicy("1", "${{ github.repository }}").Pools["default"].Profiles["default"]
-	template.Principal = ""
-	template.Ref = "${{ github.sha }}"
+	var workers []string
 	for _, path := range paths {
-		declared, err := mdHasWorkQueueWorker(path)
+		reads.recordPath(path)
+		declared, err := mdHasWorkQueueWorker(path, caches...)
 		if err != nil {
-			return nil, fmt.Errorf("work-queue: inspect AW worker %s: %w", path, err)
+			return nil, fmt.Errorf("work-queue: inspect worker %s: %w", path, err)
 		}
-		if !declared {
-			continue
+		if declared {
+			workers = append(workers, GetWorkflowIDFromPath(path))
 		}
-		name := GetWorkflowIDFromPath(path)
-		profile := template
-		profile.Workflow = constants.WorkflowsDirSlash + name + ".lock.yml"
-		profile.LogicalContract, err = workQueueLogicalContractWithCache(path, cache)
-		if err != nil {
-			return nil, err
-		}
-		profiles[name] = profile
 	}
 	if worker {
-		name := GetWorkflowIDFromPath(markdownPath)
-		if _, found := profiles[name]; !found {
-			template.Workflow = constants.WorkflowsDirSlash + name + ".lock.yml"
-			profiles[name] = template
-		}
+		workers = append(workers, GetWorkflowIDFromPath(markdownPath))
 	}
-	workQueueRepoConfigLog.Printf("Discovered %d AW worker profile(s) from %d markdown file(s)", len(profiles), len(paths))
-	if len(profiles) == 0 {
-		return nil, errors.New("work-queue: declare at least one AW worker with tools.work-queue.worker: true and approve it in safe-outputs.dispatch-workflow.workflows")
+	workQueueRepoConfigLog.Printf("Discovered %d worker(s) from %d markdown file(s)", len(workers), len(paths))
+	if len(workers) == 0 {
+		return nil, errors.New("work-queue: declare at least one worker with tools.work-queue.worker: true and approve it in safe-outputs.dispatch-workflow.workflows")
 	}
-	return profiles, nil
+	return workers, nil
 }

@@ -46,7 +46,7 @@ COPILOT_TOOLCACHE_MAX_DEPTH=4
 # or selects an unpinned release (only if the default is within the compat window).
 # It is the last resort (priority 3) after engine.version (priority 1) and
 # compat.json toolcache lookup (priority 2).
-DEFAULT_COPILOT_VERSION="1.0.103"
+DEFAULT_COPILOT_VERSION="1.0.115"
 COMPAT_URL="${COPILOT_COMPAT_URL:-https://raw.githubusercontent.com/github/gh-aw-actions/main/.github/aw/compat.json}"
 COMPILED_GH_AW_VERSION="${GH_AW_COMPILED_VERSION:-}"
 COPILOT_MIN_VERSION_OVERRIDE="${GH_AW_COPILOT_MIN_VERSION:-}"
@@ -738,7 +738,7 @@ create_release_staging copilot
 # archive. Metadata failures are fatal; checksum verification remains independent.
 check_copilot_release_age() {
   local version="$1"
-  if [ "$COOLDOWN_DAYS" = 0 ]; then
+  if [ "$COOLDOWN_DAYS" = 0 ] && [ -n "$version" ] && [ "$version" != latest ]; then
     printf '%s\n' "$version"
     return 0
   fi
@@ -754,12 +754,12 @@ check_copilot_release_age() {
     echo "ERROR: Install jq from https://jqlang.github.io/jq/download/ before installing Copilot CLI." >&2
     return 1
   fi
-  if [ -z "${GITHUB_TOKEN:-}" ]; then
-    echo "ERROR: GITHUB_TOKEN is required to authenticate Copilot release-age metadata requests." >&2
-    return 1
-  fi
   local endpoint metadata resolved authorization_header
-  printf -v authorization_header '%s: %s %s' 'Authorization' 'Bearer' "$GITHUB_TOKEN"
+  local -a auth_args=()
+  if [ "${GITHUB_SERVER_URL:-}" = "https://github.com" ] && [ -n "${GITHUB_TOKEN:-}" ]; then
+    printf -v authorization_header '%s: %s %s' 'Authorization' 'Bearer' "$GITHUB_TOKEN"
+    auth_args=(-H "$authorization_header")
+  fi
   metadata="${TEMP_DIR}/release-age.json"
   if [ -z "$version" ] || [ "$version" = latest ]; then
     endpoint="https://api.github.com/repos/${COPILOT_REPO}/releases/latest"
@@ -770,7 +770,7 @@ check_copilot_release_age() {
     fi
     endpoint="https://api.github.com/repos/${COPILOT_REPO}/releases/tags/v${version#v}"
   fi
-  if ! curl --proto '=https' --proto-redir '=https' -H "$authorization_header" \
+  if ! curl --proto '=https' --proto-redir '=https' "${auth_args[@]+"${auth_args[@]}"}" \
     -H "Accept: application/vnd.github+json" -fsSL --connect-timeout 10 --max-time 30 \
     --retry 5 --retry-delay 2 --retry-max-time 60 --retry-all-errors -o "$metadata" "$endpoint"; then
     echo "ERROR: Cannot verify Copilot release age: GitHub release metadata is unavailable" >&2
@@ -781,8 +781,7 @@ check_copilot_release_age() {
     | select(.draft == false)
     | select(.tag_name | type == "string" and test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
     | select($requested == "" or $requested == "latest" or .tag_name == ("v" + ($requested | ltrimstr("v"))))
-    | select(.published_at | type == "string")
-    | select((now - (.published_at | fromdateiso8601)) >= ($days * 86400))
+    | select($days == 0 or ((.published_at | type == "string") and ((now - (.published_at | fromdateiso8601)) >= ($days * 86400))))
     | .tag_name
   ' "$metadata")"; then
     echo "ERROR: Copilot release '${version}' must be at least ${COOLDOWN_DAYS} days old; release metadata is invalid or the release is too recent" >&2

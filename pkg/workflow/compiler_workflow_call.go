@@ -2,7 +2,7 @@ package workflow
 
 import (
 	"maps"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
@@ -21,40 +21,17 @@ type workflowCallOutputEntry struct {
 // hasWorkflowCallTrigger checks if the on section contains a workflow_call trigger.
 // Used to detect cross-repo reusable workflow usage for checkout and error handling.
 func hasWorkflowCallTrigger(onSection string) bool {
-	return strings.Contains(onSection, "workflow_call")
+	return onSectionHasAnyTrigger(onSection, "workflow_call")
 }
 
-// hasWorkflowCallOrDispatchTrigger reports whether the workflow accepts aw_context
-// through either a reusable-workflow input or workflow_dispatch input.
-func hasWorkflowCallOrDispatchTrigger(onSection string) bool {
-	return onSectionHasAnyTrigger(onSection, "workflow_call", "workflow_dispatch")
-}
-
-// generateArtifactPrefixStep creates a step that computes a stable, unique artifact name
-// prefix from a hash of the workflow_call inputs and the run attempt. This ensures artifact
-// names do not clash when the same reusable workflow is called multiple times within a
-// single workflow run (e.g. two jobs in the calling workflow each invoking the same lock.yml).
-//
-// The computation is delegated to actions/setup/sh/compute_artifact_prefix.sh (copied to
-// ${RUNNER_TEMP}/gh-aw/actions/ at runtime by the Setup Scripts step) which:
-//   - Hashes INPUTS_JSON + GITHUB_RUN_ATTEMPT using sha256, taking the first 8 hex chars.
-//   - Logs what it is hashing so the prefix is traceable in workflow logs.
-//   - Yields a value like "a1b2c3d4-".
-//
-// Uniqueness guarantee:
-//   - Two calls with different inputs → different prefixes.
-//   - Two calls with the same inputs on different run attempts → different prefixes.
-//   - Two calls with identical inputs on the same run attempt → same prefix (conflict).
-//     Callers MUST provide different inputs to avoid this edge case.
-//
-// Security note: inputs are passed through an environment variable rather than being
-// interpolated directly into the shell script to prevent template injection.
+// generateArtifactPrefixStep binds artifacts to the activation job's check run,
+// which is unique even when several callers supply identical inputs.
 func generateArtifactPrefixStep() []string {
 	return []string{
 		"      - name: Compute artifact prefix\n",
 		"        id: artifact-prefix\n",
 		"        env:\n",
-		"          INPUTS_JSON: ${{ toJSON(inputs) }}\n",
+		"          GH_AW_ACTIVATION_CHECK_RUN_ID: ${{ job.check_run_id }}\n",
 		"        run: bash \"${RUNNER_TEMP}/gh-aw/actions/compute_artifact_prefix.sh\"\n",
 	}
 }
@@ -63,7 +40,7 @@ func generateArtifactPrefixStep() []string {
 // prefix used within the activation job itself (references a step output).
 // Returns empty string for non-workflow_call workflows.
 func artifactPrefixExprForActivationJob(data *WorkflowData) string {
-	if !hasWorkflowCallTrigger(data.On) {
+	if !hasWorkflowCallTrigger(data.Triggers.YAML) {
 		return ""
 	}
 	return "${{ steps.artifact-prefix.outputs.prefix }}"
@@ -73,7 +50,7 @@ func artifactPrefixExprForActivationJob(data *WorkflowData) string {
 // prefix used in jobs that depend on the activation job (references an activation job output).
 // Returns empty string for non-workflow_call workflows.
 func artifactPrefixExprForDownstreamJob(data *WorkflowData) string {
-	if !hasWorkflowCallTrigger(data.On) {
+	if !hasWorkflowCallTrigger(data.Triggers.YAML) {
 		return ""
 	}
 	return "${{ needs.activation.outputs.artifact_prefix }}"
@@ -83,7 +60,7 @@ func artifactPrefixExprForDownstreamJob(data *WorkflowData) string {
 // jobs that only directly depend on the agent job (not the activation job).
 // Returns empty string for non-workflow_call workflows.
 func artifactPrefixExprForAgentDownstreamJob(data *WorkflowData) string {
-	if !hasWorkflowCallTrigger(data.On) {
+	if !hasWorkflowCallTrigger(data.Triggers.YAML) {
 		return ""
 	}
 	return "${{ needs.agent.outputs.artifact_prefix }}"
@@ -100,8 +77,8 @@ func artifactPrefixExprForAgentDownstreamJob(data *WorkflowData) string {
 //
 // The function is a no-op if safeOutputs is nil or workflow_call is not in the on section.
 // Any outputs the user has already declared in the on.workflow_call.outputs section are preserved.
-func (c *Compiler) injectWorkflowCallOutputs(onSection string, safeOutputs *SafeOutputsConfig) string {
-	if safeOutputs == nil || !strings.Contains(onSection, "workflow_call") {
+func injectWorkflowCallOutputs(onSection string, safeOutputs *SafeOutputsConfig) string {
+	if safeOutputs == nil || !hasWorkflowCallTrigger(onSection) {
 		return onSection
 	}
 
@@ -244,6 +221,31 @@ type workflowCallSecretEntry struct {
 	Required bool `yaml:"required"`
 }
 
+func workflowCallSecretNames(onSection string) []string {
+	var onData map[string]any
+	if err := yaml.Unmarshal([]byte(onSection), &onData); err != nil {
+		return nil
+	}
+	on, ok := onData["on"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	workflowCall, ok := on["workflow_call"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	secrets, ok := workflowCall["secrets"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	names := make([]string, 0, len(secrets))
+	for name := range secrets {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
 // injectWorkflowCallSecretsSection adds on.workflow_call.secrets declarations for secrets
 // used by the workflow, so that callers can pass them explicitly instead of using
 // secrets: inherit. GITHUB_TOKEN is excluded because it is automatically provided by
@@ -254,7 +256,7 @@ type workflowCallSecretEntry struct {
 //
 // The function is a no-op if secrets is empty or workflow_call is not in the on section.
 func injectWorkflowCallSecretsSection(onSection string, secrets []string) string {
-	if len(secrets) == 0 || !strings.Contains(onSection, "workflow_call") {
+	if len(secrets) == 0 || !hasWorkflowCallTrigger(onSection) {
 		return onSection
 	}
 
@@ -268,7 +270,7 @@ func injectWorkflowCallSecretsSection(onSection string, secrets []string) string
 	if len(secretsToInject) == 0 {
 		return onSection
 	}
-	sort.Strings(secretsToInject)
+	slices.Sort(secretsToInject)
 
 	workflowCallLog.Printf("Injecting %d workflow_call secrets declarations", len(secretsToInject))
 

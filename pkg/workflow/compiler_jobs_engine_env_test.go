@@ -5,10 +5,12 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,21 +24,30 @@ import (
 // needs.<customJob>.outputs.* expressions, the referenced custom job is added as a direct
 // dependency of the agent job (issue: agent 'needs' does not incorporate jobs in engine.env).
 func TestBuildMainJobEngineEnvNeedsExpression(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.stepOrderTracker = NewStepOrderTracker()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
-		AI:          "copilot",
+		DisplayName: "Test Workflow",
 		RunsOn:      "runs-on: ubuntu-latest",
-		Permissions: "permissions:\n  contents: read",
-		EngineConfig: &EngineConfig{
+		Permissions: permissions.NewContentsRead(),
+		Engine: &EngineConfig{
 			ID: "copilot",
 			Env: map[string]string{
 				"RECEIVED_VALUE": "${{ needs.provide_value_to_agent.outputs.provided_value }}",
+				"REPEAT":         "${{ needs.provide_value_to_agent.outputs.provided_value }}",
 			},
 		},
+		Tools: NewTools(map[string]any{"safe-outputs": map[string]any{}}),
+		SafeOutputs: &SafeOutputsConfig{
+			Needs:                []string{"provide_value_to_agent", "early", "release"},
+			AddComments:          &AddCommentsConfig{AllowedCommentIDs: []string{"${{ needs.provide_value_to_agent.outputs.comment_ids }}"}},
+			ApproveWorkflowRun:   &ApproveWorkflowRunConfig{AllowedPullRequests: []string{"${{ needs.early.outputs.pull_requests }}"}},
+			DataEnabled:          true,
+			DataSchemaExpression: "${{ needs.release.outputs.schema }}",
+		},
 		Jobs: map[string]any{
+			"early":   map[string]any{"needs": "pre_activation"},
+			"release": map[string]any{"needs": "agent"},
 			"provide_value_to_agent": map[string]any{
 				"runs-on": "ubuntu-latest",
 				"needs":   "pre_activation",
@@ -49,31 +60,26 @@ func TestBuildMainJobEngineEnvNeedsExpression(t *testing.T) {
 		},
 	}
 
-	job, err := compiler.buildMainJob(workflowData, true)
+	job, _, err := compiler.buildMainJob(workflowData, activationResult{hasActivation: true})
 	require.NoError(t, err, "buildMainJob should succeed")
 
-	// The agent job must directly depend on provide_value_to_agent because engine.env
-	// references its outputs; without this, needs.provide_value_to_agent would be undefined.
-	assert.Contains(t, job.Needs, "provide_value_to_agent",
-		"agent job must directly depend on provide_value_to_agent referenced in engine.env")
-	assert.Contains(t, workflowData.AgentJobNeeds, "provide_value_to_agent",
-		"agent dependencies must be available while generating safe-outputs config")
-	assert.Contains(t, job.Needs, string(constants.ActivationJobName),
-		"agent job must also depend on activation")
+	assert.Equal(t, []string{"activation", "provide_value_to_agent"}, job.Needs)
+	steps := strings.Join(job.stepFragments(), "")
+	assert.Contains(t, steps, "needs.provide_value_to_agent.outputs.comment_ids")
+	assert.NotContains(t, steps, "needs.early.outputs.pull_requests")
+	assert.NotContains(t, steps, "needs.release.outputs.schema")
 }
 
 // TestBuildMainJobEngineEnvNeedsNotDuplicated verifies that a job referenced in both
 // engine.env and regular job dependencies is not duplicated in the agent's needs list.
 func TestBuildMainJobEngineEnvNeedsNotDuplicated(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.stepOrderTracker = NewStepOrderTracker()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
-		AI:          "copilot",
+		DisplayName: "Test Workflow",
 		RunsOn:      "runs-on: ubuntu-latest",
-		Permissions: "permissions:\n  contents: read",
-		EngineConfig: &EngineConfig{
+		Permissions: permissions.NewContentsRead(),
+		Engine: &EngineConfig{
 			ID: "copilot",
 			Env: map[string]string{
 				"MY_VALUE": "${{ needs.custom_job.outputs.result }}",
@@ -90,7 +96,7 @@ func TestBuildMainJobEngineEnvNeedsNotDuplicated(t *testing.T) {
 		},
 	}
 
-	job, err := compiler.buildMainJob(workflowData, true)
+	job, _, err := compiler.buildMainJob(workflowData, activationResult{hasActivation: true})
 	require.NoError(t, err, "buildMainJob should succeed")
 
 	count := 0
@@ -162,15 +168,13 @@ This workflow tests that engine.env needs expressions create agent job dependenc
 // built-in job in engine.env does NOT emit a warning, since activation is always a direct
 // dependency of the agent job and the expression is valid.
 func TestBuildMainJobEngineEnvActivationNoFalseWarning(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.stepOrderTracker = NewStepOrderTracker()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
-		AI:          "copilot",
+		DisplayName: "Test Workflow",
 		RunsOn:      "runs-on: ubuntu-latest",
-		Permissions: "permissions:\n  contents: read",
-		EngineConfig: &EngineConfig{
+		Permissions: permissions.NewContentsRead(),
+		Engine: &EngineConfig{
 			ID: "copilot",
 			Env: map[string]string{
 				// activation is a valid direct dependency — no warning should be emitted
@@ -179,26 +183,24 @@ func TestBuildMainJobEngineEnvActivationNoFalseWarning(t *testing.T) {
 		},
 	}
 
-	initialWarnings := compiler.GetWarningCount()
-	_, err := compiler.buildMainJob(workflowData, true)
+	initialWarnings := compiler.BatchReport().WarningCount
+	_, _, err := compiler.buildMainJob(workflowData, activationResult{hasActivation: true})
 	require.NoError(t, err, "buildMainJob should succeed")
 
-	assert.Equal(t, initialWarnings, compiler.GetWarningCount(),
+	assert.Equal(t, initialWarnings, compiler.BatchReport().WarningCount,
 		"no warning should be emitted for activation which is already a direct agent dependency")
 }
 
 // TestBuildDetectionJobEngineEnvBuiltinWarning verifies that detection-job engine.env
 // references to built-in jobs that are not direct detection dependencies emit a compiler warning.
 func TestBuildDetectionJobEngineEnvBuiltinWarning(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.stepOrderTracker = NewStepOrderTracker()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
-		AI:          "copilot",
+		DisplayName: "Test Workflow",
 		RunsOn:      "runs-on: ubuntu-latest",
-		Permissions: "permissions:\n  contents: read",
-		EngineConfig: &EngineConfig{
+		Permissions: permissions.NewContentsRead(),
+		Engine: &EngineConfig{
 			ID: "copilot",
 		},
 		SafeOutputs: &SafeOutputsConfig{
@@ -214,11 +216,11 @@ func TestBuildDetectionJobEngineEnvBuiltinWarning(t *testing.T) {
 		},
 	}
 
-	initialWarnings := compiler.GetWarningCount()
-	_, err := compiler.buildDetectionJob(workflowData)
+	initialWarnings := compiler.BatchReport().WarningCount
+	_, err := compiler.buildDetectionJob(workflowData, activationResult{hasActivation: true})
 	require.NoError(t, err, "buildDetectionJob should succeed")
 
-	assert.Equal(t, initialWarnings+1, compiler.GetWarningCount(),
+	assert.Equal(t, initialWarnings+1, compiler.BatchReport().WarningCount,
 		"built-in jobs that cannot become direct detection dependencies should emit a warning")
 }
 
@@ -261,18 +263,16 @@ func TestBuildDetectionJobInheritedTargetNeedsReferences(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			compiler := NewCompiler()
-			compiler.stepOrderTracker = NewStepOrderTracker()
+			compiler := newJobBuilderCompiler()
 			detectionConfig := &ThreatDetectionConfig{}
 			if tt.detectionEngineID != "" {
 				detectionConfig.EngineConfig = &EngineConfig{ID: tt.detectionEngineID}
 			}
 			workflowData := &WorkflowData{
-				Name:         "Test Workflow",
-				AI:           "copilot",
-				EngineConfig: &EngineConfig{ID: "copilot"},
-				Jobs:         tt.jobs,
-				SandboxConfig: &SandboxConfig{
+				DisplayName: "Test Workflow",
+				Engine:      &EngineConfig{ID: "copilot"},
+				Jobs:        tt.jobs,
+				Sandbox: SandboxConfig{
 					Agent: &AgentSandboxConfig{
 						Targets: map[string]*AgentAPIProxyTargetConfig{
 							"copilot": {SessionId: tt.sessionID},
@@ -285,8 +285,8 @@ func TestBuildDetectionJobInheritedTargetNeedsReferences(t *testing.T) {
 				},
 			}
 
-			initialWarnings := compiler.GetWarningCount()
-			job, err := compiler.buildDetectionJob(workflowData)
+			initialWarnings := compiler.BatchReport().WarningCount
+			job, err := compiler.buildDetectionJob(workflowData, activationResult{hasActivation: true})
 			require.NoError(t, err, "buildDetectionJob should succeed")
 			require.NotNil(t, job, "detection job should be created")
 
@@ -302,7 +302,7 @@ func TestBuildDetectionJobInheritedTargetNeedsReferences(t *testing.T) {
 			if tt.wantWarningChange {
 				wantWarnings++
 			}
-			assert.Equal(t, wantWarnings, compiler.GetWarningCount(),
+			assert.Equal(t, wantWarnings, compiler.BatchReport().WarningCount,
 				"built-in target references that cannot become direct detection dependencies should emit a warning")
 		})
 	}
@@ -313,15 +313,13 @@ func TestBuildDetectionJobInheritedTargetNeedsReferences(t *testing.T) {
 // custom job dependencies. Both the detection-specific env and the main engine env are
 // included so that expressions merged into the detection step have their jobs listed in needs.
 func TestBuildDetectionJobEngineEnvNeedsExpression(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.stepOrderTracker = NewStepOrderTracker()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
-		AI:          "copilot",
+		DisplayName: "Test Workflow",
 		RunsOn:      "runs-on: ubuntu-latest",
-		Permissions: "permissions:\n  contents: read",
-		EngineConfig: &EngineConfig{
+		Permissions: permissions.NewContentsRead(),
+		Engine: &EngineConfig{
 			ID: "copilot",
 			Env: map[string]string{
 				"IGNORED_MODEL": "${{ needs.ignored_job.outputs.model }}",
@@ -363,7 +361,7 @@ func TestBuildDetectionJobEngineEnvNeedsExpression(t *testing.T) {
 		},
 	}
 
-	job, err := compiler.buildDetectionJob(workflowData)
+	job, err := compiler.buildDetectionJob(workflowData, activationResult{hasActivation: true})
 	require.NoError(t, err, "buildDetectionJob should succeed")
 	require.NotNil(t, job, "detection job should be created")
 
@@ -383,15 +381,13 @@ func TestBuildDetectionJobEngineEnvNeedsExpression(t *testing.T) {
 // TestBuildDetectionJobEngineEnvNeedsNotDuplicated verifies that a job referenced in
 // engine.env is not duplicated in the detection job's needs list.
 func TestBuildDetectionJobEngineEnvNeedsNotDuplicated(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.stepOrderTracker = NewStepOrderTracker()
+	compiler := newJobBuilderCompiler()
 
 	workflowData := &WorkflowData{
-		Name:        "Test Workflow",
-		AI:          "copilot",
+		DisplayName: "Test Workflow",
 		RunsOn:      "runs-on: ubuntu-latest",
-		Permissions: "permissions:\n  contents: read",
-		EngineConfig: &EngineConfig{
+		Permissions: permissions.NewContentsRead(),
+		Engine: &EngineConfig{
 			ID: "copilot",
 			Env: map[string]string{
 				"VALUE_A": "${{ needs.custom_job.outputs.result }}",
@@ -412,7 +408,7 @@ func TestBuildDetectionJobEngineEnvNeedsNotDuplicated(t *testing.T) {
 		},
 	}
 
-	job, err := compiler.buildDetectionJob(workflowData)
+	job, err := compiler.buildDetectionJob(workflowData, activationResult{hasActivation: true})
 	require.NoError(t, err, "buildDetectionJob should succeed")
 	require.NotNil(t, job, "detection job should be created")
 

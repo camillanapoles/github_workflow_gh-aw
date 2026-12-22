@@ -298,6 +298,20 @@ describe("assign_to_agent", () => {
       expect(mockGithub.rest.issues.createComment).not.toHaveBeenCalled();
     });
 
+    it("classifies and forwards a stateless installation token without modifying it", async () => {
+      const token = `ghs_123456_header.payload_${"a-".repeat(250)}.signature`;
+      const getOctokit = vi.fn().mockReturnValue(mockGithub);
+      vi.stubGlobal("getOctokit", getOctokit);
+      const result = await eval(`(async () => {
+        ${assignToAgentScript};
+        const client = await createAssignToAgentGitHubClient({ "github-token": token });
+        return { client, format: classifyTokenFormat(token) };
+      })()`);
+      expect(result.client).toBe(mockGithub);
+      expect(result.format).toBe("GitHub App installation token");
+      expect(getOctokit).toHaveBeenCalledWith(token);
+    });
+
     it("reports the step-token fallback remedy when no dedicated assignment token is available", async () => {
       vi.stubEnv("GH_AW_ASSIGN_TO_AGENT_TOKEN", "");
       mockGithub.request.mockRejectedValue(Object.assign(new Error("Resource not accessible by integration"), { status: 403 }));
@@ -581,6 +595,30 @@ describe("assign_to_agent", () => {
           model: "o3",
           reasoning_effort: "high",
         }),
+      })
+    );
+  });
+
+  it.each([
+    ["omitted", {}, "copilot-swe-agent[bot]"],
+    ["false", { issue_intent: false }, "copilot-swe-agent[bot]"],
+    ["true", { issue_intent: true }, { login: "copilot-swe-agent[bot]", rationale: "Agent owns the code path", confidence: "HIGH" }],
+  ])("sends issue-intent assignee metadata only when issue_intent is true (setting: %s)", async (_label, intentConfig, expectedAssignee) => {
+    const handler = await eval(`(async () => {
+      ${assignToAgentScript};
+      return main({ target: "*", ...intentConfig });
+    })()`);
+    mockGithub.rest.issues.get.mockResolvedValueOnce({
+      data: { id: 12345, number: 42, assignees: [], html_url: "", title: "", body: "" },
+    });
+
+    const result = await handler({ type: "assign_to_agent", issue_number: 42, agent: "copilot", rationale: "Agent owns the code path", confidence: "high" }, {}, new Map());
+
+    expect(result).toEqual({ success: true });
+    expect(mockGithub.request).toHaveBeenLastCalledWith(
+      "POST /repos/{owner}/{repo}/issues/{issue_number}/assignees",
+      expect.objectContaining({
+        assignees: [expectedAssignee],
       })
     );
   });

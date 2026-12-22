@@ -2,30 +2,31 @@ package workflow
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/workflow/actionslanguageservice"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
 )
 
 var onNeedsValidationLog = logger.New("workflow:on_needs_validation")
 
 var onNeedsOutputExpressionPattern = actionslanguageservice.ReferencePattern(true, false, func(path []string) []string {
-	if len(path) == 4 && strings.EqualFold(path[0], "needs") && strings.EqualFold(path[2], "outputs") && credentialIdentifier(path[1], true) && credentialIdentifier(path[3], true) {
+	if len(path) == 4 && strings.EqualFold(path[0], "needs") && strings.EqualFold(path[2], "outputs") && conditions.CredentialIdentifier(path[1], true) && conditions.CredentialIdentifier(path[3], true) {
 		return []string{path[1]}
 	}
 	return nil
 })
 
-func (c *Compiler) validateOnNeeds(data *WorkflowData) error {
+func (c *compilerInputs) validateOnNeeds(data *WorkflowData) error {
 	if data == nil {
 		return nil
 	}
 
-	onNeedsValidationLog.Printf("Validating on.needs: %d target(s), %d job(s)", len(data.OnNeeds), len(data.Jobs))
+	onNeedsValidationLog.Printf("Validating on.needs: %d target(s), %d job(s)", len(data.Triggers.ActivationHooks.Needs), len(data.Jobs))
 
 	if err := validateOnNeedsTargets(data); err != nil {
 		return err
@@ -46,15 +47,15 @@ func (c *Compiler) validateOnNeeds(data *WorkflowData) error {
 	return nil
 }
 
-func (c *Compiler) validatePromptNeedsAvailableBeforeActivation(data *WorkflowData) error {
+func (c *compilerInputs) validatePromptNeedsAvailableBeforeActivation(data *WorkflowData) error {
 	if data == nil || len(data.Jobs) == 0 {
 		return nil
 	}
 
 	allowed := c.activationDependencySetForPromptNeeds(data)
-	runtimeMarkdown := c.collectRuntimeImportMarkdownForCompilerAnalysis(data)
-	promptMarkdown := data.MarkdownContent + "\n" + data.ImportedMarkdown + "\n" + runtimeMarkdown
-	extractor := NewExpressionExtractor()
+	runtimeMarkdown := c.collectRuntimeImportMarkdownForCompilerAnalysis(c.markdownPath, data)
+	promptMarkdown := data.Prompt.MarkdownContent + "\n" + data.Prompt.ImportedMarkdown + "\n" + runtimeMarkdown
+	extractor := newExpressionExtractor(c.diagnosticSink)
 	mappings, err := extractor.ExtractExpressions(wrapExpressionsInTemplateConditionals(promptMarkdown))
 	if err != nil {
 		return err
@@ -81,15 +82,15 @@ func (c *Compiler) validatePromptNeedsAvailableBeforeActivation(data *WorkflowDa
 	return nil
 }
 
-func (c *Compiler) activationDependencySetForPromptNeeds(data *WorkflowData) map[string]struct{} {
+func (c *compilerInputs) activationDependencySetForPromptNeeds(data *WorkflowData) map[string]struct{} {
 	allowed := make(map[string]struct{})
-	for _, jobName := range data.OnNeeds {
+	for _, jobName := range data.Triggers.ActivationHooks.Needs {
 		allowed[jobName] = struct{}{}
 	}
 	for _, jobName := range c.getCustomJobsDependingOnPreActivation(data.Jobs) {
 		allowed[jobName] = struct{}{}
 	}
-	for _, jobName := range c.getCustomJobsReferencedInPromptWithNoActivationDep(data) {
+	for _, jobName := range c.getCustomJobsReferencedInPromptWithNoActivationDep(c.markdownPath, data) {
 		allowed[jobName] = struct{}{}
 	}
 	return allowed
@@ -98,7 +99,7 @@ func (c *Compiler) activationDependencySetForPromptNeeds(data *WorkflowData) map
 func extractNeedsJobReferencesFromPrompt(promptContent string) []string {
 	seen := make(map[string]struct{})
 	var jobNames []string
-	for _, path := range interpolationReferences(wrapExpressionsInTemplateConditionals(promptContent)) {
+	for _, path := range conditions.InterpolationReferences(wrapExpressionsInTemplateConditionals(promptContent)) {
 		if len(path) < 3 || !strings.EqualFold(path[0], "needs") {
 			continue
 		}
@@ -109,12 +110,13 @@ func extractNeedsJobReferencesFromPrompt(promptContent string) []string {
 		seen[jobName] = struct{}{}
 		jobNames = append(jobNames, jobName)
 	}
-	sort.Strings(jobNames)
+	slices.Sort(jobNames)
 	return jobNames
 }
 
 func validateOnNeedsTargets(data *WorkflowData) error {
-	if len(data.OnNeeds) == 0 {
+	onNeeds := data.Triggers.ActivationHooks.Needs
+	if len(onNeeds) == 0 {
 		return nil
 	}
 
@@ -128,7 +130,7 @@ func validateOnNeedsTargets(data *WorkflowData) error {
 		}{}
 	}
 
-	for _, need := range data.OnNeeds {
+	for _, need := range onNeeds {
 		if isReservedOnNeedsTarget(need, data.Jobs) {
 			return fmt.Errorf(
 				"on.needs: built-in job %q is not allowed. Expected one of the workflow's custom jobs. Example: on.needs: [secrets_fetcher]",
@@ -152,89 +154,40 @@ func validateOnNeedsTargets(data *WorkflowData) error {
 		}
 	}
 
-	onNeedsValidationLog.Printf("Validated %d on.needs dependency target(s)", len(data.OnNeeds))
+	onNeedsValidationLog.Printf("Validated %d on.needs dependency target(s)", len(onNeeds))
 	return nil
 }
 
-func (c *Compiler) validateOnGitHubAppNeedsExpressions(data *WorkflowData) error {
-	if data == nil || data.ActivationGitHubApp == nil {
+func (c *compilerInputs) validateOnNeedsDependencyChains(data *WorkflowData) error {
+	if data == nil {
 		return nil
 	}
-
-	allowed := make(map[string]struct {
-	}, len(data.OnNeeds))
-	for _, j := range data.OnNeeds {
-		allowed[j] = struct {
-		}{}
-	}
-	for _, j := range c.getCustomJobsDependingOnPreActivation(data.Jobs) {
-		allowed[j] = struct {
-		}{}
-	}
-	for _, j := range c.getCustomJobsReferencedInPromptWithNoActivationDep(data) {
-		allowed[j] = struct {
-		}{}
-	}
-
-	onNeedsValidationLog.Printf("Validating on.github-app needs expressions against %d allowed pre-activation job(s)", len(allowed))
-
-	fields := map[string]string{
-		"client-id":   data.ActivationGitHubApp.AppID,
-		"private-key": data.ActivationGitHubApp.PrivateKey,
-	}
-
-	for fieldName, value := range fields {
-		jobName, ok := extractNeedsJobFromOutputExpression(value)
-		if !ok {
-			continue
-		}
-
-		if isReservedOnNeedsTarget(jobName, data.Jobs) {
-			return fmt.Errorf("on.github-app.%s: built-in job %q is not allowed in needs expressions", fieldName, jobName)
-		}
-		if _, exists := data.Jobs[jobName]; !exists {
-			return fmt.Errorf("on.github-app.%s: unknown job %q in needs expression", fieldName, jobName)
-		}
-		if !setutil.Contains(allowed, jobName) {
-			return fmt.Errorf(
-				"on.github-app.%s references needs.%s.outputs.* but job %q is not available before activation. Add it to on.needs (example: on.needs: [%s])",
-				fieldName,
-				jobName,
-				jobName,
-				jobName,
-			)
-		}
-	}
-
-	return nil
-}
-
-func (c *Compiler) validateOnNeedsDependencyChains(data *WorkflowData) error {
-	if data == nil || len(data.OnNeeds) == 0 {
+	onNeeds := data.Triggers.ActivationHooks.Needs
+	if len(onNeeds) == 0 {
 		return nil
 	}
 
 	onNeedsSet := make(map[string]struct {
-	}, len(data.OnNeeds))
-	for _, job := range data.OnNeeds {
+	}, len(onNeeds))
+	for _, job := range onNeeds {
 		onNeedsSet[job] = struct {
 		}{}
 	}
 
 	promptReferencedSet := make(map[string]struct {
 	})
-	for _, job := range c.getCustomJobsReferencedInPromptWithNoActivationDep(data) {
+	for _, job := range c.getCustomJobsReferencedInPromptWithNoActivationDep(c.markdownPath, data) {
 		promptReferencedSet[job] = struct {
 		}{}
 	}
 
-	onNeedsValidationLog.Printf("Validating on.needs dependency chains for %d root job(s)", len(data.OnNeeds))
+	onNeedsValidationLog.Printf("Validating on.needs dependency chains for %d root job(s)", len(onNeeds))
 
 	visited := make(map[string]struct {
 	}, len(data.Jobs))
 	visiting := make(map[string]struct {
 	}, len(data.Jobs))
-	for _, root := range data.OnNeeds {
+	for _, root := range onNeeds {
 		if err := validateOnNeedsDependencyChain(root, root, data.Jobs, onNeedsSet, promptReferencedSet, visiting, visited); err != nil {
 			return err
 		}

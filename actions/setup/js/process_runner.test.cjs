@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { createRequire } from "module";
 import { createHash } from "crypto";
 import { execFileSync } from "node:child_process";
+import { PassThrough } from "node:stream";
 
 const require = createRequire(import.meta.url);
 const {
@@ -260,6 +261,61 @@ describe("process_runner.cjs", () => {
       });
       expect(result.cancelled).toBe(true);
       expect(result.exitCode).toBe(143);
+    });
+
+    it("routes output to caller-owned streams and honors an explicit cwd", async () => {
+      const stdout = new PassThrough({ highWaterMark: 1 });
+      const stderr = new PassThrough({ highWaterMark: 1 });
+      let out = "";
+      let err = "";
+      stdout.on("data", chunk => {
+        out += chunk;
+      });
+      stderr.on("data", chunk => {
+        err += chunk;
+      });
+      const started = vi.fn();
+      const result = await runProcess({
+        command: process.execPath,
+        args: ["-e", "process.stdout.write(process.cwd());process.stderr.write('private diagnostic')"],
+        cwd: require("node:os").tmpdir(),
+        stdoutStream: stdout,
+        stderrStream: stderr,
+        onSpawn: started,
+        attempt: 0,
+        log: () => {},
+      });
+      expect(result.exitCode).toBe(0);
+      expect(started).toHaveBeenCalledOnce();
+      expect(out).toBe(require("node:fs").realpathSync(require("node:os").tmpdir()));
+      expect(err).toBe("private diagnostic");
+      expect(stdout.writableEnded).toBe(false);
+      expect(stderr.writableEnded).toBe(false);
+      expect(stdout.listenerCount("drain")).toBe(0);
+      expect(stderr.listenerCount("drain")).toBe(0);
+      stdout.end();
+      stderr.end();
+    });
+
+    it("retains captured output when forwarding is disabled", async () => {
+      const stdout = vi.spyOn(process.stdout, "write");
+      const stderr = vi.spyOn(process.stderr, "write");
+      try {
+        const result = await runProcess({
+          command: process.execPath,
+          args: ["-e", "console.log('private stdout');console.error('private stderr')"],
+          stdoutStream: null,
+          stderrStream: null,
+          attempt: 0,
+          log: () => {},
+        });
+        expect(result).toMatchObject({ exitCode: 0, stdout: "private stdout\n", stderr: "private stderr\n" });
+        expect(stdout).not.toHaveBeenCalled();
+        expect(stderr).not.toHaveBeenCalled();
+      } finally {
+        stdout.mockRestore();
+        stderr.mockRestore();
+      }
     });
 
     it("resolves with exitCode 0 for a successful command", async () => {
@@ -680,6 +736,27 @@ describe("process_runner.cjs", () => {
       expect(result.runtimeGuardFired).toBe(true);
       expect(result.runtimeGuardReason).toContain("async guard tripped");
       expect(result.watchdogFired).toBe(false);
+    });
+
+    it("does not let runtimeGuard overwrite an already-fired post-result watchdog during shutdown grace", async () => {
+      let watchdogArmed = false;
+      let watchdogTerminated = false;
+      const result = await runProcess({
+        command: process.execPath,
+        args: ["-e", `process.on("SIGTERM", () => setTimeout(() => process.exit(1), 200)); console.log("ready"); setInterval(() => {}, 1000);`],
+        attempt: 0,
+        log: message => {
+          if (message.includes("post-result watchdog terminating idle process")) watchdogTerminated = true;
+        },
+        onStdoutLine: () => {
+          watchdogArmed = true;
+        },
+        postResultWatchdog: { shouldArm: () => watchdogArmed, inactivityTimeoutMs: 40, pollIntervalMs: 20, termGraceMs: 500 },
+        runtimeGuard: { shouldTerminate: () => watchdogTerminated, pollIntervalMs: 20, termGraceMs: 500 },
+      });
+      expect(watchdogTerminated).toBe(true);
+      expect(result.watchdogFired).toBe(true);
+      expect(result.runtimeGuardFired).toBe(false);
     });
 
     it("does not enable watchdog when inactivityTimeoutMs is missing or invalid", async () => {

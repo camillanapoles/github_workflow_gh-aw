@@ -1,7 +1,22 @@
 const fs = require("fs");
 const cp = require("child_process");
 const { performance } = require("perf_hooks");
-const { computeGraders, createSessionLookups, runBuiltinGrader, withDefaultGraders, DEFAULT_GRADER_IDS, BUILTIN_GRADERS, BUILTIN_META, normalizeResult, evaluateThreshold } = require("./trace_graders.cjs");
+const { buildGraderSummaryRows, computeGraders, createSessionLookups, runBuiltinGrader, withDefaultGraders, DEFAULT_GRADER_IDS, BUILTIN_GRADERS, BUILTIN_META, normalizeResult, evaluateThreshold } = require("./trace_graders.cjs");
+
+describe("grader summary rows", () => {
+  it("escapes label text and distinguishes measurements, failed thresholds, and errors", () => {
+    const results = [
+      normalizeResult("loops", 0, { name: "<b>Loops</b> & retries\n| notes", unit: "<calls>" }),
+      normalizeResult("retries", 3, { name: "Retries", unit: "count", direction: "lower_is_better", threshold: 2 }),
+      normalizeResult("artifact-production", NaN, { name: "Artifact Production" }),
+    ];
+    expect(buildGraderSummaryRows(results).slice(1)).toEqual([
+      ["Measured", "&lt;b&gt;Loops&lt;/b&gt; &amp; retries | notes", "builtin", "0", "&lt;calls&gt;"],
+      ["Fail", "Retries", "builtin", "3", "count"],
+      ["Error", "Artifact Production", "builtin", "—", "—"],
+    ]);
+  });
+});
 
 function event(type, data, phase = "agent", source = "agent-session.jsonl") {
   return { type, data, provenance: { component: "agent", phase, path: source, index: 0 } };
@@ -19,8 +34,8 @@ function fixture() {
     event("tool.execution_start", { toolCallId: "b", toolName: "view", input: { path: "a" } }),
     event("tool.execution_complete", { toolCallId: "b", success: false }),
     event("tool.execution_start", { toolCallId: "c", toolName: "edit" }),
-    event("firewall.token_usage", { requestId: "r1", usage: { inputTokens: 10, outputTokens: 5 }, durationMs: 100 }),
-    event("firewall.token_usage", { requestId: "r2", usage: { inputTokens: 30, outputTokens: 5 }, durationMs: 200 }),
+    event("firewall.token_usage", { requestId: "r1", usage: { inputTokens: 10, outputTokens: 5, inputTokensIncludeCache: true }, durationMs: 100 }),
+    event("firewall.token_usage", { requestId: "r2", usage: { inputTokens: 30, outputTokens: 5, inputTokensIncludeCache: true }, durationMs: 200 }),
     event("usage.report", { usage: { inputTokens: 999, outputTokens: 999 } }),
     event("firewall.token_usage", { usage: { inputTokens: 10000 }, durationMs: 9999 }, "detection"),
     event("mcp.event", { event: "retry" }),
@@ -50,7 +65,7 @@ describe("pure unified-session graders", () => {
     expect(lookups.eventsOfType("missing")).toEqual([]);
     const { output } = computeGraders(session);
     const values = Object.fromEntries(output.results.map(result => [result.id, result.value]));
-    expect(values).toEqual({
+    expect(values).toMatchObject({
       "tool-success-rate": 1 / 3,
       "tool-failure-count": 2,
       retries: 1,
@@ -103,25 +118,108 @@ describe("pure unified-session graders", () => {
     vi.spyOn(cp, "spawnSync").mockImplementation(() => {
       throw new Error("unexpected subprocess");
     });
-    const first = computeGraders(session);
-    expect(computeGraders(session)).toEqual(first);
+    // Include opt-ins: replay must not acquire access to anything outside this session.
+    const graders = Object.keys(BUILTIN_META).map(id => ({ id }));
+    expect(Object.keys(BUILTIN_GRADERS).sort()).toEqual(Object.keys(BUILTIN_META).sort());
+    const first = computeGraders(session, graders);
+    expect(computeGraders(session, graders)).toEqual(first);
     expect(session).toEqual(before);
     expect(first.output.results.every(result => result.status !== "error")).toBe(true);
   });
 
-  it("enables only cheap graders by default, preserving disables and opt-ins", () => {
-    expect(withDefaultGraders([]).map(grader => grader.id)).toEqual(DEFAULT_GRADER_IDS);
+  it("does not turn test output, later mutations or uncertain effects into revision evidence", () => {
+    const session = [
+      event("tool.execution_complete", { toolName: "shell", output: { exitCode: 0, stdout: "0 tests" } }),
+      event("tool.execution_complete", { toolName: "shell", output: { exitCode: 1, stdout: "1 failed" } }),
+      event("tool.execution_complete", { toolName: "edit", success: true, fileEdits: [{ path: "after-test.js" }] }),
+      event("assistant.message", { content: "All tests passed and the new revision was published." }),
+      safeOutputResult({ type: "create_pull_request", status: "indeterminate" }),
+    ];
+    const { output } = computeGraders(session, [{ id: "unconfirmed-publication-head-rate" }]);
+    expect(output.results.find(r => r.id === "unconfirmed-publication-head-rate")).toMatchObject({ status: "unavailable", value: null, passed: null });
+  });
+
+  it("enables bounded trajectory graders by default, preserving disables and opt-ins", () => {
+    const defaults = withDefaultGraders([]).map(grader => grader.id);
+    expect(new Set(defaults).size).toBe(defaults.length);
+    expect(defaults).toEqual(DEFAULT_GRADER_IDS);
+    expect(defaults).toEqual(expect.arrayContaining(["tool-result-coverage", "event-entropy-rate", "peak-context-tokens"]));
+    const trajectory = event("trajectory.ir", {
+      states: ["a", "a", "b", "b", "a", "a"],
+      events: [
+        { kind: "observation", ref: "root" },
+        { kind: "safe_output", ref: "action" },
+      ],
+      actions: [{ id: "action", consequential: true }],
+      toolCalls: [],
+      observations: [{ id: "root" }],
+      provenanceEdges: [{ from: "root", to: "action" }],
+    });
     const { output } = computeGraders(
-      [],
+      [trajectory],
       [
-        { id: "loops", enabled: false },
-        { id: "recurrence-determinism", enabled: true },
+        { id: "tool-result-coverage", enabled: false },
+        { id: "trajectory-ndtw", enabled: true },
       ]
     );
-    expect(output.results.map(result => result.id)).not.toContain("loops");
-    expect(output.results.map(result => result.id)).toContain("recurrence-determinism");
-    expect(output.results.find(result => result.id === "recurrence-determinism").status).toBe("unavailable");
-    expect(output.results.map(result => result.id)).not.toContain("trajectory-ndtw");
+    const results = new Map(output.results.map(result => [result.id, result]));
+    expect(results.has("tool-result-coverage")).toBe(false);
+    expect(results.get("peak-context-tokens")).toMatchObject({ status: "unavailable", value: null });
+    for (const id of ["recurrence-determinism", "recurrence-laminarity", "recurrence-trapping-time", "lempel-ziv-trajectory-complexity"]) {
+      expect(results.get(id)?.value).toBeGreaterThan(0);
+    }
+    expect(results.get("action-provenance-coverage")?.value).toBe(1);
+    expect(results.get("end-to-end-lineage-completeness")?.value).toBe(1);
+    expect(results.get("trajectory-ndtw")).toMatchObject({ status: "unavailable", value: null });
+    expect(results.has("process-alignment-fitness")).toBe(false);
+  });
+
+  it("limits each quadratic default without affecting single-grader replay", () => {
+    const session = [
+      event("trajectory.ir", {
+        states: Array.from({ length: 5000 }, (_, i) => (i % 4 < 2 ? "a" : "b")),
+        events: Array.from({ length: 5000 }, (_, index) => ({ kind: `kind${index}`, index })),
+      }),
+    ];
+    const lz = "lempel-ziv-trajectory-complexity";
+    const { output } = computeGraders(session, [{ id: lz }]);
+    const results = new Map(output.results.map(result => [result.id, result]));
+    expect(output.run.graderCount).toBe(DEFAULT_GRADER_IDS.length);
+    expect(output.run.errors).toBe(0);
+    expect(results.get("recurrence-rate")?.value).toBeGreaterThan(0);
+    for (const id of ["recurrence-determinism", "recurrence-laminarity", "recurrence-trapping-time", lz]) {
+      expect(results.get(id)).toMatchObject({ status: "unavailable", value: null, passed: null, message: expect.stringContaining("per-grader comparison budget") });
+    }
+    const lam = "recurrence-laminarity";
+    expect(runBuiltinGrader(lam, session, BUILTIN_META[lam]).value).toBeCloseTo(2498 / 2499);
+    expect(runBuiltinGrader(lz, session, BUILTIN_META[lz]).value).toBe(1);
+  });
+
+  it("shares the quadratic budget across recurrence and LZ without changing other results", () => {
+    const session = [
+      event("trajectory.ir", {
+        states: Array.from({ length: 3000 }, (_, i) => (i % 4 < 2 ? "a" : "b")),
+        events: Array.from({ length: 4000 }, (_, index) => ({ kind: `kind${index}`, index })),
+      }),
+    ];
+    const grade = (graders = []) => new Map(computeGraders(session, graders).output.results.map(result => [result.id, result]));
+    const lz = "lempel-ziv-trajectory-complexity";
+    const results = grade();
+    expect(results.get("recurrence-determinism")?.value).toBeGreaterThan(0);
+    expect(results.get("recurrence-laminarity")?.value).toBeCloseTo(1498 / 1499);
+    for (const id of ["recurrence-trapping-time", lz]) {
+      expect(results.get(id)).toMatchObject({ status: "unavailable", value: null, passed: null, message: expect.stringContaining("shared comparison budget") });
+    }
+    const fewerGraders = grade([
+      { id: "recurrence-laminarity", enabled: false },
+      { id: "recurrence-trapping-time", enabled: false },
+    ]);
+    expect(fewerGraders.get(lz)?.value).toBe(1);
+    expect(fewerGraders.get("recurrence-rate")).toEqual(results.get("recurrence-rate"));
+    const lzFirst = grade([{ id: lz }]);
+    expect(lzFirst.get(lz)?.value).toBe(1);
+    expect(lzFirst.get("recurrence-laminarity")).toMatchObject({ status: "unavailable", message: expect.stringContaining("shared comparison budget") });
+    expect(grade()).toEqual(results);
   });
 
   it("can disable every default without re-enabling them", () => {
@@ -230,15 +328,42 @@ describe("pure unified-session graders", () => {
     expect(runBuiltinGrader("loops", session, BUILTIN_META.loops).value).toBe(1);
   });
 
+  it("does not score tool-free sessions as perfect", () => {
+    const { output } = computeGraders([event("usage.report", { durationMs: 1 })]);
+    for (const id of ["tool-success-rate", "trajectory-efficiency"]) {
+      expect(output.results.find(result => result.id === id)).toMatchObject({ value: null, passed: null, status: "unavailable", message: "no tool calls recorded" });
+    }
+    for (const id of ["tool-failure-count", "loops"]) {
+      expect(output.results.find(result => result.id === id)?.value).toBe(0);
+    }
+  });
+
+  it("requires complete cache evidence unless input already includes cache", () => {
+    const measured = event("usage.report", { usage: { inputTokens: 20, outputTokens: 2, inputTokensIncludeCache: true } });
+    for (const usage of [
+      { inputTokens: 3, outputTokens: 1, inputTokensIncludeCache: false, cacheCreationInputTokens: 0 },
+      { inputTokens: 3, outputTokens: 1, inputTokensIncludeCache: false, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, overflowedTokens: ["cacheReadInputTokens"] },
+      { inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: 1, inputTokensIncludeCache: false, cacheCreationInputTokens: 0, cacheReadInputTokens: 1 },
+    ]) {
+      const { output } = computeGraders([measured, event("usage.report", { usage })]);
+      for (const id of ["context-growth", "working-set-rebuild-factor"]) {
+        expect(output.results.find(result => result.id === id)).toMatchObject({ value: null, status: "unavailable" });
+      }
+    }
+  });
+
   it("does not fabricate complete statistics from partial or overflowing measurements", () => {
-    const partial = [event("firewall.token_usage", { usage: { inputTokens: 2, outputTokens: 1 }, durationMs: 0.5 }), event("firewall.token_usage", { usage: { outputTokens: 1 } })];
+    const partial = [event("firewall.token_usage", { usage: { inputTokens: 2, outputTokens: 1, inputTokensIncludeCache: true }, durationMs: 0.5 }), event("firewall.token_usage", { usage: { outputTokens: 1 } })];
     const stats = createSessionLookups(partial).stats;
     expect(stats).toMatchObject({ totalInputTokens: null, totalOutputTokens: 2, totalDurationMs: null });
     for (const id of ["context-growth", "working-set-rebuild-factor", "execution-duration"]) {
       expect(runBuiltinGrader(id, partial, BUILTIN_META[id]).status).toBe("unavailable");
     }
     expect(createSessionLookups(partial.slice(0, 1)).stats.totalDurationMs).toBe(0.5);
-    const overflow = [event("usage.report", { usage: { inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: 1 } }), event("usage.report", { usage: { inputTokens: 1, outputTokens: 1 } })];
+    const overflow = [
+      event("usage.report", { usage: { inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: 1, inputTokensIncludeCache: true } }),
+      event("usage.report", { usage: { inputTokens: 1, outputTokens: 1, inputTokensIncludeCache: true } }),
+    ];
     expect(createSessionLookups(overflow).stats.totalInputTokens).toBeNull();
     expect(runBuiltinGrader("context-growth", overflow, BUILTIN_META["context-growth"]).status).toBe("unavailable");
   });

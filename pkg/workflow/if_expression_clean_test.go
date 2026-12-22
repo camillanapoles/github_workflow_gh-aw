@@ -5,6 +5,9 @@ package workflow
 import (
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
 )
 
 // TestIfExpressionCleanHandling tests that if expressions are handled cleanly
@@ -53,7 +56,7 @@ github.event_name == 'issue_comment'`,
 				Name:   "test-job",
 				If:     tt.expression, // Should store just the expression, not prefixed
 				RunsOn: "runs-on: ubuntu-latest",
-				Steps:  []string{"      - name: Test Step\n        run: echo test\n"},
+				steps:  jobsteps.New([]string{"      - name: Test Step\n        run: echo test\n"}),
 			}
 
 			// Create job manager and render
@@ -91,13 +94,13 @@ github.event_name == 'issue_comment'`,
 // TestMultilineExpressionYAMLFolding tests that complex expressions use YAML folded style
 func TestMultilineExpressionYAMLFolding(t *testing.T) {
 	// Create a multiline disjunction expression
-	terms := []ConditionNode{
-		&ExpressionNode{Expression: "github.event_name == 'issues'", Description: "Handle issues"},
-		&ExpressionNode{Expression: "github.event_name == 'pull_request'", Description: "Handle PRs"},
-		&ExpressionNode{Expression: "github.event_name == 'issue_comment'", Description: "Handle comments"},
+	terms := []conditions.ConditionNode{
+		&conditions.ExpressionNode{Expression: "github.event_name == 'issues'", Description: "Handle issues"},
+		&conditions.ExpressionNode{Expression: "github.event_name == 'pull_request'", Description: "Handle PRs"},
+		&conditions.ExpressionNode{Expression: "github.event_name == 'issue_comment'", Description: "Handle comments"},
 	}
 
-	disjunction := &DisjunctionNode{
+	disjunction := &conditions.DisjunctionNode{
 		Terms:     terms,
 		Multiline: true,
 	}
@@ -119,7 +122,7 @@ func TestMultilineExpressionYAMLFolding(t *testing.T) {
 		Name:   "multiline-job",
 		If:     rendered,
 		RunsOn: "runs-on: ubuntu-latest",
-		Steps:  []string{"      - name: Test Step\n        run: echo test\n"},
+		steps:  jobsteps.New([]string{"      - name: Test Step\n        run: echo test\n"}),
 	}
 
 	jm := NewJobManager()
@@ -190,11 +193,6 @@ func TestCustomJobIfConditionHandling(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create a compiler
-			compiler := &Compiler{
-				verbose: false,
-			}
-
 			// Simulate custom job config map as it would come from frontmatter
 			configMap := map[string]any{
 				"if":      tt.ifConditionInYAML,
@@ -215,7 +213,7 @@ func TestCustomJobIfConditionHandling(t *testing.T) {
 			// Extract if condition using the same logic as buildCustomJobs
 			if ifCond, hasIf := configMap["if"]; hasIf {
 				if ifStr, ok := ifCond.(string); ok {
-					job.If = compiler.extractExpressionFromIfString(ifStr)
+					job.If = extractExpressionFromIfString(ifStr)
 				}
 			}
 
@@ -309,7 +307,7 @@ func TestLongExpressionBreaking(t *testing.T) {
 				Name:   "test-job",
 				If:     tt.expression,
 				RunsOn: "runs-on: ubuntu-latest",
-				Steps:  []string{"      - name: Test Step\n        run: echo test\n"},
+				steps:  jobsteps.New([]string{"      - name: Test Step\n        run: echo test\n"}),
 			}
 
 			// Create job manager and render

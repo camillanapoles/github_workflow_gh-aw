@@ -3,15 +3,10 @@ package workflow
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/constants"
-	"github.com/github/gh-aw/pkg/typeutil"
 )
-
-var exactSetupStepIDPattern = regexp.MustCompile(`(?m)^\s*id:\s*setup\s*$`)
-var exactAdmissionStepIDPattern = regexp.MustCompile(`(?m)^\s*id:\s*admission\s*$`)
 
 // validateRestrictedBuiltinSetupSteps rejects jobs.<name>.setup-steps for the
 // activation and pre-activation jobs. setup-steps run before any
@@ -66,86 +61,7 @@ func validateRestrictedBuiltinSteps(jobName string, targetJobName string, hasSte
 	)
 }
 
-// insertSetupStepsAtStart places setup-steps at the start of the job so they
-// run before any compiler-generated setup, checkout, or token-mint steps.
-func insertSetupStepsAtStart(steps []string, setupSteps []string) []string {
-	if len(setupSteps) == 0 {
-		return steps
-	}
-
-	result := make([]string, 0, typeutil.SafeAllocationCapacity(len(steps), len(setupSteps)))
-	result = append(result, setupSteps...)
-	result = append(result, steps...)
-	return result
-}
-
-func insertPreStepsAtEarliestBoundary(steps []string, preSteps []string, admissionEnabled bool) []string {
-	if len(preSteps) == 0 {
-		return steps
-	}
-
-	firstCheckoutIdx := -1
-	firstTokenMintIdx := -1
-	lastSetupIdx := -1
-	for i, step := range steps {
-		if firstCheckoutIdx == -1 && strings.Contains(step, "uses: actions/checkout@") {
-			firstCheckoutIdx = jobStepStartIndex(steps, i)
-		}
-		if firstTokenMintIdx == -1 && strings.Contains(step, "uses: actions/create-github-app-token@") {
-			firstTokenMintIdx = jobStepStartIndex(steps, i)
-		}
-		// Activation admission must finish before author pre-steps.
-		if exactSetupStepIDPattern.MatchString(step) || (admissionEnabled && exactAdmissionStepIDPattern.MatchString(step)) {
-			lastSetupIdx = i
-		}
-	}
-
-	insertIdx := len(steps)
-	if lastSetupIdx >= 0 {
-		for i, step := range steps {
-			if i > lastSetupIdx && strings.HasPrefix(strings.TrimLeft(step, " "), "- ") {
-				insertIdx = i
-				break
-			}
-		}
-		if insertIdx == len(steps) {
-			compilerJobsLog.Print("No step boundary found after setup step; appending pre-steps at end")
-		}
-	} else if firstTokenMintIdx >= 0 {
-		insertIdx = firstTokenMintIdx
-		if firstCheckoutIdx >= 0 {
-			if firstCheckoutIdx < insertIdx {
-				insertIdx = firstCheckoutIdx
-			}
-		}
-	} else if firstCheckoutIdx >= 0 {
-		insertIdx = firstCheckoutIdx
-	}
-	if insertIdx > len(steps) {
-		insertIdx = len(steps)
-	}
-
-	result := make([]string, 0, typeutil.SafeAllocationCapacity(len(steps), len(preSteps)))
-	result = append(result, steps[:insertIdx]...)
-	result = append(result, preSteps...)
-	result = append(result, steps[insertIdx:]...)
-	return result
-}
-
-func jobStepStartIndex(steps []string, index int) int {
-	start := index
-	for i, step := range steps {
-		if i > index {
-			break
-		}
-		if strings.HasPrefix(strings.TrimLeft(step, " "), "- ") {
-			start = i
-		}
-	}
-	return start
-}
-
-func (c *Compiler) extractPinnedJobSteps(fieldName string, jobName string, configMap map[string]any, data *WorkflowData) ([]string, error) {
+func (c *compilation) extractPinnedJobSteps(fieldName string, jobName string, configMap map[string]any, data *WorkflowData) ([]string, error) {
 	raw, hasField := configMap[fieldName]
 	if !hasField {
 		return nil, nil
@@ -168,7 +84,7 @@ func (c *Compiler) extractPinnedJobSteps(fieldName string, jobName string, confi
 			return nil, fmt.Errorf("%s entry for job '%s' could not be converted to a step: %w. Check that each step has valid fields such as run, uses, or with", fieldName, jobName, err)
 		}
 
-		pinnedStep, err := applyActionPinToTypedStep(typedStep, data)
+		pinnedStep, err := c.applyActionPinToTypedStep(typedStep, data)
 		if err != nil {
 			return nil, fmt.Errorf("action in %s for job '%s' could not be pinned: %w. Check that the 'uses' field references a valid action and version", fieldName, jobName, err)
 		}

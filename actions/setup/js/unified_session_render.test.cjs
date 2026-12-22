@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { summary as actionsSummary } from "@actions/core";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import { publishUnifiedSessionSummary, validateSessionFileHeader } from "./unifi
 import { MCP_GATEWAY_CONFIG_PATHS } from "./redact_secrets.cjs";
 import { main, mergeSessionSources } from "./unified_session.cjs";
 import { normalizeClaudeSession } from "./claude_session.cjs";
+import { computeGraders } from "./trace_graders.cjs";
 import { dynamicWorkflow } from "./fixtures/claude_dynamic_workflow.cjs";
 
 function event(type, data, component, index, timestampMs, sourcePath = `${component}.jsonl`) {
@@ -56,6 +58,28 @@ const trace = [
 ];
 
 describe("unified session publication views", () => {
+  it.each(["firewall.adaptive_routing", "firewall.routing_learning"])("renders bounded receipt details for %s", type => {
+    const output = generatePlainTextSummary([{ type, data: { role: "serve", selected: "model-a", reason: "not an identifier", detail: "PRIVATE_RECEIPT_CONTEXT" } }]);
+    expect(output).toContain(type);
+    expect(output).toContain("role=serve selected=model-a");
+    expect(output).not.toContain("not an identifier");
+    expect(output).not.toContain("PRIVATE_RECEIPT_CONTEXT");
+  });
+
+  it("renders native Agy checkpoints and omits only the collector footer", () => {
+    const native = event("session.checkpoint", { step_type: "checkpoint", step_index: 1 }, "agent", 0, 1, "agent-stdio.log");
+    const footer = {
+      type: "session.checkpoint",
+      data: { algorithm: "sha256", digest: "0".repeat(64), eventCount: 2, version: 1 },
+      provenance: { component: "collector", phase: "conclusion", path: "usage/aw_session.jsonl", index: 2 },
+    };
+    const output = generatePlainTextSummary([header, native, footer]);
+    expect(output).toContain("native Agy checkpoint");
+    expect(output).toContain("agy.checkpoint");
+    expect(output).not.toContain("session.checkpoint");
+    expect(output).toContain("Records: 2");
+  });
+
   it("renders skip decisions with outcomes, errors, latency, and avoided invocations", () => {
     const events = [
       header,
@@ -652,6 +676,23 @@ describe("unified session publication views", () => {
     expect(events[1].data.content).toBe("Result: cross-stream-");
   });
 
+  it("agrees with the conclusion graders on a recovered shell failure", () => {
+    const events = [
+      header,
+      event("tool.execution_start", { toolName: "bash", toolCallId: "first", input: { command: "git status" } }, "agent", 0, 0),
+      event("tool.execution_complete", { toolCallId: "first", success: true, exitCode: 128 }, "agent", 1, 1),
+      event("tool.execution_start", { toolName: "bash", toolCallId: "second", input: { command: "git -C repo status" } }, "agent", 2, 2),
+      event("tool.execution_complete", { toolCallId: "second", success: true, exitCode: 0 }, "agent", 3, 3),
+    ];
+    for (const output of [generatePlainTextSummary(events), generateCopilotCliStyleSummary(events)]) {
+      expect(output).toContain("Tools: 1/2 succeeded");
+      expect(output).toContain("Failed Tools: 1");
+    }
+    const { output } = computeGraders(events);
+    const values = Object.fromEntries(output.results.map(result => [result.id, result.value]));
+    expect(values).toMatchObject({ "tool-failure-count": 1, "tool-success-rate": 0.5 });
+  });
+
   it("retains private pairing keys until projection so redaction cannot merge distinct tool calls", () => {
     process.env.GH_AW_SECRET_NAMES = "FIRST_ID,SECOND_ID";
     process.env.SECRET_FIRST_ID = "secret-first-tool";
@@ -1014,26 +1055,25 @@ describe("unified session publication views", () => {
 
   it("publishes the final redacted file into logs and appends to the existing step summary", async () => {
     const summary = path.join(directory, "summary.md");
-    const previousSummary = global.core.summary;
-    global.core.summary = { addDetails: vi.fn(), write: vi.fn() };
+    global.core.summary = new actionsSummary.constructor();
     fs.writeFileSync(summary, "Earlier summary\n");
     process.env.GITHUB_STEP_SUMMARY = summary;
-    fs.writeFileSync(path.join(directory, "agent-session.jsonl"), JSON.stringify({ type: "assistant.message", data: { content: "done" } }) + "\n");
+    const content = "Quoted ##[error]session text";
+    fs.writeFileSync(path.join(directory, "agent-session.jsonl"), JSON.stringify({ type: "assistant.message", data: { content } }) + "\n");
     fs.mkdirSync(path.join(directory, "mcp-logs"));
     fs.writeFileSync(path.join(directory, "mcp-logs", "gateway.jsonl"), JSON.stringify({ event: "tool_call", tool_name: "lookup" }) + "\n");
-    try {
-      await main({ rootDir: directory });
-    } finally {
-      if (previousSummary === undefined) delete global.core.summary;
-      else global.core.summary = previousSummary;
-    }
+    await main({ rootDir: directory });
     const artifact = fs.readFileSync(path.join(directory, "usage", "aw_session.jsonl"), "utf8");
     expect(JSON.parse(artifact.split("\n")[0]).data.version).toBe(1);
+    expect(artifact).toContain(content);
     expect(global.core.info).toHaveBeenCalledWith(expect.stringContaining("mcp.tool_call"));
+    expect(global.core.info).toHaveBeenCalledWith(expect.stringContaining("Quoted ##\\[error]session text"));
     const output = fs.readFileSync(summary, "utf8");
     expect(output.startsWith("Earlier summary\n")).toBe(true);
     expect(output.match(/<summary>Unified session<\/summary>/g)).toHaveLength(1);
     expect(output).toContain("mcp.tool_call");
+    expect(output).toContain(content);
+    expect(output).toContain("<h3>Grader results</h3>");
   });
 
   it("respects the remaining byte budget of an existing step summary and still publishes logs", async () => {
@@ -1050,7 +1090,7 @@ describe("unified session publication views", () => {
   });
 
   it("publishes decision-only no-op evidence even when no agent conversation exists", async () => {
-    global.core.summary = { addDetails: vi.fn(), write: vi.fn() };
+    global.core.summary = new actionsSummary.constructor();
     const summary = path.join(directory, "summary.md");
     fs.writeFileSync(summary, "Earlier summary\n");
     process.env.GITHUB_STEP_SUMMARY = summary;
@@ -1071,6 +1111,7 @@ describe("unified session publication views", () => {
     expect(output).toContain("| 1 | `deny` | Skipped | 0 / 1 / 0 | 12 ms | None |");
     expect(output.match(/<summary>skip-if-decision:/g)).toHaveLength(1);
     expect(output).toContain("No agent conversation recorded");
+    expect(output).toContain("<h3>Grader results</h3>");
   });
 
   it("does not publish a stale or incomplete session when assembly fails before the atomic write completes", async () => {

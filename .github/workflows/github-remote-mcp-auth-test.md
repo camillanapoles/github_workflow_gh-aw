@@ -214,7 +214,7 @@ jobs:
           echo "- ✅ MCP list_issues: retrieved open issues from \`$GITHUB_REPOSITORY\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Raw GitHub remote MCP handshake succeeded with $tool_count tools available."
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 ---
 
 # GitHub Remote MCP Authentication Test

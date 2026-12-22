@@ -21,6 +21,8 @@ type WorkflowFailure struct {
 	Path          string   // File path of the workflow
 	ErrorCount    int      // Number of errors in this workflow
 	ErrorMessages []string // Actual error messages to display to the user
+	// ConnectorRemediation holds connector trigger prompts to print after errors.
+	ConnectorRemediation []workflow.ConnectorRemediationMetadata
 }
 
 // CompilationStats tracks the results of workflow compilation
@@ -201,10 +203,14 @@ func printCompilationSummary(stats *CompilationStats, showAllErrors bool) {
 				}
 
 				if report.RecoveryPlan != nil && len(report.RecoveryPlan.Steps) > 0 {
-					fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr("💡 Recovery plan:"))
+					fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr("Recovery plan:"))
 					for i, step := range report.RecoveryPlan.Steps {
 						fmt.Fprintln(os.Stderr, console.FormatListItemStderr(fmt.Sprintf("%d. %s", i+1, step)))
 					}
+				}
+
+				if len(failure.ConnectorRemediation) != 0 {
+					fmt.Fprint(os.Stderr, workflow.RenderConnectorRemediation(failure.ConnectorRemediation))
 				}
 
 				if report.SuppressedCount > 0 {
@@ -348,7 +354,7 @@ func displayStatsTable(statsList []*WorkflowStats) {
 	fmt.Fprint(os.Stderr, console.RenderTable(tableConfig))
 
 	// Print summary
-	fmt.Fprintln(os.Stderr, console.FormatInfoMessageStderr("Summary:"))
+	fmt.Fprintln(os.Stderr, console.FormatSectionHeader("Summary:"))
 	if len(statsList) > maxDisplay {
 		fmt.Fprintln(os.Stderr, console.FormatListItemStderr(fmt.Sprintf("Showing top %d of %d workflows (sorted by size)", maxDisplay, len(statsList))))
 	}

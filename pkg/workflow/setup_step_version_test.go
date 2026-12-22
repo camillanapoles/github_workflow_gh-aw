@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/feature/observability"
+	"github.com/github/gh-aw/pkg/workflow/triggers"
 )
 
 func TestGetVersionForSetup(t *testing.T) {
@@ -28,50 +30,49 @@ func TestGetVersionForSetup(t *testing.T) {
 		{
 			name: "explicit version in EngineConfig takes priority",
 			data: &WorkflowData{
-				EngineConfig: &EngineConfig{ID: "copilot", Version: "1.2.3"},
+				Engine: &EngineConfig{ID: "copilot", Version: "1.2.3"},
 			},
 			expectedVersion: "1.2.3",
 		},
 		{
 			name: "copilot engine uses default version",
 			data: &WorkflowData{
-				EngineConfig: &EngineConfig{ID: "copilot"},
+				Engine: &EngineConfig{ID: "copilot"},
 			},
 			expectedVersion: string(constants.DefaultCopilotVersion),
 		},
 		{
 			name: "claude engine uses default version",
 			data: &WorkflowData{
-				EngineConfig: &EngineConfig{ID: "claude"},
+				Engine: &EngineConfig{ID: "claude"},
 			},
 			expectedVersion: string(constants.DefaultClaudeCodeVersion),
 		},
 		{
 			name: "codex engine uses default version",
 			data: &WorkflowData{
-				EngineConfig: &EngineConfig{ID: "codex"},
+				Engine: &EngineConfig{ID: "codex"},
 			},
 			expectedVersion: string(constants.DefaultCodexVersion),
 		},
 		{
 			name: "AI field used when EngineConfig.ID is empty",
 			data: &WorkflowData{
-				AI: "copilot",
+				Engine: &EngineConfig{ID: "copilot"},
 			},
 			expectedVersion: string(constants.DefaultCopilotVersion),
 		},
 		{
 			name: "EngineConfig.ID takes priority over AI field",
 			data: &WorkflowData{
-				AI:           "copilot",
-				EngineConfig: &EngineConfig{ID: "claude"},
+				Engine: &EngineConfig{ID: "claude"},
 			},
 			expectedVersion: string(constants.DefaultClaudeCodeVersion),
 		},
 		{
 			name: "custom engine returns empty string",
 			data: &WorkflowData{
-				EngineConfig: &EngineConfig{ID: "custom"},
+				Engine: &EngineConfig{ID: "custom"},
 			},
 			expectedVersion: "",
 		},
@@ -97,24 +98,24 @@ func TestGenerateSetupStepIncludesVersion(t *testing.T) {
 		{
 			name: "copilot engine injects default version",
 			data: &WorkflowData{
-				Name:         "my-workflow",
-				EngineConfig: &EngineConfig{ID: "copilot"},
+				DisplayName: "my-workflow",
+				Engine:      &EngineConfig{ID: "copilot"},
 			},
 			expectVersion: string(constants.DefaultCopilotVersion),
 		},
 		{
 			name: "explicit version is injected",
 			data: &WorkflowData{
-				Name:         "my-workflow",
-				EngineConfig: &EngineConfig{ID: "copilot", Version: "1.2.3"},
+				DisplayName: "my-workflow",
+				Engine:      &EngineConfig{ID: "copilot", Version: "1.2.3"},
 			},
 			expectVersion: "1.2.3",
 		},
 		{
 			name: "custom engine without version does not inject GH_AW_INFO_VERSION",
 			data: &WorkflowData{
-				Name:         "my-workflow",
-				EngineConfig: &EngineConfig{ID: "custom"},
+				DisplayName: "my-workflow",
+				Engine:      &EngineConfig{ID: "custom"},
 			},
 			noVersionLine: true,
 		},
@@ -123,7 +124,7 @@ func TestGenerateSetupStepIncludesVersion(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewCompiler()
-			lines := c.generateSetupStep(tt.data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
+			lines := c.standaloneSteps().generateSetupStep(tt.data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
 			combined := strings.Join(lines, "")
 
 			if tt.noVersionLine {
@@ -149,18 +150,17 @@ func TestGenerateSetupStepIncludesAWContextForCallAndDispatchTriggers(t *testing
 	}{
 		{
 			name:        "workflow_dispatch",
-			on:          "\"on\":\n  workflow_dispatch:\n",
+			on:          "workflow_dispatch",
 			wantContext: true,
 		},
 		{
 			name:        "workflow_call",
-			on:          "\"on\":\n  workflow_call:\n",
+			on:          "workflow_call",
 			wantContext: true,
 		},
 		{
-			name: "schedule only",
-			on: "\"on\":\n  schedule:\n" +
-				"    - cron: '0 0 * * *'\n",
+			name:        "schedule only",
+			on:          "schedule",
 			wantContext: false,
 		},
 	}
@@ -168,11 +168,10 @@ func TestGenerateSetupStepIncludesAWContextForCallAndDispatchTriggers(t *testing
 	for _, mode := range []ActionMode{ActionModeRelease, ActionModeScript} {
 		for _, tt := range tests {
 			t.Run(string(mode)+"/"+tt.name, func(t *testing.T) {
-				c := NewCompiler()
-				c.SetActionMode(mode)
-				data := &WorkflowData{Name: "my-workflow", On: tt.on}
+				c := NewFileCompiler(CompilerOptions{ActionMode: mode})
+				data := &WorkflowData{DisplayName: "my-workflow", Triggers: triggers.Summarize(map[string]any{"on": tt.on})}
 
-				combined := strings.Join(c.generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", ""), "")
+				combined := strings.Join(c.standaloneSteps().generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", ""), "")
 				if tt.wantContext && !strings.Contains(combined, "GH_AW_SETUP_AW_CONTEXT: ${{ inputs.aw_context }}") {
 					t.Fatalf("expected setup step to pass aw_context, got:\n%s", combined)
 				}
@@ -194,8 +193,8 @@ func TestGenerateSetupStepIncludesAWFVersion(t *testing.T) {
 		{
 			name: "firewall enabled with explicit version",
 			data: &WorkflowData{
-				Name: "my-workflow",
-				NetworkPermissions: &NetworkPermissions{
+				DisplayName: "my-workflow",
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled: true,
 						Version: "v1.2.3-awf",
@@ -207,8 +206,8 @@ func TestGenerateSetupStepIncludesAWFVersion(t *testing.T) {
 		{
 			name: "firewall enabled with default version",
 			data: &WorkflowData{
-				Name: "my-workflow",
-				NetworkPermissions: &NetworkPermissions{
+				DisplayName: "my-workflow",
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled: true,
 					},
@@ -219,13 +218,13 @@ func TestGenerateSetupStepIncludesAWFVersion(t *testing.T) {
 		{
 			name: "sandbox agent version overrides firewall version",
 			data: &WorkflowData{
-				Name: "my-workflow",
-				NetworkPermissions: &NetworkPermissions{
+				DisplayName: "my-workflow",
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled: true,
 					},
 				},
-				SandboxConfig: &SandboxConfig{
+				Sandbox: SandboxConfig{
 					Agent: &AgentSandboxConfig{
 						Type:    SandboxTypeAWF,
 						Version: "v9.9.9-awf",
@@ -237,8 +236,8 @@ func TestGenerateSetupStepIncludesAWFVersion(t *testing.T) {
 		{
 			name: "firewall disabled does not inject GH_AW_INFO_AWF_VERSION",
 			data: &WorkflowData{
-				Name: "my-workflow",
-				NetworkPermissions: &NetworkPermissions{
+				DisplayName: "my-workflow",
+				Network: NetworkPermissions{
 					Firewall: &FirewallConfig{
 						Enabled: false,
 					},
@@ -251,7 +250,7 @@ func TestGenerateSetupStepIncludesAWFVersion(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewCompiler()
-			lines := c.generateSetupStep(tt.data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
+			lines := c.standaloneSteps().generateSetupStep(tt.data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
 			combined := strings.Join(lines, "")
 
 			if tt.expectNoAWFLine {
@@ -271,10 +270,10 @@ func TestGenerateSetupStepIncludesAWFVersion(t *testing.T) {
 
 func TestGenerateSetupStepIncludesParentSpanID(t *testing.T) {
 	c := NewCompiler()
-	data := &WorkflowData{Name: "my-workflow"}
+	data := &WorkflowData{DisplayName: "my-workflow"}
 	parentExpr := "${{ needs.activation.outputs.setup-span-id }}"
 
-	lines := c.generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", parentExpr)
+	lines := c.standaloneSteps().generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", parentExpr)
 	combined := strings.Join(lines, "")
 
 	if !strings.Contains(combined, "parent-span-id: "+parentExpr) {
@@ -285,11 +284,11 @@ func TestGenerateSetupStepIncludesParentSpanID(t *testing.T) {
 func TestGenerateSetupStepIncludesEngineID(t *testing.T) {
 	c := NewCompiler()
 	data := &WorkflowData{
-		Name:         "my-workflow",
-		EngineConfig: &EngineConfig{ID: "copilot"},
+		DisplayName: "my-workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
 	}
 
-	lines := c.generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
+	lines := c.standaloneSteps().generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
 	combined := strings.Join(lines, "")
 
 	if !strings.Contains(combined, `GH_AW_INFO_ENGINE_ID: "copilot"`) {
@@ -298,14 +297,13 @@ func TestGenerateSetupStepIncludesEngineID(t *testing.T) {
 }
 
 func TestGenerateSetupStepIncludesEngineIDInScriptModeFromAIField(t *testing.T) {
-	c := NewCompiler()
-	c.SetActionMode(ActionModeScript)
+	c := NewFileCompiler(CompilerOptions{ActionMode: ActionModeScript})
 	data := &WorkflowData{
-		Name: "my-workflow",
-		AI:   "claude",
+		DisplayName: "my-workflow",
+		Engine:      &EngineConfig{ID: "claude"},
 	}
 
-	lines := c.generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
+	lines := c.standaloneSteps().generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
 	combined := strings.Join(lines, "")
 
 	if !strings.Contains(combined, `GH_AW_INFO_ENGINE_ID: "claude"`) {
@@ -316,19 +314,16 @@ func TestGenerateSetupStepIncludesEngineIDInScriptModeFromAIField(t *testing.T) 
 func TestGenerateSetupStepIncludesOTLPOIDCMintingBeforeSetup(t *testing.T) {
 	c := NewCompiler()
 	data := &WorkflowData{
-		Name: "my-workflow",
-		RawFrontmatter: map[string]any{
-			"observability": map[string]any{
-				"otlp": map[string]any{
-					"github-app": map[string]any{
-						"audience": "https://example.com/collector",
-					},
-				},
+		DisplayName: "my-workflow",
+		Observability: observability.Resolved{
+			State: observability.StateConfigured,
+			GitHubApp: &observability.GitHubAppAuth{
+				Audience: "https://example.com/collector",
 			},
 		},
 	}
 
-	lines := c.generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
+	lines := c.standaloneSteps().generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
 	combined := strings.Join(lines, "")
 
 	if !strings.Contains(combined, "id: mint-otlp-oidc-token") {
@@ -345,50 +340,44 @@ func TestGenerateSetupStepIncludesOTLPOIDCMintingBeforeSetup(t *testing.T) {
 	}
 }
 
-func TestGenerateSetupStepIncludesOTLPOIDCMintingFromParsedFrontmatter(t *testing.T) {
+func TestGenerateSetupStepIncludesOTLPOIDCMintingFromSlice(t *testing.T) {
 	c := NewCompiler()
 	data := &WorkflowData{
-		Name: "my-workflow",
-		ParsedFrontmatter: &FrontmatterConfig{
-			Observability: &ObservabilityConfig{
-				OTLP: &OTLPConfig{
-					GitHubApp: &OTLPGitHubAppConfig{
-						Audience: "https://example.com/collector",
-					},
-				},
+		DisplayName: "my-workflow",
+		Observability: observability.Resolved{
+			State:     observability.StateConfigured,
+			Endpoints: []observability.ResolvedEndpoint{{URL: "https://example.com/collector"}},
+			GitHubApp: &observability.GitHubAppAuth{
+				Audience: "https://example.com/collector",
 			},
 		},
 	}
 
-	lines := c.generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
+	lines := c.standaloneSteps().generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
 	combined := strings.Join(lines, "")
 
 	if !strings.Contains(combined, "id: mint-otlp-oidc-token") {
-		t.Fatalf("expected setup step to include OTLP OIDC mint step from parsed frontmatter, got:\n%s", combined)
+		t.Fatalf("expected setup step to include OTLP OIDC mint step from observability slice, got:\n%s", combined)
 	}
 	if !strings.Contains(combined, "GH_AW_OTLP_OIDC_AUDIENCE") {
-		t.Fatalf("expected mint step to include OTLP OIDC audience env from parsed frontmatter, got:\n%s", combined)
+		t.Fatalf("expected mint step to include OTLP OIDC audience env from observability slice, got:\n%s", combined)
 	}
 	if !strings.Contains(combined, "https://example.com/collector") {
-		t.Fatalf("expected mint step to include parsed frontmatter OTLP OIDC audience value, got:\n%s", combined)
+		t.Fatalf("expected mint step to include observability slice OTLP OIDC audience value, got:\n%s", combined)
 	}
 }
 
 func TestGenerateSetupStepIncludesOTLPOIDCTokenInScriptMode(t *testing.T) {
-	c := NewCompiler()
-	c.SetActionMode(ActionModeScript)
+	c := NewFileCompiler(CompilerOptions{ActionMode: ActionModeScript})
 	data := &WorkflowData{
-		Name: "my-workflow",
-		RawFrontmatter: map[string]any{
-			"observability": map[string]any{
-				"otlp": map[string]any{
-					"github-app": map[string]any{},
-				},
-			},
+		DisplayName: "my-workflow",
+		Observability: observability.Resolved{
+			State:     observability.StateConfigured,
+			GitHubApp: &observability.GitHubAppAuth{},
 		},
 	}
 
-	lines := c.generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
+	lines := c.standaloneSteps().generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", "")
 	combined := strings.Join(lines, "")
 
 	if !strings.Contains(combined, "id: mint-otlp-oidc-token") {
@@ -402,21 +391,18 @@ func TestGenerateSetupStepIncludesOTLPOIDCTokenInScriptMode(t *testing.T) {
 func TestGenerateSetupStepExchangesGoogleOTLPWorkloadIdentityToken(t *testing.T) {
 	c := NewCompiler()
 	data := &WorkflowData{
-		Name: "my-workflow",
-		RawFrontmatter: map[string]any{
-			"observability": map[string]any{
-				"otlp": map[string]any{
-					"workload-identity": map[string]any{
-						"provider":        "google",
-						"audience":        "projects/123/locations/global/workloadIdentityPools/pool/providers/github",
-						"service-account": "otlp@example.iam.gserviceaccount.com",
-					},
-				},
+		DisplayName: "my-workflow",
+		Observability: observability.Resolved{
+			State: observability.StateConfigured,
+			WorkloadIdentity: &observability.WorkloadIdentity{
+				Provider:       "google",
+				Audience:       "projects/123/locations/global/workloadIdentityPools/pool/providers/github",
+				ServiceAccount: "otlp@example.iam.gserviceaccount.com",
 			},
 		},
 	}
 
-	combined := strings.Join(c.generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", ""), "")
+	combined := strings.Join(c.standaloneSteps().generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", ""), "")
 
 	if !strings.Contains(combined, "id: exchange-otlp-workload-identity-token") {
 		t.Fatalf("expected setup step to include Google workload identity exchange, got:\n%s", combined)
@@ -443,45 +429,22 @@ func TestGenerateSetupStepExchangesGoogleOTLPWorkloadIdentityToken(t *testing.T)
 func TestGenerateSetupStepExchangesGoogleOTLPWorkloadIdentityTokenWithoutServiceAccount(t *testing.T) {
 	c := NewCompiler()
 	data := &WorkflowData{
-		Name: "my-workflow",
-		RawFrontmatter: map[string]any{
-			"observability": map[string]any{
-				"otlp": map[string]any{
-					"workload-identity": map[string]any{
-						"provider": "google",
-						"audience": "projects/123/locations/global/workloadIdentityPools/pool/providers/github",
-					},
-				},
+		DisplayName: "my-workflow",
+		Observability: observability.Resolved{
+			State: observability.StateConfigured,
+			WorkloadIdentity: &observability.WorkloadIdentity{
+				Provider: "google",
+				Audience: "projects/123/locations/global/workloadIdentityPools/pool/providers/github",
 			},
 		},
 	}
 
-	combined := strings.Join(c.generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", ""), "")
+	combined := strings.Join(c.standaloneSteps().generateSetupStep(data, "github/gh-aw/actions/setup@abc123", "${{ runner.temp }}/gh-aw", false, "", ""), "")
 
 	if !strings.Contains(combined, "id: exchange-otlp-workload-identity-token") {
 		t.Fatalf("expected setup step to include Google workload identity exchange, got:\n%s", combined)
 	}
 	if strings.Contains(combined, "GH_AW_OTLP_WIF_SERVICE_ACCOUNT:") {
 		t.Fatalf("expected no service account env var when service-account is omitted, got:\n%s", combined)
-	}
-}
-
-func TestGoogleWIFAudiences(t *testing.T) {
-	const resource = "projects/123/locations/global/workloadIdentityPools/pool/providers/github"
-	for _, input := range []string{
-		resource,
-		"https://iam.googleapis.com/" + resource,
-		"//iam.googleapis.com/" + resource,
-	} {
-		githubAudience, stsAudience := googleWIFAudiences(input)
-		if githubAudience != "https://iam.googleapis.com/"+resource {
-			t.Fatalf("unexpected GitHub audience for %q: %s", input, githubAudience)
-		}
-		if stsAudience != "//iam.googleapis.com/"+resource {
-			t.Fatalf("unexpected STS audience for %q: %s", input, stsAudience)
-		}
-	}
-	if githubAudience, stsAudience := googleWIFAudiences("  "); githubAudience != "" || stsAudience != "" {
-		t.Fatalf("expected empty audiences for blank provider, got %q and %q", githubAudience, stsAudience)
 	}
 }

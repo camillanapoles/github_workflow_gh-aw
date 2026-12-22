@@ -114,7 +114,7 @@ evals:
   - id: deepsec_issue_or_noop
     question: Did the run create exactly one issue for actionable DeepSec findings, or noop with a concise explanation?
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 ---
 
 # DeepSec Security Scan

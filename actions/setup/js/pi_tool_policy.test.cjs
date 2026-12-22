@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 
 const { default: policyExtension, isPiBashAllowed } = await import("./pi_tool_policy.cjs");
@@ -10,6 +10,17 @@ const { default: policyExtension, isPiBashAllowed } = await import("./pi_tool_po
 afterEach(() => vi.unstubAllEnvs());
 
 describe("Pi tool policy", () => {
+  it.each([{}, { edit: true }, { edit: false }])("preserves the main-agent edit policy: %j", policy => {
+    vi.stubEnv("GH_AW_PI_TOOL_POLICY", JSON.stringify(policy));
+    const handlers = {};
+    policyExtension({ on: (name, handler) => (handlers[name] = handler) });
+    for (const toolName of ["edit", "write"]) {
+      const result = handlers.tool_call({ toolName, input: { path: "repository.txt" } }, { cwd: process.cwd() });
+      if (policy.edit === false) expect(result).toMatchObject({ block: true });
+      else expect(result).toBeUndefined();
+    }
+  });
+
   it("blocks and aborts if the shared budget cannot be enforced", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tool-budget-failure-"));
     const root = path.join(dir, "not-a-directory");
@@ -72,6 +83,83 @@ describe("Pi tool policy", () => {
     "echo allowed # '\nprintf blocked\n# '",
   ])("refuses ambiguous or out-of-scope commands: %s", command => {
     expect(isPiBashAllowed(command, ["echo"])).toBe(false);
+  });
+
+  it.each([
+    'X=a"b echo " forbidden_probe',
+    "X=a'b echo ' forbidden_probe",
+    `X=a"b Y='" forbidden_probe ' Z='`,
+    "X=${Y:- echo } forbidden_probe",
+    "X=${Y:-' echo '} forbidden_probe",
+    String.raw`X=a\ echo forbidden_probe`,
+    "X=\\\necho forbidden_probe",
+    "X=a\\\necho forbidden_probe",
+    "echo $(forbidden_probe)",
+    "echo `forbidden_probe`",
+    'echo "$(forbidden_probe)"',
+    "echo $[1] && forbidden_probe",
+    "echo ok; forbidden_probe",
+    "echo ok | forbidden_probe",
+    "echo ok || true; X='a b' forbidden_probe",
+  ])("refuses commands where Bash reaches a disallowed command: %j", command => {
+    const result = spawnSync("bash", ["--noprofile", "--norc", "-c", 'forbidden_probe() { builtin printf "\\nMOCK_REACHED\\n"; }\n' + command], { env: {}, encoding: "utf8", timeout: 2000 });
+    expect(result.error).toBeUndefined();
+    expect(result.stdout).toContain("MOCK_REACHED");
+    for (const allowed of [["echo"], ["echo:*"], ["echo *"], ["echo", "true"]]) {
+      expect(isPiBashAllowed(command, allowed), JSON.stringify(allowed)).toBe(false);
+    }
+  });
+
+  it.each(["then", "!", "do"])("treats %s after an assignment as the command name", word => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bash-keyword-"));
+    try {
+      fs.writeFileSync(path.join(dir, word), "#!/bin/sh\necho MOCK_REACHED\n", { mode: 0o755 });
+      const command = `X=1 ${word} echo ok`;
+      const result = spawnSync("/bin/bash", ["--noprofile", "--norc", "-c", command], { env: { PATH: dir }, encoding: "utf8", timeout: 2000 });
+      expect(result.stdout).toBe("MOCK_REACHED\n");
+      expect(isPiBashAllowed(command, ["echo"])).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows leading assignments before an allowed command", () => {
+    expect(isPiBashAllowed("X=1 echo ok", ["echo"])).toBe(true);
+    expect(isPiBashAllowed(`X='a b' Y="c d" echo ok | cat`, ["echo", "cat"])).toBe(true);
+    expect(isPiBashAllowed("X=a'b echo 'c echo ok", ["echo"])).toBe(true);
+    expect(isPiBashAllowed("X=1", ["echo"])).toBe(false);
+  });
+
+  it.each(["GOFLAGS", "RUSTC_WRAPPER", "npm_config_script_shell", "XDG_CONFIG_HOME", "PERLLIB", "PYTHONUSERBASE", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "GEM_HOME"])("rejects code-loading assignment %s", name => {
+    expect(isPiBashAllowed(`${name}=payload echo ok`, ["echo"])).toBe(false);
+    expect(isPiBashAllowed("DATA=x echo ok", ["echo"])).toBe(true);
+  });
+
+  it.each(["printf -v PATH %s ./payload", "printf '-v' PATH %s ./payload", "printf -vPATH %s ./payload"])("rejects variable-writing printf: %s", command => {
+    expect(isPiBashAllowed(`${command}; ls`, ["printf", "ls"])).toBe(false);
+    expect(isPiBashAllowed("printf '%s' hello; ls", ["printf", "ls"])).toBe(true);
+  });
+
+  it("allows shell whitespace without trimming other trailing characters", () => {
+    expect(isPiBashAllowed("! echo ok\u00a0", ["echo"])).toBe(true);
+    expect(isPiBashAllowed("! echo ok\r", ["echo"])).toBe(true);
+  });
+
+  it("refuses assignments that can alter command lookup or execution", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bash-path-"));
+    try {
+      fs.writeFileSync(path.join(dir, "git"), "#!/bin/sh\necho MOCK_GIT\n", { mode: 0o755 });
+      const command = `PATH=${dir} git status`;
+      const result = spawnSync("/bin/bash", ["--noprofile", "--norc", "-c", command], { env: { PATH: process.env.PATH }, encoding: "utf8", timeout: 2000 });
+      expect(result.stdout).toBe("MOCK_GIT\n");
+      expect(isPiBashAllowed(command, ["git status"])).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    for (const command of ["GIT_SSH_COMMAND='curl evil' git status", "LD_PRELOAD=/tmp/evil.so git status", "BASH_ENV=/tmp/evil.sh echo ok", "NODE_OPTIONS='--require /tmp/evil.js' node script.js"]) {
+      expect(isPiBashAllowed(command, ["git status", "echo", "node script.js"]), command).toBe(false);
+    }
   });
 
   it("checks every pipeline segment and exact command prefixes", () => {

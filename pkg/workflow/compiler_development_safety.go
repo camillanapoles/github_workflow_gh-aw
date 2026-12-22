@@ -11,43 +11,43 @@ import (
 	"github.com/github/gh-aw/pkg/workflow/actions"
 	"github.com/github/gh-aw/pkg/workflow/actionslanguageservice"
 	"github.com/github/gh-aw/pkg/workflow/compilerenv"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/goccy/go-yaml"
 )
 
 // Authored host code cannot be made read-only by staging safe outputs.
-func (c *Compiler) validateDryRunEffects(data *WorkflowData) error {
+func (c *compilerInputs) validateDryRunEffects(data *WorkflowData) error {
 	if !c.dryRun {
 		return nil
 	}
 	var unsupported []string
-	for _, section := range []struct {
-		name, content string
-	}{
-		{"pre-steps", data.PreSteps},
-		{"pre-agent-steps", data.PreAgentSteps},
-	} {
-		if strings.TrimSpace(section.content) != "" {
-			unsupported = append(unsupported, section.name)
+	// Only host setup is restricted here; built-in job hooks are checked below.
+	for _, section := range data.AgentStepSections() {
+		if section.Path == "pre-steps" || section.Path == "pre-agent-steps" {
+			unsupported = append(unsupported, section.Path)
 		}
 	}
-	if len(data.OnSteps) > 0 {
+	if len(data.Triggers.ActivationHooks.Steps) > 0 {
 		unsupported = append(unsupported, "on.steps")
 	}
-	if len(data.ResolvedMCPServers) > 0 || (data.ParsedTools != nil && len(data.ParsedTools.Custom) > 0) {
+	if tools := data.Tools; tools != nil && (len(tools.ResolvedMCPServers) > 0 || len(tools.Custom) > 0) {
 		unsupported = append(unsupported, "custom MCP servers")
 	}
-	if data.MCPScripts != nil {
+	if data.MCPScripts.Enabled() {
 		unsupported = append(unsupported, "mcp-scripts")
 	}
 	unsupported = append(unsupported, dryRunResolvedOutputEffects(data)...)
-	permissions := NewPermissionsParser(data.Permissions).ToPermissions()
+	permissions := data.Permissions
+	if usesConnectorInferenceOIDC(data) {
+		unsupported = append(unsupported, "connector inference using Azure OIDC")
+	}
 	if level, _ := permissions.Get(PermissionIdToken); level == PermissionWrite {
 		unsupported = append(unsupported, "permissions.id-token")
 	}
-	if data.OnPermissions != nil {
-		if level, _ := data.OnPermissions.Get(PermissionIdToken); level == PermissionWrite {
-			unsupported = append(unsupported, "on.permissions.id-token")
-		}
+	if data.Triggers.ActivationHooks.Permissions.GrantsIDTokenWrite() {
+		unsupported = append(unsupported, "on.permissions.id-token")
 	}
 	unsupported = append(unsupported, dryRunBuiltinJobEffects(data.Jobs)...)
 	if len(unsupported) > 0 {
@@ -58,12 +58,12 @@ func (c *Compiler) validateDryRunEffects(data *WorkflowData) error {
 
 func dryRunResolvedOutputEffects(data *WorkflowData) []string {
 	var unsupported []string
-	if data.SecretMasking != nil && len(data.SecretMasking.Steps) > 0 {
+	if hasSecretMaskingSteps(data) {
 		unsupported = append(unsupported, "secret-masking.steps")
 	}
 	if outputs := data.SafeOutputs; outputs != nil {
 		for _, script := range outputs.Scripts {
-			if script == nil || !script.connectorDryRun {
+			if script == nil || !script.ConnectorDryRun {
 				unsupported = append(unsupported, "safe-outputs.scripts")
 				break
 			}
@@ -115,34 +115,34 @@ func dryRunBuiltinJobEffects(jobs map[string]any) []string {
 	return unsupported
 }
 
-func (c *Compiler) disableDryRunCustomJobs(data *WorkflowData) {
-	if !c.dryRun {
+func (c *compilerInputs) disableDryRunCustomJobs(jobs *JobManager, data *WorkflowData) {
+	if !c.dryRunEffects().DisableCustomJobs {
 		return
 	}
 	// Reusable calls have no caller-side Outputs map. Capture their consumers'
 	// contract before removing uses, including remote callees we cannot inspect.
-	outputs := dryRunReferencedOutputs(data.On, data.Env, c.jobManager.GetAllJobs())
+	outputs := dryRunReferencedOutputs(data.Triggers.YAML, data.Env.YAML, jobs.GetAllJobs())
 	for name := range data.Jobs {
 		if !isBuiltinJobName(normalizeBuiltinJobAlias(name)) {
-			c.disableDryRunCustomJob(name, data, outputs[strings.ToLower(name)])
+			c.disableDryRunCustomJob(jobs, name, data, outputs[strings.ToLower(name)])
 		}
 	}
 	if data.SafeOutputs != nil {
 		for name := range data.SafeOutputs.Jobs {
 			id := stringutil.NormalizeSafeOutputIdentifier(name)
-			c.disableDryRunCustomJob(id, data, outputs[strings.ToLower(id)])
+			c.disableDryRunCustomJob(jobs, id, data, outputs[strings.ToLower(id)])
 		}
 		if data.SafeOutputs.CallWorkflow != nil {
 			for _, name := range data.SafeOutputs.CallWorkflow.Workflows {
 				id := "call-" + sanitizeJobName(name)
-				c.disableDryRunCustomJob(id, data, outputs[strings.ToLower(id)])
+				c.disableDryRunCustomJob(jobs, id, data, outputs[strings.ToLower(id)])
 			}
 		}
 	}
 }
 
-func (c *Compiler) disableDryRunCustomJob(name string, data *WorkflowData, outputs map[string]string) {
-	job, exists := c.jobManager.GetJob(name)
+func (c *compilerInputs) disableDryRunCustomJob(jobs *JobManager, name string, data *WorkflowData, outputs map[string]string) {
+	job, exists := jobs.GetJob(name)
 	if !exists {
 		return
 	}
@@ -159,7 +159,7 @@ func makeDryRunJobInert(job *Job, runsOn string) {
 	outputs := make(map[string]string, len(job.Outputs))
 	needs := slices.Clone(job.Needs)
 	for output := range job.Outputs {
-		outputs[output] = "${{ '' }}"
+		outputs[output] = "''"
 	}
 	if job.Actions != nil {
 		for _, dep := range job.Actions.Needs {
@@ -168,21 +168,21 @@ func makeDryRunJobInert(job *Job, runsOn string) {
 			}
 		}
 		for output := range job.Actions.Outputs {
-			outputs[string(output)] = "${{ '' }}"
+			outputs[string(output)] = "''"
 		}
 		for _, output := range job.Actions.CallOutputs {
-			outputs[string(output.Name)] = "${{ '' }}"
+			outputs[string(output.Name)] = "''"
 		}
 	}
 	*job = Job{
 		Name: job.Name, DisplayName: job.DisplayName, Needs: needs, Outputs: outputs,
 		If: "${{ !always() }}", RunsOn: runsOn,
-		Permissions: "permissions: {}",
-		Steps:       []string{"      - name: Custom job disabled in dry-run\n        run: echo 'Custom job disabled in dry-run'\n"},
+		Permissions: tokenperms.NewEmpty(),
+		steps:       jobsteps.New([]string{"      - name: Custom job disabled in dry-run\n        run: echo 'Custom job disabled in dry-run'\n"}),
 	}
 }
 
-func (c *Compiler) dryRunPlaceholderRunsOn(data *WorkflowData, job *Job) string {
+func (c *compilerInputs) dryRunPlaceholderRunsOn(data *WorkflowData, job *Job) string {
 	requireSelfHosted, err := compilerenv.ResolveRequireSelfHostedRunners()
 	if err != nil {
 		compilerDevelopmentLog.Printf("Cannot resolve self-hosted runner requirement for dry-run placeholder: %v", err)
@@ -222,7 +222,14 @@ func dryRunReferencedOutputs(values ...any) map[string]map[string]string {
 		if outputs[job] == nil {
 			outputs[job] = make(map[string]string)
 		}
-		outputs[job][output] = "${{ '' }}"
+		outputs[job][output] = "''"
+	}
+	addPaths := func(paths [][]string) {
+		for _, path := range paths {
+			if job, output, ok := dryRunOutputReference(path); ok {
+				add(job, output)
+			}
+		}
 	}
 	var visit func(reflect.Value, bool)
 	visit = func(value reflect.Value, implicitCondition bool) {
@@ -230,6 +237,10 @@ func dryRunReferencedOutputs(values ...any) map[string]map[string]string {
 			return
 		}
 		if value.CanInterface() {
+			// The exported-field walk below cannot see a job's private steps.
+			if job, ok := value.Interface().(Job); ok {
+				addPaths(job.steps.InterpolationReferences())
+			}
 			if ref, ok := value.Interface().(actions.OutputRef); ok && ref.Step == "" {
 				add(string(ref.Job), string(ref.Name))
 				return
@@ -241,7 +252,7 @@ func dryRunReferencedOutputs(values ...any) map[string]map[string]string {
 				visit(value.Elem(), implicitCondition)
 			}
 		case reflect.String:
-			paths := interpolationReferences(value.String())
+			paths := conditions.InterpolationReferences(value.String())
 			// Conditions allow bare expressions; other strings remain literal
 			// unless explicitly wrapped in an Actions interpolation.
 			if implicitCondition && !strings.Contains(value.String(), "${{") && value.Type() != reflect.TypeFor[actions.Literal]() {
@@ -249,11 +260,7 @@ func dryRunReferencedOutputs(values ...any) map[string]map[string]string {
 					paths = append(paths, actionslanguageservice.References(expression)...)
 				}
 			}
-			for _, path := range paths {
-				if job, output, ok := dryRunOutputReference(path); ok {
-					add(job, output)
-				}
-			}
+			addPaths(paths)
 		case reflect.Map:
 			iter := value.MapRange()
 			for iter.Next() {

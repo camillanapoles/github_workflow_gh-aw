@@ -22,6 +22,10 @@ network:
     - defaults
     - github
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   github:
     mode: local
     toolsets: [repos, issues]
@@ -35,7 +39,7 @@ safe-outputs:
   create-issue:
     expires: 2d
     title-prefix: "[spec-coverage] "
-    labels: [automation, documentation]
+    labels: [automation, documentation, "backlog:reports"]
     max: 1
     close-older-issues: true
     close-older-key: daily-spec-coverage-kiro
@@ -45,7 +49,7 @@ imports:
   - shared/otlp.md
   - shared/reporting.md
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: scanner-faithful-findings
     question: In a proposed findings report, do reported broken local links match the complete audit_spec_coverage.cjs scan results? Return UNKNOWN when no report is proposed or complete scanner evidence is unavailable.

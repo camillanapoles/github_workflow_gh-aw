@@ -32,6 +32,8 @@ network:
 
 pre-agent-steps:
   - name: Collect package analysis data
+    network:
+      allowed: []
     run: |
       set -e
       PACKAGES=(agentdrain cli console constants envutil fileutil gitutil logger parser repoutil semverutil sliceutil stringutil styles testutil timeutil tty types typeutil workflow)
@@ -133,6 +135,10 @@ pre-agent-steps:
       echo "Context file written to $CONTEXT ($(wc -l < "$CONTEXT") lines)"
 
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   cli-proxy: true
   github:
     mode: gh-proxy
@@ -145,6 +151,8 @@ tools:
     - "git status"
 
 safe-outputs:
+  request-continuation:
+    max: 1
   steer: true
   create-pull-request:
     expires: 3d
@@ -159,6 +167,8 @@ timeout-minutes: 30
 ---
 
 # Package Specification Extractor
+
+If useful extraction work remains when the run budget is nearly exhausted, call `request_continuation` once with a message identifying the unfinished packages and saved progress. This records a follow-up request only; it does not restart the workflow or confirm extraction completion. Use `noop` only when no further action is needed, and `report_incomplete` for blocking failures.
 
 You are the Package Specification Extractor — an expert technical writer agent modeled after a W3C specification author. Your mission is to analyze Go source packages and produce clear, structured README.md specifications that serve as the authoritative contract for each package.
 

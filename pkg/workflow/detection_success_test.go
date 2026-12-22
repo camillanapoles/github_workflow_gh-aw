@@ -3,8 +3,10 @@
 package workflow
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/github/gh-aw/pkg/stringutil"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/stretchr/testify/require"
 )
 
 // TestDetectionJobHasSuccessOutput verifies that the detection job has detection success/conclusion outputs
@@ -71,6 +74,9 @@ Create an issue.
 	if !strings.Contains(detectionSection, "detection_threat_kinds: ${{ steps.detection_conclusion.outputs.threat_kinds }}") {
 		t.Error("Detection job missing schema-defined threat categories output")
 	}
+	if !strings.Contains(detectionSection, "detection_models: ${{ steps.parse_detection_token_usage.outputs.models }}") {
+		t.Error("Detection job missing observed models output")
+	}
 	if !strings.Contains(yaml, "aic:") {
 		t.Error("Detection job missing aic output")
 	}
@@ -88,15 +94,18 @@ Create an issue.
 		t.Error("Combined parse-and-conclude step missing id: detection_conclusion")
 	}
 
-	// Check that the script uses require to load the parse_threat_detection_results.cjs file
-	if !strings.Contains(detectionSection, "require(path.join(actionsDir, 'parse_threat_detection_results.cjs'))") {
-		t.Error("Detection conclusion step doesn't use require to load parse_threat_detection_results.cjs")
+	// Bundled detection reads the validated verdict on the host.
+	if !strings.Contains(detectionSection, "conclude_threat_detection.sh") {
+		t.Error("Detection conclusion step does not use the bundled verdict reader")
 	}
 	if !strings.Contains(detectionSection, "id: parse_detection_token_usage") {
 		t.Error("Detection job missing parse_detection_token_usage step")
 	}
 	if !strings.Contains(detectionSection, "GH_AW_TOKEN_USAGE_SUMMARY_TITLE: Threat Detection Token Usage") {
 		t.Error("Detection token usage step missing threat detection summary title")
+	}
+	if !strings.Contains(detectionSection, "GH_AW_PHASE: detection") {
+		t.Error("Detection token usage step must mark usage evidence as Detection-phase")
 	}
 	if !strings.Contains(detectionSection, "require(path.join(actionsDir, 'parse_token_usage.cjs'))") {
 		t.Error("Detection token usage step doesn't use require to load parse_token_usage.cjs")
@@ -172,8 +181,18 @@ Create outputs.
 		t.Error("Safe output jobs should receive threat-detection AI Credits separately")
 	}
 	for _, job := range []string{"safe_outputs", "conclusion"} {
-		if !strings.Contains(extractJobSection(yaml, job), "GH_AW_DETECTION_THREAT_KINDS: ${{ needs.detection.outputs.detection_threat_kinds }}") {
+		jobSection := extractJobSection(yaml, job)
+		if !strings.Contains(jobSection, "GH_AW_DETECTION_THREAT_KINDS: ${{ needs.detection.outputs.detection_threat_kinds }}") {
 			t.Errorf("%s job should receive detector-defined threat types", job)
+		}
+		if !strings.Contains(jobSection, "GH_AW_DETECTION_MODELS: ${{ needs.detection.outputs.detection_models || '[]' }}") {
+			t.Errorf("%s job should receive observed Detection models", job)
+		}
+		if !strings.Contains(jobSection, "GH_AW_DETECTION_MODEL_NAMES_UNAVAILABLE: ${{ needs.detection.outputs.detection_model_names_unavailable || 'false' }}") {
+			t.Errorf("%s job should receive the model-name availability status", job)
+		}
+		if !strings.Contains(jobSection, "GH_AW_RUN_DETECTION: ${{ needs.detection.outputs.run_detection }}") {
+			t.Errorf("%s job should receive Detection inference status", job)
 		}
 	}
 }
@@ -232,6 +251,15 @@ Create an issue.
 	}
 	if !strings.Contains(conclusionSection, "GH_AW_DETECTION_REASON:") {
 		t.Error("Detection runs step missing GH_AW_DETECTION_REASON env var")
+	}
+	if !strings.Contains(conclusionSection, "GH_AW_DETECTION_MODELS: ${{ needs.detection.outputs.detection_models || '[]' }}") {
+		t.Error("Detection runs step missing observed model evidence")
+	}
+	if !strings.Contains(conclusionSection, "GH_AW_DETECTION_MODEL_NAMES_UNAVAILABLE: ${{ needs.detection.outputs.detection_model_names_unavailable || 'false' }}") {
+		t.Error("Detection runs step missing model-name availability status")
+	}
+	if !strings.Contains(conclusionSection, "GH_AW_RUN_DETECTION: ${{ needs.detection.outputs.run_detection }}") {
+		t.Error("Detection runs step missing inference-enabled status")
 	}
 
 	// Verify step has run URL
@@ -454,12 +482,14 @@ func TestDetectionConclusionStepContinueOnError(t *testing.T) {
 		wantContinueOnErr bool
 	}{
 		{
-			name: "warn mode (default) — parse step has continue-on-error: true",
+			name: "warn mode (default) — reader uses warn mode",
 			frontmatter: `---
 on: workflow_dispatch
 permissions:
   contents: read
 engine: claude
+features:
+  gh-aw-detection: false
 safe-outputs:
   create-issue:
 ---
@@ -471,12 +501,14 @@ Create an issue.
 			wantContinueOnErr: true,
 		},
 		{
-			name: "warn mode explicit — parse step has continue-on-error: true",
+			name: "warn mode explicit — reader uses warn mode",
 			frontmatter: `---
 on: workflow_dispatch
 permissions:
   contents: read
 engine: claude
+features:
+  gh-aw-detection: false
 safe-outputs:
   create-issue:
   threat-detection:
@@ -490,12 +522,14 @@ Create an issue.
 			wantContinueOnErr: true,
 		},
 		{
-			name: "strict mode — parse step does NOT have continue-on-error",
+			name: "strict mode — reader uses strict mode",
 			frontmatter: `---
 on: workflow_dispatch
 permissions:
   contents: read
 engine: claude
+features:
+  gh-aw-detection: false
 safe-outputs:
   create-issue:
   threat-detection:
@@ -546,13 +580,8 @@ Create an issue.
 				stepContext = stepContext[:end]
 			}
 
-			hasContinueOnErr := strings.Contains(stepContext, "continue-on-error: true")
-			if tt.wantContinueOnErr && !hasContinueOnErr {
-				t.Error("Expected parse step to have continue-on-error: true in warn mode")
-			}
-			if !tt.wantContinueOnErr && hasContinueOnErr {
-				t.Error("Expected parse step to NOT have continue-on-error: true in strict mode")
-			}
+			require.NotContains(t, stepContext, "continue-on-error: true", "the reader must not swallow publication failures")
+			require.Contains(t, stepContext, fmt.Sprintf("GH_AW_DETECTION_CONTINUE_ON_ERROR: %q", strconv.FormatBool(tt.wantContinueOnErr)))
 		})
 	}
 }

@@ -30,21 +30,45 @@ function sidebarGroup(page: Page, label: string) {
   });
 }
 
-test("specification links are marked in the desktop sidebar and mobile menu", async ({ page }) => {
+test("network documentation links to runner proxy settings", async ({ page }) => {
+  const proxyRoute = "/gh-aw/reference/self-hosted-runners/#runner-http-proxy-settings";
+  await page.goto("/gh-aw/");
+  await page.locator(".site-header").getByRole("link", { name: "Docs", exact: true }).click();
+  const reference = sidebarGroup(page, "Reference");
+  await reference.getByRole("button", { name: "More...", exact: true }).click();
+  await reference.getByRole("link", { name: "Sandbox (Network Access)", exact: true }).click();
+  const proxyLink = page.locator(".sl-markdown-content").getByRole("link", { name: "runner HTTP proxy settings", exact: true });
+  await expect(proxyLink).toHaveAttribute("href", proxyRoute);
+  await proxyLink.click();
+  await expect(page).toHaveURL(new RegExp(`${proxyRoute}$`));
+  await expect(page.locator("#runner-http-proxy-settings")).toBeVisible();
+
+  await page.goto("/gh-aw/guides/network-configuration/");
+  const guideLink = page.locator(".sl-markdown-content").getByRole("link", { name: "Runner HTTP proxy settings", exact: true });
+  await expect(guideLink).toHaveAttribute("href", proxyRoute);
+  await guideLink.click();
+  await expect(page.locator("#runner-http-proxy-settings")).toBeVisible();
+});
+
+test("specification links show only their titles in the desktop sidebar and mobile menu", async ({ page }) => {
   const specRoute = "/gh-aw/specs/unified-agent-session-specification/";
   await page.goto("/gh-aw/introduction/overview/");
   const specs = sidebarGroup(page, "Specs");
   await specs.locator("summary").click();
-  const specLink = specs.getByRole("link", { name: "Unified Agent Session Specification Spec", exact: true });
+  const specLink = specs.getByRole("link", { name: "Unified Agent Session Specification", exact: true });
   await expect(specLink).toHaveAttribute("href", specRoute);
-  await expect(specLink.getByText("Spec", { exact: true })).toBeVisible();
-  await expect(page.locator('#starlight__sidebar a[aria-current="page"] .spec-sidebar-badge')).toHaveCount(0);
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(specRoute);
-  await page.getByRole("button", { name: "Menu", exact: true }).click();
+  const menu = page.getByRole("button", { name: "Menu", exact: true });
+  const toc = page.locator("mobile-starlight-toc nav");
+  await expect(menu).toBeHidden();
+  await expect(toc).toBeHidden();
+  await page.getByRole("button", { name: "Zen mode" }).click();
+  await expect(toc).toBeVisible();
+  await menu.click();
   await expect(specLink).toHaveAttribute("aria-current", "page");
-  await expect(specLink.getByText("Spec", { exact: true })).toBeVisible();
+  await expect(specLink).toBeVisible();
 });
 
 for (const section of sections) {

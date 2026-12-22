@@ -23,6 +23,10 @@ model: copilot/gpt-6-luna
 strict: true
 tracker-id: daily-performance-summary
 tools:
+  work-queue:
+    worker: true
+    require-assignment: true
+    schedule-pool: daily
   cli-proxy: true
   github:
     mode: gh-proxy
@@ -43,8 +47,6 @@ imports:
 
 
   - shared/otlp.md
-features:
-  gh-aw-detection: true
 evals:
   - id: performance_data_collected
     question: Did the agent collect performance data for the 90-day window?

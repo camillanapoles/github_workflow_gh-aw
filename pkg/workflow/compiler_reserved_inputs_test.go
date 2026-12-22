@@ -1,6 +1,8 @@
 package workflow
 
 import (
+	"github.com/github/gh-aw/pkg/workflow/triggers"
+
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -51,27 +53,28 @@ func TestValidateReservedWorkflowInputs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := &WorkflowData{
-				RawFrontmatter: map[string]any{
+				Triggers: triggers.Summarize(map[string]any{
 					"on": map[string]any{
 						tc.trigger: map[string]any{
 							"inputs": map[string]any{tc.input: map[string]any{"type": "string"}},
 						},
 					},
-				},
+				}),
 			}
 			err := validateReservedWorkflowInputs(data)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "is reserved and managed by the compiler")
 			assert.Contains(t, err.Error(), "on."+tc.trigger+".inputs."+tc.input)
-			err = NewCompiler().validateWorkflowData(data, "workflow.md")
+			c := newJobBuilderCompiler()
+			err = c.validateWorkflowData(c.engineBinding, data, "workflow.md")
 			require.ErrorContains(t, err, "on."+tc.trigger+".inputs."+tc.input+" is reserved")
 		})
 	}
 
 	require.NoError(t, validateReservedWorkflowInputs(&WorkflowData{
-		RawFrontmatter: map[string]any{"on": map[string]any{
+		Triggers: triggers.Summarize(map[string]any{"on": map[string]any{
 			"workflow_dispatch": map[string]any{"inputs": map[string]any{"task": map[string]any{"type": "string"}}},
-		}},
+		}}),
 	}))
 }
 

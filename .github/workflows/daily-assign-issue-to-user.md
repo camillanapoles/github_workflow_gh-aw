@@ -13,8 +13,8 @@ permissions:
   contents: read
   copilot-requests: write
 engine:
-  id: copilot
-  copilot-sdk: true
+  id: pi
+  model-provider: github
 max-tool-denials: 3
 sandbox:
   agent:
@@ -36,7 +36,7 @@ imports:
   - shared/otlp.md
   - shared/reporting.md
 features:
-  gh-aw-detection: true
+  system-prompt: lazy
 evals:
   - id: assignment-made
     question: Did the agent assign one or more unassigned issues to a user, or correctly call noop when no unassigned issues were found?

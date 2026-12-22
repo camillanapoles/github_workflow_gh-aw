@@ -2,34 +2,37 @@ package workflow
 
 import (
 	"fmt"
+	"maps"
 	"path"
 
 	"github.com/github/gh-aw/pkg/constants"
 )
 
-func (e *AgyEngine) GetExecutionSteps(workflowData *WorkflowData, logFile string) []GitHubActionStep {
-	firewallEnabled := isFirewallEnabled(workflowData)
+func (e *AgyEngine) GetExecutionSteps(workflowData *EngineRun, logFile string) []GitHubActionStep {
+	return e.prepareExecution(workflowData, logFile, actionPinServices{}).steps(nil)
+}
+
+func (e *AgyEngine) prepareExecution(workflowData *EngineRun, logFile string, pins actionPinServices) engineExecution {
+	firewallEnabled := runFirewallEnabled(workflowData)
 	commandName := "agy"
-	if workflowData.EngineConfig != nil && workflowData.EngineConfig.Command != "" {
-		commandName = workflowData.EngineConfig.Command
+	if workflowData.EngineConfig() != nil && workflowData.EngineConfig().Command != "" {
+		commandName = workflowData.EngineConfig().Command
 	}
 	engineCommand := fmt.Sprintf("%s %s %s", nodeRuntimeResolutionCommand,
 		path.Join(SetupActionDestinationShell, e.GetHarnessScriptName()), shellEscapeArg(commandName))
-	command := e.buildExecutionCommand(workflowData, logFile, engineCommand, firewallEnabled)
-	env := e.buildExecutionEnv(workflowData, firewallEnabled)
-	step := []string{
-		"      - name: Execute experimental Agy CLI",
-		"        id: agentic_execution",
-		"        timeout-minutes: " + resolveStepTimeoutValue(workflowData),
-	}
-	filteredEnv := FilterEnvForSecrets(env, e.GetRequiredSecretNames(workflowData))
-	addCliProxyGHTokenToEnv(filteredEnv, workflowData)
-	return []GitHubActionStep{
-		GitHubActionStep(FormatStepWithCommandAndEnv(step, wrapAgentExecutionCommand(command), filteredEnv)),
+	command := e.buildExecutionCommand(workflowData, logFile, engineCommand, firewallEnabled, pins)
+	return engineExecution{
+		header:  executionHeader(workflowData, "Execute experimental Agy CLI", ""),
+		command: wrapAgentExecutionCommand(command),
+		env:     e.executionBindings(workflowData, pins),
 	}
 }
 
-func (e *AgyEngine) buildExecutionCommand(workflowData *WorkflowData, logFile, engineCommand string, firewallEnabled bool) string {
+func (e *AgyEngine) executionBindings(data *EngineRun, _ actionPinServices) map[string]string {
+	return filteredExecutionEnv(data, e.buildExecutionEnv(data, runFirewallEnabled(data)), e.GetRequiredSecretNames(data))
+}
+
+func (e *AgyEngine) buildExecutionCommand(workflowData *EngineRun, logFile, engineCommand string, firewallEnabled bool, pins actionPinServices) string {
 	if !firewallEnabled {
 		return fmt.Sprintf("set -o pipefail\nexport no_proxy=\"${NO_PROXY:-}\"\nprintf '%%s' \"$(date +%%s%%3N)\" > %s\ntouch %s\n%s 2>&1 | tee -a %s",
 			AgentCLIStartMsPath, AgentStepSummaryPath, engineCommand, logFile)
@@ -41,30 +44,36 @@ func (e *AgyEngine) buildExecutionCommand(workflowData *WorkflowData, logFile, e
 	if cliPath := GetMCPCLIPathSetup(workflowData); cliPath != "" {
 		engineCommand = fmt.Sprintf("%s && %s", cliPath, engineCommand)
 	}
-	allowedDomains := mergeDomainsWithNetworkToolsAndRuntimes(AgyDefaultDomains, workflowData.NetworkPermissions, workflowData.Tools, workflowData.Runtimes)
-	allowedDomains = mergeAPITargetDomains(allowedDomains, explicitGeminiAPITargetHost(workflowData, e.GetID()))
+	allowedDomains := e.allowedDomains(workflowData)
 	return BuildAWFCommand(AWFCommandConfig{
 		EngineName:         e.GetID(),
 		EngineCommand:      engineCommand,
 		LogFile:            logFile,
-		WorkflowData:       workflowData,
+		Run:                workflowData,
 		UsesTTY:            false,
 		PathSetup:          "touch " + AgentStepSummaryPath,
 		AllowedDomains:     allowedDomains,
 		ExcludeEnvVarNames: ComputeAWFExcludeEnvVarNames(workflowData, e.GetRequiredSecretNames(workflowData)),
+		actionPins:         pins,
 	})
 }
 
-func (e *AgyEngine) buildExecutionEnv(workflowData *WorkflowData, firewallEnabled bool) map[string]string {
+func (e *AgyEngine) allowedDomains(workflowData *EngineRun) string {
+	allowedDomains := mergeDomainsWithNetworkToolsAndRuntimes(AgyDefaultDomains, new(workflowData.Network()), workflowData.EngineVisibleTools(), workflowData.Runtimes().Merged)
+	return mergeAPITargetDomains(allowedDomains, explicitGeminiAPITargetHost(workflowData, e.GetID()))
+}
+
+func (e *AgyEngine) buildExecutionEnv(workflowData *EngineRun, firewallEnabled bool) map[string]string {
 	env := map[string]string{
-		"GH_AW_PROMPT":         constants.AwPromptsFile,
-		"GITHUB_WORKSPACE":     "${{ github.workspace }}",
-		"GITHUB_STEP_SUMMARY":  AgentStepSummaryPath,
-		"NO_PROXY":             constants.AWFNoProxyHosts,
-		"RUNNER_TEMP":          "${{ runner.temp }}",
-		"GH_AW_AGY_MODEL":      constants.AgyDefaultModel,
-		"GH_AW_ENGINE_VERSION": string(constants.DefaultAgyVersion),
-		"GEMINI_API_KEY":       "${{ secrets.GEMINI_API_KEY }}",
+		"GH_AW_PROMPT":          constants.AwPromptsFile,
+		"GITHUB_WORKSPACE":      "${{ github.workspace }}",
+		"GITHUB_STEP_SUMMARY":   AgentStepSummaryPath,
+		"GH_AW_TIMEOUT_MINUTES": resolveStepTimeoutValue(workflowData),
+		"NO_PROXY":              constants.AWFNoProxyHosts,
+		"RUNNER_TEMP":           "${{ runner.temp }}",
+		"GH_AW_AGY_MODEL":       constants.AgyDefaultModel,
+		"GH_AW_ENGINE_VERSION":  string(constants.DefaultAgyVersion),
+		"GEMINI_API_KEY":        "${{ secrets.GEMINI_API_KEY }}",
 	}
 	if firewallEnabled {
 		env["AWF_REFLECT_ENABLED"] = "1"
@@ -73,7 +82,7 @@ func (e *AgyEngine) buildExecutionEnv(workflowData *WorkflowData, firewallEnable
 		env["GH_AW_MCP_CONFIG"] = "${{ github.workspace }}/.agents/mcp_config.json"
 	}
 	injectWorkflowCallNetworkAllowedEnv(env, workflowData)
-	applySafeOutputEnvToMap(env, workflowData)
+	maps.Copy(env, workflowData.SafeOutputEnv())
 	applyDefaultMaxAICreditsEnvToMap(env, workflowData)
 	applyAWFRuntimeAgentTimeoutEnvToMap(env, workflowData)
 	applyTraceContextEnvToMap(env)
@@ -83,8 +92,8 @@ func (e *AgyEngine) buildExecutionEnv(workflowData *WorkflowData, firewallEnable
 	applyEngineAndAgentEnv(env, workflowData, agyLog)
 	applyModelAliasesEnv(env, workflowData)
 	applyDurableExecutionEnv(env, workflowData)
-	if workflowData.Model != "" {
-		env[e.GetModelEnvVarName()] = workflowData.Model
+	if workflowData.Model() != "" {
+		env[e.GetModelEnvVarName()] = workflowData.Model()
 	}
 	return env
 }

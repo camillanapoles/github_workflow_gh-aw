@@ -8,6 +8,8 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/feature/modelpolicy"
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,32 +34,33 @@ func TestEngineFallbackProviderSecrets(t *testing.T) {
 				fallbacks = []string{"anthropic/secondary", "openai/last", "openai/another"}
 			}
 			data := &WorkflowData{
-				EngineConfig:       &EngineConfig{ID: id, FallbackModels: fallbacks},
-				NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+				Engine:  &EngineConfig{ID: id, FallbackModels: fallbacks},
+				Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
 			}
 			require.ErrorContains(t, validateEngineFallbackModels(data), "same provider")
 			env := map[string]string{}
-			applyEngineHarnessRetryEnv(env, data)
+			applyEngineHarnessRetryEnv(env, NewMainEngineRun(data))
 			require.NotContains(t, env, "GH_AW_FALLBACK_MODELS")
 			require.NotContains(t, env, "GH_AW_NATIVE_FALLBACK_MODELS")
 			engine, err := GetGlobalEngineRegistry().GetEngine(id)
 			require.NoError(t, err)
 			for _, secret := range fallbackProviderSecretNames(data) {
 				require.Contains(t, env, secret)
-				require.Contains(t, engine.GetRequiredSecretNames(data), secret)
+				require.Contains(t, engine.GetRequiredSecretNames(NewMainEngineRun(data)), secret)
 				require.Contains(t, ComputeAWFExcludeEnvVarNames(data, nil), secret)
-				require.Contains(t, FilterEnvForSecrets(env, engine.GetRequiredSecretNames(data)), secret)
+				require.Contains(t, FilterEnvForSecrets(env, engine.GetRequiredSecretNames(NewMainEngineRun(data))), secret)
 			}
 			steps := buildFallbackProviderValidationSteps(data)
 			require.Len(t, steps, len(fallbackModelProviders(data))-1)
 			if id != "copilot" {
 				require.NotContains(t, env, "MCP_GATEWAY_AGENT_ID")
 			}
-			data.Permissions = "copilot-requests: write"
-			applyEngineHarnessRetryEnv(env, data)
+			data.Permissions = permissions.NewFromMap(map[PermissionScope]PermissionLevel{PermissionCopilotRequests: PermissionWrite})
+			applyEngineHarnessRetryEnv(env, NewMainEngineRun(data))
 			require.Equal(t, "${{ github.token }}", env["COPILOT_GITHUB_TOKEN"])
 			for _, step := range buildFallbackProviderValidationSteps(data) {
-				require.NotContains(t, strings.Join(step, "\n"), "validate-fallback-github")
+				require.NotEqual(t, "validate-fallback-github", step.id)
+				require.Contains(t, strings.Join(step.lines, "\n"), "id: "+step.id)
 			}
 		})
 	}
@@ -66,16 +69,16 @@ func TestEngineFallbackProviderSecrets(t *testing.T) {
 func TestPiAzureOIDCFallbackDoesNotRequireOpenAIKey(t *testing.T) {
 	data := &WorkflowData{
 		Model: "openai/gpt-5.4",
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ID: "pi", FallbackModels: []string{"openai/gpt-5.4-mini"},
 			Auth: &EngineAuthConfig{Type: "github-oidc", Provider: "azure", AzureTenantID: "tenant", AzureClientID: "client"},
 		},
-		NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
 	}
 
 	require.Empty(t, fallbackProviderSecretNames(data))
 	env := map[string]string{}
-	applyFallbackProviderEnv(env, data)
+	applyFallbackProviderEnv(env, NewMainEngineRun(data))
 	require.NotContains(t, env, "CODEX_API_KEY")
 	require.NotContains(t, env, "OPENAI_API_KEY")
 }
@@ -95,6 +98,7 @@ func TestEngineFallbackModelsValidation(t *testing.T) {
 		{"expression", EngineConfig{ID: "copilot", FallbackModels: []string{"${{ inputs.model }}"}}, "", "literal", false},
 		{"glob", EngineConfig{ID: "copilot", FallbackModels: []string{"gpt-*"}}, "", "literal", false},
 		{"cross provider without AWF", EngineConfig{ID: "copilot", FallbackModels: []string{"openai/secondary"}}, "", "AWF", true},
+		{"Pi Copilot with Codex fallback", EngineConfig{ID: "pi", FallbackModels: []string{"codex/gpt-5.4-mini"}}, "copilot/gpt-5.4", "same provider", false},
 		{"same provider without AWF", EngineConfig{ID: "codex", FallbackModels: []string{"openai/secondary"}}, "", "AWF", true},
 		{"native unqualified codex", EngineConfig{ID: "codex", FallbackModels: []string{"secondary"}}, "", "", false},
 		{"native unqualified claude", EngineConfig{ID: "claude", FallbackModels: []string{"secondary"}}, "", "", false},
@@ -102,9 +106,10 @@ func TestEngineFallbackModelsValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := validateEngineFallbackModels(&WorkflowData{
-				Model: tc.model, EngineConfig: &tc.config,
-				NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
-				SandboxConfig:      &SandboxConfig{Agent: &AgentSandboxConfig{Disabled: tc.disabled}},
+				Model:   tc.model,
+				Engine:  &tc.config,
+				Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+				Sandbox: SandboxConfig{Agent: &AgentSandboxConfig{Disabled: tc.disabled}},
 			})
 			if tc.want == "" {
 				require.NoError(t, err)
@@ -117,8 +122,10 @@ func TestEngineFallbackModelsValidation(t *testing.T) {
 
 func TestEngineFallbackAliases(t *testing.T) {
 	data := &WorkflowData{
-		EngineConfig:  &EngineConfig{ID: "copilot", FallbackModels: []string{"recovery", "last"}},
-		ModelMappings: map[string][]string{"recovery": {"openai/secondary", "anthropic/backup"}},
+		Engine: &EngineConfig{ID: "copilot", FallbackModels: []string{"recovery", "last"}},
+		ModelPolicy: modelpolicy.Resolved{
+			Aliases: map[string][]string{"recovery": {"openai/secondary", "anthropic/backup"}},
+		},
 	}
 	require.Equal(t, []LLMProvider{LLMProviderGitHub, LLMProviderOpenAI, LLMProviderAnthropic}, fallbackModelProviders(data))
 }
@@ -136,8 +143,8 @@ func TestEngineFallbackAliasEnvOverrides(t *testing.T) {
 	require.NoError(t, compiler.validateEnvSecretsWithModels(frontmatter, map[string][]string{"recovery": {"anthropic/secondary"}}))
 	require.Error(t, compiler.validateEnvSecretsWithModels(frontmatter, nil))
 	data := &WorkflowData{
-		EngineConfig:       &EngineConfig{ID: "copilot", FallbackModels: []string{"gemini/secondary"}},
-		NetworkPermissions: &NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+		Engine:  &EngineConfig{ID: "copilot", FallbackModels: []string{"gemini/secondary"}},
+		Network: NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
 	}
 	require.ErrorContains(t, validateEngineFallbackModels(data), "same provider")
 }
@@ -200,15 +207,163 @@ func TestCodexHasNoImplicitFallbackModel(t *testing.T) {
 		{modelVar: constants.EnvVarModelDetectionCodex, detection: true},
 		{modelVar: constants.EnvVarModelEvalsCodex, evals: true},
 	} {
-		data := &WorkflowData{
-			EngineConfig:   &EngineConfig{ID: "codex"},
-			Model:          "${{ vars.POISON_PRIMARY }}",
-			IsDetectionRun: phase.detection,
-			IsEvalsRun:     phase.evals,
-		}
+		data := testRun(testRunPhase(phase.detection, phase.evals), &WorkflowData{
+			Engine: &EngineConfig{ID: "codex"},
+			Model:  "${{ vars.POISON_PRIMARY }}",
+		})
 		env := NewCodexEngine().buildCodexExecutionEnv(data, false, true, phase.modelVar)
-		require.Equal(t, data.Model, env[phase.modelVar])
+		require.Equal(t, data.Model(), env[phase.modelVar])
 		require.Equal(t, "${{ vars."+phase.modelVar+" || vars.GH_AW_DEFAULT_MODEL_CODEX || '' }}", env[constants.EnvVarModelFallback])
 	}
 	require.Equal(t, "${{ vars.GH_AW_DEFAULT_EVALS_MODEL || 'copilot/gpt-6-luna-decisions' }}", buildEvalsModelFallbackExpression())
+}
+
+func TestEngineFallbackModelsWithAutomaticPrimaryAndAutoRetryRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		engineID  string
+		model     string
+		fallbacks []string
+		mappings  map[string][]string
+		wantErr   string
+	}{
+		{
+			name:      "size alias with a transitive provider override still fails single-provider check",
+			engineID:  "copilot",
+			model:     "small",
+			fallbacks: []string{"gpt-5.3-codex"},
+			mappings:  MergeImportedModelAliases(nil, map[string][]string{"mini": {"openai/secondary"}}),
+			wantErr:   "same provider",
+		},
+		{
+			name:      "copilot unshadowed auto primary",
+			engineID:  "copilot",
+			model:     "auto",
+			fallbacks: []string{"gpt-5.3-codex"},
+			mappings:  BuiltinModelAliases(),
+		},
+		{
+			name:      "copilot unshadowed copilot/auto primary",
+			engineID:  "copilot",
+			model:     "copilot/auto",
+			fallbacks: []string{"gpt-5.3-codex"},
+			mappings:  BuiltinModelAliases(),
+		},
+		{
+			name:      "copilot unshadowed github-copilot/auto primary",
+			engineID:  "copilot",
+			model:     "github-copilot/auto",
+			fallbacks: []string{"gpt-5.3-codex"},
+			mappings:  BuiltinModelAliases(),
+		},
+		{
+			name:      "copilot unshadowed auto?effort=high primary",
+			engineID:  "copilot",
+			model:     "auto?effort=high",
+			fallbacks: []string{"gpt-5.3-codex"},
+			mappings:  BuiltinModelAliases(),
+		},
+		{
+			name:      "claude native unshadowed auto primary",
+			engineID:  "claude",
+			model:     "auto",
+			fallbacks: []string{"claude-sonnet-4-6"},
+			mappings:  BuiltinModelAliases(),
+		},
+		{
+			name:      "shadowed models.auto pointing to another provider still fails single-provider check",
+			engineID:  "copilot",
+			model:     "auto",
+			fallbacks: []string{"gpt-5.3-codex"},
+			mappings:  MergeImportedModelAliases(nil, map[string][]string{"auto": {"openai/gpt-5.3-codex"}}),
+			wantErr:   "same provider",
+		},
+		{
+			name:      "transitive models.large override under auto still fails single-provider check",
+			engineID:  "copilot",
+			model:     "auto",
+			fallbacks: []string{"gpt-5.3-codex"},
+			mappings:  MergeImportedModelAliases(nil, map[string][]string{"large": {"openai/gpt-5.3-codex"}}),
+			wantErr:   "same provider",
+		},
+		{
+			name:      "reject fallback-models auto independently of model_aliases.json",
+			engineID:  "copilot",
+			model:     "gpt-5.3-codex",
+			fallbacks: []string{"auto"},
+			mappings:  nil,
+			wantErr:   "automatic selector",
+		},
+		{
+			name:      "reject fallback-models copilot/auto independently of model_aliases.json",
+			engineID:  "copilot",
+			model:     "gpt-5.3-codex",
+			fallbacks: []string{"copilot/auto"},
+			mappings:  nil,
+			wantErr:   "automatic selector",
+		},
+		{
+			name:      "reject fallback-models github-copilot/auto independently of model_aliases.json",
+			engineID:  "copilot",
+			model:     "gpt-5.3-codex",
+			fallbacks: []string{"github-copilot/auto"},
+			mappings:  nil,
+			wantErr:   "automatic selector",
+		},
+		{
+			name:      "reject fallback-models github/auto independently of model_aliases.json",
+			engineID:  "copilot",
+			model:     "gpt-5.3-codex",
+			fallbacks: []string{"github/auto"},
+			mappings:  nil,
+			wantErr:   "automatic selector",
+		},
+		{
+			name:      "reject fallback-models openai/auto independently of model_aliases.json",
+			engineID:  "codex",
+			model:     "gpt-5.3-codex",
+			fallbacks: []string{"openai/auto"},
+			mappings:  nil,
+			wantErr:   "automatic selector",
+		},
+		{
+			name:      "reject fallback-models foo/auto with unknown prefix",
+			engineID:  "copilot",
+			model:     "gpt-5.3-codex",
+			fallbacks: []string{"foo/auto"},
+			mappings:  nil,
+			wantErr:   "automatic selector",
+		},
+		{
+			name:      "reject fallback-models bar/auto?effort=high with unknown prefix and params",
+			engineID:  "copilot",
+			model:     "gpt-5.3-codex",
+			fallbacks: []string{"bar/auto?effort=high"},
+			mappings:  nil,
+			wantErr:   "automatic selector",
+		},
+		{
+			name:      "reject fallback-models auto?effort=high independently of model_aliases.json",
+			engineID:  "copilot",
+			model:     "gpt-5.3-codex",
+			fallbacks: []string{"auto?effort=high"},
+			mappings:  nil,
+			wantErr:   "automatic selector",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := &WorkflowData{
+				Model:       tc.model,
+				Engine:      &EngineConfig{ID: tc.engineID, FallbackModels: tc.fallbacks},
+				Network:     NetworkPermissions{Firewall: &FirewallConfig{Enabled: true}},
+				ModelPolicy: modelpolicy.Resolved{Aliases: tc.mappings},
+			}
+			err := validateEngineFallbackModels(data)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
 }

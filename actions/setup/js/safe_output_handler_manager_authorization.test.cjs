@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { createRequire } from "node:module";
 
@@ -7,6 +8,8 @@ const require = createRequire(import.meta.url);
 const protocol = require("./safe_output_authorization.cjs");
 const nativeModule = require("./create_issue.cjs");
 const { loadHandlers, processMessages } = require("./safe_output_handler_manager.cjs");
+const { withClaimExecution } = require("./work_queue_client.cjs");
+const { computeSafeOutputsStatus } = require("./safe_outputs_status.cjs");
 const { currentSafeOutputInvocation, buildSafeOutputExecutions, authorizeSafeOutputInvocation } = require("./safe_output_execution.cjs");
 const root = path.resolve(`.manager-authorization-${process.pid}`);
 const scriptPath = path.join(root, "gh-aw/actions/protected.cjs");
@@ -66,6 +69,207 @@ function deny() {
 }
 
 describe("manager prepared authorization boundary", () => {
+  function withLinkClaim(callback) {
+    const assignment = { dispatch_id: "dispatch-1", claims: [{ handle: "h1", claim_id: "claim-1", work_id: "work-1", work: {}, result_refs: [] }] };
+    const authorize = vi.fn(async request => ({ claim_handle: request.claim_handle, authorized: true, state: "open" }));
+    return withClaimExecution({ assignment, claim_handle: "h1", authorize }, callback);
+  }
+
+  function linkClient() {
+    const getIssue = vi.fn(async ({ issue_number }) => ({ data: { number: issue_number, node_id: `I_${issue_number}`, labels: [] } }));
+    const graphql = vi
+      .fn()
+      .mockResolvedValueOnce({ repository: { issue: { parent: null } } })
+      .mockResolvedValueOnce({ addSubIssue: {} });
+    vi.stubGlobal("github", { rest: { issues: { get: getIssue } }, graphql });
+    return { getIssue, graphql };
+  }
+
+  it("keeps a Claim link reservation across copied retries but not identical proposals", async () => {
+    const { getIssue, graphql } = linkClient();
+    const beforeProduction = [];
+    const proposal = { type: "link_sub_issue", parent_issue_number: "aw_parent", sub_issue_number: 42, proposalIdentity: "forged" };
+    await withLinkClaim(async () => {
+      const handlers = await loadHandlers({ link_sub_issue: { max: 1, target: "*" } });
+      handlers.set("create_issue", async () => {
+        beforeProduction.push(getIssue.mock.calls.length, graphql.mock.calls.length);
+        return { success: true, temporaryId: "aw_parent", repo: "org/repo", number: 100 };
+      });
+      const result = await processMessages(handlers, [proposal, proposal, { type: "create_issue" }]);
+      expect(result.results.find(r => r.messageIndex === 0)).toMatchObject({ success: true, deferred: false });
+      expect(result.results.find(r => r.messageIndex === 1)).toMatchObject({ success: false, error: "Max count of 1 reached" });
+      const nextBatch = await processMessages(handlers, [proposal]);
+      expect(nextBatch.results[0]).toMatchObject({ success: false, error: "Max count of 1 reached" });
+    });
+    expect(beforeProduction).toEqual([0, 0]);
+    expect(getIssue.mock.calls).toEqual([[{ owner: "org", repo: "repo", issue_number: 100 }], [{ owner: "org", repo: "repo", issue_number: 42 }]]);
+    expect(graphql).toHaveBeenCalledTimes(2);
+    expect(graphql).toHaveBeenLastCalledWith(expect.stringContaining("addSubIssue"), { parentId: "I_100", subIssueId: "I_42" });
+  });
+
+  it("does not reuse an unresolved reservation in another batch", async () => {
+    const { getIssue, graphql } = linkClient();
+    const proposal = { type: "link_sub_issue", parent_issue_number: "aw_missing", sub_issue_number: 42 };
+    await withLinkClaim(async () => {
+      const handlers = await loadHandlers({ link_sub_issue: { max: 1, target: "*" } });
+      const first = await processMessages(handlers, [proposal]);
+      expect(first.results[0]).toMatchObject({ success: false, deferred: true });
+      const second = await processMessages(handlers, [proposal]);
+      expect(second.results[0]).toMatchObject({ success: false, error: "Max count of 1 reached" });
+    });
+    expect(getIssue).not.toHaveBeenCalled();
+    expect(graphql).not.toHaveBeenCalled();
+  });
+
+  it("counts a failed Claim link against the quota", async () => {
+    const { getIssue, graphql } = linkClient();
+    await withLinkClaim(async () => {
+      const handlers = await loadHandlers({ link_sub_issue: { max: 1, target: "*" } });
+      const result = await processMessages(handlers, [
+        { type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 100 },
+        { type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 42 },
+      ]);
+      expect(result.results[0]).toMatchObject({ success: false, error: "Parent and sub-issue must be different (both resolve to #100)" });
+      expect(result.results[1]).toMatchObject({ success: false, error: "Max count of 1 reached" });
+    });
+    expect(getIssue).not.toHaveBeenCalled();
+    expect(graphql).not.toHaveBeenCalled();
+  });
+
+  it("requires reconciliation rather than retrying a protected link that defers after authorization", async () => {
+    const authority = allow();
+    const handler = vi.fn(async () => ({ success: false, deferred: true }));
+    vi.spyOn(require("./link_sub_issue.cjs"), "main").mockResolvedValue(handler);
+    await withLinkClaim(async () => {
+      const handlers = await loadHandlers({ link_sub_issue: { max: 1, target: "*", authorization: requirement } });
+      const result = await processMessages(handlers, [{ type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 42 }]);
+      expect(result.results[0]).toMatchObject({ success: false, error: expect.stringContaining("reconcile before retrying") });
+    });
+    expect(authority).toHaveBeenCalledOnce();
+    expect(handler).toHaveBeenCalledOnce();
+  });
+
+  it("defers a protected Claim link before handler entry and authorizes its resolved target once", async () => {
+    const { getIssue, graphql } = linkClient();
+    const authority = allow();
+    const beforeProduction = [];
+    await withLinkClaim(async () => {
+      const handlers = await loadHandlers({ link_sub_issue: { max: 1, target: "*", authorization: requirement } });
+      handlers.set("create_issue", async () => {
+        beforeProduction.push(authority.mock.calls.length, getIssue.mock.calls.length, graphql.mock.calls.length);
+        return { success: true, temporaryId: "aw_parent", repo: "org/repo", number: 100 };
+      });
+      const result = await processMessages(handlers, [{ type: "link_sub_issue", parent_issue_number: "aw_parent", sub_issue_number: 42 }, { type: "create_issue" }]);
+      expect(result.results.find(r => r.messageIndex === 0)).toMatchObject({ success: true, deferred: false, authorization: { state: "allowed" } });
+    });
+    expect(beforeProduction).toEqual([0, 0, 0]);
+    expect(authority).toHaveBeenCalledOnce();
+    expect(getIssue.mock.calls).toEqual([[{ owner: "org", repo: "repo", issue_number: 100 }], [{ owner: "org", repo: "repo", issue_number: 42 }]]);
+    expect(graphql).toHaveBeenCalledTimes(2);
+    expect(graphql).toHaveBeenLastCalledWith(expect.stringContaining("addSubIssue"), { parentId: "I_100", subIssueId: "I_42" });
+  });
+
+  it("does not reserve quota for a protected link deferred before handler entry", async () => {
+    const { getIssue, graphql } = linkClient();
+    const authority = allow();
+    await withLinkClaim(async () => {
+      const handlers = await loadHandlers({ link_sub_issue: { max: 1, target: "*", authorization: requirement } });
+      handlers.set("create_issue", async () => ({ success: true, temporaryId: "aw_parent", repo: "org/repo", number: 100 }));
+      const result = await processMessages(handlers, [
+        { type: "link_sub_issue", parent_issue_number: "aw_parent", sub_issue_number: 42 },
+        { type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 43 },
+        { type: "create_issue" },
+      ]);
+      expect(result.results.find(r => r.messageIndex === 0)).toMatchObject({ success: false, error: "Max count of 1 reached", authorization: { state: "allowed" } });
+      expect(result.results.find(r => r.messageIndex === 1)).toMatchObject({ success: true, authorization: { state: "allowed" } });
+    });
+    expect(authority).toHaveBeenCalledTimes(2);
+    expect(getIssue.mock.calls).toEqual([[{ owner: "org", repo: "repo", issue_number: 100 }], [{ owner: "org", repo: "repo", issue_number: 43 }]]);
+    expect(graphql).toHaveBeenCalledTimes(2);
+    expect(graphql).toHaveBeenLastCalledWith(expect.stringContaining("addSubIssue"), { parentId: "I_100", subIssueId: "I_43" });
+  });
+
+  it.each(["add_labels", "remove_labels", "replace_label"])("binds and rechecks the shared selector for %s", async type => {
+    const handlerPath = require.resolve(`./${type}.cjs`);
+    const helperPath = require.resolve("./label_target_helpers.cjs");
+    const hash = data => createHash("sha256").update(data).digest("hex");
+    const expectedDigest = protocol.canonicalDigest([hash(fs.readFileSync(handlerPath)), hash(fs.readFileSync(helperPath))]);
+    const factory = vi.spyOn(require(handlerPath), "main").mockResolvedValue(vi.fn());
+    const readFile = fs.readFileSync.bind(fs);
+    let changed = false;
+    vi.spyOn(fs, "readFileSync").mockImplementation((file, ...options) => {
+      const contents = readFile(file, ...options);
+      return file === helperPath && changed ? Buffer.concat([Buffer.from(contents), Buffer.from("\n// changed")]) : contents;
+    });
+    const authorize = allow();
+    const allowed = authorize.getMockImplementation();
+    authorize.mockImplementation(async input => {
+      expect(input.invocation.output.implementation_digest).toBe(expectedDigest);
+      changed = true;
+      return allowed(input);
+    });
+    const handlers = await loadHandlers({ [type]: { authorization: requirement, target: "*" } });
+    const { results } = await processMessages(handlers, [{ type, item_number: 21 }]);
+
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(factory).not.toHaveBeenCalled();
+    expect(results[0]).toMatchObject({ success: false, error: expect.stringContaining("Safe-output implementation changed after preparation") });
+  });
+
+  it("defers an MCP duplicate alias before authorization until its canonical issue is produced", async () => {
+    const authorize = allow();
+    const producerObservations = [];
+    vi.spyOn(nativeModule, "main").mockResolvedValue(async (message, resolved) => {
+      if (message._dropped_duplicate_by_title) {
+        expect(message._duplicate_temporary_id).toBe("aw_canonical");
+        return { success: true, dropped_duplicate: true, temporaryId: message.temporary_id, ...resolved.aw_canonical };
+      }
+      return { success: true, temporaryId: message.temporary_id, repo: "org/repo", number: 42 };
+    });
+    vi.spyOn(require("./create_discussion.cjs"), "main").mockResolvedValue(async () => {
+      producerObservations.push(authorize.mock.calls.length);
+      return { success: true, temporaryId: "aw_canonical", repo: "org/repo", number: 42 };
+    });
+    const handlers = await loadHandlers({ create_issue: { authorization: requirement }, create_discussion: {} });
+    const result = await processMessages(handlers, [
+      { type: "create_issue", title: "Duplicate", temporary_id: "aw_duplicate", _dropped_duplicate_by_title: true, _duplicate_temporary_id: "aw_canonical" },
+      { type: "create_discussion", title: "Canonical producer" },
+    ]);
+    expect(producerObservations).toEqual([0]);
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(result.results[0]).toMatchObject({ success: true, deferred: false, result: { dropped_duplicate: true, temporaryId: "aw_duplicate", repo: "org/repo", number: 42 } });
+    expect(result.temporaryIdMap.aw_duplicate).toEqual({ repo: "org/repo", number: 42, producerType: "create_issue" });
+  });
+
+  it("never requests authorization for a permanently unresolved MCP duplicate alias", async () => {
+    const authorize = allow();
+    const factory = vi.spyOn(nativeModule, "main");
+    const handlers = await loadHandlers({ create_issue: { authorization: requirement } });
+    const result = await processMessages(handlers, [{ type: "create_issue", title: "Duplicate", temporary_id: "aw_duplicate", _dropped_duplicate_by_title: true, _duplicate_temporary_id: "aw_missing" }]);
+    expect(authorize).not.toHaveBeenCalled();
+    expect(factory).not.toHaveBeenCalled();
+    expect(result.results[0]).toMatchObject({ success: false, deferred: false, error: expect.stringContaining("Canonical issue") });
+    expect(computeSafeOutputsStatus(result.results)).toMatchObject({ itemsDeferred: 0, itemsFailed: 1, status: "failure" });
+  });
+
+  it("fails an MCP duplicate alias after canonical issue creation fails", async () => {
+    const authorize = allow();
+    const factory = vi.spyOn(nativeModule, "main").mockResolvedValue(async message => ({
+      success: false,
+      error: `Creation failed for ${message.title}`,
+    }));
+    const handlers = await loadHandlers({ create_issue: { authorization: requirement } });
+    const result = await processMessages(handlers, [
+      { type: "create_issue", title: "Canonical", temporary_id: "aw_canonical" },
+      { type: "create_issue", title: "Duplicate", temporary_id: "aw_duplicate", _dropped_duplicate_by_title: true, _duplicate_title: "Canonical", _duplicate_temporary_id: "aw_canonical" },
+    ]);
+
+    expect(factory).toHaveBeenCalledOnce();
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(result.results[1]).toMatchObject({ success: false, deferred: false, error: expect.stringContaining("Canonical issue") });
+    expect(computeSafeOutputsStatus(result.results)).toMatchObject({ itemsDeferred: 0, itemsFailed: 2, status: "failure" });
+  });
+
   it.each([
     ["add_labels", "item_number", '"AW_later"'],
     ["replace_label", "pull_number", "#AW_later"],
@@ -77,6 +281,7 @@ describe("manager prepared authorization boundary", () => {
     ["link_sub_issue", "sub_issue_number", "'aw_later'"],
     ["assign_milestone", "issue_number", "  AW_later  "],
     ["assign_to_agent", "issue_number", "#AW_later"],
+    ["set_issue_status", "issue_number", '"AW_later"'],
     ["set_issue_type", "issue_number", '"AW_later"'],
     ["set_issue_field", "issue_number", "'aw_later'"],
     ["update_discussion", "discussion_number", "  AW_later  "],
@@ -240,6 +445,247 @@ describe("manager prepared authorization boundary", () => {
     expect(results[0].deferred).not.toBe(true);
   });
 
+  it.each([
+    ["triggering", 42],
+    ["7", 7],
+  ])("authorizes and updates configured discussion target %s without deferring an ignored temporary ID", async (target, expectedNumber) => {
+    vi.stubGlobal("context", { repo: { owner: "org", repo: "repo" }, eventName: "discussion", payload: { discussion: { number: 42 } } });
+    const mutations = [];
+    const client = {
+      rest: {},
+      graphql: vi.fn(async (query, variables) => {
+        if (query.includes("discussion(number:")) return { repository: { discussion: { id: `D_${variables.number}`, title: "Original", body: "", url: "https://github.com/org/repo/discussions/42" } } };
+        mutations.push(variables.discussionId);
+        return { updateDiscussion: { discussion: { id: variables.discussionId, title: variables.title, body: "", url: "https://github.com/org/repo/discussions/42" } } };
+      }),
+    };
+    vi.stubGlobal("github", client);
+    const authorize = allow();
+    const handlers = await loadHandlers({ update_discussion: { authorization: requirement, target, allow_title: true } });
+
+    const { results } = await processMessages(handlers, [{ type: "update_discussion", discussion_number: "AW_missing", title: "Updated" }]);
+
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(results[0]).toMatchObject({ success: true, authorization: { state: "allowed" } });
+    expect(mutations).toEqual([`D_${expectedNumber}`]);
+  });
+
+  it.each([
+    ["update_discussion", "triggering", 42],
+    ["close_discussion", "triggering", 42],
+    ["close_discussion", "7", 7],
+  ])("binds the %s %s discussion before authorization", async (type, target, expectedNumber) => {
+    vi.stubGlobal("context", { repo: { owner: "org", repo: "repo" }, eventName: "discussion", payload: { discussion: { number: 42 } } });
+    const mutations = [];
+    vi.stubGlobal("github", {
+      rest: {},
+      graphql: vi.fn(async (query, variables) => {
+        if (query.includes("repository(owner")) {
+          const number = variables.number ?? variables.num;
+          return {
+            repository: {
+              discussion: { id: `D_${number}`, title: "Original", body: "", closed: false, category: { name: "General" }, labels: { nodes: [], pageInfo: { hasNextPage: false } }, url: `https://github.com/org/repo/discussions/${number}` },
+            },
+          };
+        }
+        if (query.includes("updateDiscussion")) {
+          mutations.push(variables.discussionId);
+          return { updateDiscussion: { discussion: { id: variables.discussionId, title: "Updated", url: "https://github.com/org/repo/discussions/42" } } };
+        }
+        mutations.push(variables.dId);
+        return { closeDiscussion: { discussion: { id: variables.dId, url: "https://github.com/org/repo/discussions/42" } } };
+      }),
+    });
+    const authorize = vi.spyOn(protocol, "authorizePreparedInvocation").mockImplementation(async ({ invocation }) => {
+      global.context.payload.discussion.number = 999;
+      return { state: "allowed", invocation_id: invocation.invocation_id, decision_id: "decision-1", expires_at: new Date(Date.now() + 30000).toISOString() };
+    });
+    const handlers = await loadHandlers({ [type]: { authorization: requirement, target, allow_title: true } });
+    const { results } = await processMessages(handlers, [{ type, discussion_number: "AW_missing", title: "Updated" }]);
+
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(authorize.mock.calls[0][0].invocation.scope.refs).toContain(`validated-discussion-selector:org/repo#${expectedNumber}`);
+    expect(results[0]).toMatchObject({ success: true, authorization: { state: "allowed" } });
+    expect(mutations).toEqual([`D_${expectedNumber}`]);
+  });
+
+  it("uses the routed discussion context for protected updates", async () => {
+    vi.stubGlobal("context", {
+      repo: { owner: "org", repo: "repo" },
+      eventName: "workflow_dispatch",
+      payload: { inputs: { aw_context: JSON.stringify({ event_type: "discussion", item_type: "discussion", item_number: 31 }) } },
+    });
+    const targets = [];
+    vi.stubGlobal("github", {
+      rest: {},
+      graphql: vi.fn(async (query, variables) => {
+        if (query.includes("discussion(number:")) {
+          targets.push(variables.number);
+          return { repository: { discussion: { id: `D_${variables.number}`, title: "Original", body: "", url: "https://github.com/org/repo/discussions/31" } } };
+        }
+        return { updateDiscussion: { discussion: { id: variables.discussionId, title: "Updated", url: "https://github.com/org/repo/discussions/31" } } };
+      }),
+    });
+    const authorize = allow();
+    const handlers = await loadHandlers({ update_discussion: { authorization: requirement, allow_title: true } });
+    const { results } = await processMessages(handlers, [{ type: "update_discussion", discussion_number: 999, title: "Updated" }]);
+
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(authorize.mock.calls[0][0].invocation.scope.refs).toContain("validated-discussion-selector:org/repo#31");
+    expect(results[0].success).toBe(true);
+    expect(targets).toEqual([31]);
+  });
+
+  it("does not adopt a discussion introduced during authorization", async () => {
+    vi.stubGlobal("context", { repo: { owner: "org", repo: "repo" }, eventName: "schedule", payload: {} });
+    const graphql = vi.fn();
+    vi.stubGlobal("github", { rest: {}, graphql });
+    vi.spyOn(protocol, "authorizePreparedInvocation").mockImplementation(async ({ invocation }) => {
+      global.context.eventName = "discussion";
+      global.context.payload.discussion = { number: 99 };
+      return { state: "allowed", invocation_id: invocation.invocation_id, decision_id: "decision-1", expires_at: new Date(Date.now() + 30000).toISOString() };
+    });
+    const handlers = await loadHandlers({ update_discussion: { authorization: requirement, allow_title: true } });
+    const { results } = await processMessages(handlers, [{ type: "update_discussion", title: "Updated" }]);
+    expect(results[0]).toMatchObject({ success: false, error: "Not in discussion context" });
+    expect(graphql).not.toHaveBeenCalled();
+  });
+
+  it("defers a wildcard discussion close until its temporary target exists", async () => {
+    const mutations = [];
+    const authorize = allow();
+    const observedAtProduction = [];
+    vi.spyOn(nativeModule, "main").mockResolvedValue(async () => {
+      observedAtProduction.push({ authorityCalls: authorize.mock.calls.length, mutations: [...mutations] });
+      return { success: true, temporaryId: "aw_later", repo: "org/repo", number: 21 };
+    });
+    vi.stubGlobal("github", {
+      rest: {},
+      graphql: vi.fn(async (query, variables) => {
+        if (query.includes("repository(owner")) {
+          return {
+            repository: {
+              discussion: { id: `D_${variables.num}`, title: "Original", closed: false, category: { name: "General" }, labels: { nodes: [], pageInfo: { hasNextPage: false } }, url: "https://github.com/org/repo/discussions/21" },
+            },
+          };
+        }
+        mutations.push(variables.dId);
+        return { closeDiscussion: { discussion: { id: variables.dId, url: "https://github.com/org/repo/discussions/21" } } };
+      }),
+    });
+    const handlers = await loadHandlers({ create_issue: {}, close_discussion: { authorization: requirement, target: "*" } });
+    const { results } = await processMessages(handlers, [
+      { type: "close_discussion", discussion_number: "#AW_later" },
+      { type: "create_issue", title: "Producer" },
+    ]);
+
+    expect(observedAtProduction).toEqual([{ authorityCalls: 0, mutations: [] }]);
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(results.find(result => result.type === "close_discussion")).toMatchObject({ success: true, authorization: { state: "allowed" } });
+    expect(mutations).toEqual(["D_21"]);
+  });
+
+  it("defers a wildcard discussion update until production, then authorizes and mutates the resolved discussion once", async () => {
+    const mutations = [];
+    const authorize = allow();
+    const observedAtProduction = [];
+    vi.spyOn(nativeModule, "main").mockResolvedValue(async () => {
+      observedAtProduction.push({ authorityCalls: authorize.mock.calls.length, mutations: [...mutations] });
+      return { success: true, temporaryId: "aw_later", repo: "org/repo", number: 21 };
+    });
+    vi.stubGlobal("github", {
+      rest: {},
+      graphql: vi.fn(async (query, variables) => {
+        if (query.includes("discussion(number:")) return { repository: { discussion: { id: `D_${variables.number}`, title: "Original", body: "", url: "https://github.com/org/repo/discussions/21" } } };
+        mutations.push(variables.discussionId);
+        return { updateDiscussion: { discussion: { id: variables.discussionId, title: variables.title, body: "", url: "https://github.com/org/repo/discussions/21" } } };
+      }),
+    });
+    const handlers = await loadHandlers({
+      create_issue: {},
+      update_discussion: { authorization: requirement, target: "*", allow_title: true },
+    });
+
+    const { results } = await processMessages(handlers, [
+      { type: "update_discussion", discussion_number: "  #AW_later  ", title: "Updated" },
+      { type: "create_issue", title: "Producer" },
+    ]);
+
+    expect(observedAtProduction).toEqual([{ authorityCalls: 0, mutations: [] }]);
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(results.find(result => result.type === "update_discussion")).toMatchObject({ success: true, authorization: { state: "allowed" } });
+    expect(mutations).toEqual(["D_21"]);
+  });
+
+  it("authorizes an issue-artifact write only after its wildcard issue is produced", async () => {
+    vi.stubEnv("GH_AW_DETECTION_CONCLUSION", "success");
+    const authorize = allow();
+    const request = vi.fn().mockResolvedValue({ data: { number: 1 } });
+    const observedAtProduction = [];
+    vi.spyOn(nativeModule, "main").mockResolvedValue(async () => {
+      observedAtProduction.push([authorize.mock.calls.length, request.mock.calls.length]);
+      return { success: true, temporaryId: "aw_later", repo: "org/repo", number: 21 };
+    });
+    vi.stubGlobal("github", { rest: { issues: { get: vi.fn().mockResolvedValue({ data: { number: 21 } }) } }, request });
+    const handlers = await loadHandlers({
+      create_issue: {},
+      create_issue_artifact: { authorization: requirement, target: "*", "target-repo": "org/repo", allowed_types: ["plan"], max: 5, max_size: 512 },
+    });
+
+    const { results } = await processMessages(handlers, [
+      { type: "create_issue_artifact", issue_number: '  "#AW_later"  ', artifact: { type: "plan", name: "Notes", body: "Details for #aw_later" } },
+      { type: "create_issue", title: "Producer" },
+    ]);
+
+    expect(observedAtProduction).toEqual([[0, 0]]);
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(authorize.mock.calls[0][0].invocation.scope.refs).toContain("validated-issue-selector:org/repo#21");
+    expect(request).toHaveBeenCalledExactlyOnceWith("POST /repos/{owner}/{repo}/issues/{issue_number}/artifacts", expect.objectContaining({ owner: "org", repo: "repo", issue_number: 21, body: "Details for #aw_later" }));
+    expect(results.find(result => result.type === "create_issue_artifact")).toMatchObject({ success: true, authorization: { state: "allowed" } });
+  });
+
+  it("preserves issue producer type when a deferred issue is resolved", async () => {
+    vi.stubEnv("GH_AW_DETECTION_CONCLUSION", "success");
+    allow();
+    vi.spyOn(nativeModule, "main").mockResolvedValue(vi.fn().mockResolvedValueOnce({ deferred: true }).mockResolvedValueOnce({ success: true, temporaryId: "aw_created", repo: "org/repo", number: 21 }));
+    const artifactHandler = vi.fn().mockResolvedValue({ success: true });
+    vi.spyOn(require("./create_issue_artifact.cjs"), "main").mockResolvedValue(artifactHandler);
+    const handlers = await loadHandlers({
+      create_issue: {},
+      create_issue_artifact: { authorization: requirement, target: "*", "target-repo": "org/repo" },
+    });
+
+    const { results } = await processMessages(handlers, [
+      { type: "create_issue", title: "Deferred issue", temporary_id: "aw_created" },
+      { type: "create_issue_artifact", issue_number: "aw_created", artifact: { name: "Notes", body: "Details" } },
+    ]);
+
+    expect(artifactHandler).toHaveBeenCalledOnce();
+    expect(results.find(result => result.type === "create_issue_artifact")).toMatchObject({ success: true, authorization: { state: "allowed" } });
+  });
+
+  it("keeps the authorized triggering issue even if live context changes during the authority wait", async () => {
+    vi.stubEnv("GH_AW_DETECTION_CONCLUSION", "success");
+    const triggering = { repo: { owner: "org", repo: "repo" }, eventName: "issues", payload: { issue: { number: 21 } } };
+    vi.stubGlobal("context", triggering);
+    const request = vi.fn().mockResolvedValue({ data: { number: 1 } });
+    vi.stubGlobal("github", { rest: { issues: { get: vi.fn().mockResolvedValue({ data: { number: 21 } }) } }, request });
+    const authorize = allow();
+    const allowed = authorize.getMockImplementation();
+    authorize.mockImplementation(async input => {
+      triggering.payload.issue.number = 99;
+      return allowed(input);
+    });
+    const handlers = await loadHandlers({ create_issue_artifact: { authorization: requirement } });
+
+    const { results } = await processMessages(handlers, [{ type: "create_issue_artifact", item_number: 88, artifact: { name: "Notes", body: "Details" } }]);
+
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(authorize.mock.calls[0][0].invocation.scope.refs).toContain("validated-issue-selector:org/repo#21");
+    expect(request).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.objectContaining({ issue_number: 21 }));
+    expect(results[0]).toMatchObject({ success: true, authorization: { state: "allowed" } });
+  });
+
   it("does not fall back to shared evidence storage when RUNNER_TEMP is missing", async () => {
     vi.stubEnv("RUNNER_TEMP", "");
     const factory = vi.spyOn(nativeModule, "main");
@@ -353,6 +799,33 @@ describe("manager prepared authorization boundary", () => {
     expect(global.__authorizationScriptCalls).toBe(0);
   });
 
+  it.each([
+    ["prepared", true, false],
+    ["prepared", "true", false],
+    ["prepared", false, true],
+    ["script", true, false],
+    ["prepared", false, false],
+  ])("enforces prepared adapter staging without authorization: mode=%s local=%s global=%s", async (mode, staged, globalStaged) => {
+    vi.stubEnv("GH_AW_SAFE_OUTPUTS_STAGED", String(globalStaged));
+    const authorize = deny();
+    const execute = vi.fn().mockResolvedValue({ success: true });
+    const handlers = await loadHandlers({
+      custom: { staged },
+      claim_adapters: { custom: { mode } },
+    });
+    handlers.set("custom", execute);
+    const { results } = await processMessages(handlers, [{ type: "custom" }]);
+    if (staged || globalStaged) {
+      expect(execute).not.toHaveBeenCalled();
+      expect(results[0]).toMatchObject({ success: true, staged: true, authorization: { state: "skipped_staged" } });
+      expect(buildSafeOutputExecutions(results, true)[0]).toMatchObject({ status: "staged", staged: true });
+    } else {
+      expect(execute).toHaveBeenCalledOnce();
+      expect(results[0]).toMatchObject({ success: true });
+    }
+    expect(authorize).not.toHaveBeenCalled();
+  });
+
   it("preserves native staged validation failures when authorization is not configured", async () => {
     vi.stubEnv("GH_AW_SAFE_OUTPUTS_STAGED", "true");
     const execute = vi.fn().mockResolvedValue({ success: false, error: "Existing native validation failure" });
@@ -363,6 +836,18 @@ describe("manager prepared authorization boundary", () => {
     expect(execute).toHaveBeenCalledOnce();
     expect(authorize).not.toHaveBeenCalled();
     expect(buildSafeOutputExecutions(results, true)[0]).toMatchObject({ status: "failed", staged: true });
+  });
+
+  it("suppresses live effects for a staged prepared Claim adapter without authorization", async () => {
+    vi.stubEnv("GH_AW_CLAIM_ADAPTER_STAGED", "true");
+    const execute = vi.fn().mockResolvedValue({ success: true });
+    vi.spyOn(nativeModule, "main").mockResolvedValue(execute);
+    const authorize = deny();
+    const handlers = await loadHandlers({ create_issue: {} });
+    const { results } = await processMessages(handlers, [{ type: "create_issue", title: "Prepared preview" }]);
+    expect(execute).not.toHaveBeenCalled();
+    expect(authorize).not.toHaveBeenCalled();
+    expect(results[0]).toMatchObject({ success: true, staged: true });
   });
 
   it("preserves threat-detection policy before preparing a staged custom preview", async () => {
@@ -739,9 +1224,77 @@ describe("remove_labels authorization-to-execution consistency", () => {
     expect(producerObservations).toEqual([{ authorityCalls: 0, removals: [] }]);
     expect(authorize).toHaveBeenCalledOnce();
     const inputs = boundInputs(prepare, authorize);
-    expect(inputs.resolvedTemporaryIds.aw_later).toEqual({ repo: "org/repo", number: 21 });
+    expect(inputs.resolvedTemporaryIds.aw_later).toEqual({ repo: "org/repo", number: 21, producerType: "create_issue" });
     expect(removals).toEqual(["org/repo#21:bug"]);
     expect(results.find(record => record.type === "remove_labels")).toMatchObject({ success: true, authorization: { state: "allowed" } });
+  });
+
+  /** Record each label mutation a consumer performs, so a test can assert exactly how many ran and against which item. */
+  function recordingLabelMutations() {
+    const mutations = [];
+    vi.stubGlobal("github", {
+      graphql: vi.fn(async (query, variables) => {
+        if (query.includes("repository(owner")) {
+          return {
+            repository: {
+              labels: {
+                nodes: [
+                  { id: "label-bug", name: "bug" },
+                  { id: "label-done", name: "done" },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          };
+        }
+        mutations.push(`graphql:${variables.labelableId}`);
+        const result = { labelable: { labels: { nodes: [{ name: "done" }] } } };
+        return {
+          ...(query.includes("removeLabelsFromLabelable") ? { removeLabelsFromLabelable: result } : {}),
+          ...(query.includes("addLabelsToLabelable") ? { addLabelsToLabelable: result } : {}),
+        };
+      }),
+      rest: {
+        issues: {
+          get: vi.fn(async ({ issue_number }) => ({ data: { node_id: `I_${issue_number}`, title: "", labels: [{ name: "bug" }] } })),
+          addLabels: vi.fn(async ({ issue_number, labels }) => {
+            mutations.push(`add:${issue_number}:${labels.join(",")}`);
+            return { data: [] };
+          }),
+          removeLabel: vi.fn(async ({ issue_number, name }) => {
+            mutations.push(`remove:${issue_number}:${name}`);
+            return {};
+          }),
+        },
+      },
+    });
+    return { mutations };
+  }
+
+  it.each([
+    ["add_labels", "pr_number", '"aw_later"', { labels: ["bug"] }, "add:21:bug"],
+    ["remove_labels", "item_number", "aw_later", { labels: ["bug"] }, "remove:21:bug"],
+    ["replace_label", "pull_number", "#AW_later", { label_to_remove: "bug", label_to_add: "done" }, "graphql:I_21"],
+  ])("defers an unresolved %s %s target before its single decision and performs exactly one mutation after resolution", async (type, alias, reference, fields, expectedMutation) => {
+    const { mutations } = recordingLabelMutations();
+    const prepare = vi.spyOn(protocol, "prepareInvocation");
+    const authorize = allow();
+    const producerObservations = [];
+    vi.spyOn(nativeModule, "main").mockResolvedValue(async () => {
+      producerObservations.push({ authorityCalls: authorize.mock.calls.length, mutations: [...mutations] });
+      return { success: true, temporaryId: "aw_later", repo: "org/repo", number: 21 };
+    });
+    const handlers = await loadHandlers({ create_issue: {}, [type]: { authorization: requirement, target: "*" } });
+    const { results } = await processMessages(handlers, [
+      { type, repo: "org/repo", [alias]: reference, ...fields },
+      { type: "create_issue", title: "Later" },
+    ]);
+    expect(producerObservations).toEqual([{ authorityCalls: 0, mutations: [] }]);
+    expect(authorize).toHaveBeenCalledOnce();
+    const inputs = boundInputs(prepare, authorize);
+    expect(inputs.resolvedTemporaryIds.aw_later).toEqual({ repo: "org/repo", number: 21, producerType: "create_issue" });
+    expect(mutations).toEqual([expectedMutation]);
+    expect(results.find(record => record.type === type)).toMatchObject({ success: true, authorization: { state: "allowed" } });
   });
 
   it("reports a permanently unresolved quoted target without requesting authorization", async () => {
@@ -819,6 +1372,14 @@ describe("remove_labels authorization-to-execution consistency", () => {
     expect(results[0]).toMatchObject({ success: false, authorization: { state: "denied" } });
   });
 
+  it.each(["create_pull_request", "create_issue"])("preserves the contract code when protected %s targets a disallowed repository", async type => {
+    const authorize = deny();
+    const handlers = await loadHandlers({ [type]: { authorization: requirement, allowed_repos: ["other/allowed"] } });
+    const { results } = await processMessages(handlers, [{ type, title: "Test item", repo: "other/denied" }]);
+    expect(authorize).not.toHaveBeenCalled();
+    expect(results[0]).toMatchObject({ success: false, errorCode: "contract_target_repo", authorization: { state: "not_requested", reason_code: "target_selector_invalid" } });
+  });
+
   it.each([
     ["global", { remove_labels: { target: "*" }, authorization: { ...requirement, source: "global" } }, true],
     ["per-output", { remove_labels: { authorization: requirement, target: "*", staged: true } }, false],
@@ -833,5 +1394,23 @@ describe("remove_labels authorization-to-execution consistency", () => {
     expect(factory).not.toHaveBeenCalled();
     expect(client.rest.issues.removeLabel).not.toHaveBeenCalled();
     expect(results[0]).toMatchObject({ success: true, staged: true, authorization: { state: "skipped_staged" } });
+  });
+
+  it.each(["create_issue", "create_issue_artifact", "set_issue_status"])("runs %s read-only validation for protected staged previews", async type => {
+    if (type === "create_issue_artifact") vi.stubEnv("GH_AW_DETECTION_CONCLUSION", "success");
+    const validatePreview = vi.fn().mockResolvedValue({ success: false, error: "invalid planning status" });
+    const handler = vi.fn();
+    handler.validatePreview = validatePreview;
+    vi.spyOn(require(`./${type}.cjs`), "main").mockResolvedValue(handler);
+    const authorize = deny();
+    const config = { [type]: { authorization: requirement, staged: true } };
+    if (type === "create_issue_artifact") config[type].target = "*";
+    const handlers = await loadHandlers(config);
+    const message = type === "create_issue_artifact" ? { artifact: { name: "analysis", body: "report" }, issue_number: 7 } : { status: "bad", planning_status: "bad" };
+    const { results } = await processMessages(handlers, [{ type, ...message }]);
+    expect(validatePreview).toHaveBeenCalledOnce();
+    expect(handler).not.toHaveBeenCalled();
+    expect(authorize).not.toHaveBeenCalled();
+    expect(results[0]).toMatchObject({ success: false, staged: true, error: "invalid planning status" });
   });
 });

@@ -4,35 +4,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
+	"github.com/github/gh-aw/pkg/workflow/conditions"
+	"github.com/github/gh-aw/pkg/workflow/model"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 var filtersLog = logger.New("workflow:filters")
 
 // applyPullRequestDraftFilter applies draft filter conditions for pull_request triggers
-func (c *Compiler) applyPullRequestDraftFilter(data *WorkflowData, frontmatter map[string]any) {
+func (c *Compiler) applyPullRequestDraftFilter(data *WorkflowData, onMap map[string]any) {
 	filtersLog.Print("Applying pull request draft filter")
 
-	// Use cached On field from ParsedFrontmatter if available, otherwise fall back to map access
-	var onValue any
-	var hasOn bool
-	if data.ParsedFrontmatter != nil && data.ParsedFrontmatter.On != nil {
-		onValue = data.ParsedFrontmatter.On
-		hasOn = true
-	} else {
-		onValue, hasOn = frontmatter["on"]
-	}
-
-	// Check if there's an "on" section in the frontmatter
-	if !hasOn {
-		return
-	}
-
-	// Check if "on" is an object (not a string)
-	onMap, isOnMap := onValue.(map[string]any)
-	if !isOnMap {
+	if onMap == nil {
 		return
 	}
 
@@ -64,7 +49,7 @@ func (c *Compiler) applyPullRequestDraftFilter(data *WorkflowData, frontmatter m
 	filtersLog.Printf("Found draft filter configuration: draft=%v", draftBool)
 
 	// Generate conditional logic based on draft value using expression nodes
-	var draftCondition ConditionNode
+	var draftCondition conditions.ConditionNode
 	if draftBool {
 		// draft: true - include only draft PRs
 		// The condition should be true for non-pull_request events or for draft pull_requests
@@ -76,7 +61,7 @@ func (c *Compiler) applyPullRequestDraftFilter(data *WorkflowData, frontmatter m
 			BuildPropertyAccess("github.event.pull_request.draft"),
 			BuildBooleanLiteral(true),
 		)
-		draftCondition = &OrNode{
+		draftCondition = &conditions.OrNode{
 			Left:  notPullRequestEvent,
 			Right: isDraftPR,
 		}
@@ -91,7 +76,7 @@ func (c *Compiler) applyPullRequestDraftFilter(data *WorkflowData, frontmatter m
 			BuildPropertyAccess("github.event.pull_request.draft"),
 			BuildBooleanLiteral(false),
 		)
-		draftCondition = &OrNode{
+		draftCondition = &conditions.OrNode{
 			Left:  notPullRequestEvent,
 			Right: isNotDraftPR,
 		}
@@ -106,30 +91,10 @@ func (c *Compiler) applyPullRequestDraftFilter(data *WorkflowData, frontmatter m
 // applyPullRequestForkFilter applies fork filter conditions for pull_request and pull_request_target triggers.
 // Supports repository patterns or an explicit author-association list.
 // Without an explicit forks field, configured PR events default to same-repo PRs.
-func (c *Compiler) applyPullRequestForkFilter(data *WorkflowData, frontmatter map[string]any) {
+func (c *Compiler) applyPullRequestForkFilter(data *WorkflowData, onMap map[string]any) {
 	filtersLog.Print("Applying pull request fork filter")
 
-	// Use cached On field from ParsedFrontmatter if available, otherwise fall back to map access
-	var onValue any
-	var hasOn bool
-	if data.ParsedFrontmatter != nil && data.ParsedFrontmatter.On != nil {
-		onValue = data.ParsedFrontmatter.On
-		hasOn = true
-	} else {
-		onValue, hasOn = frontmatter["on"]
-	}
-
-	// Check if there's an "on" section in the frontmatter
-	if !hasOn {
-		return
-	}
-
-	// Check if "on" is an object (not a string)
-	onMap, isOnMap := onValue.(map[string]any)
-	if !isOnMap {
-		if frontmatterHasTrigger(onValue, "pull_request_target") {
-			c.applyPullRequestEventForkFilter(data, "pull_request_target", nil)
-		}
+	if onMap == nil {
 		return
 	}
 
@@ -157,19 +122,12 @@ func (c *Compiler) applyPullRequestEventForkFilter(data *WorkflowData, eventName
 	} else {
 		filtersLog.Print("Found forks filter configuration")
 
-		if forksStr, isForksStr := forksValue.(string); isForksStr {
-			allowedForks = []string{forksStr}
-		} else if forksArray, isForksArray := forksValue.([]any); isForksArray {
-			// Handle array format (e.g., forks: ["*", "org/repo"])
-			for _, fork := range forksArray {
-				if forkStr, isForkStr := fork.(string); isForkStr {
-					allowedForks = append(allowedForks, forkStr)
-				}
-			}
-		} else if forksMap, isForksMap := forksValue.(map[string]any); isForksMap {
-			allowedAssociations = parseStringSliceAny(forksMap["author-association"], filtersLog)
-		} else {
-			// Invalid forks format, skip
+		switch forks := forksValue.(type) {
+		case string, []any, []string:
+			allowedForks = normalizeStringOrStringSlice(forks)
+		case map[string]any:
+			allowedAssociations = safeoutputs.ParseStringSliceAny(forks["author-association"], filtersLog)
+		default:
 			return
 		}
 	}
@@ -196,7 +154,7 @@ func (c *Compiler) applyPullRequestEventForkFilter(data *WorkflowData, eventName
 		)
 	}
 
-	forkCondition := &OrNode{
+	forkCondition := &conditions.OrNode{
 		Left:  notPullRequestEvent,
 		Right: allowedForksCondition,
 	}
@@ -239,31 +197,36 @@ func (c *Compiler) applyPullRequestStackFilter(data *WorkflowData, frontmatter m
 		data.If = RenderCondition(conditionTree)
 	} else {
 		// For max-stack: N > 1, GitHub Actions expressions do not support arithmetic
-		// operators (+, -, etc.), so we inject a PreStep that uses bash arithmetic instead.
-		// The step exits 1 if this PR is not in the top N layers, stopping all subsequent
-		// default-condition steps from running (they use if: success() by default).
-		stackGateStep := fmt.Sprintf(
-			"- name: \"Stack position gate (max-stack: %d)\"\n"+
-				"  if: (github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.stack != null\n"+
-				"  env:\n"+
-				"    STACK_POSITION: ${{ github.event.pull_request.stack.position }}\n"+
-				"    STACK_SIZE: ${{ github.event.pull_request.stack.size }}\n"+
-				"  run: |\n"+
-				"    max_stack=%d\n"+
-				"    if (( STACK_POSITION + max_stack <= STACK_SIZE )); then\n"+
-				"      printf '## Stack gate\\n\\nRun skipped: stack position %%s is not in the top %%s of %%s.\\n' \\\n"+
-				"        \"$STACK_POSITION\" \"$max_stack\" \"$STACK_SIZE\" >> \"$GITHUB_STEP_SUMMARY\"\n"+
-				"      exit 1\n"+
-				"    fi\n",
-			maxStack, maxStack,
-		)
-
-		if data.GeneratedPreSteps == "" {
-			data.GeneratedPreSteps = "pre-steps:\n" + stackGateStep
-		} else {
-			data.GeneratedPreSteps = strings.TrimRight(data.GeneratedPreSteps, "\n") + "\n" + stackGateStep
-		}
+		// operators (+, -, etc.), so emission injects a PreStep that uses bash arithmetic
+		// instead. Record the resolved max-stack limit on Triggers so pre-steps are
+		// rendered during job building without storing generated YAML on WorkflowData.
+		data.Triggers.PullRequestMaxStack = maxStack
 	}
+}
+
+// generatedPreSteps builds compiler-owned pre-steps for the current workflow during
+// emission so WorkflowData carries only resolved trigger settings, never generated YAML.
+func generatedPreSteps(data *WorkflowData) string {
+	if data == nil || data.Triggers.PullRequestMaxStack <= 1 {
+		return ""
+	}
+	maxStack := data.Triggers.PullRequestMaxStack
+	stackGateStep := fmt.Sprintf(
+		"- name: \"Stack position gate (max-stack: %d)\"\n"+
+			"  if: (github.event_name == 'pull_request' || github.event_name == 'pull_request_review') && github.event.pull_request.stack != null\n"+
+			"  env:\n"+
+			"    STACK_POSITION: ${{ github.event.pull_request.stack.position }}\n"+
+			"    STACK_SIZE: ${{ github.event.pull_request.stack.size }}\n"+
+			"  run: |\n"+
+			"    max_stack=%d\n"+
+			"    if (( STACK_POSITION + max_stack <= STACK_SIZE )); then\n"+
+			"      printf '## Stack gate\\n\\nRun skipped: stack position %%s is not in the top %%s of %%s.\\n' \\\n"+
+			"        \"$STACK_POSITION\" \"$max_stack\" \"$STACK_SIZE\" >> \"$GITHUB_STEP_SUMMARY\"\n"+
+			"      exit 1\n"+
+			"    fi\n",
+		maxStack, maxStack,
+	)
+	return "pre-steps:\n" + stackGateStep
 }
 
 func hasStackFilterTrigger(onValue any) bool {
@@ -347,132 +310,36 @@ func extractStackMaxStackFromMap(onMap map[string]any) (int, bool) {
 	return 0, false
 }
 
-// applyLabelFilter applies label name filter conditions for labeled/unlabeled triggers
-// Supports "names: []string" to filter which label changes trigger the workflow
-func (c *Compiler) applyLabelFilter(data *WorkflowData, frontmatter map[string]any) {
-	filtersLog.Print("Applying label filter")
+type labelFilter = model.LabelFilter
 
-	// Use cached On field from ParsedFrontmatter if available, otherwise fall back to map access
-	var onValue any
-	var hasOn bool
-	if data.ParsedFrontmatter != nil && data.ParsedFrontmatter.On != nil {
-		onValue = data.ParsedFrontmatter.On
-		hasOn = true
-	} else {
-		onValue, hasOn = frontmatter["on"]
+func decodeLabelFilters(on map[string]any) []labelFilter {
+	var filters []labelFilter
+	for _, event := range []string{"issues", "pull_request", "discussion"} {
+		config, _ := on[event].(map[string]any)
+		if config["__gh_aw_native_label_filter__"] == true {
+			continue
+		}
+		names := normalizeStringOrStringSlice(config["names"])
+		types := safeoutputs.ParseStringSliceAny(config["types"], filtersLog)
+		labeled, unlabeled := slices.Contains(types, "labeled"), slices.Contains(types, "unlabeled")
+		if len(names) > 0 && (labeled || unlabeled) {
+			filters = append(filters, labelFilter{Event: event, Names: names, Labeled: labeled, Unlabeled: unlabeled})
+		}
 	}
+	return filters
+}
 
-	// Check if there's an "on" section in the frontmatter
-	if !hasOn {
-		return
-	}
-
-	// Check if "on" is an object (not a string)
-	onMap, isOnMap := onValue.(map[string]any)
-	if !isOnMap {
-		return
-	}
-
-	// Check both issues, pull_request, and discussion sections for labeled/unlabeled with names
-	eventSections := []struct {
-		eventName    string
-		eventValue   any
-		eventNameStr string // For condition checks
-	}{
-		{"issues", onMap["issues"], "issues"},
-		{"pull_request", onMap["pull_request"], "pull_request"},
-		{"discussion", onMap["discussion"], "discussion"},
-	}
-
-	var labelConditions []ConditionNode
-
-	for _, section := range eventSections {
-		if section.eventValue == nil {
-			continue
-		}
-
-		// Check if the section is an object with types and names
-		sectionMap, isSectionMap := section.eventValue.(map[string]any)
-		if !isSectionMap {
-			continue
-		}
-
-		// Check for "types" field
-		typesValue, hasTypes := sectionMap["types"]
-		if !hasTypes {
-			continue
-		}
-
-		// Convert types to []string
-		var types []string
-		if typesArray, isTypesArray := typesValue.([]any); isTypesArray {
-			for _, t := range typesArray {
-				if tStr, isTStr := t.(string); isTStr {
-					types = append(types, tStr)
-				}
-			}
-		}
-
-		// Check if types includes "labeled" or "unlabeled"
-		hasLabeled := false
-		hasUnlabeled := false
-		for _, t := range types {
-			if t == "labeled" {
-				hasLabeled = true
-			}
-			if t == "unlabeled" {
-				hasUnlabeled = true
-			}
-		}
-
-		if !hasLabeled && !hasUnlabeled {
-			continue
-		}
-
-		// Check if this section uses native GitHub Actions label filtering
-		// (indicated by __gh_aw_native_label_filter__ marker)
-		if nativeFilterValue, hasNativeFilter := sectionMap["__gh_aw_native_label_filter__"]; hasNativeFilter {
-			if usesNativeFilter, ok := nativeFilterValue.(bool); ok && usesNativeFilter {
-				// Skip applying job condition filtering for this section
-				// as it uses native GitHub Actions label filtering
-				filtersLog.Printf("Skipping label filter for %s: using native GitHub Actions label filtering", section.eventName)
-				continue
-			}
-		}
-
-		// Check for "names" field
-		namesValue, hasNames := sectionMap["names"]
-		if !hasNames {
-			continue
-		}
-
-		// Convert names to []string, handling both string and array formats
-		var labelNames []string
-		if namesStr, isNamesStr := namesValue.(string); isNamesStr {
-			labelNames = []string{namesStr}
-		} else if namesArray, isNamesArray := namesValue.([]any); isNamesArray {
-			for _, name := range namesArray {
-				if nameStr, isNameStr := name.(string); isNameStr {
-					labelNames = append(labelNames, nameStr)
-				}
-			}
-		} else {
-			// Invalid names format, skip
-			continue
-		}
-
-		if len(labelNames) == 0 {
-			continue
-		}
-
+func (c *Compiler) applyLabelFilter(data *WorkflowData) {
+	var labelConditions []conditions.ConditionNode
+	for _, filter := range data.Triggers.LabelFilters {
 		// Build condition for this event section
 		// The condition should be:
 		// (event_name != 'issues' OR action != 'labeled' OR label.name in names) AND
 		// (event_name != 'issues' OR action != 'unlabeled' OR label.name in names)
 
 		// For each label name, create a condition
-		var labelNameConditions []ConditionNode
-		for _, labelName := range labelNames {
+		var labelNameConditions []conditions.ConditionNode
+		for _, labelName := range filter.Names {
 			labelNameConditions = append(labelNameConditions, BuildEquals(
 				BuildPropertyAccess("github.event.label.name"),
 				BuildStringLiteral(labelName),
@@ -480,21 +347,21 @@ func (c *Compiler) applyLabelFilter(data *WorkflowData, frontmatter map[string]a
 		}
 
 		// Combine label name conditions with OR
-		var labelNameMatch ConditionNode
+		var labelNameMatch conditions.ConditionNode
 		if len(labelNameConditions) == 1 {
 			labelNameMatch = labelNameConditions[0]
 		} else {
-			labelNameMatch = &DisjunctionNode{Terms: labelNameConditions}
+			labelNameMatch = &conditions.DisjunctionNode{Terms: labelNameConditions}
 		}
 
 		// Build conditions for labeled and unlabeled
-		var sectionCondition ConditionNode
+		var sectionCondition conditions.ConditionNode
 
-		if hasLabeled && hasUnlabeled {
+		if filter.Labeled && filter.Unlabeled {
 			// Both labeled and unlabeled: check for either action
 			notThisEvent := BuildNotEquals(
 				BuildPropertyAccess("github.event_name"),
-				BuildStringLiteral(section.eventNameStr),
+				BuildStringLiteral(filter.Event),
 			)
 
 			notLabeledAction := BuildNotEquals(
@@ -508,19 +375,19 @@ func (c *Compiler) applyLabelFilter(data *WorkflowData, frontmatter map[string]a
 			)
 
 			// (event_name != 'issues') OR (action != 'labeled' AND action != 'unlabeled') OR (label.name matches)
-			notLabelAction := &AndNode{Left: notLabeledAction, Right: notUnlabeledAction}
-			sectionCondition = &OrNode{
+			notLabelAction := &conditions.AndNode{Left: notLabeledAction, Right: notUnlabeledAction}
+			sectionCondition = &conditions.OrNode{
 				Left: notThisEvent,
-				Right: &OrNode{
+				Right: &conditions.OrNode{
 					Left:  notLabelAction,
 					Right: labelNameMatch,
 				},
 			}
-		} else if hasLabeled {
+		} else if filter.Labeled {
 			// Only labeled
 			notThisEvent := BuildNotEquals(
 				BuildPropertyAccess("github.event_name"),
-				BuildStringLiteral(section.eventNameStr),
+				BuildStringLiteral(filter.Event),
 			)
 
 			notLabeledAction := BuildNotEquals(
@@ -529,18 +396,18 @@ func (c *Compiler) applyLabelFilter(data *WorkflowData, frontmatter map[string]a
 			)
 
 			// (event_name != 'issues') OR (action != 'labeled') OR (label.name matches)
-			sectionCondition = &OrNode{
+			sectionCondition = &conditions.OrNode{
 				Left: notThisEvent,
-				Right: &OrNode{
+				Right: &conditions.OrNode{
 					Left:  notLabeledAction,
 					Right: labelNameMatch,
 				},
 			}
-		} else if hasUnlabeled {
+		} else if filter.Unlabeled {
 			// Only unlabeled
 			notThisEvent := BuildNotEquals(
 				BuildPropertyAccess("github.event_name"),
-				BuildStringLiteral(section.eventNameStr),
+				BuildStringLiteral(filter.Event),
 			)
 
 			notUnlabeledAction := BuildNotEquals(
@@ -549,9 +416,9 @@ func (c *Compiler) applyLabelFilter(data *WorkflowData, frontmatter map[string]a
 			)
 
 			// (event_name != 'issues') OR (action != 'unlabeled') OR (label.name matches)
-			sectionCondition = &OrNode{
+			sectionCondition = &conditions.OrNode{
 				Left: notThisEvent,
-				Right: &OrNode{
+				Right: &conditions.OrNode{
 					Left:  notUnlabeledAction,
 					Right: labelNameMatch,
 				},
@@ -566,14 +433,14 @@ func (c *Compiler) applyLabelFilter(data *WorkflowData, frontmatter map[string]a
 	// If we have label conditions, combine them and apply to the workflow
 	if len(labelConditions) > 0 {
 		filtersLog.Printf("Applying label name filters: %d conditions found", len(labelConditions))
-		var finalCondition ConditionNode
+		var finalCondition conditions.ConditionNode
 		if len(labelConditions) == 1 {
 			finalCondition = labelConditions[0]
 		} else {
 			// Combine all conditions with AND
 			finalCondition = labelConditions[0]
 			for i := 1; i < len(labelConditions); i++ {
-				finalCondition = &AndNode{
+				finalCondition = &conditions.AndNode{
 					Left:  finalCondition,
 					Right: labelConditions[i],
 				}

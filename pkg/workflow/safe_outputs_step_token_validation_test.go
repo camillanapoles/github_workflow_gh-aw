@@ -5,9 +5,11 @@ package workflow
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/jobsteps"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -161,8 +163,8 @@ safe-outputs:
 			assert.NotContains(t, extractJobSection(lockYAML, "conclusion"), "steps.output_mint.outputs.token")
 			safeOutputs := extractJobSection(lockYAML, "safe_outputs")
 			assert.Contains(t, safeOutputs, `\"github-token\":\"${{ steps.output_mint.outputs.token }}\"`)
-			declarationIndex := jobStepIDDeclarationIndex(safeOutputs, "output_mint")
-			consumptionIndex := jobStepOutputConsumptionIndex(safeOutputs, "output_mint")
+			declarationIndex := jobsteps.DeclarationIndex(safeOutputs, "output_mint")
+			consumptionIndex := jobsteps.ConsumptionIndex(safeOutputs, "output_mint")
 			require.GreaterOrEqual(t, declarationIndex, 0)
 			require.GreaterOrEqual(t, consumptionIndex, 0)
 			assert.Less(t, declarationIndex, consumptionIndex)
@@ -203,7 +205,7 @@ jobs:
 	assert.NotContains(t, agent, "steps.mention_mint.outputs.token")
 	safeOutputs := extractJobSection(lockYAML, "safe_outputs")
 	assert.Contains(t, safeOutputs, "GH_AW_MENTIONS_GITHUB_TOKEN: ${{ steps.mention_mint.outputs.token }}")
-	assert.Less(t, jobStepIDDeclarationIndex(safeOutputs, "mention_mint"), jobStepOutputConsumptionIndex(safeOutputs, "mention_mint"))
+	assert.Less(t, jobsteps.DeclarationIndex(safeOutputs, "mention_mint"), jobsteps.ConsumptionIndex(safeOutputs, "mention_mint"))
 	assert.NotContains(t, extractJobSection(lockYAML, "conclusion"), "steps.mention_mint.outputs.token")
 }
 
@@ -211,18 +213,60 @@ jobs:
 // after the safe_outputs checkout and git credential steps, are reported as too late for a
 // token consumed by those steps.
 func TestSameJobStepTokenMintedAfterConsumerFails(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	require.NoError(t, compiler.jobManager.AddJob(&Job{
 		Name: "safe_outputs",
-		Steps: []string{
+		steps: jobsteps.New([]string{
 			"      - name: Consume token\n        env:\n          GH_TOKEN: ${{ steps.octosts.outputs.token }}\n        run: echo consuming\n",
 			"      - name: Mint token\n        id: octosts\n        uses: " + stsMintStep + "\n",
-		},
+		}),
 	}))
-	err := compiler.validateSafeOutputStepTokenReferences(&WorkflowData{SafeOutputs: &SafeOutputsConfig{GitHubToken: "${{ steps.octosts.outputs.token }}"}})
+	err := compiler.jobManager.validateSafeOutputStepTokenReferences(&WorkflowData{SafeOutputs: &SafeOutputsConfig{GitHubToken: "${{ steps.octosts.outputs.token }}"}})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "after the first step that consumes the token")
 	assert.Contains(t, err.Error(), "safe_outputs")
+}
+
+func TestReviewStepTokenReferences(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		producer string
+		agent    bool
+		wantErr  string
+	}{
+		{"missing", "", false, "has no step"},
+		{"agent only", "", true, "has no step"},
+		{"late", "late", false, "after the first step"},
+		{"ordered", "early", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compiler := newJobBuilderCompiler()
+			data := &WorkflowData{SafeOutputs: &SafeOutputsConfig{CreatePullRequests: &CreatePullRequestsConfig{
+				Review: &CreatePullRequestReviewConfig{GitHubToken: "${{ steps.review_mint.outputs.token }}"},
+			}}}
+			mint := "      - name: Mint\n        id: review_mint\n        run: echo mint\n"
+			var consumer []string
+			compiler.addHandlerManagerConfigEnvVar(&consumer, data)
+			steps := []string{"      - name: Use\n        env:\n" + strings.Join(consumer, "") + "        run: echo use\n"}
+			switch tc.producer {
+			case "early":
+				steps = append([]string{mint}, steps...)
+			case "late":
+				steps = append(steps, mint)
+			}
+			require.NoError(t, compiler.jobManager.AddJob(&Job{Name: "safe_outputs", steps: jobsteps.New(steps)}))
+			if tc.agent {
+				require.NoError(t, compiler.jobManager.AddJob(&Job{Name: "agent", steps: jobsteps.New([]string{mint})}))
+			}
+			err := compiler.jobManager.validateSafeOutputStepTokenReferences(data)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.ErrorContains(t, err, "safe-outputs.create-pull-request.review.github-token")
+			}
+		})
+	}
 }
 
 func TestCollectSafeOutputStepTokenIDs(t *testing.T) {
@@ -256,17 +300,17 @@ func TestJobStepIDDeclarationAndConsumptionIndexes(t *testing.T) {
 	jobYAML := "      - name: Mint\n        id: octosts\n        uses: octo-sts/action@v1\n" +
 		"      - name: Use\n        with:\n          github-token: ${{ steps.octosts.outputs.token }}\n"
 
-	declareIdx := jobStepIDDeclarationIndex(jobYAML, "octosts")
-	consumeIdx := jobStepOutputConsumptionIndex(jobYAML, "octosts")
+	declareIdx := jobsteps.DeclarationIndex(jobYAML, "octosts")
+	consumeIdx := jobsteps.ConsumptionIndex(jobYAML, "octosts")
 	assert.GreaterOrEqual(t, declareIdx, 0)
 	assert.Greater(t, consumeIdx, declareIdx)
 
-	assert.Equal(t, -1, jobStepIDDeclarationIndex(jobYAML, "other"))
-	assert.Equal(t, -1, jobStepOutputConsumptionIndex(jobYAML, "other"))
+	assert.Equal(t, -1, jobsteps.DeclarationIndex(jobYAML, "other"))
+	assert.Equal(t, -1, jobsteps.ConsumptionIndex(jobYAML, "other"))
 
 	// List-item form of the id declaration is recognized.
-	assert.GreaterOrEqual(t, jobStepIDDeclarationIndex("      - id: octosts\n", "octosts"), 0)
+	assert.GreaterOrEqual(t, jobsteps.DeclarationIndex("      - id: octosts\n", "octosts"), 0)
 
 	// References in free-form script text are not treated as token consumption.
-	assert.Equal(t, -1, jobStepOutputConsumptionIndex("          echo '${{ steps.octosts.outputs.token }}'\n", "octosts"))
+	assert.Equal(t, -1, jobsteps.ConsumptionIndex("          echo '${{ steps.octosts.outputs.token }}'\n", "octosts"))
 }

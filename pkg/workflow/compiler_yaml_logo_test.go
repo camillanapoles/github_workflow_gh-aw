@@ -5,6 +5,8 @@ package workflow
 import (
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 // TestASCIILogoAlignment verifies that the ASCII logo in generated YAML
@@ -16,10 +18,10 @@ func TestASCIILogoAlignment(t *testing.T) {
 	// RawMarkdown must be non-empty so generateYAML uses the fast-path hash
 	// computation (which does not require the file to exist on disk).
 	data := &WorkflowData{
-		Name:        "test-workflow",
-		On:          "push",
-		Permissions: "contents: read",
-		RawMarkdown: "# test-workflow",
+		DisplayName: "test-workflow",
+		Triggers:    TriggerSummary{YAML: "push"},
+		Permissions: permissions.NewContentsRead(),
+		Document:    WorkflowDocument{RawMarkdown: "# test-workflow"},
 	}
 
 	// Generate YAML

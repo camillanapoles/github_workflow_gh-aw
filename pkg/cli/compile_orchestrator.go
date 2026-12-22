@@ -12,6 +12,7 @@ import (
 	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 var compileOrchestratorLog = logger.New("cli:compile_orchestrator")
@@ -51,12 +52,15 @@ func CompileWorkflows(ctx context.Context, config CompileConfig) ([]*workflow.Wo
 		return nil, errors.New("watch mode cannot be used in CI or Copilot coding agent environments")
 	}
 
+	config.defaultGHHost = ghcli.GitHubCLIHost()
 	if os.Getenv("GH_HOST") == "" { //nolint:osgetenvlibrary
 		if detectedHost := getHostFromOriginRemote(); detectedHost != "github.com" && detectedHost != "" {
 			compileOrchestratorLog.Printf("Auto-detected GHES host from git remote: %s", detectedHost)
-			workflow.SetDefaultGHHost(detectedHost)
+			config.defaultGHHost = detectedHost
+			ghcli.SetDefaultGHHost(detectedHost)
 		} else if detectedHost == "github.com" {
-			workflow.SetDefaultGHHost("")
+			config.defaultGHHost = ""
+			ghcli.SetDefaultGHHost("")
 		}
 	}
 
@@ -83,7 +87,7 @@ func CompileWorkflows(ctx context.Context, config CompileConfig) ([]*workflow.Wo
 
 	// Initialize actionlint statistics if actionlint is enabled
 	if config.Actionlint && !config.NoEmit {
-		initActionlintStats()
+		config.actionlintStats = newActionlintStats()
 	}
 
 	// Warn or error when shellcheck is requested but not installed.
@@ -122,16 +126,16 @@ func CompileWorkflows(ctx context.Context, config CompileConfig) ([]*workflow.Wo
 		if err != nil {
 			return nil, err
 		}
-		config.MarkdownFiles = expandedFiles
+		config.MarkdownFiles = skipSplitCompileTargets(expandedFiles, workflowDir)
+		if len(config.MarkdownFiles) == 0 {
+			return nil, outputResults(stats, &validationResults, config)
+		}
 	}
 
 	// Create and configure compiler
 	if err := maybeForceRefreshContainerPins(ctx, config, workflowDir); err != nil {
 		return nil, err
 	}
-
-	compiler := createAndConfigureCompiler(config)
-	compiler.SetContext(ctx)
 
 	if err := validateRepositoryManifestForCompilation(config, stats, &validationResults); err != nil {
 		if config.JSONOutput {
@@ -159,6 +163,8 @@ func CompileWorkflows(ctx context.Context, config CompileConfig) ([]*workflow.Wo
 			}
 			markdownFile = resolvedFile
 		}
+		compiler := createAndConfigureCompiler(config, 1)
+		compiler.SetContext(ctx)
 		return nil, watchAndCompileWorkflows(ctx, markdownFile, compiler, config.Verbose)
 	}
 
@@ -167,10 +173,10 @@ func CompileWorkflows(ctx context.Context, config CompileConfig) ([]*workflow.Wo
 	var err error
 	if len(config.MarkdownFiles) > 0 {
 		// Compile specific workflow files
-		workflowDataList, err = compileSpecificFiles(ctx, compiler, config, stats, &validationResults)
+		workflowDataList, err = compileSpecificFiles(ctx, config, stats, &validationResults)
 	} else {
 		// Compile all workflow files in directory
-		workflowDataList, err = compileAllFilesInDirectory(ctx, compiler, config, workflowDir, stats, &validationResults)
+		workflowDataList, err = compileAllFilesInDirectory(ctx, config, workflowDir, stats, &validationResults)
 	}
 	if err != nil {
 		return workflowDataList, err
@@ -183,6 +189,9 @@ func CompileWorkflows(ctx context.Context, config CompileConfig) ([]*workflow.Wo
 			return workflowDataList, err
 		}
 	}
+	if err := finishCompileSBOM(config, validationResults); err != nil {
+		return workflowDataList, err
+	}
 	return workflowDataList, nil
 }
 
@@ -193,7 +202,7 @@ func runCompileActionsLock(ctx context.Context) error {
 	}
 
 	compileOrchestratorLog.Print("Running gh actions-lock --no-narrow after compilation")
-	cmd := workflow.ExecGHContext(ctx, "actions-lock", "--no-narrow")
+	cmd := ghcli.ExecGHContext(ctx, "actions-lock", "--no-narrow")
 	cmd.Dir = gitRoot
 	// Keep extension output separate from compile --json results on stdout.
 	cmd.Stdout = os.Stderr

@@ -1,5 +1,8 @@
 package constants
 
+// AWFPrivateHostSocketDirsMinVersion is the first release that verifies private host socket isolation.
+const AWFPrivateHostSocketDirsMinVersion Version = "v0.29.21"
+
 // Version represents a software version string.
 // This semantic type distinguishes version strings from arbitrary strings,
 // enabling future validation logic (e.g., semver parsing) and making
@@ -32,30 +35,41 @@ func (v Version) IsValid() bool {
 type ModelName string
 
 // DefaultClaudeCodeVersion is the default version of the Claude Code CLI.
-const DefaultClaudeCodeVersion Version = "2.1.325"
+const DefaultClaudeCodeVersion Version = "2.1.346"
 
 // DefaultCopilotVersion is the default version of the GitHub Copilot CLI.
 //
 // When unpinning or upgrading this version, verify:
 //   - MCPs are not blocked from loading (tools.mcp configuration still works end-to-end)
 //   - /models does not silently fail on PATs (check that model listing works with PAT auth)
-const DefaultCopilotVersion Version = "1.0.103"
+const DefaultCopilotVersion Version = "1.0.115"
 
 // DefaultCopilotChecksumsSHA256 authenticates DefaultCopilotVersion's SHA256SUMS.txt.
 // Update both constants with scripts/update-copilot-version.sh after reviewing the release pin.
-// Reviewed 2026-10-26 against GitHub API metadata for mutable release asset 666400170:
-// https://api.github.com/repos/github/copilot-cli/releases/assets/666400170
-const DefaultCopilotChecksumsSHA256 = "26cd3e4b32cde498e4961fb4d48e7b85d7859fc69af1a645a19201fdd577bdb2"
+// Reviewed 2026-12-02 against GitHub API metadata for mutable release asset 787228237:
+// https://api.github.com/repos/github/copilot-cli/releases/assets/787228237
+const DefaultCopilotChecksumsSHA256 = "ed34c70ab8194027aae48a728f80952fc10889bf4d81f21313b359acc8a8d034"
 
 // CopilotSessionIDMinVersion is the minimum Copilot CLI version that supports
 // the exact session selector injected by the model-verification harness.
 const CopilotSessionIDMinVersion Version = "1.0.35"
 
-// DefaultCopilotSDKVersion is the default version of the @github/copilot-sdk package.
+// DefaultCopilotSDKVersion is the default version of the non-npm Copilot SDK packages.
 const DefaultCopilotSDKVersion Version = "1.0.16"
 
+// DefaultCopilotSDKNPMVersion is the default version of the @microsoft/copilot-sdk package.
+const DefaultCopilotSDKNPMVersion Version = "2.0.0"
+
+// DefaultCopilotSDKNPMCLIVersion is the CLI release paired with the npm SDK's protocol v4.
+// https://github.com/microsoft/copilot-sdk/blob/v2.0.0/nodejs/src/cliVersion.ts
+const DefaultCopilotSDKNPMCLIVersion Version = "1.0.113"
+
+// DefaultCopilotSDKNPMCLIChecksumsSHA256 authenticates the paired CLI's SHA256SUMS.txt.
+// Reviewed 2026-11-22 against https://api.github.com/repos/github/copilot-cli/releases/assets/759810328.
+const DefaultCopilotSDKNPMCLIChecksumsSHA256 = "854036b59b745d4f4b44a169327ffc0eab007f39e74b3dc3670f4d609a6c1072"
+
 // DefaultCodexVersion is the default version of the OpenAI Codex CLI
-const DefaultCodexVersion Version = "0.169.0"
+const DefaultCodexVersion Version = "0.177.4"
 
 // DefaultGeminiVersion is the default version of the Google Gemini CLI
 const DefaultGeminiVersion Version = "0.64.0"
@@ -65,10 +79,10 @@ const DefaultAgyVersion Version = "1.3.6"
 const AgyDefaultModel = "gemini-3.8-flash-medium"
 
 // DefaultPiVersion is the default version of the Pi CLI
-const DefaultPiVersion Version = "1.5.2"
+const DefaultPiVersion Version = "1.10.0"
 
 // DefaultGitHubMCPServerVersion is the default version of the GitHub MCP server Docker image
-const DefaultGitHubMCPServerVersion Version = "v2.1.0"
+const DefaultGitHubMCPServerVersion Version = "v2.4.1"
 
 // DefaultFirewallVersion is the default version of the gh-aw-firewall (AWF) binary
 //
@@ -78,11 +92,18 @@ const DefaultGitHubMCPServerVersion Version = "v2.1.0"
 //
 // The first recompile regenerates all lock files using the new version; the second recompile
 // refreshes the container SHA pins that were resolved during the first pass.
-const DefaultFirewallVersion Version = "v0.29.17"
+const DefaultFirewallVersion Version = "v0.30.0"
 
-// AWFOpenAIWIFMinVersion is the first AWF release whose API proxy supports
-// OpenAI Workload Identity Federation.
-const AWFOpenAIWIFMinVersion Version = "v0.29.11"
+// AWFOpenAIWIFMinVersion is the first AWF release whose API proxy reports
+// OIDC auth_type in /reflect and correctly refreshes short-lived OpenAI WIF tokens.
+const AWFOpenAIWIFMinVersion Version = "v0.29.21"
+
+// AWFCodexDaybreakBlueUnsupportedThroughVersion is the latest known AWF
+// release that does not apply the Daybreak Blue proxy opt-in.
+const AWFCodexDaybreakBlueUnsupportedThroughVersion Version = "v0.29.29"
+
+// AWFDatabricksOIDCMinVersion is the first AWF release supporting Databricks OIDC and static auth schemes.
+const AWFDatabricksOIDCMinVersion Version = "v0.29.21"
 
 // AWFDockerEnclaveSetupMinVersion includes the sealed Copilot native runtime and
 // the maintained public Docker enclave diagnostic collector.
@@ -102,8 +123,22 @@ const DefaultRouterVersion Version = "0.1.3"
 // selections through /reflect and accepts apiProxy.routing.
 const AWFModelRoutingMinVersion Version = "v0.28.29"
 
-// AWFCostOnlyModelRoutingMinVersion is the first AWF release that rejects cost-speed routing goals.
-const AWFCostOnlyModelRoutingMinVersion Version = "v0.29.17"
+// AWFModelRoutingFallbackMinVersion is the first AWF release that supports
+// deterministic eligible-model fallback and apiProxy.routing.endpoints filtering.
+const AWFModelRoutingFallbackMinVersion Version = "v0.29.21"
+
+// AWFRoutingSupportedEffortsMinVersion is the first AWF release that accepts
+// apiProxy.routing.supportedEfforts and allowNoEffort.
+const AWFRoutingSupportedEffortsMinVersion Version = "v0.29.22"
+
+// AWFAdaptiveRoutingMinVersion is the first AWF release that runs the simplified
+// adaptive selector with the last_ok incumbent guard and minimal v2 summaries.
+const AWFAdaptiveRoutingMinVersion Version = "v0.29.24"
+
+// AWFSubagentModelRoutingMinVersion is the first AWF release supporting host-staged
+// sub-agent startup classification (apiProxy.routing.subagentsFile) and role-aware
+// router-backed POST /select-model selection.
+const AWFSubagentModelRoutingMinVersion Version = "v0.29.25"
 
 // AWFCloudHypervisorModelRoutingMinVersion is the first AWF release whose
 // primary-agent model routing supports the cloud-hypervisor runtime.
@@ -115,6 +150,15 @@ const AWFRoutingCandidateModelsMinVersion Version = "v0.28.33"
 // AWFExcludeEnvMinVersion is the minimum AWF version that supports the --exclude-env flag.
 // Workflows pinning an older AWF version must not emit --exclude-env flags or the run will fail.
 const AWFExcludeEnvMinVersion Version = "v0.25.3"
+
+// AWFHomeMinVersion is the minimum AWF version that supports the --home flag,
+// which sandboxed run steps use to replace the runner home with a fresh directory.
+const AWFHomeMinVersion Version = "v0.29.15"
+
+// AWFCopilotProviderHostAllowlistMinVersion is the minimum AWF version that derives the
+// Copilot API target from the runtime COPILOT_PROVIDER_BASE_URL value and adds exactly that
+// host to the firewall allow-list. Older versions require the host in network.allowed.
+const AWFCopilotProviderHostAllowlistMinVersion Version = "v0.25.41"
 
 // AWFSessionStateDirMinVersion is the minimum AWF version that supports the
 // --session-state-dir flag used to persist Copilot session artifacts.
@@ -143,6 +187,10 @@ const AWFDockerHostPathPrefixMinVersion Version = "v0.25.43"
 // apiProxy.enableTokenSteering (mapped from frontmatter firewall.token-steering).
 const AWFTokenSteeringMinVersion Version = "v0.25.44"
 
+// AWFSteeringWithoutBudgetMinVersion is the first AWF release that enables
+// credit and timeout notices by default when no per-run credit budget is set.
+const AWFSteeringWithoutBudgetMinVersion Version = "v0.29.12"
+
 // AWFAgentTimeoutSteeringMinVersion is the minimum AWF version whose API proxy
 // sends runtime (timeout) steering notices when container.agentTimeout is set
 // (gh-aw-firewall#9790). Below this version the compiler only emits
@@ -168,12 +216,25 @@ const AWFArcDindMinVersion Version = "v0.27.20"
 // cloud-hypervisor preview runtime and its release assets.
 const AWFCloudHypervisorMinVersion Version = "v0.28.11"
 
+// AWFSelfHostedMicroVMMinVersion is the first AWF release supporting primary
+// Cloud Hypervisor and NVX agents on self-hosted KVM runners.
+const AWFSelfHostedMicroVMMinVersion Version = "v0.29.26"
+
 // AWFNVXMinVersion is the minimum AWF release with the fail-closed NVX runtime.
 const AWFNVXMinVersion Version = "v0.28.49"
 
 // AWFEnclaveCloudHypervisorMinVersion is the minimum AWF version supporting
 // the release-attested Cloud Hypervisor enclave executor preview.
 const AWFEnclaveCloudHypervisorMinVersion Version = "v0.28.47"
+
+// AWFServerEnclaveMinVersion supports the HTTP server contract including binary bodies and raw paths.
+const AWFServerEnclaveMinVersion Version = "v0.29.28"
+
+// AWFBrowserEnclaveMinVersion is the first release supporting server.browser.
+const AWFBrowserEnclaveMinVersion Version = "v0.29.33"
+
+// AWFEnclaveBackendMatchMinVersion requires matching backends and supports a VM primary with a server enclave.
+const AWFEnclaveBackendMatchMinVersion Version = "v0.29.29"
 
 // AWFCloudHypervisorPrimaryEnclaveMinVersion is the minimum AWF version supporting
 // the unified Cloud Hypervisor primary and static script enclave lifecycle.
@@ -281,7 +342,13 @@ const CopilotNoAskUserMinVersion Version = "1.0.19"
 //
 // The first recompile regenerates all lock files using the new version; the second recompile
 // refreshes the container SHA pins that were resolved during the first pass.
-const DefaultMCPGatewayVersion Version = "v0.5.11"
+const DefaultMCPGatewayVersion Version = "v0.6.0"
+
+// MCPGServerEnclaveMinVersion is the gateway baseline for standalone HTTP servers.
+const MCPGServerEnclaveMinVersion Version = "v0.5.20"
+
+// MCPGAzureOIDCMinVersion is the first MCPG release supporting Azure federation.
+const MCPGAzureOIDCMinVersion Version = "v0.5.12"
 
 // MCPGIntegrityReactionsMinVersion is the minimum MCPG version that supports
 // endorsement-reactions and disapproval-reactions in the allow-only policy.
@@ -322,29 +389,13 @@ const MCPGDynamicRepositoryDelegationMinVersion Version = "v0.4.19"
 // Used when tools.playwright is enabled.
 // Keep this version outside the default 3-day npm release-age cooldown window enforced by
 // generated Playwright CLI install steps. See TestDefaultPlaywrightCLIVersionOutsideCooldownWindow.
-const DefaultPlaywrightCLIVersion Version = "0.1.24"
+const DefaultPlaywrightCLIVersion Version = "0.1.26"
 
 // DefaultMCPSDKVersion is the default version of the @modelcontextprotocol/sdk package
 const DefaultMCPSDKVersion Version = "1.30.0"
 
 // DefaultGitHubScriptVersion is the default version of the actions/github-script action
 const DefaultGitHubScriptVersion Version = "v9"
-
-// DefaultThreatDetectVersion and DefaultThreatDetectSHA256 are the reviewed
-// gh-aw-threat-detection release pins used by the default external threat-detection
-// path and when `features: gh-aw-detection: true` enables the external detector.
-// Treat the version and complete digest table as one review unit whenever updating
-// the detector release.
-const DefaultThreatDetectVersion Version = "v0.5.3"
-
-const DefaultThreatDetectArtifactBaseURL = "https://github.com/github/gh-aw-threat-detection/releases/download"
-
-var DefaultThreatDetectSHA256 = map[string]string{
-	"threat-detect-linux-amd64":  "7cfab3bd02717968a0584ddd3790cff22550059e36d6f656c4f35e9d27851009",
-	"threat-detect-linux-arm64":  "6f355949af98e7b5527a958ac11431bd7867db45c0191b94c3a205c662181cc6",
-	"threat-detect-darwin-x64":   "e0b606fb321a8b3d67f57c4bca7aac7e02976c0cf30c675032a7599b7225ff93",
-	"threat-detect-darwin-arm64": "2600ba84538d50e91926268b2b7c59ae9443e1ae6f709673cacb05e167ddb0e9",
-}
 
 // GhSkillsMinVersion is the minimum gh CLI version required for frontmatter skill support
 // (installing gh extensions via `gh extension install`). Workflows that install frontmatter
@@ -373,7 +424,7 @@ const DefaultJavaVersion Version = "21"
 const DefaultElixirVersion Version = "1.17"
 
 // DefaultGoVersion is the default version of Go for runtime setup
-const DefaultGoVersion Version = "1.27.4"
+const DefaultGoVersion Version = "1.27.5"
 
 // DefaultHaskellVersion is the default version of GHC for runtime setup
 const DefaultHaskellVersion Version = "9.10"

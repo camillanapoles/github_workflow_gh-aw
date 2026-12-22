@@ -58,13 +58,15 @@ evidence-number-v1 consumes --evidence: a bounded, typed observation bundle
 selected by workflow, metric, scope, subject, and report dates. It evaluates
 declared measurements without fetching history or executing user code.
 Imported evidence never substitutes for native adoption or survival proof.
-The slides' schema-feature-coverage example has a built-in value function.
-Use --recipe to reproduce its author filter and selected batch/witness windows.
 
 One shared pipeline handles weekly/daily sampling, native adoption joins,
-isolated merge windows, and full-window file survival. Attribution currently
-requires exact human-adopted PR merges; other output types retain their native
-delivery/adoption reports without invented value.
+merge windows, and intact merged changes through durability. Recipe version 1 keeps
+human-only adoption and defaults to workflow-wide overlap; version 2 accepts
+human or automation lifecycle merges, or exact GitHub merge metadata when no
+lifecycle record exists and the recipe pins author_login. Without a recipe,
+version 2 is the default. Delivery fallbacks never count, and record-less merges
+without a pinned producer identity remain unavailable. Other output types
+retain their native delivery/adoption reports without invented value.
 
 Historical measurements require a full checkout and an up-to-date main ref.
 Dates select 12:00 UTC snapshots. No Git fetch, workflow dispatch, lifecycle
@@ -81,24 +83,31 @@ func NewValueCommand() *cobra.Command {
 		Long:  operationalValueHelp,
 		Example: `  ` + string(constants.CLIExtensionPrefix) + ` value weekly-research --repo owner/repo --json
   ` + string(constants.CLIExtensionPrefix) + ` value docs-updater --value-function value.json --json
-  ` + string(constants.CLIExtensionPrefix) + ` value schema-feature-coverage --start 2026-03-22 --end 2026-11-17`,
+  ` + string(constants.CLIExtensionPrefix) + ` value schema-feature-coverage --start-date 2026-03-22 --end-date 2026-11-17`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			config.RefExplicit = cmd.Flags().Changed("ref")
 			return executeValueReport(cmd, args, config, timeout, jsonOutput)
 		},
 	}
-	cmd.Flags().StringVar(&config.Start, "start", "", "First snapshot date (YYYY-MM-DD, 12:00 UTC; default 30 days before end)")
-	cmd.Flags().StringVar(&config.End, "end", "", "Final snapshot date (YYYY-MM-DD, 12:00 UTC; default yesterday)")
+	cmd.Flags().StringVar(&config.Start, "start-date", "", "First snapshot date (YYYY-MM-DD, 12:00 UTC; default 30 days before end)")
+	cmd.Flags().StringVar(&config.End, "end-date", "", "Final snapshot date (YYYY-MM-DD, 12:00 UTC; default yesterday)")
+	cmd.Flags().StringVar(&config.Start, "start", "", "Alias for --start-date")
+	cmd.Flags().StringVar(&config.End, "end", "", "Alias for --end-date")
+	cmd.MarkFlagsMutuallyExclusive("start-date", "start")
+	cmd.MarkFlagsMutuallyExclusive("end-date", "end")
+	_ = cmd.Flags().MarkHidden("start")
+	_ = cmd.Flags().MarkHidden("end")
 	cmd.Flags().StringVar(&config.Ref, "ref", "origin/main", "Local main-history ref to replay (no fetch)")
 	cmd.Flags().StringVar(&config.LogsDir, "logs-dir", defaultLogsOutputDir, "Directory containing native lifecycle.jsonl adoption records")
 	cmd.Flags().StringVar(&config.ValueFunction, "value-function", "", "Versioned JSON definition selecting a named Go value evaluator")
 	cmd.Flags().StringVar(&config.Recipe, "recipe", "", "Versioned JSON report recipe fixing dates, author filter, and inspected windows")
 	cmd.Flags().StringVar(&config.Evidence, "evidence", "", "Versioned typed observation bundle for evidence-number-v1 (not native adoption proof)")
 	cmd.Flags().BoolVar(&config.Daily, "daily", false, "Show daily Git measurements and retained human acceptance evidence at noon UTC")
-	cmd.Flags().StringVarP(&config.Repo, "repo", "r", "", "Repository in [HOST/]OWNER/REPO format (defaults to the current repository)")
-	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "Maximum report collection duration")
-	cmd.Flags().BoolVarP(&jsonOutput, "json", "j", false, "Output the report as JSON")
+	cmd.Flags().StringVarP(&config.Repo, "repo", "r", "", repoHostUsage+". Defaults to current repository")
+	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "Maximum report collection `minutes|duration` (e.g., 5, 30s or 5m; must be greater than zero)")
+	allowMinuteDurationTimeout(cmd)
+	cmd.Flags().BoolVarP(&jsonOutput, "json", "j", false, "Output results in JSON format")
 	cmd.SetOut(os.Stdout)
 	return cmd
 }
@@ -119,7 +128,7 @@ func executeValueReport(cmd *cobra.Command, args []string, config operationalVal
 	}
 	if recipe != nil {
 		if config.Start != "" || config.End != "" {
-			return errors.New("--recipe supplies start/end; do not combine it with --start or --end")
+			return errors.New("--recipe supplies start/end; do not combine it with --start-date or --end-date (or their --start and --end aliases)")
 		}
 		config.Start, config.End = recipe.Start, recipe.End
 	}
@@ -265,7 +274,7 @@ func operationalValueDates(config operationalValueConfig, now time.Time) (time.T
 	start, startErr := time.Parse(time.DateOnly, config.Start)
 	start, end = start.Add(12*time.Hour), end.Add(12*time.Hour)
 	if startErr != nil || endErr != nil || end.Before(start) || end.After(now) {
-		return time.Time{}, time.Time{}, errors.New("--start and --end must be YYYY-MM-DD dates in order with the final 12:00 UTC snapshot in the past")
+		return time.Time{}, time.Time{}, errors.New("--start-date and --end-date must be YYYY-MM-DD dates in order with the final 12:00 UTC snapshot in the past")
 	}
 	if end.Sub(start) > 2*365*24*time.Hour {
 		return time.Time{}, time.Time{}, errors.New("value supports at most two years of weekly snapshots")

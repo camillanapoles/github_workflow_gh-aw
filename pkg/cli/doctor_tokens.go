@@ -18,9 +18,11 @@ import (
 	"github.com/github/gh-aw/pkg/gitutil"
 	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/stringutil"
-	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/github/gh-aw/pkg/workflow/actionslanguageservice"
 	"github.com/github/gh-aw/pkg/workflow/aw"
+	"github.com/github/gh-aw/pkg/workflow/feature/lsp"
+	"github.com/github/gh-aw/pkg/workflow/feature/plugins"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 	"github.com/goccy/go-yaml"
 )
 
@@ -80,7 +82,7 @@ func checkDoctorTokens(ctx context.Context, repo, dir string) ([]DoctorTokenVali
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	miner := doctorAssignmentRunMiner{
-		ctx: ctx, repo: repo, host: host, now: time.Now().UTC(), runGH: workflow.RunGHContext,
+		ctx: ctx, repo: repo, host: host, now: time.Now().UTC(), runGH: ghcli.RunGHContext,
 		runGHLimited: runDoctorGHContextLimited, classify: classifyDoctorTokenLog,
 		allJobs: true, limit: 1, maxLogBytes: doctorTokenRunLogLimitBytes,
 	}
@@ -286,29 +288,121 @@ func scanDoctorImportedTokens(document *aw.Document, file string, cache *parser.
 		return fmt.Errorf("failed to expand token validation includes in %s: %w", file, err)
 	}
 	// Scan compiler-resolved configuration rather than unrelated shared files.
-	sections := append([]string{
-		imports.MergedTools, imports.MergedMCPServers, imports.MergedEnv,
-		imports.MergedJobs, imports.MergedSteps, imports.MergedPreSteps,
-		imports.MergedPreAgentSteps, imports.MergedPostSteps,
-		imports.CopilotSetupSteps, imports.MergedCheckout, imports.MergedServices,
-		imports.MergedObservability, imports.MergedSecretMasking,
-	}, imports.MergedEngines...)
-	for _, section := range sections {
-		if err := scanDoctorTokenSection(section, names, environments); err != nil {
-			return fmt.Errorf("failed to inspect resolved token configuration in %s: %w", file, err)
+	for _, imported := range imports.Frontmatters {
+		cfg, err := plugins.DecodeImport(imported.Frontmatter, imported.RelaxedRuntimeValidation)
+		if err != nil {
+			return fmt.Errorf("import %q: %w", imported.Path, err)
+		}
+		for _, ref := range cfg.References {
+			if err := scanDoctorPluginCredentials(ref, names); err != nil {
+				return fmt.Errorf("import %q: %w", imported.Path, err)
+			}
+		}
+		if env, ok := imported.Frontmatter["env"].(map[string]any); ok {
+			if err := scanDoctorTokenValues(env, "env", names, environments); err != nil {
+				return fmt.Errorf("failed to inspect resolved token configuration in %s: %w", file, err)
+			}
+		}
+		tools, _ := imported.Frontmatter["tools"].(map[string]any)
+		servers, _ := imported.Frontmatter["mcp-servers"].(map[string]any)
+		for name, tool := range tools {
+			if _, shadowed := servers[name]; shadowed && name != lsp.FieldName {
+				continue
+			}
+			if err := scanDoctorTokenValues(tool, name, names, environments); err != nil {
+				return fmt.Errorf("failed to inspect resolved token configuration in %s: %w", file, err)
+			}
+		}
+		for _, sectionKey := range []string{"engine", "steps", "pre-steps", "pre-agent-steps", "post-steps", "mcp-servers", "observability", "secret-masking", "checkout", "safe-outputs", "jobs", "services"} {
+			if section, ok := imported.Frontmatter[sectionKey]; ok {
+				if engine, ok := section.(map[string]any); sectionKey == "engine" && ok {
+					_, hasID := engine["id"]
+					_, hasRuntime := engine["runtime"]
+					if !hasID && !hasRuntime {
+						continue
+					}
+				}
+				if err := scanDoctorTokenValues(section, sectionKey, names, environments); err != nil {
+					if sectionKey == "safe-outputs" {
+						return fmt.Errorf("failed to inspect resolved safe-output token configuration in %s: %w", file, err)
+					}
+					return fmt.Errorf("failed to inspect resolved token configuration in %s: %w", file, err)
+				}
+			}
 		}
 	}
-	for _, section := range append(imports.MergedSafeOutputs, included...) {
+	for _, yamlImport := range imports.YAMLWorkflowImports {
+		if yamlImport.IsCopilotSetupSteps && len(yamlImport.SetupSteps) > 0 {
+			if err := scanDoctorTokenValues(yamlImport.SetupSteps, "steps", names, environments); err != nil {
+				return fmt.Errorf("failed to inspect resolved token configuration in %s: %w", file, err)
+			}
+		}
+		if len(yamlImport.Jobs) > 0 {
+			if err := scanDoctorTokenValues(yamlImport.Jobs, "jobs", names, environments); err != nil {
+				return fmt.Errorf("failed to inspect resolved token configuration in %s: %w", file, err)
+			}
+		}
+		if len(yamlImport.Services) > 0 {
+			if err := scanDoctorTokenValues(yamlImport.Services, "services", names, environments); err != nil {
+				return fmt.Errorf("failed to inspect resolved token configuration in %s: %w", file, err)
+			}
+		}
+	}
+	for _, section := range included {
 		if err := scanDoctorTokenSectionWithScope(section, "safe-outputs", names, environments); err != nil {
 			return fmt.Errorf("failed to inspect resolved safe-output token configuration in %s: %w", file, err)
 		}
 	}
-	if imports.MergedActivationGitHubToken != "" {
-		if err := scanDoctorTokenValues(imports.MergedActivationGitHubToken, "github-token", names, environments); err != nil {
+	if token := firstImportedActivationGitHubToken(imports.Frontmatters); token != "" {
+		if err := scanDoctorTokenValues(token, "github-token", names, environments); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func scanDoctorPluginCredentials(ref plugins.Reference, names map[string]struct{}) error {
+	if ref.GitHubToken != "" {
+		return scanDoctorTokenExpression(ref.GitHubToken, "github-token", names)
+	}
+	app := ref.GitHubApp
+	if app == nil {
+		return nil
+	}
+	for field, value := range map[string]string{
+		"client-id": app.AppID, "private-key": app.PrivateKey, "owner": app.Owner, "audience": app.Audience,
+	} {
+		if err := scanDoctorTokenExpression(value, field, names); err != nil {
+			return err
+		}
+	}
+	for _, repo := range app.Repositories {
+		if err := scanDoctorTokenExpression(repo, "repositories", names); err != nil {
+			return err
+		}
+	}
+	for field, value := range app.Permissions {
+		if err := scanDoctorTokenExpression(value, field, names); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// firstImportedActivationGitHubToken returns the first non-empty string
+// on.github-token across ordered imported frontmatters, matching compiler
+// first-wins precedence independently of any main-workflow override.
+func firstImportedActivationGitHubToken(frontmatters []parser.ImportedFrontmatter) string {
+	for _, imported := range frontmatters {
+		onMap, ok := imported.Frontmatter["on"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if token, ok := onMap["github-token"].(string); ok && token != "" {
+			return token
+		}
+	}
+	return ""
 }
 
 func scanDoctorTokenSection(section string, names, environments map[string]struct{}) error {

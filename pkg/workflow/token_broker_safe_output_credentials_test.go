@@ -25,11 +25,11 @@ func TestBrokerProjectCredentialsStayPerHandler(t *testing.T) {
 	NewCompiler().addSafeOutputTokenEnvVars(&env, data)
 	require.Contains(t, strings.Join(env, ""), "GH_AW_PROJECT_URL:")
 	require.NotContains(t, strings.Join(env, ""), "GH_AW_PROJECT_GITHUB_TOKEN:")
-	require.Equal(t, explicit, projectHandlerRegistry["update_project"](cfg)["github-token"])
-	require.NotContains(t, projectHandlerRegistry["create_project"](cfg), "github-token")
-	require.NotContains(t, projectHandlerRegistry["create_project_status_update"](cfg), "github-token")
+	require.Equal(t, explicit, runtimeSafeOutputBuilder("update_project")(cfg)["github-token"])
+	require.NotContains(t, runtimeSafeOutputBuilder("create_project")(cfg), "github-token")
+	require.NotContains(t, runtimeSafeOutputBuilder("create_project_status_update")(cfg), "github-token")
 	cfg.CreateProjects.GitHubApp = &GitHubAppConfig{}
-	require.Equal(t, "${{ steps.create-project-app-token.outputs.token }}", projectHandlerRegistry["create_project"](cfg)["github-token"])
+	require.Equal(t, "${{ steps.create-project-app-token.outputs.token }}", runtimeSafeOutputBuilder("create_project")(cfg)["github-token"])
 
 	cfg.TokenBroker = false
 	cfg.UpdateProjects.GitHubToken = ""
@@ -85,11 +85,10 @@ func TestAssetGitCredentialSelection(t *testing.T) {
 						GitHubToken: tt.token, GitHubApp: tt.app,
 					}},
 				}}
-				compiler := NewCompiler()
-				compiler.SetActionMode(mode)
-				job, err := compiler.buildUploadAssetsJob(data, "agent", false)
+				compiler := withTestJobs(NewFileCompiler(CompilerOptions{ActionMode: mode}))
+				job, err := compiler.assembleUploadAssetsJob(compiler.outputInputs(compiler.markdownPath), data, "agent", false)
 				require.NoError(t, err)
-				steps := strings.Join(job.Steps, "")
+				steps := strings.Join(job.stepFragments(), "")
 				require.Contains(t, steps, "persist-credentials: false")
 				require.Contains(t, steps, "GH_AW_ASSET_GIT_TOKEN: "+tt.want)
 				if mode == ActionModeScript {

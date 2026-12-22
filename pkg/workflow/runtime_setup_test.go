@@ -4,11 +4,12 @@ package workflow
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
+	"github.com/github/gh-aw/pkg/workflow/feature/runtimes"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -144,7 +145,7 @@ func TestDetectRuntimeFromCommand(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			requirements := make(map[string]*RuntimeRequirement)
-			detectRuntimeFromCommand(tt.command, requirements)
+			detectRuntimeFromCommand(tt.command, requirements, "dev")
 
 			if len(requirements) != len(tt.expected) {
 				t.Errorf("Expected %d runtime(s), got %d: %v", len(tt.expected), len(requirements), getRequirementIDs(requirements))
@@ -171,6 +172,15 @@ func TestDetectFromCustomSteps(t *testing.T) {
 			customSteps: `steps:
   - run: npm install`,
 			expected: []string{"node"},
+		},
+		{
+			name:        "quoted multiline command retains inline runtime inference",
+			customSteps: "steps:\n  - run: |\n      # setup\n      set -e; gh aw version\n",
+			expected:    []string{"gh-aw"},
+		},
+		{
+			name:        "literal block contents are not inline commands",
+			customSteps: "steps:\n  - run: |\n      echo setup\n      set -e; gh aw version\n",
 		},
 		{
 			name: "detects python from python command",
@@ -203,7 +213,7 @@ func TestDetectFromCustomSteps(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			requirements := make(map[string]*RuntimeRequirement)
-			detectFromCustomSteps(tt.customSteps, requirements)
+			detectFromCustomSteps(testSteps(t, tt.customSteps), requirements, "dev")
 
 			if len(requirements) != len(tt.expected) {
 				t.Errorf("Expected %d requirements, got %d: %v", len(tt.expected), len(requirements), getRequirementIDs(requirements))
@@ -224,6 +234,13 @@ func TestDetectFromMCPConfigs(t *testing.T) {
 		tools    map[string]any
 		expected []string
 	}{
+		{
+			name: "server shadowing built-in Playwright does not add host runtimes",
+			tools: map[string]any{
+				"playwright": map[string]any{"command": "uvx", "args": []any{"custom-playwright"}},
+			},
+			expected: []string{},
+		},
 		{
 			name: "detects node from MCP command",
 			tools: map[string]any{
@@ -460,7 +477,7 @@ func TestGenerateRuntimeSetupSteps(t *testing.T) {
 			checkContent: []string{
 				"Setup Go",
 				"actions/setup-go@",
-				"go-version: '1.27.4'",
+				"go-version: '1.27.5'",
 				"cache: false",
 				"Capture GOROOT for AWF chroot mode",
 			},
@@ -531,27 +548,35 @@ func TestGenerateRuntimeSetupSteps_ActionPins(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cache := NewActionCache(t.TempDir())
+			cache := actioncache.NewActionCache(t.TempDir())
 			if tt.cacheVersion != "" {
 				cache.Set(runtime.ActionRepo, tt.cacheVersion, cachedSHA)
 			}
 			if tt.otherVersion != "" {
 				cache.Set(runtime.ActionRepo, tt.otherVersion, latest.SHA)
 			}
-			resolver := NewActionResolver(cache)
+			resolver := actioncache.NewActionResolver(cache)
 			if tt.failResolve {
 				t.Setenv("GH_HOST", "github.example.com")
-				resolver.failedResolutions[formatActionCacheKey(runtime.ActionRepo, tt.cacheVersion)] = struct{}{}
+				resolver.MarkFailedForTesting(formatActionCacheKey(runtime.ActionRepo, tt.cacheVersion), errors.New("missing version"))
 			}
-			data := &WorkflowData{ActionCache: cache, ActionResolver: resolver, AllowActionRefs: tt.allowRefs}
+			data := &WorkflowData{}
 			if tt.nilData {
 				data = nil
 			}
+			var failures []pinFailure
+			pins := actionPinServices{actionReferences: actionReferences{allowRefs: tt.allowRefs,
+				cache:    cache,
+				resolver: resolver,
+				recordResolutionFailure: func(f pinFailure) {
+					failures = append(failures, f)
+				},
+			}}
 
-			steps := GenerateRuntimeSetupSteps([]RuntimeRequirement{{
+			steps := generateRuntimeSetupStepsWithPins([]RuntimeRequirement{{
 				Runtime: runtime,
 				Version: "3.12",
-			}}, data)
+			}}, data, pins)
 			require.Len(t, steps, 1)
 
 			wantPin := getActionPin(runtime.ActionRepo)
@@ -562,10 +587,45 @@ func TestGenerateRuntimeSetupSteps_ActionPins(t *testing.T) {
 			assert.Contains(t, steps[0], "        uses: "+wantPin)
 			assert.Contains(t, steps[0], "          python-version: '3.12'")
 			if tt.failResolve {
-				assert.NotEmpty(t, data.ActionResolutionFailures)
+				assert.NotEmpty(t, failures)
 				assert.Contains(t, resolver.GetUsedCacheKeys(), formatActionCacheKey(runtime.ActionRepo, latest.Version))
 			}
 		})
+	}
+}
+
+func TestCompilerGenerateRuntimeSetupStepsUsesCachedCustomAction(t *testing.T) {
+	const repo = "octo-org/custom-setup-node"
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	compiler := NewCompiler()
+	compiler.gitRoot = t.TempDir()
+	require.True(t, compiler.GetSharedActionCache().Set(repo, "v9", sha))
+	runtime := *findRuntimeByID("node")
+	runtime.ActionRepo = repo
+	runtime.ActionVersion = "v9"
+	runtime.actionVersionExplicit = true
+
+	steps := compiler.GenerateRuntimeSetupSteps([]RuntimeRequirement{{Runtime: &runtime, Version: "22"}}, &WorkflowData{})
+	require.Len(t, steps, 1)
+	require.Contains(t, steps[0], "        uses: "+formatActionReference(repo, sha, "v9"))
+}
+
+func TestNodeSetupSteps_RepositoryRedirect(t *testing.T) {
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	c := NewCompiler()
+	c.gitRoot = t.TempDir()
+	writeAWJSON(t, c.gitRoot, `{"action_pins":{"actions/setup-node@v7":"mirror/setup-node@v7.2.0"}}`)
+	c.configureGHESCompatibility()
+	require.True(t, c.GetSharedActionCache().Set("mirror/setup-node", "v7.2.0", sha))
+	c.actionResolver = actioncache.NewOfflineActionResolver(c.GetSharedActionCache())
+	data := &WorkflowData{}
+	data.Runtimes.Merged = map[string]runtimes.Entry{"node": {ActionRepo: "actions/setup-node", ActionVersion: "v7"}}
+	requirements := map[string]*RuntimeRequirement{"node": {Runtime: findRuntimeByID("node"), Version: "22"}}
+	applyRuntimeOverrides(data.Runtimes.Merged, requirements)
+	steps := c.GenerateRuntimeSetupSteps([]RuntimeRequirement{*requirements["node"]}, data)
+	require.NotEmpty(t, steps)
+	for _, step := range []GitHubActionStep{steps[0], generateNodeJsSetupStepForWorkflowWithPins(data, c.pinServices())} {
+		require.Contains(t, strings.Join(step, "\n"), "uses: mirror/setup-node@"+sha)
 	}
 }
 
@@ -575,45 +635,50 @@ func TestNodeSetupSteps_ActionPins(t *testing.T) {
 	const sha = "0123456789abcdef0123456789abcdef01234567"
 	tests := []struct {
 		name     string
-		generate func(*WorkflowData) GitHubActionStep
+		generate func(*WorkflowData, actionPinServices) GitHubActionStep
 	}{
-		{name: "workflow setup for detection and evals", generate: generateNodeJsSetupStepForWorkflow},
-		{name: "default setup", generate: generateNodeJsSetupStep},
-		{name: "npm engine installation", generate: func(data *WorkflowData) GitHubActionStep {
-			data.Runtimes = map[string]any{"node": map[string]any{"version": "22"}}
-			steps := buildStandardNpmEngineInstallSteps("test-cli", "1.0.0", "Install CLI", "test-cli", data, true)
+		{name: "workflow setup for detection and evals", generate: func(data *WorkflowData, pins actionPinServices) GitHubActionStep {
+			return generateNodeJsSetupStepForWorkflowWithPins(data, pins)
+		}},
+		{name: "default setup", generate: func(data *WorkflowData, pins actionPinServices) GitHubActionStep {
+			return generateNodeJsSetupStepWithPins(data, pins)
+		}},
+		{name: "npm engine installation", generate: func(data *WorkflowData, pins actionPinServices) GitHubActionStep {
+			data.Runtimes.Merged = map[string]runtimes.Entry{"node": {Version: "22"}}
+			steps := buildStandardNpmEngineInstallSteps("test-cli", "1.0.0", "Install CLI", "test-cli", data, true, pins)
 			require.NotEmpty(t, steps)
 			assert.Contains(t, steps[0], "          node-version: '22'")
 			return steps[0]
 		}},
-		{name: "existing installation step", generate: func(data *WorkflowData) GitHubActionStep {
-			return applyNodeSetupOverrides([]GitHubActionStep{GenerateNodeJsSetupStep()}, data)[0]
+		{name: "existing installation step", generate: func(data *WorkflowData, pins actionPinServices) GitHubActionStep {
+			return rewriteNodeSetupStep(GenerateNodeJsSetupStep(), resolveNodeSetupActionRefWithPins(data, pins), resolveNodeSetupVersion(data))
 		}},
-		{name: "runtime action override", generate: func(data *WorkflowData) GitHubActionStep {
-			data.Runtimes = map[string]any{"node": map[string]any{"action-repo": repo}}
-			return generateNodeJsSetupStepForWorkflow(data)
+		{name: "runtime action override", generate: func(data *WorkflowData, pins actionPinServices) GitHubActionStep {
+			data.Runtimes.Merged = map[string]runtimes.Entry{"node": {ActionRepo: repo}}
+			return generateNodeJsSetupStepForWorkflowWithPins(data, pins)
 		}},
-		{name: "runtime action-version override", generate: func(data *WorkflowData) GitHubActionStep {
-			data.Runtimes = map[string]any{"node": map[string]any{"action-repo": repo, "action-version": version}}
-			return generateNodeJsSetupStepForWorkflow(data)
+		{name: "runtime action-version override", generate: func(data *WorkflowData, pins actionPinServices) GitHubActionStep {
+			data.Runtimes.Merged = map[string]runtimes.Entry{"node": {ActionRepo: repo, ActionVersion: version}}
+			return generateNodeJsSetupStepForWorkflowWithPins(data, pins)
 		}},
-		{name: "runtime setup action-version override", generate: func(data *WorkflowData) GitHubActionStep {
+		{name: "runtime setup action-version override", generate: func(data *WorkflowData, pins actionPinServices) GitHubActionStep {
 			requirements := map[string]*RuntimeRequirement{
 				"node": {Runtime: findRuntimeByID("node"), Version: "22"},
 			}
-			applyRuntimeOverrides(map[string]any{"node": map[string]any{"action-repo": repo, "action-version": version}}, requirements)
-			steps := GenerateRuntimeSetupSteps([]RuntimeRequirement{*requirements["node"]}, data)
+			applyRuntimeOverrides(map[string]runtimes.Entry{"node": {ActionRepo: repo, ActionVersion: version}}, requirements)
+			steps := generateRuntimeSetupStepsWithPins([]RuntimeRequirement{*requirements["node"]}, data, pins)
 			require.NotEmpty(t, steps)
 			return steps[0]
 		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cache := NewActionCache(t.TempDir())
+			cache := actioncache.NewActionCache(t.TempDir())
 			cache.Set(repo, version, sha)
-			resolver := NewActionResolver(cache)
-			data := &WorkflowData{ActionCache: cache, ActionResolver: resolver}
-			step := tt.generate(data)
+			resolver := actioncache.NewActionResolver(cache)
+			data := &WorkflowData{}
+			pins := actionPinServices{actionReferences: actionReferences{cache: cache, resolver: resolver}}
+			step := tt.generate(data, pins)
 			assert.Contains(t, step, "        uses: "+formatActionReference(repo, sha, version))
 			assert.Contains(t, step, "          package-manager-cache: false")
 			assert.Contains(t, resolver.GetUsedCacheKeys(), formatActionCacheKey(repo, version))
@@ -733,14 +798,13 @@ func TestRuntimeFilteringWithExistingSetupActions(t *testing.T) {
 		},
 	}
 	workflowData := &WorkflowData{
-		CustomSteps: `steps:
+		Steps: testSteps(t, `steps:
   - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c
     with:
       go-version-file: go.mod
   - run: go build
-  - run: uv pip install package`,
-		Tools:       tools,
-		ParsedTools: NewTools(tools),
+  - run: uv pip install package`),
+		Tools: NewTools(tools),
 	}
 
 	requirements := DetectRuntimeRequirements(workflowData)
@@ -773,119 +837,6 @@ func TestRuntimeFilteringWithExistingSetupActions(t *testing.T) {
 
 	if !foundGo {
 		t.Error("Expected go to be detected from go build command (deduplication happens in compiler)")
-	}
-}
-
-// TestRuntimeSetupErrorMessages validates that error messages in runtime_setup.go
-// provide clear context, explanation, and examples following the error message guidelines
-func TestRuntimeSetupErrorMessages(t *testing.T) {
-	tests := []struct {
-		name          string
-		testFunc      func() error
-		shouldContain []string
-		description   string
-	}{
-		{
-			name: "parse custom steps error includes example and explanation",
-			testFunc: func() error {
-				// Invalid YAML - tab character which is not allowed in YAML
-				invalidYAML := "steps:\n\t- name: test\n\t  run: echo 'hello'"
-				// Need at least one runtime requirement to avoid early exit
-				requirements := []RuntimeRequirement{
-					{Runtime: findRuntimeByID("node"), Version: "24"},
-				}
-				_, _, err := DeduplicateRuntimeSetupStepsFromCustomSteps(invalidYAML, requirements)
-				return err
-			},
-			shouldContain: []string{
-				"failed to parse custom workflow steps",
-				"Custom steps must be valid GitHub Actions step syntax",
-				"Example:",
-				"steps:",
-				"- name:",
-				"run:",
-			},
-			description: "Error should explain what custom steps are and show valid example",
-		},
-		{
-			name: "marshal deduplicated steps error includes context about deduplication",
-			testFunc: func() error {
-				// This test is harder to trigger since Marshal rarely fails
-				// We test the error message format by checking it would be generated correctly
-				// by examining the code path
-				return nil // Skip actual test since Marshal errors are rare
-			},
-			shouldContain: []string{},
-			description:   "Skip - Marshal errors are difficult to trigger in tests",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := tt.testFunc()
-
-			// Skip tests that are marked to skip
-			if len(tt.shouldContain) == 0 {
-				t.Skip(tt.description)
-				return
-			}
-
-			if err == nil {
-				t.Fatal("Expected error but got nil")
-			}
-
-			errMsg := err.Error()
-
-			// Check that error contains expected content
-			for _, content := range tt.shouldContain {
-				if !strings.Contains(errMsg, content) {
-					t.Errorf("Error message should contain '%s'\nActual error: %s",
-						content, errMsg)
-				}
-			}
-
-			// Check that error is descriptive (not too vague)
-			if len(errMsg) < 50 {
-				t.Errorf("Error message should be descriptive (>50 chars)\nActual (%d chars): %s",
-					len(errMsg), errMsg)
-			}
-
-			// Check that error includes the word "Error:" before the wrapped error
-			if !strings.Contains(errMsg, "Error:") {
-				t.Errorf("Error message should include 'Error:' before wrapped error\nActual: %s",
-					errMsg)
-			}
-		})
-	}
-}
-
-// TestDeduplicateErrorMessageFormat tests that the deduplicate function would
-// produce a helpful error message if Marshal fails
-func TestDeduplicateErrorMessageFormat(t *testing.T) {
-	// We can't easily trigger a Marshal error, but we can verify the error format
-	// by checking what the error message would look like
-	expectedPhrases := []string{
-		"failed to marshal deduplicated workflow steps",
-		"Step deduplication removes duplicate runtime setup actions",
-		"to avoid conflicts",
-		"Error:",
-	}
-
-	// Create a sample error message as it would appear
-	sampleError := fmt.Errorf("failed to marshal deduplicated workflow steps to YAML. Step deduplication removes duplicate runtime setup actions (like actions/setup-node) from custom steps to avoid conflicts when automatic runtime detection adds them. This optimization ensures runtime setup steps appear before custom steps. Error: %w", errors.New("yaml marshal error"))
-
-	errMsg := sampleError.Error()
-
-	for _, phrase := range expectedPhrases {
-		if !strings.Contains(errMsg, phrase) {
-			t.Errorf("Error message should contain '%s'\nActual: %s", phrase, errMsg)
-		}
-	}
-
-	// Verify the message is descriptive
-	if len(errMsg) < 100 {
-		t.Errorf("Error message should be comprehensive (>100 chars)\nActual (%d chars): %s",
-			len(errMsg), errMsg)
 	}
 }
 
@@ -927,7 +878,8 @@ func TestDeduplicatePreservesUserPythonVersion(t *testing.T) {
 	}
 
 	// Run deduplication
-	deduplicatedSteps, filteredRequirements, err := DeduplicateRuntimeSetupStepsFromCustomSteps(customSteps, requirements)
+	filtered, filteredRequirements := deduplicateRuntimeSteps(testSteps(t, customSteps), requirements)
+	deduplicatedSteps, err := renderStepSection("steps", filtered)
 	if err != nil {
 		t.Fatalf("Deduplication failed: %v", err)
 	}
@@ -981,7 +933,8 @@ func TestDeduplicatePreservesUserNodeVersion(t *testing.T) {
 		},
 	}
 
-	deduplicatedSteps, filteredRequirements, err := DeduplicateRuntimeSetupStepsFromCustomSteps(customSteps, requirements)
+	filtered, filteredRequirements := deduplicateRuntimeSteps(testSteps(t, customSteps), requirements)
+	deduplicatedSteps, err := renderStepSection("steps", filtered)
 	if err != nil {
 		t.Fatalf("Deduplication failed: %v", err)
 	}
@@ -1021,7 +974,8 @@ func TestDeduplicatePreservesUserNodeVersionFile(t *testing.T) {
 		},
 	}
 
-	deduplicatedSteps, filteredRequirements, err := DeduplicateRuntimeSetupStepsFromCustomSteps(customSteps, requirements)
+	filtered, filteredRequirements := deduplicateRuntimeSteps(testSteps(t, customSteps), requirements)
+	deduplicatedSteps, err := renderStepSection("steps", filtered)
 	if err != nil {
 		t.Fatalf("Deduplication failed: %v", err)
 	}
@@ -1302,8 +1256,8 @@ func TestDetectRuntimeRequirements_CustomImageRunner(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			data := &WorkflowData{
-				RunsOn:      tt.runsOn,
-				CustomSteps: tt.customSteps,
+				RunsOn: tt.runsOn,
+				Steps:  testSteps(t, tt.customSteps),
 			}
 
 			requirements := DetectRuntimeRequirements(data)
@@ -1335,7 +1289,7 @@ func TestDetectRuntimeRequirements_CustomImageRunner(t *testing.T) {
 func TestDetectRuntimeRequirements_CustomDriverAddsNode24(t *testing.T) {
 	data := &WorkflowData{
 		RunsOn: "runs-on: ubuntu-latest",
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ID:            "copilot",
 			HarnessScript: "custom_harness.cjs",
 		},
@@ -1359,7 +1313,7 @@ func TestDetectRuntimeRequirements_CustomDriverAddsNode24(t *testing.T) {
 func TestDetectRuntimeRequirements_CustomDriverDoesNotAddNodeForNonCopilotEngine(t *testing.T) {
 	data := &WorkflowData{
 		RunsOn: "runs-on: ubuntu-latest",
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ID:            "claude",
 			HarnessScript: "custom_harness.cjs",
 		},
@@ -1389,7 +1343,7 @@ func TestDetectRuntimeRequirements_TypeScriptSDKDriverAddsNode24(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			data := &WorkflowData{
 				RunsOn: "runs-on: ubuntu-latest",
-				EngineConfig: &EngineConfig{
+				Engine: &EngineConfig{
 					CopilotSDK: true,
 					Driver:     tt.driver,
 				},
@@ -1418,7 +1372,7 @@ func TestDetectRuntimeRequirements_TypeScriptSDKDriverAddsNode24(t *testing.T) {
 func TestDetectRuntimeRequirements_TypeScriptSDKCommandDoesNotAddNode24(t *testing.T) {
 	data := &WorkflowData{
 		RunsOn: "runs-on: ubuntu-latest",
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			CopilotSDK: true,
 			Command:    "ts-node driver.ts",
 		},

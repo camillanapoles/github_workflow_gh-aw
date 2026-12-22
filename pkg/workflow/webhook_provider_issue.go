@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
+
+	"github.com/github/gh-aw/pkg/workflow/model"
 )
 
 //go:embed data/provider_issue_webhooks.json
@@ -22,11 +23,7 @@ func isWebhookTrigger(name string) bool {
 	return provider || project || github || security || name == "slash-command" || name == "label-command"
 }
 
-// WebhookActivityNormalization identifies the documented, payload-only policy
-// that maps native provider updates to GitHub-style issue activity names.
-type WebhookActivityNormalization struct {
-	Policy string `json:"policy"`
-}
+type WebhookActivityNormalization = model.WebhookActivityNormalization
 
 func addProviderIssueCatalog(catalog map[string]WebhookEvent) error {
 	var providers map[string]WebhookEvent
@@ -91,7 +88,7 @@ func applyProviderIssueNormalization(subscription *WebhookSubscription, definiti
 		}
 		subscription.NativeEvents = append(subscription.NativeEvents, native)
 	}
-	sort.Strings(subscription.NativeEvents)
+	slices.Sort(subscription.NativeEvents)
 	subscription.NativeEvents = slices.Compact(subscription.NativeEvents)
 	return nil
 }

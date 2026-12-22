@@ -2,263 +2,201 @@ package workflow
 
 import (
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/model"
 	"github.com/goccy/go-yaml"
 )
 
-// processAndMergeSteps handles the merging of imported steps with main workflow steps.
-func (c *Compiler) processAndMergeSteps(frontmatter map[string]any, workflowData *WorkflowData, importsResult *parser.ImportsResult) error { //nolint:largefunc // Existing step merge handles main and imported steps together.
-	workflowBuilderLog.Print("Processing and merging custom steps")
-
-	workflowData.CustomSteps = c.extractTopLevelYAMLSection(frontmatter, "steps")
-
-	// Parse copilot-setup-steps if present (these go at the start)
-	var copilotSetupSteps []any
-	if importsResult.CopilotSetupSteps != "" {
-		if err := yaml.Unmarshal([]byte(importsResult.CopilotSetupSteps), &copilotSetupSteps); err != nil {
-			workflowBuilderLog.Printf("Failed to unmarshal copilot-setup steps: %v", err)
-		} else {
-			// Convert to typed steps for action pinning
-			typedCopilotSteps, err := SliceToSteps(copilotSetupSteps)
-			if err != nil {
-				workflowBuilderLog.Printf("Failed to convert copilot-setup steps to typed steps: %v", err)
-			} else {
-				// Apply action pinning to copilot-setup steps
-				typedCopilotSteps, err = applyActionPinsToTypedSteps(typedCopilotSteps, workflowData)
-				if err != nil {
-					return fmt.Errorf("copilot-setup steps: %w", err)
-				}
-				// Convert back to []any for YAML marshaling
-				copilotSetupSteps = StepsToSlice(typedCopilotSteps)
+// CollectImportedMarkdownSteps returns the raw steps for source-level codemods.
+func CollectImportedMarkdownSteps(frontmatters []parser.ImportedFrontmatter, sectionName string) ([]any, error) {
+	var collected []any
+	for _, imp := range frontmatters {
+		raw, exists := imp.Frontmatter[sectionName]
+		if !exists || raw == nil {
+			continue
+		}
+		steps, ok := raw.([]any)
+		if !ok {
+			if imp.Path != "" {
+				return nil, fmt.Errorf("imported %s YAML is not recognized in %q, expected a valid list of GitHub Actions steps", sectionName, imp.Path)
 			}
+			return nil, fmt.Errorf("imported %s YAML is not recognized, expected a valid list of GitHub Actions steps", sectionName)
 		}
+		collected = append(collected, steps...)
 	}
-
-	// Parse other imported steps if present (these go after copilot-setup but before main steps)
-	var otherImportedSteps []any
-	if importsResult.MergedSteps != "" {
-		if err := yaml.Unmarshal([]byte(importsResult.MergedSteps), &otherImportedSteps); err != nil {
-			return fmt.Errorf("imported steps YAML is not recognized, expected a valid list of GitHub Actions steps: %w", err)
-		}
-		// Convert to typed steps for action pinning
-		typedOtherSteps, err := SliceToSteps(otherImportedSteps)
-		if err != nil {
-			return fmt.Errorf("imported steps could not be converted to typed steps, expected each entry to be a valid step object: %w", err)
-		}
-		// Apply action pinning to other imported steps
-		typedOtherSteps, err = applyActionPinsToTypedSteps(typedOtherSteps, workflowData)
-		if err != nil {
-			return fmt.Errorf("imported steps: %w", err)
-		}
-		// Convert back to []any for YAML marshaling
-		otherImportedSteps = StepsToSlice(typedOtherSteps)
-	}
-
-	// If there are main workflow steps, parse them
-	var mainSteps []any
-	if workflowData.CustomSteps != "" {
-		var mainStepsWrapper map[string]any
-		if err := yaml.Unmarshal([]byte(workflowData.CustomSteps), &mainStepsWrapper); err != nil {
-			return fmt.Errorf("custom steps YAML is not recognized, expected a 'steps:' mapping with a valid list of steps: %w", err)
-		}
-		if mainStepsVal, hasSteps := mainStepsWrapper["steps"]; hasSteps {
-			if steps, ok := mainStepsVal.([]any); ok {
-				mainSteps = steps
-				// Convert to typed steps for action pinning
-				typedMainSteps, err := SliceToSteps(mainSteps)
-				if err != nil {
-					return fmt.Errorf("main steps could not be converted to typed steps, expected each entry to be a valid step object: %w", err)
-				}
-				// Apply action pinning to main steps
-				typedMainSteps, err = applyActionPinsToTypedSteps(typedMainSteps, workflowData)
-				if err != nil {
-					return fmt.Errorf("steps: %w", err)
-				}
-				// Convert back to []any for YAML marshaling
-				mainSteps = StepsToSlice(typedMainSteps)
-			}
-		}
-	}
-
-	// Merge steps in the correct order:
-	// 1. copilot-setup-steps (at start)
-	// 2. other imported steps (after copilot-setup)
-	// 3. main frontmatter steps (last)
-	var allSteps []any
-	if len(copilotSetupSteps) > 0 || len(mainSteps) > 0 || len(otherImportedSteps) > 0 {
-		allSteps = append(allSteps, copilotSetupSteps...)
-		allSteps = append(allSteps, otherImportedSteps...)
-		allSteps = append(allSteps, mainSteps...)
-
-		// Convert back to YAML with "steps:" wrapper
-		stepsWrapper := map[string]any{"steps": allSteps}
-		stepsYAML, err := yaml.Marshal(stepsWrapper)
-		if err == nil {
-			// Remove quotes from uses values with version comments
-			workflowData.CustomSteps = unquoteUsesWithComments(string(stepsYAML))
-		}
-	}
-	return nil
+	return collected, nil
 }
 
-// processAndMergePreSteps handles the processing and merging of pre-steps with action pinning.
-// Pre-steps run at the very beginning of the agent job, before checkout and the subsequent
-// built-in steps, allowing users to mint tokens or perform other setup that must happen
-// before the repository is checked out. Imported pre-steps are merged before the main
-// workflow's pre-steps so that the main workflow can override or extend the imports.
-func (c *Compiler) processAndMergePreSteps(frontmatter map[string]any, workflowData *WorkflowData, importsResult *parser.ImportsResult) error {
-	return c.processAndMergePreStepSection(frontmatter, workflowData, "pre-steps", importsResult.MergedPreSteps, &workflowData.PreSteps)
+func (c *Compiler) prepareAgentSteps(ctx *workflowBuildContext, name string, raw any) (stepList, error) {
+	steps, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("%s YAML is not recognized, expected a valid list of GitHub Actions steps", name)
+	}
+	expanded, err := ctx.sandboxedSteps.expandSandboxedRunSteps(steps, name, ctx.workflowData, c.actionCache)
+	if err != nil {
+		return nil, err
+	}
+	typed, err := SliceToSteps(expanded)
+	if err != nil {
+		return nil, fmt.Errorf("%s could not be converted to typed steps: %w", name, err)
+	}
+	typed, err = c.applySourceActionPins(typed, ctx.workflowData)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	result := make(stepList, len(typed))
+	for i, step := range typed {
+		result[i] = agentStepFields(step)
+	}
+	if name == "post-steps" {
+		rawSteps := make([]any, len(result))
+		for i, step := range result {
+			rawSteps[i] = step
+		}
+		if err := validatePostStepsSafeOutputs(rawSteps); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
-// processAndMergePreAgentSteps handles processing and merging of pre-agent-steps with action pinning.
-// Imported pre-agent-steps are prepended so main workflow pre-agent-steps run last.
-func (c *Compiler) processAndMergePreAgentSteps(frontmatter map[string]any, workflowData *WorkflowData, importsResult *parser.ImportsResult) error {
-	return c.processAndMergePreStepSection(frontmatter, workflowData, "pre-agent-steps", importsResult.MergedPreAgentSteps, &workflowData.PreAgentSteps)
+// The readers and proxy share the decoded map shape, including nested env fields.
+func agentStepFields(step *WorkflowStep) map[string]any {
+	fields := step.ToMap()
+	if len(step.Env) > 0 {
+		env := make(map[string]any, len(step.Env))
+		for k, v := range step.Env {
+			env[k] = v
+		}
+		fields["env"] = env
+	}
+	return fields
 }
 
-// processAndMergePreStepSection pins actions and prepends imported steps to main steps.
-func (c *Compiler) processAndMergePreStepSection(frontmatter map[string]any, workflowData *WorkflowData, sectionName, importedYAML string, output *string) error {
-	workflowBuilderLog.Printf("Processing and merging %s", sectionName)
-
-	mainYAML := c.extractTopLevelYAMLSection(frontmatter, sectionName)
-
-	var importedSteps []any
-	if importedYAML != "" {
-		if err := yaml.Unmarshal([]byte(importedYAML), &importedSteps); err != nil {
-			return fmt.Errorf("imported %s YAML is not recognized, expected a valid list of GitHub Actions steps: %w", sectionName, err)
-		}
-		typedImported, err := SliceToSteps(importedSteps)
-		if err != nil {
-			return fmt.Errorf("imported %s could not be converted to typed steps, expected each entry to be a valid step object: %w", sectionName, err)
-		}
-		typedImported, err = applyActionPinsToTypedSteps(typedImported, workflowData)
-		if err != nil {
-			return fmt.Errorf("imported %s: %w", sectionName, err)
-		}
-		importedSteps = StepsToSlice(typedImported)
-	}
-
-	var mainSteps []any
-	if mainYAML != "" {
-		var mainWrapper map[string]any
-		if err := yaml.Unmarshal([]byte(mainYAML), &mainWrapper); err != nil {
-			return fmt.Errorf("%s YAML is not recognized, expected a '%s:' mapping with a valid list of steps: %w", sectionName, sectionName, err)
-		}
-		if mainVal, ok := mainWrapper[sectionName]; ok {
-			if steps, ok := mainVal.([]any); ok {
-				mainSteps = steps
-				typedMain, err := SliceToSteps(mainSteps)
-				if err != nil {
-					return fmt.Errorf("%s could not be converted to typed steps, expected each entry to be a valid step object: %w", sectionName, err)
-				}
-				typedMain, err = applyActionPinsToTypedSteps(typedMain, workflowData)
-				if err != nil {
-					return fmt.Errorf("%s: %w", sectionName, err)
-				}
-				mainSteps = StepsToSlice(typedMain)
-			}
-		}
-	}
-
-	var allSteps []any
-	if len(importedSteps) > 0 || len(mainSteps) > 0 {
-		allSteps = append(allSteps, importedSteps...)
-		allSteps = append(allSteps, mainSteps...)
-
-		stepsWrapper := map[string]any{sectionName: allSteps}
-		stepsYAML, err := yaml.Marshal(stepsWrapper)
-		if err != nil {
-			return fmt.Errorf("%s could not be marshaled to YAML: %w", sectionName, err)
-		}
-		*output = unquoteUsesWithComments(string(stepsYAML))
-	}
-	return nil
-}
-
-// processAndMergePostSteps handles the processing and merging of post-steps with action pinning.
-// Imported post-steps are appended after the main workflow's post-steps.
-func (c *Compiler) processAndMergePostSteps(frontmatter map[string]any, workflowData *WorkflowData, importsResult *parser.ImportsResult) error {
-	workflowBuilderLog.Print("Processing and merging post-steps")
-
-	mainPostStepsYAML := c.extractTopLevelYAMLSection(frontmatter, "post-steps")
-
-	// Parse imported post-steps if present (these go after the main workflow's post-steps)
-	var importedPostSteps []any
-	if importsResult.MergedPostSteps != "" {
-		if err := yaml.Unmarshal([]byte(importsResult.MergedPostSteps), &importedPostSteps); err != nil {
-			return fmt.Errorf("imported post-steps YAML is not recognized, expected a valid list of GitHub Actions steps: %w", err)
-		}
-		typedImported, err := SliceToSteps(importedPostSteps)
-		if err != nil {
-			return fmt.Errorf("imported post-steps could not be converted to typed steps, expected each entry to be a valid step object: %w", err)
-		}
-		typedImported, err = applyActionPinsToTypedSteps(typedImported, workflowData)
-		if err != nil {
-			return fmt.Errorf("imported post-steps: %w", err)
-		}
-		importedPostSteps = StepsToSlice(typedImported)
-	}
-
-	// Parse main workflow post-steps if present
-	var mainPostSteps []any
-	if mainPostStepsYAML != "" {
-		var mainWrapper map[string]any
-		if err := yaml.Unmarshal([]byte(mainPostStepsYAML), &mainWrapper); err != nil {
-			return fmt.Errorf("post-steps YAML is not recognized, expected a 'post-steps:' mapping with a valid list of steps: %w", err)
-		}
-		if mainVal, ok := mainWrapper["post-steps"]; ok {
-			if steps, ok := mainVal.([]any); ok {
-				mainPostSteps = steps
-				typedMain, err := SliceToSteps(mainPostSteps)
-				if err != nil {
-					return fmt.Errorf("post-steps could not be converted to typed steps, expected each entry to be a valid step object: %w", err)
-				}
-				typedMain, err = applyActionPinsToTypedSteps(typedMain, workflowData)
-				if err != nil {
-					return fmt.Errorf("post-steps: %w", err)
-				}
-				mainPostSteps = StepsToSlice(typedMain)
-			}
-		}
-	}
-
-	// Merge in order: main workflow's post-steps first, then imported post-steps
-	var allPostSteps []any
-	if len(mainPostSteps) > 0 || len(importedPostSteps) > 0 {
-		allPostSteps = append(allPostSteps, mainPostSteps...)
-		allPostSteps = append(allPostSteps, importedPostSteps...)
-		if err := validatePostStepsSafeOutputs(allPostSteps); err != nil {
-			return err
-		}
-
-		stepsWrapper := map[string]any{"post-steps": allPostSteps}
-		stepsYAML, err := yaml.Marshal(stepsWrapper)
-		if err == nil {
-			workflowData.PostSteps = unquoteUsesWithComments(string(stepsYAML))
-		}
-	}
-	return nil
-}
-
-// frontmatterHasTrigger reports whether the given "on:" frontmatter value contains
-// the specified trigger name. It handles all three YAML "on:" forms:
-//   - string scalar:  on: pull_request_target
-//   - sequence:       on: [pull_request_target, push]
-//   - mapping:        on:\n  pull_request_target:\n    types: [closed]
-func frontmatterHasTrigger(onVal any, trigger string) bool {
-	switch v := onVal.(type) {
-	case string:
-		return v == trigger
+// The main file's section used to lose its final line break before decoding.
+// Only a terminal literal, not a quoted scalar or an imported step, was affected.
+func mainStepFields(raw any) any {
+	switch v := raw.(type) {
 	case []any:
-		for _, item := range v {
-			if s, ok := item.(string); ok && s == trigger {
-				return true
-			}
+		if len(v) > 0 {
+			list := slices.Clone(v)
+			list[len(v)-1] = mainStepFields(v[len(v)-1])
+			return list
 		}
 	case map[string]any:
-		_, ok := v[trigger]
-		return ok
+		if len(v) > 0 {
+			fields := maps.Clone(v)
+			last := slices.Max(slices.Collect(maps.Keys(v)))
+			fields[last] = mainStepFields(v[last])
+			return fields
+		}
+	case string:
+		if !model.NeedsScalarWhitespaceProtection(v) {
+			return strings.TrimSuffix(v, "\n")
+		}
 	}
-	return false
+	return raw
+}
+
+func (c *Compiler) mergeAgentSection(ctx *workflowBuildContext, name string, target *stepList) error {
+	imports := ctx.engineSetup.importsResult
+	var imported stepList
+	add := func(path string, raw any) error {
+		steps, err := c.prepareAgentSteps(ctx, name, raw)
+		if err != nil {
+			return fmt.Errorf("imported %w in %q", err, path)
+		}
+		if imported == nil {
+			imported = steps
+		} else {
+			imported = append(imported, steps...)
+		}
+		return nil
+	}
+	if imports != nil {
+		if name == "steps" {
+			for _, source := range imports.YAMLWorkflowImports {
+				if source.IsCopilotSetupSteps && source.SetupSteps != nil {
+					if err := add(source.Path, source.SetupSteps); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		// Pre-steps use breadth-first order; other sections use dependency order.
+		sources := imports.Frontmatters
+		if name != "pre-steps" {
+			sources = imports.FrontmattersInDependencyOrder()
+		}
+		for _, source := range sources {
+			if raw := source.Frontmatter[name]; raw != nil {
+				if err := add(source.Path, raw); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	var main stepList
+	if raw, exists := ctx.frontmatter.Frontmatter[name]; exists {
+		var err error
+		main, err = c.prepareAgentSteps(ctx, name, mainStepFields(raw))
+		if err != nil {
+			return err
+		}
+	}
+	if main == nil && imported == nil {
+		return nil
+	}
+	first, last := imported, main
+	if name == "post-steps" {
+		first, last = main, imported
+	}
+	if first == nil {
+		first = last
+	} else {
+		first = append(first, last...)
+	}
+	*target = first
+	return nil
+}
+
+func (c *Compiler) processAndMergeSteps(ctx *workflowBuildContext) error {
+	return c.mergeAgentSection(ctx, "steps", &ctx.workflowData.Steps)
+}
+
+func (c *Compiler) processAndMergePreSteps(ctx *workflowBuildContext) error {
+	return c.mergeAgentSection(ctx, "pre-steps", &ctx.workflowData.PreSteps)
+}
+
+func (c *Compiler) processAndMergePostSteps(ctx *workflowBuildContext) error {
+	return c.mergeAgentSection(ctx, "post-steps", &ctx.workflowData.PostSteps)
+}
+
+func (c *Compiler) processAndMergePreAgentSteps(ctx *workflowBuildContext) error {
+	workflowData := ctx.workflowData
+	for id, prereqs := range workflowData.EnginePrerequisites {
+		var steps []any
+		if prereqs.PreAgentSteps != "" {
+			if err := yaml.Unmarshal([]byte(prereqs.PreAgentSteps), &steps); err != nil {
+				return fmt.Errorf("engine %q prerequisites: invalid pre-agent-steps: %w", id, err)
+			}
+			if err := validateNoSandboxedRunSteps("engine "+id+" prerequisites pre-agent-steps", steps); err != nil {
+				return err
+			}
+		}
+		pinned, err := c.prepareAgentSteps(ctx, "pre-agent-steps", steps)
+		if err != nil {
+			return fmt.Errorf("engine %q prerequisites: %w", id, err)
+		}
+		prereqs.PreAgentSteps, err = renderStepSection("pre-agent-steps", pinned)
+		if err != nil {
+			return err
+		}
+		workflowData.EnginePrerequisites[id] = prereqs
+	}
+	return c.mergeAgentSection(ctx, "pre-agent-steps", &workflowData.PreAgentSteps)
 }

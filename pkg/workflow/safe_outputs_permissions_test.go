@@ -3,13 +3,13 @@
 package workflow
 
 import (
-	"maps"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -599,7 +599,7 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			permissions := ComputePermissionsForSafeOutputs(tt.safeOutputs)
+			permissions := safeoutputs.ComputePermissionsForSafeOutputs(tt.safeOutputs)
 			require.NotNil(t, permissions, "Permissions should not be nil")
 
 			// Check that all expected permissions are present
@@ -610,7 +610,7 @@ func TestComputePermissionsForSafeOutputs(t *testing.T) {
 			}
 
 			// Check that no unexpected permissions are present
-			for scope := range permissions.permissions {
+			for scope := range permissions.Permissions {
 				_, expected := tt.expected[scope]
 				assert.True(t, expected, "Unexpected permission scope: %s", scope)
 			}
@@ -657,8 +657,8 @@ func TestCompileMergePullRequestCheckPermissions(t *testing.T) {
 					assert.NotContains(t, step, "permission-checks: write")
 				}
 				if app == "per-handler" {
-					appPermissions := computePermissionsForSafeOutputs(data.SafeOutputs, true)
-					assert.NotContains(t, appPermissions.permissions, PermissionChecks)
+					appPermissions := safeoutputs.PermissionsForTarget(data.SafeOutputs, true)
+					assert.NotContains(t, appPermissions.Permissions, PermissionChecks)
 				}
 			})
 		}
@@ -681,10 +681,10 @@ func TestComputePermissionsForSafeOutputsExcludesPerHandlerAppsFromGlobalAppToke
 		},
 	}
 
-	perms := computePermissionsForSafeOutputs(safeOutputs, true)
+	perms := safeoutputs.PermissionsForTarget(safeOutputs, true)
 	require.NotNil(t, perms)
-	assert.Equal(t, PermissionWrite, perms.permissions[PermissionActions])
-	assert.Equal(t, PermissionRead, perms.permissions[PermissionIssues])
+	assert.Equal(t, PermissionWrite, perms.Permissions[PermissionActions])
+	assert.Equal(t, PermissionRead, perms.Permissions[PermissionIssues])
 }
 
 func TestComputePermissionsForSafeOutputsExcludesHandlerTokensFromGlobalAppToken(t *testing.T) {
@@ -699,13 +699,13 @@ func TestComputePermissionsForSafeOutputsExcludesHandlerTokensFromGlobalAppToken
 		},
 	}
 
-	appPermissions := computePermissionsForSafeOutputs(safeOutputs, true)
+	appPermissions := safeoutputs.PermissionsForTarget(safeOutputs, true)
 	require.NotNil(t, appPermissions)
-	assert.NotContains(t, appPermissions.permissions, PermissionActions)
+	assert.NotContains(t, appPermissions.Permissions, PermissionActions)
 
-	jobPermissions := computePermissionsForSafeOutputs(safeOutputs, false)
+	jobPermissions := safeoutputs.PermissionsForTarget(safeOutputs, false)
 	require.NotNil(t, jobPermissions)
-	assert.Equal(t, PermissionWrite, jobPermissions.permissions[PermissionActions])
+	assert.Equal(t, PermissionWrite, jobPermissions.Permissions[PermissionActions])
 }
 
 func TestComputePermissionsForSafeOutputsDispatchRepositoryAppSplit(t *testing.T) {
@@ -727,9 +727,9 @@ func TestComputePermissionsForSafeOutputsDispatchRepositoryAppSplit(t *testing.T
 		},
 	}
 
-	perms := computePermissionsForSafeOutputs(safeOutputs, true)
+	perms := safeoutputs.PermissionsForTarget(safeOutputs, true)
 	require.NotNil(t, perms)
-	assert.Equal(t, PermissionWrite, perms.permissions[PermissionContents])
+	assert.Equal(t, PermissionWrite, perms.Permissions[PermissionContents])
 }
 
 func TestComputePermissionsForSafeOutputsDispatchRepositoryGitHubTokenSplit(t *testing.T) {
@@ -749,12 +749,12 @@ func TestComputePermissionsForSafeOutputsDispatchRepositoryGitHubTokenSplit(t *t
 	// A per-tool github-token override means the handler authenticates with its own
 	// credential at runtime (dispatch_repository.cjs), so it must not also contribute
 	// contents: write to the global safe-outputs App mint.
-	appPermissions := computeDispatchRepositoryPermissions(safeOutputs, true)
+	appPermissions := safeoutputs.DispatchPermissions(safeOutputs, safeoutputs.SharedApp)
 	assert.Nil(t, appPermissions)
 
-	jobPermissions := computeDispatchRepositoryPermissions(safeOutputs, false)
+	jobPermissions := safeoutputs.DispatchPermissions(safeOutputs, safeoutputs.Job)
 	require.NotNil(t, jobPermissions)
-	assert.Equal(t, PermissionWrite, jobPermissions.permissions[PermissionContents])
+	assert.Equal(t, PermissionWrite, jobPermissions.Permissions[PermissionContents])
 }
 
 func TestComputePermissionsForSafeOutputsDispatchRepositoryMixedGitHubTokenConfig(t *testing.T) {
@@ -776,13 +776,13 @@ func TestComputePermissionsForSafeOutputsDispatchRepositoryMixedGitHubTokenConfi
 		},
 	}
 
-	appPermissions := computeDispatchRepositoryPermissions(safeOutputs, true)
+	appPermissions := safeoutputs.DispatchPermissions(safeOutputs, safeoutputs.SharedApp)
 	require.NotNil(t, appPermissions)
-	assert.Equal(t, PermissionWrite, appPermissions.permissions[PermissionContents])
+	assert.Equal(t, PermissionWrite, appPermissions.Permissions[PermissionContents])
 
-	jobPermissions := computeDispatchRepositoryPermissions(safeOutputs, false)
+	jobPermissions := safeoutputs.DispatchPermissions(safeOutputs, safeoutputs.Job)
 	require.NotNil(t, jobPermissions)
-	assert.Equal(t, PermissionWrite, jobPermissions.permissions[PermissionContents])
+	assert.Equal(t, PermissionWrite, jobPermissions.Permissions[PermissionContents])
 }
 
 func TestComputePermissionsForSafeOutputsExcludesParsedPerHandlerApps(t *testing.T) {
@@ -817,13 +817,13 @@ Test workflow.
 
 	workflowData, err := compiler.ParseWorkflowFile(testFile)
 	require.NoError(t, err)
-	require.NotNil(t, getHandlerGitHubApp(workflowData.SafeOutputs, "AddComments"))
+	require.NotNil(t, safeoutputs.GetHandlerGitHubApp(workflowData.SafeOutputs, "AddComments"))
 
-	perms := computePermissionsForSafeOutputs(workflowData.SafeOutputs, true)
+	perms := safeoutputs.PermissionsForTarget(workflowData.SafeOutputs, true)
 	require.NotNil(t, perms)
-	assert.Equal(t, PermissionRead, perms.permissions[PermissionIssues])
-	assert.NotContains(t, perms.permissions, PermissionPullRequests)
-	assert.Equal(t, PermissionWrite, perms.permissions[PermissionContents])
+	assert.Equal(t, PermissionRead, perms.Permissions[PermissionIssues])
+	assert.NotContains(t, perms.Permissions, PermissionPullRequests)
+	assert.Equal(t, PermissionWrite, perms.Permissions[PermissionContents])
 }
 
 func TestMentionResolutionPermissionsIncludeIssuesReadForPullRequestOnlyComments(t *testing.T) {
@@ -834,14 +834,14 @@ func TestMentionResolutionPermissionsIncludeIssuesReadForPullRequestOnlyComments
 		Mentions:    &MentionsConfig{AllowedTeams: []string{"my-org/my-team"}},
 	}
 
-	jobPermissions := computePermissionsForSafeOutputs(safeOutputs, true)
-	require.Equal(t, PermissionRead, jobPermissions.permissions[PermissionIssues])
-	assert.Equal(t, PermissionWrite, jobPermissions.permissions[PermissionPullRequests])
+	jobPermissions := safeoutputs.PermissionsForTarget(safeOutputs, true)
+	require.Equal(t, PermissionRead, jobPermissions.Permissions[PermissionIssues])
+	assert.Equal(t, PermissionWrite, jobPermissions.Permissions[PermissionPullRequests])
 
 	mentionTokenPermissions := buildMentionResolutionPermissions(safeOutputs)
-	assert.Equal(t, PermissionRead, mentionTokenPermissions.permissions[PermissionIssues])
-	assert.Equal(t, PermissionRead, mentionTokenPermissions.permissions[PermissionPullRequests])
-	assert.Equal(t, PermissionRead, mentionTokenPermissions.permissions[PermissionMembers])
+	assert.Equal(t, PermissionRead, mentionTokenPermissions.Permissions[PermissionIssues])
+	assert.Equal(t, PermissionRead, mentionTokenPermissions.Permissions[PermissionPullRequests])
+	assert.Equal(t, PermissionRead, mentionTokenPermissions.Permissions[PermissionMembers])
 }
 
 func TestBuildPreambleTokenStepsExcludesParsedPerHandlerApps(t *testing.T) {
@@ -877,7 +877,7 @@ Test workflow.
 	workflowData, err := compiler.ParseWorkflowFile(testFile)
 	require.NoError(t, err)
 
-	steps := compiler.buildPreambleTokenSteps(workflowData, map[string]string{})
+	steps := compiler.standaloneSteps().buildPreambleTokenSteps(workflowData, map[string]string{})
 	joined := strings.Join(steps, "")
 	assert.Contains(t, joined, "permission-contents: write")
 	assert.NotContains(t, joined, "permission-issues: write")
@@ -932,7 +932,7 @@ Test workflow.
 	assert.NotContains(t, globalStep, "permission-issues: write")
 	assert.NotContains(t, globalStep, "permission-pull-requests: write")
 
-	steps := compiler.buildPreambleTokenSteps(workflowData, map[string]string{})
+	steps := compiler.standaloneSteps().buildPreambleTokenSteps(workflowData, map[string]string{})
 	joined := strings.Join(steps, "")
 	assert.Contains(t, joined, "permission-contents: write")
 	assert.NotContains(t, joined, "permission-issues: write")
@@ -974,12 +974,29 @@ func TestComputePermissionsForSafeOutputs_NoOpAndMissingTool(t *testing.T) {
 		},
 	}
 
-	permissions := ComputePermissionsForSafeOutputs(safeOutputs)
+	permissions := safeoutputs.ComputePermissionsForSafeOutputs(safeOutputs)
 	require.NotNil(t, permissions, "Permissions should not be nil")
 
 	// NoOp and MissingTool alone don't require any permissions
 	// The conclusion job will handle commenting through add-comment if configured
-	assert.Empty(t, permissions.permissions, "NoOp and MissingTool alone should not add permissions")
+	assert.Empty(t, permissions.Permissions, "NoOp and MissingTool alone should not add permissions")
+}
+
+func TestComputePermissionsForSafeOutputsBrokeredGrant(t *testing.T) {
+	config := safeoutputs.SafeOutputsConfigFromKeys([]string{"create-issue"})
+	config.TokenBroker = true
+	require.True(t, safeoutputs.ComputePermissionsForSafeOutputs(config).IsExplicitEmpty())
+	config.CreateIssues.GitHubToken = "${{ github.token }}"
+	require.Equal(t, PermissionWrite, safeoutputs.ComputePermissionsForSafeOutputs(config).Permissions[PermissionIssues])
+	require.True(t, safeoutputs.PermissionsForTarget(config, true).IsExplicitEmpty())
+
+	config.CreateIssues.GitHubToken = ""
+	config.CreateIssues.GitHubApp = &GitHubAppConfig{AppID: "publisher"}
+	require.True(t, safeoutputs.ComputePermissionsForSafeOutputs(config).IsExplicitEmpty())
+	require.True(t, safeoutputs.PermissionsForTarget(config, true).IsExplicitEmpty())
+	grants := slices.Collect(safeoutputs.HandlerGrants(config, safeoutputs.HandlerApp))
+	require.Len(t, grants, 1)
+	require.Equal(t, PermissionWrite, grants[0].Permissions.Permissions[PermissionIssues])
 }
 
 func TestStepsRequireIDToken(t *testing.T) {
@@ -1068,7 +1085,7 @@ func TestStepsRequireIDToken(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := stepsRequireIDToken(tt.steps)
+			result := safeoutputs.StepsRequireIDToken(tt.steps)
 			assert.Equal(t, tt.expected, result, "stepsRequireIDToken result")
 		})
 	}
@@ -1142,7 +1159,7 @@ func TestComputePermissionsForSafeOutputs_IDToken(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			permissions := ComputePermissionsForSafeOutputs(tt.safeOutputs)
+			permissions := safeoutputs.ComputePermissionsForSafeOutputs(tt.safeOutputs)
 			require.NotNil(t, permissions, "Permissions should not be nil")
 
 			level, exists := permissions.Get(PermissionIdToken)
@@ -1203,7 +1220,7 @@ func TestComputePermissionsForSafeOutputs_Checkout(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			permissions := ComputePermissionsForSafeOutputs(tt.safeOutputs)
+			permissions := safeoutputs.ComputePermissionsForSafeOutputs(tt.safeOutputs)
 			require.NotNil(t, permissions, "Permissions should not be nil")
 
 			level, exists := permissions.Get(PermissionContents)
@@ -1229,7 +1246,7 @@ func TestComputePermissionsForSafeOutputs_CheckoutDoesNotDowngradeContentsWrite(
 			},
 		},
 	}
-	permissions := ComputePermissionsForSafeOutputs(safeOutputs)
+	permissions := safeoutputs.ComputePermissionsForSafeOutputs(safeOutputs)
 	require.NotNil(t, permissions)
 
 	level, exists := permissions.Get(PermissionContents)
@@ -1244,31 +1261,51 @@ func TestComputePermissionsForSafeOutputs_Staged(t *testing.T) {
 		expected    map[PermissionScope]PermissionLevel
 	}{
 		{
-			name: "global staged=true - only discussion lookup permissions",
+			name: "global staged=true - issue status and discussion lookup permissions",
 			safeOutputs: &SafeOutputsConfig{
 				Staged:            templatableBoolPtr("true"),
 				CreateIssues:      &CreateIssuesConfig{},
 				CreateDiscussions: &CreateDiscussionsConfig{},
 				AddLabels:         &AddLabelsConfig{},
 			},
-			expected: map[PermissionScope]PermissionLevel{PermissionDiscussions: PermissionRead},
+			expected: map[PermissionScope]PermissionLevel{
+				PermissionIssues:      PermissionRead,
+				PermissionDiscussions: PermissionRead,
+			},
 		},
 		{
-			name: "per-handler staged=true - staged handler contributes no permissions",
+			name: "global staged create-issue grants status discovery read permission",
+			safeOutputs: &SafeOutputsConfig{
+				Staged:       templatableBoolPtr("true"),
+				CreateIssues: &CreateIssuesConfig{},
+			},
+			expected: map[PermissionScope]PermissionLevel{PermissionIssues: PermissionRead},
+		},
+		{
+			name: "per-handler staged create-issue grants status discovery read permission",
+			safeOutputs: &SafeOutputsConfig{
+				CreateIssues: &CreateIssuesConfig{
+					BaseSafeOutputConfig: BaseSafeOutputConfig{Staged: templatableBoolPtr("true")},
+				},
+			},
+			expected: map[PermissionScope]PermissionLevel{PermissionIssues: PermissionRead},
+		},
+		{
+			name: "per-handler staged=true - create-issue status discovery read is preserved",
 			safeOutputs: &SafeOutputsConfig{
 				CreateIssues: &CreateIssuesConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{Staged: templatableBoolPtr("true")},
 				},
 				AddLabels: &AddLabelsConfig{},
 			},
-			// create-issue is staged so it contributes nothing; add-labels is not staged
+			// Staged create-issue needs read access for agent-supplied planning status discovery; add-labels supplies write access.
 			expected: map[PermissionScope]PermissionLevel{
 				PermissionIssues:       PermissionWrite,
 				PermissionPullRequests: PermissionWrite,
 			},
 		},
 		{
-			name: "all handlers per-handler staged - only discussion lookup permissions",
+			name: "all handlers per-handler staged - issue status and discussion lookup permissions",
 			safeOutputs: &SafeOutputsConfig{
 				CreateIssues: &CreateIssuesConfig{
 					BaseSafeOutputConfig: BaseSafeOutputConfig{Staged: templatableBoolPtr("true")},
@@ -1277,7 +1314,10 @@ func TestComputePermissionsForSafeOutputs_Staged(t *testing.T) {
 					BaseSafeOutputConfig: BaseSafeOutputConfig{Staged: templatableBoolPtr("true")},
 				},
 			},
-			expected: map[PermissionScope]PermissionLevel{PermissionDiscussions: PermissionRead},
+			expected: map[PermissionScope]PermissionLevel{
+				PermissionIssues:      PermissionRead,
+				PermissionDiscussions: PermissionRead,
+			},
 		},
 		{
 			name: "global staged=true overrides per-handler staged=false",
@@ -1338,7 +1378,7 @@ func TestComputePermissionsForSafeOutputs_Staged(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			permissions := ComputePermissionsForSafeOutputs(tt.safeOutputs)
+			permissions := safeoutputs.ComputePermissionsForSafeOutputs(tt.safeOutputs)
 			require.NotNil(t, permissions, "Permissions should not be nil")
 
 			// Check that all expected permissions are present
@@ -1349,102 +1389,11 @@ func TestComputePermissionsForSafeOutputs_Staged(t *testing.T) {
 			}
 
 			// Check that no unexpected permissions are present
-			for scope := range permissions.permissions {
+			for scope := range permissions.Permissions {
 				_, expected := tt.expected[scope]
 				assert.True(t, expected, "Unexpected permission scope: %s", scope)
 			}
 		})
-	}
-}
-
-func TestComputePermissionsForSafeOutputs_StagedReads(t *testing.T) {
-	handlers := []struct {
-		key         string
-		unfiltered  map[PermissionScope]PermissionLevel
-		filterScope PermissionScope
-	}{
-		{key: "add-labels", filterScope: PermissionIssues},
-		{key: "remove-labels", filterScope: PermissionIssues},
-		{key: "update-issue", filterScope: PermissionIssues},
-		{key: "update-pull-request", filterScope: PermissionIssues},
-		{key: "assign-to-agent", filterScope: PermissionIssues},
-		{key: "assign-to-user", filterScope: PermissionIssues},
-		{key: "unassign-from-user", filterScope: PermissionIssues},
-		{key: "assign-milestone", unfiltered: map[PermissionScope]PermissionLevel{PermissionIssues: PermissionRead}},
-		{key: "add-reviewer", filterScope: PermissionIssues},
-		{key: "create-pull-request-review-comment", unfiltered: map[PermissionScope]PermissionLevel{PermissionPullRequests: PermissionRead}, filterScope: PermissionIssues},
-		{key: "reply-to-pull-request-review-comment", filterScope: PermissionIssues},
-		{key: "dismiss-pull-request-review", filterScope: PermissionIssues},
-		{key: "submit-pull-request-review", unfiltered: map[PermissionScope]PermissionLevel{PermissionPullRequests: PermissionRead}, filterScope: PermissionIssues},
-		{key: "set-issue-type", filterScope: PermissionIssues},
-		{key: "set-issue-field", filterScope: PermissionIssues},
-		{key: "close-issue", unfiltered: map[PermissionScope]PermissionLevel{PermissionIssues: PermissionRead}},
-		{key: "link-sub-issue", unfiltered: map[PermissionScope]PermissionLevel{PermissionIssues: PermissionRead}},
-		{key: "replace-label", unfiltered: map[PermissionScope]PermissionLevel{PermissionIssues: PermissionRead}},
-		{key: "close-pull-request", unfiltered: map[PermissionScope]PermissionLevel{PermissionPullRequests: PermissionRead}},
-		{key: "close-discussion", unfiltered: map[PermissionScope]PermissionLevel{PermissionDiscussions: PermissionRead}},
-		{key: "create-discussion", unfiltered: map[PermissionScope]PermissionLevel{PermissionDiscussions: PermissionRead}},
-		{key: "create-project-status-update", unfiltered: map[PermissionScope]PermissionLevel{PermissionOrganizationProj: PermissionRead}},
-		{key: "add-comment", unfiltered: map[PermissionScope]PermissionLevel{PermissionIssues: PermissionRead}, filterScope: PermissionIssues},
-		{key: "hide-comment", unfiltered: map[PermissionScope]PermissionLevel{PermissionIssues: PermissionRead, PermissionPullRequests: PermissionRead}},
-		{key: "resolve-pull-request-review-thread", unfiltered: map[PermissionScope]PermissionLevel{PermissionPullRequests: PermissionRead}, filterScope: PermissionIssues},
-		{key: "mark-pull-request-as-ready-for-review", unfiltered: map[PermissionScope]PermissionLevel{PermissionPullRequests: PermissionRead}, filterScope: PermissionIssues},
-		{key: "merge-pull-request", unfiltered: map[PermissionScope]PermissionLevel{
-			PermissionPullRequests: PermissionRead, PermissionContents: PermissionRead, PermissionChecks: PermissionRead, PermissionAdministration: PermissionRead,
-		}},
-	}
-	filters := []struct {
-		name   string
-		config map[string]any
-	}{
-		{name: "no filters", config: map[string]any{}},
-		{name: "required labels", config: map[string]any{"required-labels": []any{"needs-triage"}}},
-		{name: "required title prefix", config: map[string]any{"required-title-prefix": "[triage]"}},
-	}
-	for _, handler := range handlers {
-		for _, filter := range filters {
-			for _, globalStaged := range []bool{true, false} {
-				staging := "per-handler staged"
-				if globalStaged {
-					staging = "globally staged"
-				}
-				t.Run(handler.key+"/"+filter.name+"/"+staging, func(t *testing.T) {
-					safeOutputs := SafeOutputsConfigFromKeys([]string{handler.key})
-					descriptor, ok := getSafeOutputHandlerByKey(handler.key)
-					require.True(t, ok)
-					field, ok := safeOutputPointerFieldValue(safeOutputs, descriptor.StructField)
-					require.True(t, ok)
-					if globalStaged {
-						safeOutputs.Staged = templatableBoolPtr("true")
-					} else {
-						field.Elem().FieldByName("Staged").Set(reflect.ValueOf(templatableBoolPtr("true")))
-					}
-					filterConfigured := false
-					if labels := field.Elem().FieldByName("RequiredLabels"); labels.IsValid() && filter.config["required-labels"] != nil {
-						labels.Set(reflect.ValueOf([]string{"needs-triage"}))
-						filterConfigured = true
-					}
-					if title := field.Elem().FieldByName("RequiredTitlePrefix"); title.IsValid() && filter.config["required-title-prefix"] != nil {
-						title.SetString("[triage]")
-						filterConfigured = true
-					}
-					expected := map[PermissionScope]PermissionLevel{}
-					maps.Copy(expected, handler.unfiltered)
-					if filterConfigured && handler.filterScope != "" {
-						expected[handler.filterScope] = PermissionRead
-					}
-					permissions := ComputePermissionsForSafeOutputs(safeOutputs)
-					assert.Equal(t, expected, permissions.permissions)
-					appPermissions := computeSafeOutputHandlerPermissions(safeOutputs, descriptor)
-					if len(expected) == 0 {
-						assert.Nil(t, appPermissions)
-					} else {
-						require.NotNil(t, appPermissions)
-						assert.Equal(t, expected, appPermissions.permissions)
-					}
-				})
-			}
-		}
 	}
 }
 
@@ -1457,32 +1406,7 @@ func TestComputePermissionsForSafeOutputs_StagedReadsPreserveWrite(t *testing.T)
 		},
 	}
 	assert.Equal(t, map[PermissionScope]PermissionLevel{PermissionIssues: PermissionWrite},
-		ComputePermissionsForSafeOutputs(safeOutputs).permissions)
-}
-
-func TestComputePermissionsForSafeOutputs_StagedAddCommentDiscussionOnly(t *testing.T) {
-	for _, globalStaged := range []bool{true, false} {
-		safeOutputs := &SafeOutputsConfig{
-			AddComments: &AddCommentsConfig{
-				SafeOutputFilterConfig: SafeOutputFilterConfig{
-					RequiredLabels:      []string{"needs-triage"},
-					RequiredTitlePrefix: "[triage]",
-				},
-				Issues:       ptrBool(false),
-				PullRequests: ptrBool(false),
-				Discussions:  ptrBool(true),
-			},
-		}
-		if globalStaged {
-			safeOutputs.Staged = templatableBoolPtr("true")
-		} else {
-			safeOutputs.AddComments.Staged = templatableBoolPtr("true")
-		}
-		assert.Empty(t, ComputePermissionsForSafeOutputs(safeOutputs).permissions)
-		handler, ok := getSafeOutputHandlerByKey("add-comment")
-		require.True(t, ok)
-		assert.Nil(t, computeSafeOutputHandlerPermissions(safeOutputs, handler))
-	}
+		safeoutputs.ComputePermissionsForSafeOutputs(safeOutputs).Permissions)
 }
 
 func TestCompileStagedHandlerReadPermissions(t *testing.T) {
@@ -1493,6 +1417,8 @@ func TestCompileStagedHandlerReadPermissions(t *testing.T) {
 	}{
 		{key: "remove-labels", config: "    allowed: [needs-triage]\n    required-labels: [needs-triage]\n", scopes: []PermissionScope{PermissionIssues}},
 		{key: "set-issue-type", config: "    required-labels: [needs-triage]\n    required-title-prefix: '[triage]'\n", scopes: []PermissionScope{PermissionIssues}},
+		{key: "set-issue-status", config: "    required-labels: [needs-triage]\n    required-title-prefix: '[triage]'\n", scopes: []PermissionScope{PermissionIssues}},
+		{key: "set-issue-status", scopes: []PermissionScope{PermissionIssues}},
 		{key: "add-comment", config: "    required-labels: [needs-triage]\n", scopes: []PermissionScope{PermissionIssues}},
 		{key: "create-discussion", config: "    category: General\n", scopes: []PermissionScope{PermissionDiscussions}},
 		{key: "create-project-status-update", config: "    project: https://github.com/orgs/test-org/projects/1\n", scopes: []PermissionScope{PermissionOrganizationProj}},
@@ -1533,9 +1459,7 @@ func TestCompileStagedHandlerReadPermissions(t *testing.T) {
 					data, err := compiler.ParseWorkflowFile(testFile)
 					require.NoError(t, err)
 					if app == "per-handler" {
-						descriptor, ok := getSafeOutputHandlerByKey(handler.key)
-						require.True(t, ok)
-						require.NotNil(t, getHandlerGitHubApp(data.SafeOutputs, descriptor.StructField))
+						require.True(t, safeoutputs.HasSafeOutputType(data.SafeOutputs, handler.key))
 					}
 					compiled, _, _, err := compiler.generateYAML(data, testFile)
 					require.NoError(t, err)
@@ -1596,7 +1520,7 @@ func TestComputePermissionsForSafeOutputs_StagedYAMLRendering(t *testing.T) {
 				CreateIssues: &CreateIssuesConfig{},
 				AddLabels:    &AddLabelsConfig{},
 			},
-			expectedRendered: "permissions: {}",
+			expectedRendered: "permissions:\n      issues: read",
 		},
 		{
 			name: "all per-handler staged - renders permissions: {}",
@@ -1604,7 +1528,7 @@ func TestComputePermissionsForSafeOutputs_StagedYAMLRendering(t *testing.T) {
 				CreateIssues: &CreateIssuesConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Staged: templatableBoolPtr("true")}},
 				AddLabels:    &AddLabelsConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{Staged: templatableBoolPtr("true")}},
 			},
-			expectedRendered: "permissions: {}",
+			expectedRendered: "permissions:\n      issues: read",
 		},
 		{
 			name: "staged PR handlers - renders permissions: {}",
@@ -1618,7 +1542,7 @@ func TestComputePermissionsForSafeOutputs_StagedYAMLRendering(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			permissions := ComputePermissionsForSafeOutputs(tt.safeOutputs)
+			permissions := safeoutputs.ComputePermissionsForSafeOutputs(tt.safeOutputs)
 			require.NotNil(t, permissions, "Permissions should not be nil")
 			rendered := permissions.RenderToYAML()
 			assert.Equal(t, tt.expectedRendered, rendered, "Fully-staged safe-outputs must render explicit empty permissions block")

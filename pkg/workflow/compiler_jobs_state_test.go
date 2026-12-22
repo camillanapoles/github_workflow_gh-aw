@@ -11,6 +11,9 @@ import (
 
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/evals"
+	"github.com/github/gh-aw/pkg/workflow/feature/experiments"
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -23,24 +26,25 @@ import (
 // always() and buildDetectionPassedCondition() (accepting 'success' or 'skipped') when
 // detection is expression-controlled, so the job still runs when detection is skipped at runtime.
 func TestPushRepoMemoryJobConditionalDetection(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
 
 	expr := "${{ inputs.enable-threat-detection }}"
 	data := &WorkflowData{
-		Name:   "Test Workflow",
-		AI:     "copilot",
-		RunsOn: "runs-on: ubuntu-latest",
-		RepoMemoryConfig: &RepoMemoryConfig{
-			Memories: []RepoMemoryEntry{
-				{ID: "default"},
-			},
-		},
+		DisplayName: "Test Workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
+		RunsOn:      "runs-on: ubuntu-latest",
 		SafeOutputs: &SafeOutputsConfig{
 			CreateIssues: &CreateIssuesConfig{TitlePrefix: "[bot] "},
 			ThreatDetection: &ThreatDetectionConfig{
 				EnabledExpr: &expr,
 			},
+		},
+		Tools: &ToolsConfig{
+			Memory: memory.Config{Repo: &RepoMemoryConfig{
+				Memories: []RepoMemoryEntry{
+					{ID: "default"},
+				},
+			}},
 		},
 	}
 
@@ -76,24 +80,25 @@ func TestPushRepoMemoryJobConditionalDetection(t *testing.T) {
 // but requires detection success (not skipped) when detection is expression-controlled.
 // Detection always runs when the agent ran (even for noop), so 'success' is sufficient.
 func TestUpdateCacheMemoryJobConditionalDetection(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
 
 	expr := "${{ inputs.enable-threat-detection }}"
 	data := &WorkflowData{
-		Name:   "Test Workflow",
-		AI:     "copilot",
-		RunsOn: "runs-on: ubuntu-latest",
-		CacheMemoryConfig: &CacheMemoryConfig{
-			Caches: []CacheMemoryEntry{
-				{ID: "default"},
-			},
-		},
+		DisplayName: "Test Workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
+		RunsOn:      "runs-on: ubuntu-latest",
 		SafeOutputs: &SafeOutputsConfig{
 			CreateIssues: &CreateIssuesConfig{TitlePrefix: "[bot] "},
 			ThreatDetection: &ThreatDetectionConfig{
 				EnabledExpr: &expr,
 			},
+		},
+		Tools: &ToolsConfig{
+			Memory: memory.Config{Cache: &CacheMemoryConfig{
+				Caches: []CacheMemoryEntry{
+					{ID: "default"},
+				},
+			}},
 		},
 	}
 
@@ -131,17 +136,16 @@ func TestUpdateCacheMemoryJobConditionalDetection(t *testing.T) {
 // TestBuildPushExperimentsStateJob_RepoStorage verifies that buildPushExperimentsStateJob
 // creates the push_experiments_state job when experiments are configured with repo storage.
 func TestBuildPushExperimentsStateJob_RepoStorage(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
 
 	data := &WorkflowData{
-		Name:               "Test Workflow",
-		WorkflowID:         "my-workflow",
-		AI:                 "copilot",
-		RunsOn:             "runs-on: ubuntu-latest",
-		ExperimentsStorage: ExperimentsStorageRepo,
-		Experiments: map[string][]string{
-			"prompt_style": {"concise", "detailed"},
+		DisplayName: "Test Workflow",
+		WorkflowID:  "my-workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
+		RunsOn:      "runs-on: ubuntu-latest",
+		Experiments: experiments.Config{
+			Storage:     experiments.StorageRepo,
+			Experiments: map[string]*ExperimentConfig{"prompt_style": {Variants: []string{"concise", "detailed"}}},
 		},
 	}
 
@@ -151,11 +155,11 @@ func TestBuildPushExperimentsStateJob_RepoStorage(t *testing.T) {
 
 	assert.Equal(t, "push_experiments_state", job.Name, "job name should be push_experiments_state")
 	assert.Contains(t, job.If, "always()", "job condition should use always()")
-	assert.Contains(t, job.Permissions, "contents: write", "job should have contents: write permission")
+	assert.Contains(t, job.Permissions.RenderToYAML(), "contents: write", "job should have contents: write permission")
 	assert.Contains(t, job.Needs, string(constants.ActivationJobName), "job should depend on activation job")
 
 	// Branch name should use sanitized workflow ID
-	stepsYAML := strings.Join(job.Steps, "\n")
+	stepsYAML := strings.Join(job.stepFragments(), "\n")
 	assert.Contains(t, stepsYAML, "experiments/myworkflow", "steps should reference sanitized branch name")
 	assert.Contains(t, stepsYAML, "pattern: myworkflow-experiment", "experiment download should tolerate missing artifacts with pattern matching")
 	assert.Contains(t, stepsYAML, "merge-multiple: true", "experiment download should preserve direct extraction into the state directory")
@@ -164,19 +168,17 @@ func TestBuildPushExperimentsStateJob_RepoStorage(t *testing.T) {
 }
 
 func TestBuildPushExperimentsStateJob_GHESUsesExactArtifactName(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.SetGHESCompat(true)
+	compiler := withTestJobs(NewFileCompiler(CompilerOptions{GHESCompat: true}))
 	compiler.configureGHESCompatibility()
-	compiler.jobManager = NewJobManager()
 
 	data := &WorkflowData{
-		Name:               "Test Workflow",
-		WorkflowID:         "my-workflow",
-		AI:                 "copilot",
-		RunsOn:             "runs-on: ubuntu-latest",
-		ExperimentsStorage: ExperimentsStorageRepo,
-		Experiments: map[string][]string{
-			"prompt_style": {"concise", "detailed"},
+		DisplayName: "Test Workflow",
+		WorkflowID:  "my-workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
+		RunsOn:      "runs-on: ubuntu-latest",
+		Experiments: experiments.Config{
+			Storage:     experiments.StorageRepo,
+			Experiments: map[string]*ExperimentConfig{"prompt_style": {Variants: []string{"concise", "detailed"}}},
 		},
 	}
 
@@ -184,7 +186,7 @@ func TestBuildPushExperimentsStateJob_GHESUsesExactArtifactName(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
-	stepsYAML := strings.Join(job.Steps, "\n")
+	stepsYAML := strings.Join(job.stepFragments(), "\n")
 	assert.Contains(t, stepsYAML, "actions/download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59 # v3.1.0")
 	assert.Contains(t, stepsYAML, "name: myworkflow-experiment")
 	assert.NotContains(t, stepsYAML, "pattern: myworkflow-experiment")
@@ -194,17 +196,16 @@ func TestBuildPushExperimentsStateJob_GHESUsesExactArtifactName(t *testing.T) {
 // TestBuildPushExperimentsStateJob_CacheStorage verifies that buildPushExperimentsStateJob
 // returns nil when experiments use cache storage (no extra job needed).
 func TestBuildPushExperimentsStateJob_CacheStorage(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
 
 	data := &WorkflowData{
-		Name:               "Test Workflow",
-		WorkflowID:         "my-workflow",
-		AI:                 "copilot",
-		RunsOn:             "runs-on: ubuntu-latest",
-		ExperimentsStorage: ExperimentsStorageCache,
-		Experiments: map[string][]string{
-			"prompt_style": {"concise", "detailed"},
+		DisplayName: "Test Workflow",
+		WorkflowID:  "my-workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
+		RunsOn:      "runs-on: ubuntu-latest",
+		Experiments: experiments.Config{
+			Storage:     experiments.StorageCache,
+			Experiments: map[string]*ExperimentConfig{"prompt_style": {Variants: []string{"concise", "detailed"}}},
 		},
 	}
 
@@ -216,16 +217,14 @@ func TestBuildPushExperimentsStateJob_CacheStorage(t *testing.T) {
 // TestBuildPushExperimentsStateJob_NoExperiments verifies that buildPushExperimentsStateJob
 // returns nil when no experiments are configured.
 func TestBuildPushExperimentsStateJob_NoExperiments(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
 
 	data := &WorkflowData{
-		Name:               "Test Workflow",
-		WorkflowID:         "my-workflow",
-		AI:                 "copilot",
-		RunsOn:             "runs-on: ubuntu-latest",
-		ExperimentsStorage: ExperimentsStorageRepo,
-		Experiments:        map[string][]string{},
+		DisplayName: "Test Workflow",
+		WorkflowID:  "my-workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
+		RunsOn:      "runs-on: ubuntu-latest",
+		Experiments: experiments.Config{Storage: experiments.StorageRepo},
 	}
 
 	job, err := compiler.buildPushExperimentsStateJob(data)
@@ -274,16 +273,15 @@ Test content`
 }
 
 func TestBuildPushEvalsStateJob_WithEvals(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.jobManager = NewJobManager()
+	compiler := newJobBuilderCompiler()
 
 	data := &WorkflowData{
-		Name:       "Test Workflow",
-		WorkflowID: "my-workflow",
-		AI:         "copilot",
-		RunsOn:     "runs-on: ubuntu-latest",
-		Evals: &EvalsConfig{
-			Questions: []EvalDefinition{
+		DisplayName: "Test Workflow",
+		WorkflowID:  "my-workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
+		RunsOn:      "runs-on: ubuntu-latest",
+		Evals: evals.Config{
+			Questions: []evals.Question{
 				{ID: "builds", Question: "Does it build?"},
 			},
 		},
@@ -296,11 +294,11 @@ func TestBuildPushEvalsStateJob_WithEvals(t *testing.T) {
 	assert.Equal(t, "push_evals_state", job.Name, "job name should be push_evals_state")
 	assert.Contains(t, job.If, "always()", "job condition should use always()")
 	assert.Contains(t, job.If, "skipped", "job condition should run when evals is not skipped")
-	assert.Contains(t, job.Permissions, "contents: write", "job should have contents: write permission")
+	assert.Contains(t, job.Permissions.RenderToYAML(), "contents: write", "job should have contents: write permission")
 	assert.Contains(t, job.Needs, string(constants.EvalsJobName), "job should depend on evals job")
 	assert.Contains(t, job.Needs, string(constants.ActivationJobName), "job should depend on activation job")
 
-	stepsYAML := strings.Join(job.Steps, "\n")
+	stepsYAML := strings.Join(job.stepFragments(), "\n")
 	assert.Contains(t, stepsYAML, "evals/myworkflow", "steps should reference sanitized evals branch name")
 	assert.Contains(t, stepsYAML, "pattern: evals", "evals download should tolerate missing artifacts with pattern matching")
 	assert.Contains(t, stepsYAML, "merge-multiple: true", "evals download should preserve direct extraction into the state directory")
@@ -309,21 +307,26 @@ func TestBuildPushEvalsStateJob_WithEvals(t *testing.T) {
 	assert.NotContains(t, stepsYAML, "GH_AW_STATE_APPEND_FILES", "steps should use the state file itself for append-only history")
 	assert.Contains(t, stepsYAML, "push_evals_state.cjs", "steps should guard the generic state writer with push_evals_state.cjs")
 	assert.NotContains(t, stepsYAML, "evals_status.json", "the not-evaluated marker must not be pushed as answer history")
+
+	assert.NotContains(t, job.Needs, string(constants.AgentJobName))
+	data.ModelPolicy.AdaptiveSetting.Enabled = true
+	job, err = compiler.buildPushEvalsStateJob(data)
+	require.NoError(t, err)
+	assert.Contains(t, job.Needs, string(constants.AgentJobName))
+	assert.Contains(t, job.If, "needs.agent.result == 'success'")
 }
 
 func TestBuildPushEvalsStateJob_GHESUsesExactArtifactName(t *testing.T) {
-	compiler := NewCompiler()
-	compiler.SetGHESCompat(true)
+	compiler := withTestJobs(NewFileCompiler(CompilerOptions{GHESCompat: true}))
 	compiler.configureGHESCompatibility()
-	compiler.jobManager = NewJobManager()
 
 	data := &WorkflowData{
-		Name:       "Test Workflow",
-		WorkflowID: "my-workflow",
-		AI:         "copilot",
-		RunsOn:     "runs-on: ubuntu-latest",
-		Evals: &EvalsConfig{
-			Questions: []EvalDefinition{
+		DisplayName: "Test Workflow",
+		WorkflowID:  "my-workflow",
+		Engine:      &EngineConfig{ID: "copilot"},
+		RunsOn:      "runs-on: ubuntu-latest",
+		Evals: evals.Config{
+			Questions: []evals.Question{
 				{ID: "builds", Question: "Does it build?"},
 			},
 		},
@@ -333,7 +336,7 @@ func TestBuildPushEvalsStateJob_GHESUsesExactArtifactName(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, job)
 
-	stepsYAML := strings.Join(job.Steps, "\n")
+	stepsYAML := strings.Join(job.stepFragments(), "\n")
 	assert.Contains(t, stepsYAML, "actions/download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59 # v3.1.0")
 	assert.Contains(t, stepsYAML, "name: evals")
 	assert.NotContains(t, stepsYAML, "pattern: evals")

@@ -10,7 +10,7 @@ import (
 
 var fixCodemodsLog = logger.New("cli:fix_codemods")
 
-// Codemod represents a single code transformation that can be applied to workflow files
+// Codemod represents a workflow transformation or a non-blocking recommendation.
 type Codemod struct {
 	ID           string // Unique identifier for the codemod
 	Name         string // Human-readable name
@@ -18,12 +18,22 @@ type Codemod struct {
 	IntroducedIn string // Version where this codemod was introduced
 	Guided       bool   // If true, errors from Apply are guided/manual-fix errors (not auto-correctable)
 	Apply        func(content string, frontmatter map[string]any) (string, bool, error)
+	// Advise optionally returns a recommendation from the final frontmatter in fix.
+	// An advisory-only codemod does not need an Apply function.
+	Advise func(frontmatter map[string]any) string
 	// ApplyWithContext is an optional extension of Apply that also receives the absolute path of the
 	// workflow file being processed. Codemods that need to resolve imported tools or included files
 	// to derive the effective configuration should set this field; fix_command.go will call it in
 	// preference to Apply when a file path is available. When ApplyWithContext is nil, Apply is
 	// used as the sole handler.
 	ApplyWithContext func(content string, frontmatter map[string]any, filePath string) (string, bool, error)
+	// ApplyWithContextAndOptions optionally receives the import-resolution mode used by format.
+	// It takes precedence over ApplyWithContext when formatting a workflow.
+	ApplyWithContextAndOptions func(content string, frontmatter map[string]any, filePath string, readOnly bool) (string, bool, error)
+}
+
+func isAdvisoryOnly(codemod Codemod) bool {
+	return codemod.Advise != nil && codemod.Apply == nil && codemod.ApplyWithContext == nil && codemod.ApplyWithContextAndOptions == nil
 }
 
 // GuidedError is returned when a codemod with Guided: true emits an error.
@@ -65,6 +75,7 @@ func getEarlyCodemods() []Codemod {
 		getWorkflowDispatchAwContextRemovalCodemod(),
 		getMCPScriptsModeCodemod(),
 		getUploadAssetsCodemod(),
+		getImageAssetAdvisoryCodemod(),
 		getMigrateWritePermissionsToReadCodemod(),
 		getExpandPermissionsShorthandCodemod(), // Fix permissions: read -> permissions: read-all
 		getAgentTaskToAgentSessionCodemod(),
@@ -79,7 +90,6 @@ func getEarlyCodemods() []Codemod {
 		getInstallScriptURLCodemod(),
 		getBashAnonymousRemovalCodemod(),              // Replace bash: with bash: false
 		getBashSingleQuotedArgsCodemod(),              // Rewrite single-quoted bash args to double-quoted form
-		getCopilotWebFetchRemovalCodemod(),            // Remove native Copilot web-fetch, unavailable in offline BYOK mode
 		getCopilotWebSearchRemovalCodemod(),           // Remove native Copilot web-search, unavailable in offline BYOK mode
 		getBashAllowlistUnsupportedEngineCodemod(),    // Detect restricted tools.bash on engines that ignore it and emit guided error
 		getActivationOutputsCodemod(),                 // Transform needs.activation.outputs.* to steps.sanitized.outputs.*
@@ -111,6 +121,7 @@ func getLaterCodemods() []Codemod {
 		getSafeOutputDispatchRepositoryKeyCodemod(), // Rename deprecated safe-outputs.dispatch_repository key
 		getSafeOutputMissingToolCodemod(),
 		getSafeOutputMissingDataCodemod(),
+		getLegacyConnectorImportsCodemod(),
 		getSafeJobRunnerCodemod(),                         // Rename deprecated safe-outputs.jobs runner fields
 		getSafeInputsToMCPScriptsCodemod(),                // Rename safe-inputs to mcp-scripts
 		getRateLimitToUserRateLimitCodemod(),              // Rename rate-limit to user-rate-limit with max key migration
@@ -137,9 +148,11 @@ func getLaterCodemods() []Codemod {
 		getSandboxFieldsCodemod(),                         // Normalize camel-cased sandbox fields to kebab-case
 		getInferToDisableModelInvocationCodemod(),         // Migrate deprecated 'infer' to 'disable-model-invocation'
 		getRunInstallScriptsToRuntimesNodeCodemod(),       // Move top-level run-install-scripts under runtimes.node
+		getLSPToToolsCodemod(),                            // Move legacy top-level LSP servers under tools.lsp
 		getMentionsAllowTeamMembersCodemod(),              // Rename allow-team-members to allowed-collaborators in safe-outputs.mentions
 		getEngineCopilotSDKDriverToDriverCodemod(),        // Rename deprecated engine.copilot-sdk-driver to engine.driver
 		getRequestReviewPolicyCodemod(),                   // Normalize legacy request_review protected-file policies
+		getModelAutoToRouterCodemod(),                     // Migrate eligible model: auto / copilot/auto to model: router
 		getPostStepsSafeOutputsGuidedErrorCodemod(),       // Detect direct safe-outputs file access in post-steps and emit guided error
 		getPullRequestTargetGuidedErrorCodemod(),          // Report remaining risky trigger configurations after automatic fixes
 	}

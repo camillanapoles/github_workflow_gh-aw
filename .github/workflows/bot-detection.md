@@ -825,7 +825,7 @@ safe-outputs:
   create-issue:
     expires: 2d
     max: 1
-    labels: [security, bot-detection]
+    labels: [security, bot-detection, "backlog:security"]
   update-issue:
     max: 1
     target: "*"
@@ -846,6 +846,8 @@ evals:
   - id: triage_issue_updated_or_noop
     question: Was the triage issue updated with findings, or was noop correctly used when no suspicious activity was detected?
 
+features:
+  system-prompt: lazy
 ---
 
 # Bot Detection

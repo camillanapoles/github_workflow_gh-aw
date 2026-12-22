@@ -9,8 +9,10 @@ import { expectExecutionProvenance, useExecutionProvenanceFixture } from "./test
 useExecutionProvenanceFixture();
 import {
   main,
+  logSafeOutputReplayHint,
   loadConfig,
   loadHandlers,
+  normalizeInvocationInputs,
   processMessages,
   sortMessagesByTemporaryIdDependencies,
   sortMessageIndicesByTemporaryIdDependencies,
@@ -43,6 +45,20 @@ function renderedCommentMessage(message) {
 }
 
 describe("Safe Output Handler Manager", () => {
+  describe("normalizeInvocationInputs", () => {
+    it("preserves review-local IDs while resolving unrelated shared IDs", () => {
+      const temporaryIdMap = new Map([
+        ["aw_find1", { repo: "owner/repo", number: 10 }],
+        ["aw_issue1", { repo: "owner/repo", number: 11 }],
+      ]);
+      const message = { type: "submit_pull_request_review", body: "[Finding](#aw_find1), #aw_find1 and #aw_issue1" };
+      expect(normalizeInvocationInputs(message, temporaryIdMap, "owner/repo", "", new Set(), new Map(), new Set(["aw_find1"]))).toEqual({
+        type: "submit_pull_request_review",
+        body: "[Finding](#aw_find1), #10 and #11",
+      });
+    });
+  });
+
   beforeEach(() => {
     // Mock global core
     global.core = {
@@ -73,6 +89,28 @@ describe("Safe Output Handler Manager", () => {
     fs.rmSync("/tmp/gh-aw/safe-output-errors.json", { force: true });
     fs.rmSync("/tmp/gh-aw/merge-pull-request-decisions.jsonl", { force: true });
     fs.rmSync("/tmp/gh-aw/actions", { recursive: true, force: true });
+  });
+
+  it.each(["prepared", "script"])("previews a staged %s Claim adapter without authorization or effects", async mode => {
+    const config = {
+      custom: { staged: true },
+      claim_adapters: { custom: { mode } },
+    };
+    const handlers = await loadHandlers(config);
+    const effect = vi.fn().mockResolvedValue({ success: true });
+    handlers.set("custom", effect);
+    const result = await processMessages(handlers, [{ type: "custom" }]);
+    expect(result.results[0]).toMatchObject({ type: "custom", success: true, staged: true });
+    expect(effect).not.toHaveBeenCalled();
+  });
+
+  it("executes a non-staged prepared Claim adapter", async () => {
+    const handlers = await loadHandlers({ custom: { staged: false }, claim_adapters: { custom: { mode: "prepared" } } });
+    const effect = vi.fn().mockResolvedValue({ success: true });
+    handlers.set("custom", effect);
+    const result = await processMessages(handlers, [{ type: "custom" }]);
+    expect(result.results[0]).toMatchObject({ type: "custom", success: true });
+    expect(effect).toHaveBeenCalledOnce();
   });
 
   describe("main with no safe-output messages", () => {
@@ -442,7 +480,35 @@ describe("Safe Output Handler Manager", () => {
         const report = JSON.parse(fs.readFileSync("/tmp/gh-aw/safe-output-errors.json", "utf8"));
         expect(report.errorCode).toBe("E099");
         expect(report.message).toContain("custom_fail");
-        expect(report.failures).toEqual([{ type: "custom_fail", error: "script failure" }]);
+        expect(report.failures).toEqual([{ type: "custom_fail", messageIndex: 0, error: "script failure" }]);
+      });
+
+      it("logs the replay hint only for rate-limited runs with no applied outputs", async () => {
+        process.env.GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG = "{}";
+        process.env.GH_AW_SAFE_OUTPUT_SCRIPTS = JSON.stringify({ custom_rate_limited: "custom_rate_limited_handler.cjs" });
+        global.context = { runId: 45285172830, serverUrl: "https://github.com", repo: { owner: "github", repo: "gh-aw" } };
+        global.github = {
+          rest: { rateLimit: { get: vi.fn().mockResolvedValue({ data: { resources: { core: { remaining: 5000, limit: 5000, reset: Math.floor(Date.now() / 1000) + 60 } } } }) } },
+          graphql: vi.fn(),
+        };
+        const scriptDir = "/tmp/gh-aw/actions";
+        fs.mkdirSync(scriptDir, { recursive: true });
+        fs.writeFileSync(
+          `${scriptDir}/custom_rate_limited_handler.cjs`,
+          `module.exports = { main: async () => async message => message.fail ? ({ success: false, error: "E010 RATE_LIMIT_EXCEEDED: update failed\\nRetryable: true" }) : ({ success: true }) };`
+        );
+        const outputFile = "/tmp/gh-aw/custom-rate-limited-agent-output.json";
+        process.env.GH_AW_AGENT_OUTPUT = outputFile;
+        const replayHint = expect.stringContaining("gh workflow run agentics-maintenance.yml");
+
+        fs.writeFileSync(outputFile, JSON.stringify({ items: [{ type: "custom_rate_limited", fail: true }] }));
+        await main();
+        expect(global.core.info).toHaveBeenCalledWith(replayHint);
+
+        global.core.info.mockClear();
+        fs.writeFileSync(outputFile, JSON.stringify({ items: [{ type: "custom_rate_limited" }] }));
+        await main();
+        expect(global.core.info).not.toHaveBeenCalledWith(replayHint);
       });
 
       it("writes safe-output-errors.json when main hits the catch path", async () => {
@@ -518,7 +584,7 @@ describe("Safe Output Handler Manager", () => {
         const result = await processMessages(handlers, messages);
 
         expect(callOrder).toEqual(["add_comment", "create_issue"]);
-        expect(result.temporaryIdMap.aw_track1).toEqual({ repo: "owner/tracker", number: 99 });
+        expect(result.temporaryIdMap.aw_track1).toEqual({ repo: "owner/tracker", number: 99, producerType: "create_issue" });
         expect(result.outputsWithUnresolvedIds).toEqual([
           {
             type: "add_comment",
@@ -608,6 +674,69 @@ describe("Safe Output Handler Manager", () => {
     it("should throw error if environment variable contains invalid JSON", () => {
       process.env.GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG = "not json";
       expect(() => loadConfig()).toThrow("Failed to parse GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG");
+    });
+  });
+
+  describe("logSafeOutputReplayHint", () => {
+    const rateLimited = { type: "update_release", success: false, error: "E010 RATE_LIMIT_EXCEEDED: update release failed\n\nOriginal error: boom\nRetryable: true" };
+    const replayCommand = expect.stringContaining("gh workflow run agentics-maintenance.yml");
+
+    beforeEach(() => {
+      vi.stubEnv("GITHUB_REPOSITORY", "");
+      vi.stubEnv("GITHUB_SERVER_URL", "");
+      global.context = { runId: 45285172830, serverUrl: "https://github.com", repo: { owner: "github", repo: "gh-aw" } };
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it("logs a replay command when every failure is rate limited and nothing was applied", () => {
+      logSafeOutputReplayHint([rateLimited]);
+
+      expect(global.core.info).toHaveBeenCalledWith(expect.stringContaining("gh workflow run agentics-maintenance.yml --repo github/gh-aw -f operation=safe_outputs -f run_url=https://github.com/github/gh-aw/actions/runs/45285172830"));
+    });
+
+    it.each([
+      ["contract_patch_size", false],
+      ["ERR_API", true],
+    ])("keeps only proven contract codes from failed code handlers (%s)", async (errorCode, replayable) => {
+      const handler = async () => ({ success: false, errorCode, error: rateLimited.error });
+      const { results } = await processMessages(new Map([["create_pull_request", handler]]), [{ type: "create_pull_request" }]);
+      expect(results[0].errorCode).toBe(replayable ? undefined : errorCode);
+      logSafeOutputReplayHint(results);
+      if (replayable) expect(global.core.info).toHaveBeenCalledWith(replayCommand);
+      else expect(global.core.info).not.toHaveBeenCalledWith(replayCommand);
+    });
+
+    it("includes the host in the repository selector for GitHub Enterprise Server", () => {
+      global.context.serverUrl = "https://ghes.example.com";
+
+      logSafeOutputReplayHint([rateLimited]);
+
+      expect(global.core.info).toHaveBeenCalledWith(expect.stringContaining("--repo ghes.example.com/github/gh-aw -f operation=safe_outputs -f run_url=https://ghes.example.com/github/gh-aw/actions/runs/45285172830"));
+    });
+
+    it.each([
+      ["a non-retryable failure", [{ type: "create_issue", success: false, error: "ERR_API: create failed\nRetryable: false" }]],
+      ["a classified dependency failure", [{ ...rateLimited, errorCode: "safe_output_dependency_failed" }]],
+      ["a mix of rate-limited and permanent failures", [rateLimited, { type: "add_comment", success: false, error: "Not Found" }]],
+      ["a partially applied run", [rateLimited, { type: "add_comment", success: true }]],
+    ])("skips the hint for %s", (_name, results) => {
+      logSafeOutputReplayHint(results);
+
+      expect(global.core.info).not.toHaveBeenCalledWith(replayCommand);
+    });
+
+    it.each([
+      ["run ID", { serverUrl: "https://github.com", repo: { owner: "github", repo: "gh-aw" } }],
+      ["repository", { runId: 45285172830, serverUrl: "https://github.com", repo: { owner: "", repo: "" } }],
+    ])("skips the hint when the %s is unknown", (_name, ctx) => {
+      global.context = ctx;
+
+      logSafeOutputReplayHint([rateLimited]);
+
+      expect(global.core.info).not.toHaveBeenCalledWith(replayCommand);
     });
   });
 
@@ -1249,6 +1378,35 @@ describe("Safe Output Handler Manager", () => {
   });
 
   describe("processMessages", () => {
+    it("registers a deferred duplicate alias without logging a creation or scheduling a body update", async () => {
+      const handler = vi.fn(async (message, resolved) => {
+        if (message.temporary_id === "aw_duplicate" && !resolved.aw_canonical) return { success: false, deferred: true };
+        return {
+          success: true,
+          temporaryId: message.temporary_id,
+          repo: "owner/repo",
+          number: 42,
+          url: "https://github.com/owner/repo/issues/42",
+          ...(message.temporary_id === "aw_duplicate" ? { dropped_duplicate: true } : {}),
+        };
+      });
+      const onItemCreated = vi.fn();
+      const result = await processMessages(
+        new Map([["create_issue", handler]]),
+        [
+          { type: "create_issue", temporary_id: "aw_duplicate", title: "Duplicate", body: "Unused body #aw_missing" },
+          { type: "create_issue", temporary_id: "aw_canonical", title: "Canonical" },
+        ],
+        onItemCreated
+      );
+      expect(result.success).toBe(true);
+      expect(handler).toHaveBeenCalledTimes(3);
+      expect(result.temporaryIdMap.aw_duplicate).toEqual({ repo: "owner/repo", number: 42, producerType: "create_issue", url: "https://github.com/owner/repo/issues/42" });
+      expect(result.outputsWithUnresolvedIds).toEqual([]);
+      expect(onItemCreated).toHaveBeenCalledTimes(1);
+      expect(result.results[0]).toMatchObject({ success: true, deferred: false, result: { dropped_duplicate: true, number: 42 } });
+    });
+
     it.each([false, true])("preserves non-merge indeterminate failures in summaries and persisted outcomes (deferred=%s)", async deferred => {
       const handler = vi.fn().mockResolvedValue({
         success: false,
@@ -1460,6 +1618,28 @@ describe("Safe Output Handler Manager", () => {
 
       expect(assignHandler).toHaveBeenCalledTimes(1);
       expect(result.results[0].success).toBe(true);
+    });
+
+    it("preserves partial PR artifact evidence when publication is indeterminate", async () => {
+      process.env.GH_AW_DETECTION_CONCLUSION = "success";
+      const type = "create_pull_request_artifact";
+      const artifact = { name: "Checks", outcome: "indeterminate", error_class: "invalid_response" };
+      const handler = vi.fn().mockResolvedValue({ success: false, operation_outcome: "indeterminate", error: "Unconfirmed", artifact: { ...artifact, content: "PRIVATE" } });
+      const { results } = await processMessages(new Map([[type, handler]]), [{ type, name: "Checks", content: "PRIVATE" }]);
+      const [event] = buildSafeOutputExecutions(results);
+      expect(event).toMatchObject({ status: "failed", operation_outcome: "indeterminate", artifact });
+      expect(JSON.stringify(event)).not.toContain("PRIVATE");
+    });
+
+    it.each(["success", "warning", "failure", "skipped", ""])("requires a successful detector verdict for issue artifacts (got %j)", async conclusion => {
+      process.env.GH_AW_DETECTION_CONCLUSION = conclusion;
+      const handler = vi.fn().mockResolvedValue({ success: true });
+      const result = await processMessages(new Map([["create_issue_artifact", handler]]), [{ type: "create_issue_artifact", artifact: { name: "Notes", body: "Details" } }]);
+
+      const success = conclusion === "success";
+      expect(handler).toHaveBeenCalledTimes(success ? 1 : 0);
+      expect(result.results[0]).toMatchObject({ success });
+      if (!success) expect(result.results[0].cancelled).toBe(true);
     });
 
     it.each(["threat_detected", "", "unknown_reason"])("never applies any output when detection conclusion is failure with reason '%s' (defence in depth)", async reason => {
@@ -2051,6 +2231,28 @@ describe("Safe Output Handler Manager", () => {
       expect(result.outputsWithUnresolvedIds.length).toBe(0);
     });
 
+    it("preserves review-local IDs during artifact URL substitution", async () => {
+      const messages = [
+        { type: "upload_artifact", temporary_id: "aw_find1", path: "chart.png" },
+        { type: "create_pull_request_review_comment", temporary_id: "aw_find1", path: "src/file.js", line: 10, body: "Finding" },
+        { type: "submit_pull_request_review", body: "[Finding](#aw_find1) and #aw_find1" },
+      ];
+      const upload = vi.fn().mockResolvedValue({ tmpId: "aw_find1", artifactUrl: "https://github.com/owner/repo/actions/runs/1/artifacts/42" });
+      const comment = vi.fn().mockResolvedValue({ success: true });
+      const submit = vi.fn().mockResolvedValue({ success: true });
+      const result = await processMessages(
+        new Map([
+          ["upload_artifact", upload],
+          ["create_pull_request_review_comment", comment],
+          ["submit_pull_request_review", submit],
+        ]),
+        messages
+      );
+
+      expect(result.success).toBe(true);
+      expect(submit).toHaveBeenCalledWith(expect.objectContaining({ body: "[Finding](#aw_find1) and https://github.com/owner/repo/actions/runs/1/artifacts/42" }), expect.anything(), expect.anything());
+    });
+
     it("should silently skip message types handled by standalone steps", async () => {
       const messages = [
         { type: "create_issue", title: "Issue" },
@@ -2166,6 +2368,35 @@ describe("Safe Output Handler Manager", () => {
       const linkResult = result.results.find(r => r.type === "link_sub_issue");
       expect(linkResult.success).toBe(true);
       expect(linkResult.deferred).toBe(false);
+    });
+
+    it("reuses a deferred sub-issue link's quota slot without admitting a second link", async () => {
+      global.context = { eventName: "workflow_dispatch", repo: { owner: "owner", repo: "repo" }, payload: {} };
+      const getIssue = vi.fn(async ({ issue_number }) => ({ data: { number: issue_number, node_id: `I_${issue_number}`, labels: [] } }));
+      const graphql = vi
+        .fn()
+        .mockResolvedValueOnce({ repository: { issue: { parent: null } } })
+        .mockResolvedValueOnce({ addSubIssue: {} });
+      global.github = { rest: { issues: { get: getIssue } }, graphql };
+      const handlers = await loadHandlers({ link_sub_issue: { max: 1, target: "*" } });
+      const effectsBeforeProduction = [];
+      handlers.set("create_issue", async () => {
+        effectsBeforeProduction.push(getIssue.mock.calls.length, graphql.mock.calls.length);
+        return { success: true, temporaryId: "aw_parent", repo: "owner/repo", number: 100 };
+      });
+
+      const result = await processMessages(handlers, [
+        { type: "link_sub_issue", parent_issue_number: "aw_parent", sub_issue_number: 42 },
+        { type: "create_issue", temporary_id: "aw_parent" },
+        { type: "link_sub_issue", parent_issue_number: 100, sub_issue_number: 43 },
+      ]);
+
+      expect(effectsBeforeProduction).toEqual([0, 0]);
+      expect(result.results.find(r => r.messageIndex === 0)).toMatchObject({ success: true, deferred: false });
+      expect(result.results.find(r => r.messageIndex === 2)).toMatchObject({ success: false, error: "Max count of 1 reached" });
+      expect(getIssue.mock.calls).toEqual([[{ owner: "owner", repo: "repo", issue_number: 100 }], [{ owner: "owner", repo: "repo", issue_number: 42 }]]);
+      expect(graphql).toHaveBeenCalledTimes(2);
+      expect(graphql).toHaveBeenLastCalledWith(expect.stringContaining("addSubIssue"), { parentId: "I_100", subIssueId: "I_42" });
     });
 
     it.each([
@@ -2643,10 +2874,22 @@ describe("Safe Output Handler Manager", () => {
       expect(issueHandler).toHaveBeenCalledTimes(1);
     });
 
-    it("should allow add_comment through when create_pull_request fails via exception", async () => {
+    it.each([
+      ["pre-write failure", { success: false, error: "Local validation failed" }, false],
+      ["post-creation summary failure", { success: false, error: "summary unavailable" }, false],
+      [
+        "indeterminate failure",
+        {
+          success: false,
+          operation_outcome: "indeterminate",
+          errorCode: "signed_commit_publication_indeterminate",
+          error: "Signed commit publication on branch 'feature/test' is indeterminate after HTTP 502",
+        },
+        true,
+      ],
+    ])("distinguishes %s for create_pull_request", async (_scenario, failure, indeterminate) => {
       const messages = [{ type: "create_pull_request" }, { type: "add_comment", body: "PR created!" }];
-
-      const codePushHandler = vi.fn().mockRejectedValue(new Error("API error"));
+      const codePushHandler = vi.fn().mockResolvedValue(failure);
       const commentHandler = vi.fn().mockResolvedValue([{ _tracking: null }]);
 
       const handlers = new Map([
@@ -2659,13 +2902,29 @@ describe("Safe Output Handler Manager", () => {
       expect(result.success).toBe(true);
       expect(result.codePushFailures).toHaveLength(1);
       expect(result.codePushFailures[0].type).toBe("create_pull_request");
-      expect(result.codePushFailures[0].error).toBe("API error");
+      expect(result.codePushFailures[0].error).toBe(failure.error);
+      if (indeterminate) expect(result.codePushFailures[0].operation_outcome).toBe("indeterminate");
+      else expect(result.codePushFailures[0]).not.toHaveProperty("operation_outcome");
       // add_comment is NOT cancelled — handler is called with failure note
       expect(result.results[1].cancelled).toBeUndefined();
       expect(commentHandler).toHaveBeenCalledTimes(1);
       const calledMessage = renderedCommentMessage(commentHandler.mock.calls[0][0]);
       expect(calledMessage.body).toContain("create_pull_request");
-      expect(calledMessage.body).toContain("API error");
+      expect(calledMessage.body).toContain(failure.error);
+      if (indeterminate) {
+        expect(calledMessage.body).toContain("Publication of the code changes is unconfirmed; inspect the remote branch before retrying.");
+        expect(result.results[0].result).toEqual({ operation_outcome: "indeterminate" });
+        expect(buildSafeOutputExecutions(result.results).find(execution => execution.type === "create_pull_request")).toMatchObject({
+          status: "failed",
+          operation_outcome: "indeterminate",
+          errorCode: "signed_commit_publication_indeterminate",
+        });
+      } else {
+        expect(calledMessage.body).toContain("Check for an existing pull request before retrying.");
+        expect(calledMessage.body).not.toContain("Publication of the code changes is unconfirmed.");
+        expect(result.results[0]).not.toHaveProperty("result");
+        expect(buildSafeOutputExecutions(result.results).find(execution => execution.type === "create_pull_request")).toMatchObject({ status: "failed" });
+      }
       expect(calledMessage.body).toContain("PR created\\!");
     });
 
@@ -2792,7 +3051,7 @@ describe("Safe Output Handler Manager", () => {
       const body = renderedCommentMessage(message).body;
       expect(body).toContain(`${type}\` operation was skipped:`);
       expect(body).toContain(reason);
-      expect(body).toContain("The code changes were not applied.");
+      expect(body).toContain(type === "create_pull_request" ? "Check for an existing pull request before retrying." : "The code changes were not applied.");
       expect(body.indexOf("operation was skipped")).toBeLessThan(body.indexOf("Pushed a fix"));
     });
 

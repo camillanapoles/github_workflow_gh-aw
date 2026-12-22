@@ -10,13 +10,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/github/gh-aw/pkg/nodejs"
 	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/stretchr/testify/require"
 )
@@ -169,10 +169,12 @@ func TestConnectorDevelopmentSetup(t *testing.T) {
 }
 
 func TestConnectorDevelopmentRepoFlagHasShortAlias(t *testing.T) {
+	t.Parallel()
 	flag := NewConnectorCommand().Flags().Lookup("repo")
 	require.NotNil(t, flag)
 	require.Equal(t, "r", flag.Shorthand)
 	require.Contains(t, flag.Usage, "read-only; setup only")
+	require.Contains(t, flag.Usage, "owner/repo format only")
 }
 
 func TestConnectorDevelopmentSetupStability(t *testing.T) {
@@ -249,6 +251,35 @@ func TestConnectorDevelopmentTypedBindings(t *testing.T) {
 	}
 	_, err = workflow.LoadDevelopmentConnector(t.TempDir(), "missing", "", nil, nil)
 	require.ErrorContains(t, err, "not found")
+}
+
+func TestConnectorDevelopmentResourceGrantFlags(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeDevelopmentConnector(t, root, developmentConnectorFixture)
+	for _, flag := range []string{"--resource-grant", "--grant"} {
+		t.Run(flag, func(t *testing.T) {
+			output, err := executeDevelopmentCommand("demo", "test", "--root", root,
+				"--phase", "safe-output", "--capability", "add-note",
+				flag, `issues=["ISSUE-1"]`, "--args", `{"issue":"ISSUE-1","text":"Local note"}`)
+			require.NoError(t, err)
+			require.Contains(t, output, "staged")
+			if flag == "--grant" {
+				require.Contains(t, output, "deprecated, use --resource-grant instead")
+			}
+		})
+	}
+	for _, flags := range [][]string{
+		{"--grant", `issues=["ISSUE-1"]`, "--grant", `issues=["ISSUE-2"]`},
+		{"--resource-grant", `issues=["ISSUE-1"]`, "--resource-grant", `issues=["ISSUE-2"]`},
+		{"--grant", `issues=["ISSUE-1"]`, "--resource-grant", `issues=["ISSUE-2"]`},
+		{"--resource-grant", `issues=["ISSUE-1"]`, "--grant", `issues=["ISSUE-2"]`},
+	} {
+		args := append([]string{"demo", "setup", "--root", root}, flags...)
+		_, err := executeDevelopmentCommand(args...)
+		require.ErrorContains(t, err, `duplicate --resource-grant "issues"`)
+		require.ErrorContains(t, err, "--grant")
+	}
 }
 
 func TestConnectorDevelopmentMissingSecretsAndPhaseIsolation(t *testing.T) {
@@ -369,6 +400,7 @@ func TestConnectorDevelopmentIdentityRoutes(t *testing.T) {
 	}{
 		{"GitHub App", "github-app:\n          client-id: ${{ vars.DEMO_APP_ID }}\n          private-key: ${{ secrets.DEMO_APP_KEY }}\n          permissions:\n            issues: read", "GitHub App identity"},
 		{"GitHub OIDC", "github-oidc:\n          audience: https://identity.example.test", "GitHub Actions OIDC identity"},
+		{"Azure OIDC", "azure-oidc:\n          azure-tenant-id: ${{ vars.DEMO_TENANT }}\n          azure-client-id: ${{ vars.DEMO_READER }}\n          azure-scope: https://identity.example.test/.default", "Azure OIDC identity"},
 	} {
 		t.Run(route.name, func(t *testing.T) {
 			content := strings.Replace(developmentConnectorFixture, "token:\n          secret: ${{ github.aw.import-inputs.reader-secret }}", route.declaration, 1)
@@ -420,7 +452,7 @@ func TestConnectorDevelopmentRedirectAndTransportFailures(t *testing.T) {
 
 func TestConnectorDevelopmentNodeConformance(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("node"); err != nil {
+	if _, err := nodejs.Executable(); err != nil {
 		t.Skip("Node.js is required for shared Node conformance tests")
 	}
 	declaration := loadDevelopmentConnector(t, developmentConnectorFixture, map[string][]string{"issues": {"ISSUE-1"}})
@@ -443,9 +475,12 @@ func TestConnectorDevelopmentHelpAndInvalidOptions(t *testing.T) {
 	t.Parallel()
 	output, err := executeDevelopmentCommand("demo", "test", "--help")
 	require.NoError(t, err)
-	for _, flag := range []string{"--file", "--input", "--grant", "--phase", "--capability", "--args", "--remote-tool", "--node-runtime", "--timeout"} {
+	for _, flag := range []string{"--file", "--input", "--resource-grant", "--phase", "--capability", "--args", "--remote-tool", "--node-runtime", "--timeout"} {
 		require.Contains(t, output, flag)
 	}
+	require.Contains(t, output, "Setup credential phase: agent, context, safe-output, or inference")
+	require.Contains(t, output, "test phase (required): agent, context, safe-output, or trigger (offline)")
+	require.NotContains(t, output, "--grant")
 	for _, args := range [][]string{{}, {"demo"}, {"demo", "unknown"}, {"demo", "setup", "extra"}} {
 		_, err := executeDevelopmentCommand(args...)
 		require.Error(t, err)

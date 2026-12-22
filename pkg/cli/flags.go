@@ -1,12 +1,88 @@
 package cli
 
-import "github.com/spf13/cobra"
+import (
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+)
+
+// minuteTimeoutValue preserves integer-minute flags while accepting whole-minute durations.
+type minuteTimeoutValue struct {
+	pflag.Value
+}
+
+func (v minuteTimeoutValue) Set(value string) error {
+	if minutes, err := parseTimeoutMinutes(value); err == nil {
+		return v.Value.Set(strconv.FormatInt(minutes, 10))
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil || duration%time.Minute != 0 {
+		return errors.New("must be an integer number of minutes or a whole-minute duration like \"5m\" or \"1h\"")
+	}
+	return v.Value.Set(strconv.FormatInt(int64(duration/time.Minute), 10))
+}
+
+func parseTimeoutMinutes(value string) (int64, error) {
+	unsigned := strings.TrimPrefix(strings.TrimPrefix(value, "+"), "-")
+	if len(unsigned) > 1 && unsigned[0] == '0' && strings.ContainsRune("xXoObB", rune(unsigned[1])) {
+		return strconv.ParseInt(value, 0, 0)
+	}
+	if !validDecimalGrouping(unsigned) {
+		return strconv.ParseInt(value, 10, 0)
+	}
+	sign := value[:len(value)-len(unsigned)]
+	return strconv.ParseInt(sign+strings.ReplaceAll(unsigned, "_", ""), 10, 0)
+}
+
+// validDecimalGrouping reports whether s is digits with single underscores only between digits.
+func validDecimalGrouping(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+		case c == '_' && i > 0 && i < len(s)-1 && s[i-1] != '_' && s[i+1] != '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+type durationTimeoutValue struct {
+	pflag.Value
+}
+
+func (v durationTimeoutValue) Set(value string) error {
+	if minutes, err := parseTimeoutMinutes(value); err == nil {
+		value = strconv.FormatInt(minutes, 10) + "m"
+	}
+	return v.Value.Set(value)
+}
+
+func allowMinuteDurationTimeout(cmd *cobra.Command) {
+	flag := cmd.Flags().Lookup("timeout")
+	flag.Value = durationTimeoutValue{Value: flag.Value}
+}
+
+func addMinuteTimeoutFlag(cmd *cobra.Command, defaultValue int, usage string) {
+	cmd.Flags().Int("timeout", defaultValue, "Accepts `minutes|duration` (whole minutes, e.g. 10 or 1h). "+usage)
+	flag := cmd.Flags().Lookup("timeout")
+	flag.Value = minuteTimeoutValue{Value: flag.Value}
+}
 
 const engineFlagHelpList = "copilot, claude, codex, gemini, pi, agy (experimental)"
 
 const (
 	EngineFlagOverrideUsage = "Override AI engine (" + engineFlagHelpList + ")"
 	EngineFlagFilterUsage   = "Filter logs by AI engine (" + engineFlagHelpList + ")"
+	repoHostUsage           = "Target repository ([HOST/]owner/repo format)"
+	repoNoHostUsage         = "Target repository (owner/repo format only; GHES host prefixes are not supported; select the host separately with GH_HOST)"
 )
 
 // addEngineFlag adds the --engine/-e flag to a command.
@@ -24,7 +100,7 @@ func addEngineFilterFlag(cmd *cobra.Command) {
 // addRepoFlag adds the --repo/-r flag to a command.
 // This flag allows specifying a target repository.
 func addRepoFlag(cmd *cobra.Command) {
-	cmd.Flags().StringP("repo", "r", "", "Target repository ([HOST/]owner/repo format). Defaults to current repository")
+	cmd.Flags().StringP("repo", "r", "", repoHostUsage+". Defaults to current repository")
 }
 
 // addOutputFlag adds the --output/-o flag to a command.

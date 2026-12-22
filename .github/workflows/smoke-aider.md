@@ -42,7 +42,7 @@ safe-outputs:
     expires: 2h
     close-older-issues: true
     close-older-key: "smoke-aider"
-    labels: [automation, testing]
+    labels: [automation, testing, "backlog:smoke-tests"]
   add-labels:
     allowed: [smoke-aider]
   messages:
@@ -51,8 +51,6 @@ safe-outputs:
     run-success: "🧑‍✈️ [{workflow_name}]({run_url}) Aider delivered."
     run-failure: "⚠️ [{workflow_name}]({run_url}) {status}. Aider encountered unexpected challenges..."
 timeout-minutes: 10
-features:
-  gh-aw-detection: false
 sandbox:
   agent:
     id: awf

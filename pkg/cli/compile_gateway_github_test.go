@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/lockmanifest"
+
 	"github.com/github/gh-aw/pkg/workflow"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -33,7 +35,10 @@ func TestCompileGatewayGitHubNotificationsJSONContract(t *testing.T) {
 	var results []ValidationResult
 	require.NoError(t, json.Unmarshal([]byte(output), &results))
 	require.Len(t, results, 1)
-	assert.Equal(t, result.validationResult, results[0])
+	expected := result.validationResult
+	expected.workflowData = nil
+	expected.compileResult = nil
+	assert.Equal(t, expected, results[0])
 	require.Len(t, result.validationResult.WebhookSubscriptions, 10)
 	for _, subscription := range result.validationResult.WebhookSubscriptions {
 		assert.Len(t, subscription.NativeEvents, 1)
@@ -45,7 +50,7 @@ func TestCompileGatewayGitHubNotificationsJSONContract(t *testing.T) {
 	}
 	lock, err := os.ReadFile(filepath.Join(root, "github-notifications.lock.yml"))
 	require.NoError(t, err)
-	manifest, err := workflow.ExtractGHAWManifestFromLockFile(string(lock))
+	manifest, err := lockmanifest.Extract(string(lock))
 	require.NoError(t, err)
 	require.NotNil(t, manifest)
 	assert.Equal(t, result.validationResult.WebhookSubscriptions, manifest.WebhookSubscriptions)

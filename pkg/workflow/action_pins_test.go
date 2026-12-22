@@ -4,14 +4,19 @@ package workflow
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/actionpins"
 	"github.com/github/gh-aw/pkg/semverutil"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
+	"github.com/github/gh-aw/pkg/workflow/actionrefs"
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
 	"github.com/stretchr/testify/require"
 )
 
@@ -674,11 +679,10 @@ func TestGetActionPinWithData_SemverPreference(t *testing.T) {
 				t.Fatalf("invalid test case %q: expectedVer must be set when shouldFallback is false", tt.name)
 			}
 
-			data := &WorkflowData{
-				StrictMode: tt.strictMode,
-			}
+			data := &WorkflowData{}
+			pins := actionPinServices{actionReferences: actionReferences{strict: tt.strictMode}}
 
-			result, err := getActionPinWithData(tt.repo, tt.requestedVer, data)
+			result, err := resolveActionPinWithPins(tt.repo, tt.requestedVer, data, false, pins)
 
 			if err != nil {
 				t.Fatalf("getActionPinWithData(%s, %s) returned error: %v", tt.repo, tt.requestedVer, err)
@@ -745,9 +749,7 @@ func TestGetActionPinWithData_AlreadySHA(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			data := &WorkflowData{
-				StrictMode: false,
-			}
+			data := &WorkflowData{}
 
 			// Capture stderr to verify no warnings are issued
 			oldStderr := os.Stderr
@@ -796,9 +798,7 @@ func TestGetActionPinWithData_AlreadySHA(t *testing.T) {
 
 func TestApplyActionPinsToTypedSteps(t *testing.T) {
 	// Create a minimal WorkflowData for testing
-	data := &WorkflowData{
-		StrictMode: false,
-	}
+	data := &WorkflowData{}
 
 	tests := []struct {
 		name    string
@@ -961,9 +961,7 @@ func TestApplyActionPinsToTypedSteps(t *testing.T) {
 
 // TestGetActionPinWithData_V7Fallback verifies fallback uses the resolved version.
 func TestGetActionPinWithData_V7Fallback(t *testing.T) {
-	data := &WorkflowData{
-		StrictMode: false,
-	}
+	data := &WorkflowData{}
 
 	result, err := getActionPinWithData("actions/upload-artifact", "v7", data)
 
@@ -1017,8 +1015,8 @@ func TestGetActionPinWithData_ExactVersionResolution(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Create a temporary directory for cache
 			tmpDir := testutil.TempDir(t, "test-*")
-			cache := NewActionCache(tmpDir)
-			resolver := NewActionResolver(cache)
+			cache := actioncache.NewActionCache(tmpDir)
+			resolver := actioncache.NewActionResolver(cache)
 
 			// Simulate that we have a cached resolution for the precise version
 			// This mimics what would happen if another workflow referenced "v4.6.2"
@@ -1036,13 +1034,13 @@ func TestGetActionPinWithData_ExactVersionResolution(t *testing.T) {
 				cache.Set(tt.repo, "v5", "330a01c490aca151604b8cf639adc76d48f6c5d4")
 			}
 
-			data := &WorkflowData{
-				StrictMode:     false,
-				ActionResolver: resolver,
-				ActionCache:    cache,
-			}
+			data := &WorkflowData{}
+			pins := actionPinServices{actionReferences: actionReferences{
+				cache:    cache,
+				resolver: resolver,
+			}}
 
-			result, err := getActionPinWithData(tt.repo, tt.requestedVer, data)
+			result, err := resolveActionPinWithPins(tt.repo, tt.requestedVer, data, false, pins)
 
 			if err != nil {
 				t.Fatalf("getActionPinWithData returned error: %v", err)
@@ -1095,9 +1093,7 @@ func TestFallbackVersionUsesResolvedVersionInComment(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			data := &WorkflowData{
-				StrictMode: false,
-			}
+			data := &WorkflowData{}
 
 			result, err := getActionPinWithData(tt.repo, tt.requestedVer, data)
 			if err != nil {
@@ -1152,12 +1148,9 @@ func TestActionPinWarningDeduplication(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create a shared WorkflowData with the warning cache
-			data := &WorkflowData{
-				StrictMode:        false,
-				AllowActionRefs:   true,
-				ActionPinWarnings: make(map[string]bool),
-			}
+			// Create a compiler with the shared warning cache
+			c := withTestJobs(NewFileCompiler(CompilerOptions{AllowActionRefs: true}))
+			data := &WorkflowData{}
 
 			// Capture stderr to count warnings
 			oldStderr := os.Stderr
@@ -1166,7 +1159,7 @@ func TestActionPinWarningDeduplication(t *testing.T) {
 
 			// Call getActionPinWithData multiple times
 			for range tt.callCount {
-				_, _ = getActionPinWithData(tt.repo, tt.version, data)
+				_, _ = c.getActionPinWithData(tt.repo, tt.version, data)
 			}
 
 			w.Close()
@@ -1186,7 +1179,7 @@ func TestActionPinWarningDeduplication(t *testing.T) {
 
 			// Verify the cache was populated
 			cacheKey := tt.repo + "@" + tt.version
-			if !data.ActionPinWarnings[cacheKey] {
+			if !c.GetSharedActionPinWarnings()[cacheKey] {
 				t.Errorf("Expected cache to be populated for %s, but it wasn't", cacheKey)
 			}
 		})
@@ -1196,12 +1189,9 @@ func TestActionPinWarningDeduplication(t *testing.T) {
 // TestActionPinWarningDeduplicationAcrossDifferentVersions tests that warnings
 // for different versions of the same action are NOT deduplicated (each version warns once)
 func TestActionPinWarningDeduplicationAcrossDifferentVersions(t *testing.T) {
-	// Create a shared WorkflowData with the warning cache
-	data := &WorkflowData{
-		StrictMode:        false,
-		AllowActionRefs:   true,
-		ActionPinWarnings: make(map[string]bool),
-	}
+	// Create a compiler with the shared warning cache
+	c := withTestJobs(NewFileCompiler(CompilerOptions{AllowActionRefs: true}))
+	data := &WorkflowData{}
 
 	// Capture stderr
 	oldStderr := os.Stderr
@@ -1209,12 +1199,12 @@ func TestActionPinWarningDeduplicationAcrossDifferentVersions(t *testing.T) {
 	os.Stderr = w
 
 	// Call with v1.0.0 twice
-	_, _ = getActionPinWithData("unknown/action", "v1.0.0", data)
-	_, _ = getActionPinWithData("unknown/action", "v1.0.0", data)
+	_, _ = c.getActionPinWithData("unknown/action", "v1.0.0", data)
+	_, _ = c.getActionPinWithData("unknown/action", "v1.0.0", data)
 
 	// Call with v2.0.0 twice
-	_, _ = getActionPinWithData("unknown/action", "v2.0.0", data)
-	_, _ = getActionPinWithData("unknown/action", "v2.0.0", data)
+	_, _ = c.getActionPinWithData("unknown/action", "v2.0.0", data)
+	_, _ = c.getActionPinWithData("unknown/action", "v2.0.0", data)
 
 	w.Close()
 	os.Stderr = oldStderr
@@ -1231,10 +1221,10 @@ func TestActionPinWarningDeduplicationAcrossDifferentVersions(t *testing.T) {
 	}
 
 	// Verify both cache keys are populated
-	if !data.ActionPinWarnings["unknown/action@v1.0.0"] {
+	if !c.GetSharedActionPinWarnings()["unknown/action@v1.0.0"] {
 		t.Errorf("Cache should contain key for v1.0.0")
 	}
-	if !data.ActionPinWarnings["unknown/action@v2.0.0"] {
+	if !c.GetSharedActionPinWarnings()["unknown/action@v2.0.0"] {
 		t.Errorf("Cache should contain key for v2.0.0")
 	}
 }
@@ -1694,10 +1684,88 @@ func TestGHESArtifactCompatPinsExist(t *testing.T) {
 	}
 }
 
+func TestAssetPublicationWithoutCompiler(t *testing.T) {
+	cache := actioncache.NewActionCache(t.TempDir())
+	refs := jobActionRefs{References: actionrefs.New(actionpins.PinContext{
+		Ctx: t.Context(), Resolver: actioncache.NewOfflineActionResolver(cache),
+	}, cache)}
+	app := &GitHubAppConfig{AppID: "123", PrivateKey: "${{ secrets.KEY }}", Repositories: []string{"*"}}
+	data := &WorkflowData{SafeOutputs: &SafeOutputsConfig{GitHubApp: app, UploadAssets: &UploadAssetsConfig{}}}
+	trial := trialPolicy{Enabled: true, LogicalRepo: "example/trial"}
+	config := assetJobConfig(data, "agent", false)
+	parts, token, brokered := prepareAssetCredentials(refs, data, trial, config.Permissions)
+	require.False(t, brokered)
+	require.Equal(t, "${{ steps.safe-outputs-app-token.outputs.token }}", token)
+	parts.script = []string{"      - name: Publish\n"}
+	setup := setupResult{steps: []string{"      - name: Setup\n"}, requirements: setupRequirements{actionsCheckout: true}}
+	job, origins := buildSafeOutputJob(setup, stateJobPlacement{}, config, parts, nil)
+	require.True(t, job.setup.actionsCheckout)
+	require.True(t, origins[appTokenStepKey{jobName: "upload_assets", id: "safe-outputs-app-token", clientID: app.AppID, privateKey: app.PrivateKey}])
+	steps := strings.Join(job.stepFragments(), "")
+	for _, marker := range []string{"name: Setup", "Generate GitHub App token", "Configure Git credentials", `GH_AW_GIT_REPOSITORY: "example/trial"`, "name: Publish"} {
+		_, rest, found := strings.Cut(steps, marker)
+		require.True(t, found, "missing or out of order: %s", marker)
+		steps = rest
+	}
+}
+
+func TestPushRepoMemoryWithoutCompiler(t *testing.T) {
+	cache := actioncache.NewActionCache(t.TempDir())
+	refs := jobActionRefs{References: actionrefs.New(actionpins.PinContext{
+		Ctx: t.Context(), Resolver: actioncache.NewOfflineActionResolver(cache),
+	}, cache)}
+	app := &GitHubAppConfig{AppID: "123", PrivateKey: "${{ secrets.KEY }}", Repositories: []string{"*"}}
+	store := RepoMemoryEntry{ID: "usage", GitHubAppRead: app, GitHubAppWrite: app}
+	ledger := prepareDailyAICLedger(refs, store, "example", nil, usageArtifacts{prefix: "usage-", evals: true})
+	job, tokens := buildPushRepoMemoryJob(refs, []RepoMemoryEntry{{ID: "other"}, store},
+		stateJobSetup{hasRef: true}, stateJobPlacement{environment: "production"}, memoryUpstream{prefix: "agent-"}, ledger)
+	require.Equal(t, "production", job.Environment)
+	require.Len(t, tokens, 2)
+	for _, level := range []PermissionLevel{PermissionRead, PermissionWrite} {
+		require.True(t, tokens[appTokenStepKey{jobName: pushRepoMemoryJobName, id: repoMemoryAppTokenStepID(store, level), clientID: app.AppID, privateKey: app.PrivateKey}])
+	}
+	steps := strings.Join(job.stepFragments(), "")
+	for _, marker := range []string{"agent-repo-memory-usage", "Reset untrusted daily AIC", "Hydrate daily AIC", "Append daily AIC", "Push repo-memory changes (other)", "Push repo-memory changes (usage)", "GH_AW_DAILY_AIC_REPO_MEMORY_WRITER:"} {
+		_, rest, found := strings.Cut(steps, marker)
+		require.True(t, found, "missing or out of order: %s", marker)
+		steps = rest
+	}
+	require.Equal(t, 1, strings.Count(strings.Join(job.stepFragments(), ""), "GH_AW_DAILY_AIC_REPO_MEMORY_WRITER:"))
+}
+
+func TestUnlockJobWithoutCompiler(t *testing.T) {
+	cache := actioncache.NewActionCache(t.TempDir())
+	sha := strings.Repeat("a", 40)
+	cache.Set("actions/github-script", "v999.0.0", sha)
+	refs := actionrefs.New(actionpins.PinContext{
+		Ctx: t.Context(), Resolver: actioncache.NewOfflineActionResolver(cache),
+	}, cache)
+	job := buildUnlockJob(refs, unlockJobInputs{
+		setup: setupResult{steps: []string{"setup\n"}}, runsOn: "ubuntu-latest", detection: true,
+	})
+	require.Equal(t, "ubuntu-latest", job.RunsOn)
+	require.Contains(t, job.Needs, "detection")
+	require.Equal(t, "setup\n", job.stepFragments()[0])
+	require.Contains(t, strings.Join(job.stepFragments(), ""), "uses: actions/github-script@"+sha+" # v999.0.0")
+}
+
+func TestUnboundActionReferences(t *testing.T) {
+	require.Panics(t, func() { actionrefs.References{}.Pin("actions/checkout") })
+	require.Panics(t, func() { actionrefs.References{}.StrictPin("actions/checkout") })
+	c := NewCompiler()
+	c.gitRoot = t.TempDir()
+	build := c.standaloneSteps()
+	require.NotEmpty(t, build.getCachedActionPin("actions/checkout"))
+	build.refs = build.references()
+	build.refs.generated = actionrefs.References{}
+	require.Panics(t, func() { build.getCachedActionPin("actions/checkout") })
+	require.Panics(t, func() { _, _ = build.getGeneratedActionPin("actions/checkout", "v4", nil) })
+}
+
 func TestGeneratedArtifactStepsHonorGHESCompat(t *testing.T) {
-	t.Run("firewall log upload uses workflow data", func(t *testing.T) {
-		data := &WorkflowData{Name: "GHES Firewall", GHES: true}
-		step := strings.Join([]string(generateSquidLogsUploadStep(data.Name, data)), "\n")
+	t.Run("firewall log upload uses host compatibility", func(t *testing.T) {
+		data := &WorkflowData{DisplayName: "GHES Firewall"}
+		step := strings.Join([]string(generateSquidLogsUploadStep(data.DisplayName, data, actionPinServices{actionReferences: actionReferences{ghes: true}})), "\n")
 		if !strings.Contains(step, "actions/upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf # v3.2.2") {
 			t.Fatalf("expected GHES upload-artifact pin in firewall step, got:\n%s", step)
 		}
@@ -1707,15 +1775,16 @@ func TestGeneratedArtifactStepsHonorGHESCompat(t *testing.T) {
 	})
 
 	t.Run("repo memory download uses compiler compatibility", func(t *testing.T) {
-		c := NewCompiler()
-		c.SetGHESCompat(true)
+		c := NewFileCompiler(CompilerOptions{GHESCompat: true})
 		c.configureGHESCompatibility()
 		data := &WorkflowData{
-			RepoMemoryConfig: &RepoMemoryConfig{
-				Memories: []RepoMemoryEntry{{ID: "default"}},
+			Tools: &ToolsConfig{
+				Memory: memory.Config{Repo: &RepoMemoryConfig{
+					Memories: []RepoMemoryEntry{{ID: "default"}},
+				}},
 			},
 		}
-		step := strings.Join(c.buildPushRepoMemoryDownloadSteps(data, false), "\n")
+		step := strings.Join(buildPushRepoMemoryDownloadSteps(c.standaloneSteps().references().generated, data.EffectiveTools().Memory.Repo.Memories, "", false), "\n")
 		if !strings.Contains(step, "actions/download-artifact@a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59 # v3.1.0") {
 			t.Fatalf("expected GHES download-artifact pin in repo-memory step, got:\n%s", step)
 		}
@@ -1733,12 +1802,12 @@ func TestGetActionPinPrefersLatestEmbeddedOverStaleCache(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		cacheEntry ActionCacheEntry
+		cacheEntry actioncache.ActionCacheEntry
 		want       string
 	}{
 		{
 			name: "prefers newer embedded pin over stale cache",
-			cacheEntry: ActionCacheEntry{
+			cacheEntry: actioncache.ActionCacheEntry{
 				Repo:    "actions/cache/restore",
 				Version: "v4",
 				SHA:     "0057852bfaa89a56745cba8c7296529d2fc39830",
@@ -1747,7 +1816,7 @@ func TestGetActionPinPrefersLatestEmbeddedOverStaleCache(t *testing.T) {
 		},
 		{
 			name: "keeps equal cached version",
-			cacheEntry: ActionCacheEntry{
+			cacheEntry: actioncache.ActionCacheEntry{
 				Repo:    "actions/cache/restore",
 				Version: latestCacheRestorePin.Version,
 				SHA:     latestCacheRestorePin.SHA,
@@ -1756,7 +1825,7 @@ func TestGetActionPinPrefersLatestEmbeddedOverStaleCache(t *testing.T) {
 		},
 		{
 			name: "keeps newer cached version",
-			cacheEntry: ActionCacheEntry{
+			cacheEntry: actioncache.ActionCacheEntry{
 				Repo:    "actions/cache/restore",
 				Version: "v999.0.0",
 				SHA:     "1111111111111111111111111111111111111111",
@@ -1764,8 +1833,35 @@ func TestGetActionPinPrefersLatestEmbeddedOverStaleCache(t *testing.T) {
 			want: "actions/cache/restore@1111111111111111111111111111111111111111 # v999.0.0",
 		},
 		{
+			name: "keeps newer cached version on the bundled commit",
+			cacheEntry: actioncache.ActionCacheEntry{
+				Repo:    "actions/cache/restore",
+				Version: "v999.0.0",
+				SHA:     latestCacheRestorePin.SHA,
+			},
+			want: "actions/cache/restore@" + latestCacheRestorePin.SHA + " # v999.0.0",
+		},
+		{
+			name: "falls back when the bundled version has a malformed commit",
+			cacheEntry: actioncache.ActionCacheEntry{
+				Repo:    "actions/cache/restore",
+				Version: latestCacheRestorePin.Version,
+				SHA:     "not-a-sha",
+			},
+			want: getActionPin("actions/cache/restore"),
+		},
+		{
+			name: "falls back when a newer version has a malformed commit",
+			cacheEntry: actioncache.ActionCacheEntry{
+				Repo:    "actions/cache/restore",
+				Version: "v999.0.0",
+				SHA:     "not-a-sha",
+			},
+			want: getActionPin("actions/cache/restore"),
+		},
+		{
 			name: "falls back when cached version is unparseable",
-			cacheEntry: ActionCacheEntry{
+			cacheEntry: actioncache.ActionCacheEntry{
 				Repo:    "actions/cache/restore",
 				Version: "not-a-version",
 				SHA:     "2222222222222222222222222222222222222222",
@@ -1778,12 +1874,12 @@ func TestGetActionPinPrefersLatestEmbeddedOverStaleCache(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c := NewCompiler()
 			cacheKey := formatActionCacheKey(tt.cacheEntry.Repo, tt.cacheEntry.Version)
-			c.actionCache = &ActionCache{
-				Entries: map[string]ActionCacheEntry{
+			c.actionCache = &actioncache.ActionCache{
+				Entries: map[string]actioncache.ActionCacheEntry{
 					cacheKey: tt.cacheEntry,
 				},
 			}
-			c.actionResolver = NewActionResolver(c.actionCache)
+			c.actionResolver = actioncache.NewActionResolver(c.actionCache)
 
 			got := c.getActionPin(tt.cacheEntry.Repo)
 			if got != tt.want {
@@ -1932,9 +2028,10 @@ func TestWarnIfOutdatedActionVersion_NilDataDoesNotWarn(t *testing.T) {
 // TestWarnIfOutdatedActionVersion_Deduplication verifies the warning fires only once per repo@version.
 func TestWarnIfOutdatedActionVersion_Deduplication(t *testing.T) {
 	data := &WorkflowData{}
+	pins := actionPinServices{actionReferences: actionReferences{warnings: make(map[string]bool)}}
 	output := captureStderrOutput(t, func() {
-		warnIfOutdatedActionVersion("actions/checkout", "v5.0.0", "v7.0.0", data)
-		warnIfOutdatedActionVersion("actions/checkout", "v5.0.0", "v7.0.0", data)
+		warnIfOutdatedActionVersionWithPins("actions/checkout", "v5.0.0", "v7.0.0", data, pins)
+		warnIfOutdatedActionVersionWithPins("actions/checkout", "v5.0.0", "v7.0.0", data, pins)
 	})
 
 	count := strings.Count(output, "⚠ Action actions/checkout@")
@@ -2151,10 +2248,10 @@ func TestMapPinnedUsesResolvesMirrorTag(t *testing.T) {
 	if _, err := mapPinnedUsesInYAML(input, mappings, nil, nil, nil); err == nil {
 		t.Fatal("unresolvable mirror tag must not leave an unmapped public action")
 	}
-	cache := NewActionCache(t.TempDir())
+	cache := actioncache.NewActionCache(t.TempDir())
 	sha := strings.Repeat("a", 40)
 	cache.Set("internal/checkout", "v4", sha)
-	output, err := mapPinnedUsesInYAML(input, mappings, nil, nil, NewActionResolver(cache))
+	output, err := mapPinnedUsesInYAML(input, mappings, nil, nil, actioncache.NewActionResolver(cache))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2202,18 +2299,19 @@ func TestMapPinnedUsesPreservesExactMappingPerStepThroughSanitization(t *testing
 }
 
 func TestApplyActionPinToTypedStepRejectsUnresolvedExactMapping(t *testing.T) {
-	data := &WorkflowData{
-		ActionPinMappings: map[string]string{
-			"actions/github-script@v9": "internal/missing@v1",
-		},
-	}
+	pins := actionPinServices{actionReferences: actionReferences{actions: map[string]string{"actions/github-script@v9": "internal/missing@v1"}}}
 	step := &WorkflowStep{Uses: "actions/github-script@v9"}
-
-	_, err := applyActionPinToTypedStep(step, data)
+	_, err := applyActionPinToTypedStepWithPins(step, &WorkflowData{}, pins)
 	if err == nil {
 		t.Fatal("expected unresolved exact mapping to fail")
 	}
 	if !strings.Contains(err.Error(), "action pin mapping") {
 		t.Fatalf("expected mapping error, got: %v", err)
 	}
+}
+
+type unsafeActionPinResolver string
+
+func (r unsafeActionPinResolver) ResolveSHA(context.Context, string, string) (string, error) {
+	return string(r), nil
 }

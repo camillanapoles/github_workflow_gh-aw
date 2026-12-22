@@ -16,6 +16,9 @@ const { generateGitBundle } = require("./generate_git_bundle.cjs");
 const { getPatchPathForBranchInRepo } = require("./git_patch_utils.cjs");
 const { createHandlers } = require("./safe_outputs_handlers.cjs");
 const { buildManualBranchRecoveryCommands, buildManualBranchApplyCommands } = require("./create_pull_request_helpers.cjs");
+const { collectAddMaskedValues } = require("./add_mask_redaction.cjs");
+const { redactArtifactContent } = require("./redact_secrets.cjs");
+const { validateEnvelope } = require("./validate_recovery_envelopes.cjs");
 
 describe("object-pack packaging and application with real Git", { timeout: 60000 }, () => {
   let root, author, agent, remote, destination, repoSlug, branch, publishBranch, baseline, tip, expectedTree;
@@ -66,7 +69,7 @@ describe("object-pack packaging and application with real Git", { timeout: 60000
     identity(target);
   }
 
-  function fixture(shape = "missing-ref", { objectFormat = "sha1", dispatch = false, monorepo = false } = {}) {
+  function fixture(shape = "missing-ref", { objectFormat = "sha1", dispatch = false, monorepo = false, maskReference = false } = {}) {
     fs.mkdirSync(author);
     git(author, ["init", "-q", "-b", "main", `--object-format=${objectFormat}`]);
     identity(author);
@@ -97,6 +100,7 @@ describe("object-pack packaging and application with real Git", { timeout: 60000
     git(remote, ["config", "uploadpack.allowFilter", "true"]);
     git(remote, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
     write(author, "text.txt", "first agent edit\n");
+    if (maskReference) write(author, ".github/workflows/example.lock.yml", 'run: echo "::add-mask::${MCP_GATEWAY_AGENT_ID}"\nrun: echo "::add-mask::$session_id"\n');
     write(author, "binary.bin", Buffer.from([255, 0, 17, 0, 128]));
     write(author, "new-binary.bin", Buffer.from([0, 128, 255, 0]));
     write(author, "new-empty.txt", "");
@@ -328,15 +332,15 @@ describe("object-pack packaging and application with real Git", { timeout: 60000
     });
     const append = vi.fn();
     const handlers = createHandlers({ debug: vi.fn() }, append, { create_pull_request: { base_branch: "main" }, push_to_pull_request_branch: { target: "triggering" } });
-    const patchPath = getPatchPathForBranchInRepo(branch, repoSlug);
-    const paths = { patchPath, bundlePath: patchPath.replace(/\.patch$/, ".bundle") };
-    artifacts.add(paths.patchPath);
-    artifacts.add(paths.bundlePath);
     const fetches = redirectRecoveryFetch();
     const response = mode === "full" ? await handlers.createPullRequestHandler({ branch, title: "Recover incomplete checkout", body: "Preserve validated agent changes." }) : await handlers.pushToPullRequestBranchHandler({ branch });
     expect(response.isError, response.content[0].text).toBeUndefined();
     expect(JSON.parse(response.content[0].text)).toMatchObject({ result: "queued", recovery: "object-pack" });
     expect(append).toHaveBeenCalledTimes(1);
+    const patchPath = getPatchPathForBranchInRepo(branch, repoSlug, append.mock.calls[0][0].transport_artifact_id);
+    const paths = { patchPath, bundlePath: patchPath.replace(/\.patch$/, ".bundle") };
+    artifacts.add(paths.patchPath);
+    artifacts.add(paths.bundlePath);
     expect(fetches).toHaveLength(0);
     const transport = capture(paths);
     await recoverObjectPack(transport, paths, options(mode));
@@ -347,7 +351,8 @@ describe("object-pack packaging and application with real Git", { timeout: 60000
     ["bundle", "am"].flatMap(format => ["allow", "deny", ...(handler === "push_to_pull_request_branch" ? ["advanced"] : [])].map(policy => ({ handler, format, policy })))
   );
   it.each(publishers)("enforces $policy while publishing recovered $format through $handler", async ({ handler, format, policy }) => {
-    fixture();
+    const maskReference = handler === "push_to_pull_request_branch" && policy === "allow";
+    fixture("missing-ref", { maskReference });
     let remoteHead = baseline;
     if (policy === "advanced") {
       git(author, ["checkout", "-q", "--detach", baseline]);
@@ -356,7 +361,18 @@ describe("object-pack packaging and application with real Git", { timeout: 60000
       git(author, ["push", "-q", `file://${remote}`, `${remoteHead}:refs/heads/${branch}`], { online: true });
     }
     const before = state(remote);
-    packageObjects();
+    const { paths } = packageObjects({
+      beforeCapture: maskReference
+        ? paths => {
+            const preview = fs.readFileSync(paths.patchPath, "utf8");
+            expect(preview).toContain('echo "::add-mask::${MCP_GATEWAY_AGENT_ID}"');
+            expect(preview).toContain('echo "::add-mask::$session_id"');
+            const masks = collectAddMaskedValues('run: echo "::add-mask::${MCP_GATEWAY_AGENT_ID}"\n::add-mask::unrelated-runtime-value');
+            fs.writeFileSync(paths.patchPath, redactArtifactContent(preview, [], masks).content);
+            expect(validateEnvelope(paths.bundlePath)).toBe(false);
+          }
+        : undefined,
+    });
     const fetches = redirectRecoveryFetch();
     vi.spyOn(process, "cwd").mockReturnValue(destination);
     vi.stubEnv("GITHUB_WORKSPACE", destination);
@@ -393,6 +409,7 @@ describe("object-pack packaging and application with real Git", { timeout: 60000
       check_branch_protection: false,
       patch_format: format,
       fallback_as_pull_request: false,
+      ...(maskReference ? { allow_workflows: true } : {}),
       ...(policy === "deny" ? { allowed_files: ["not-permitted/**"] } : {}),
     });
     const result = await publish({ branch, title: pr.title, body: "Preserve validated agent changes." }, {});
@@ -407,6 +424,10 @@ describe("object-pack packaging and application with real Git", { timeout: 60000
     expect(result, JSON.stringify(result)).toMatchObject({ success: true });
     const publishedBranch = result.branch_name;
     expect(git(remote, ["rev-parse", `refs/heads/${publishedBranch}^{tree}`])).toBe(expectedTree);
+    if (maskReference) {
+      expect(git(remote, ["show", `refs/heads/${publishedBranch}:.github/workflows/example.lock.yml`])).toBe('run: echo "::add-mask::${MCP_GATEWAY_AGENT_ID}"\nrun: echo "::add-mask::$session_id"');
+      expect(fs.existsSync(paths.bundlePath)).toBe(true);
+    }
     expect(git(remote, ["rev-parse", "refs/heads/main"])).toBe(baseline);
     expect(global.core.info).toHaveBeenCalledWith(expect.stringContaining(`Apply transport mode: ${format === "am" ? "patch" : "bundle"}`));
     if (handler === "create_pull_request") expect(create).toHaveBeenCalledTimes(1);
@@ -478,7 +499,7 @@ describe("object-pack packaging and application with real Git", { timeout: 60000
     if (format === "bundle") expect(git(destination, ["show", "-s", "--format=%P", "HEAD"])).toBe(parents);
   });
 
-  it("aborts an unsupported unfiltered am merge replay without publishing partial commits", async () => {
+  it("applies an unfiltered am merge as the resolved tree", async () => {
     fixture("complete");
     git(author, ["checkout", "-qb", "side", baseline]);
     write(author, "text.txt", "conflicting side branch edit\n");
@@ -487,16 +508,12 @@ describe("object-pack packaging and application with real Git", { timeout: 60000
     expect(runGit(author, ["merge", "--no-ff", "side", "-m", "resolved merge"]).exitCode).toBe(1);
     write(author, "text.txt", "resolved merge contents\n");
     tip = commit(author, "resolved merge");
-    const before = state(remote);
+    expectedTree = git(author, ["rev-parse", "HEAD^{tree}"]);
     redirectRecoveryFetch();
     const { paths, transport } = packageObjects();
     await recoverObjectPack(transport, paths, options());
-    await expect(apply(transport, paths, "am")).rejects.toThrow("Failed to merge");
-    await transport.cleanup();
-    expect(git(destination, ["rev-parse", "HEAD"])).toBe(baseline);
-    expect(git(destination, ["status", "--porcelain"])).toBe("");
-    expect(fs.existsSync(path.join(destination, ".git/rebase-apply"))).toBe(false);
-    expect(state(remote)).toEqual(before);
+    await apply(transport, paths, "am");
+    expect(fs.readFileSync(path.join(destination, "text.txt"), "utf8")).toBe("resolved merge contents\n");
   });
 
   it.each(["bundle", "am"])("applies exclusions to the recovered %s tree, not just its preview", async format => {

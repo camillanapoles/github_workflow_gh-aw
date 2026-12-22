@@ -14,7 +14,10 @@ import (
 	"testing"
 
 	"github.com/github/gh-aw/pkg/connectors"
+	"github.com/github/gh-aw/pkg/nodejs"
+	"github.com/github/gh-aw/pkg/nodejs/nodejstest"
 	"github.com/github/gh-aw/pkg/parser"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
@@ -42,26 +45,26 @@ func TestConnectorSamplesConfiguration(t *testing.T) {
 				entries := collectSampleEntries(data.SafeOutputs)
 				require.Equal(t, []SampleEntry{{Tool: "tracker_add_comment", Arguments: map[string]any{"issue": "ISSUE-1", "text": "Example"}}}, entries)
 				require.NoError(t, validateSafeOutputsSamples(data.SafeOutputs))
-				assert.False(t, data.UseSamples, "samples alone must not enable replay")
-				assert.Equal(t, baseline.Connectors["tracker"].Plan.Digest, data.Connectors["tracker"].Plan.Digest)
-				assert.Equal(t, baseline.Connectors["tracker"].SafeOutputs.Digest, data.Connectors["tracker"].SafeOutputs.Digest)
-				assert.Nil(t, data.Connectors["tracker"].Agent)
+				assert.False(t, data.WorkflowPolicy.SamplesEnabled(), "samples alone must not enable replay")
+				assert.Equal(t, baseline.Connectors.Resolved["tracker"].Plan.Digest, data.Connectors.Resolved["tracker"].Plan.Digest)
+				assert.Equal(t, baseline.Connectors.Resolved["tracker"].SafeOutputs.Digest, data.Connectors.Resolved["tracker"].SafeOutputs.Digest)
+				assert.Nil(t, data.Connectors.Resolved["tracker"].Agent)
 				assert.Empty(t, data.SafeOutputs.Env, "staged samples must not resolve writer credentials")
 				assert.Equal(t, baseline.SafeOutputs.Scripts["tracker-add-comment"].Script, data.SafeOutputs.Scripts["tracker-add-comment"].Script)
-				before, err := generateSafeOutputsConfig(baseline)
+				before, err := generateSafeOutputsConfig(baseline, nil)
 				require.NoError(t, err)
-				after, err := generateSafeOutputsConfig(data)
+				after, err := generateSafeOutputsConfig(data, nil)
 				require.NoError(t, err)
 				assert.JSONEq(t, before, after, "samples must not become handler policy")
-				tools, err := generateDynamicTools(data, path)
+				tools, err := generateDynamicTools(new(workflowReadRecorder), data, path)
 				require.NoError(t, err)
-				originalTools, err := generateDynamicTools(baseline, path)
+				originalTools, err := generateDynamicTools(new(workflowReadRecorder), baseline, path)
 				require.NoError(t, err)
 				assert.Equal(t, originalTools, tools, "samples must not change advertised tools or their input schemas")
-				assert.NotContains(t, safeOutputsMissingSamples(data.SafeOutputs), "tracker-add-comment")
-				assert.Contains(t, safeOutputsMissingSamples(baseline.SafeOutputs), "tracker-add-comment")
+				assert.NotContains(t, safeoutputs.SafeOutputsMissingSamples(data.SafeOutputs), "tracker-add-comment")
+				assert.Contains(t, safeoutputs.SafeOutputsMissingSamples(baseline.SafeOutputs), "tracker-add-comment")
 				entries[0].Arguments["text"] = "Changed copy"
-				assert.Equal(t, "Example", data.SafeOutputs.Scripts["tracker-add-comment"].connectorOptions.Samples[0]["text"])
+				assert.Equal(t, "Example", data.SafeOutputs.Scripts["tracker-add-comment"].ConnectorOptions.Samples[0]["text"])
 			})
 		}
 	}
@@ -108,7 +111,7 @@ func TestConnectorSamplesReplayModes(t *testing.T) {
 	for _, mode := range []string{"normal", "flag", "feature"} {
 		t.Run(mode, func(t *testing.T) {
 			c, root := awConnectorCompiler(t)
-			c.SetUseSamples(mode == "flag")
+			c.useSamples = mode == "flag"
 			feature := ""
 			if mode == "feature" {
 				feature = "features:\n  samples: true\n"
@@ -140,7 +143,8 @@ Review.
 			assert.Equal(t, 1, data.SafeOutputs.Scripts["tracker-add-comment"].Max, "two samples must not expand the default budget")
 			output, err := c.CompileToYAML(data, path)
 			require.NoError(t, err)
-			assert.Equal(t, mode != "normal", data.UseSamples)
+			assert.Equal(t, mode != "normal", c.effectiveUseSamples(data))
+			assert.Equal(t, mode == "feature", data.WorkflowPolicy.SamplesEnabled())
 			assert.Equal(t, mode != "normal", strings.Contains(output, "Replay safe-outputs samples (deterministic)"))
 			if mode != "normal" {
 				assert.Contains(t, output, `"tool":"tracker_add_comment"`)
@@ -203,11 +207,11 @@ Review.
 `, filepath.Join(root, "samples.md"))
 	require.NoError(t, err)
 	require.Empty(t, collectSampleEntries(data.SafeOutputs))
-	require.Contains(t, safeOutputsMissingSamples(data.SafeOutputs), "tracker-add-comment")
+	require.Contains(t, safeoutputs.SafeOutputsMissingSamples(data.SafeOutputs), "tracker-add-comment")
 	unselected, err := c.ParseWorkflowString(awConnectorHeader+awConnectorSource(t)+"---\nReview.\n", filepath.Join(root, "unselected.md"))
 	require.NoError(t, err)
 	require.Empty(t, collectSampleEntries(unselected.SafeOutputs))
-	require.NotContains(t, safeOutputsMissingSamples(unselected.SafeOutputs), "tracker-add-comment")
+	require.NotContains(t, safeoutputs.SafeOutputsMissingSamples(unselected.SafeOutputs), "tracker-add-comment")
 }
 
 func TestConnectorSamplesDoNotGrantResources(t *testing.T) {
@@ -221,7 +225,7 @@ Review.
 	data, err := c.ParseWorkflowString(content, filepath.Join(root, "samples.md"))
 	require.NoError(t, err, "compile-time samples validation follows the advertised input schema, not runtime authorization")
 	sample := collectSampleEntries(data.SafeOutputs)[0]
-	_, err = data.Connectors["tracker"].SafeOutputs.Execute(t.Context(), connectors.Runtime{
+	_, err = data.Connectors.Resolved["tracker"].SafeOutputs.Execute(t.Context(), connectors.Runtime{
 		Phase: "safe-output", AllowWrites: true, AllowedOrigins: []string{"https://api.example.com"},
 		ResolveSecret: func(_ context.Context, _, _ string) (string, error) {
 			t.Fatal("unauthorized sample resolved a credential")
@@ -232,7 +236,7 @@ Review.
 }
 
 func TestConnectorSamplesReplayThroughMCP(t *testing.T) {
-	node, err := exec.LookPath("node")
+	_, err := nodejs.Executable()
 	require.NoError(t, err)
 	c, root := awConnectorCompiler(t)
 	data, err := c.ParseWorkflowString(awConnectorHeader+awConnectorSource(t)+`safe-outputs:
@@ -243,9 +247,9 @@ func TestConnectorSamplesReplayThroughMCP(t *testing.T) {
 Review.
 `, filepath.Join(root, "samples.md"))
 	require.NoError(t, err)
-	tools, err := generateDynamicTools(data, filepath.Join(root, "samples.md"))
+	tools, err := generateDynamicTools(new(workflowReadRecorder), data, filepath.Join(root, "samples.md"))
 	require.NoError(t, err)
-	config, err := generateSafeOutputsConfig(data)
+	config, err := generateSafeOutputsConfig(data, nil)
 	require.NoError(t, err)
 	configPath, toolsPath, outputPath := filepath.Join(root, "config.json"), filepath.Join(root, "tools.json"), filepath.Join(root, "outputs.jsonl")
 	require.NoError(t, os.WriteFile(configPath, []byte(config), 0600))
@@ -256,7 +260,7 @@ Review.
 	require.NoError(t, err)
 	driver, err := filepath.Abs("../../actions/setup/js/apply_samples.cjs")
 	require.NoError(t, err)
-	command := exec.CommandContext(t.Context(), node, driver)
+	command := nodejstest.Command(t, driver)
 	command.Env = []string{
 		"PATH=" + os.Getenv("PATH"), "RUNNER_TEMP=" + root, "GITHUB_WORKSPACE=" + root,
 		"GITHUB_REPOSITORY=fixture/fixture", "GH_AW_SAFE_OUTPUTS_CONFIG_PATH=" + configPath,
@@ -313,7 +317,7 @@ func TestConnectorSamplesRuntimeValuesCannotInjectReplayControl(t *testing.T) {
 					require.Equal(t, patch, injected[0].Sidecars["patch"])
 				}
 				var step strings.Builder
-				c.generateSamplesReplayStep(&step, data, "")
+				generateSamplesReplayStep(&step, data, "", nil)
 				var steps []struct {
 					Env map[string]string `yaml:"env"`
 				}
@@ -322,9 +326,9 @@ func TestConnectorSamplesRuntimeValuesCannotInjectReplayControl(t *testing.T) {
 				require.NotContains(t, env["GH_AW_SAMPLES"], "${{")
 				require.NotContains(t, env["GH_AW_SAMPLE_BINDINGS"], "${{")
 				require.Equal(t, template, env["GH_AW_SAMPLE_VALUE_0"])
-				tools, err := generateDynamicTools(data, filepath.Join(root, "samples.md"))
+				tools, err := generateDynamicTools(new(workflowReadRecorder), data, filepath.Join(root, "samples.md"))
 				require.NoError(t, err)
-				config, err := generateSafeOutputsConfig(data)
+				config, err := generateSafeOutputsConfig(data, nil)
 				require.NoError(t, err)
 				configPath, toolsPath, outputPath := filepath.Join(root, "config.json"), filepath.Join(root, "tools.json"), filepath.Join(root, "outputs.jsonl")
 				require.NoError(t, os.WriteFile(configPath, []byte(config), 0600))
@@ -343,7 +347,8 @@ func TestConnectorSamplesRuntimeValuesCannotInjectReplayControl(t *testing.T) {
 				head := runGit("rev-parse", "HEAD")
 				driver, err := filepath.Abs("../../actions/setup/js/apply_samples.cjs")
 				require.NoError(t, err)
-				command := exec.CommandContext(t.Context(), "node", driver)
+				command := nodejstest.Command(t, driver)
+
 				command.Env = []string{
 					"PATH=" + os.Getenv("PATH"), "TMPDIR=" + root, "RUNNER_TEMP=" + root, "GITHUB_WORKSPACE=" + root,
 					"GITHUB_REPOSITORY=fixture/fixture", "GH_AW_SAFE_OUTPUTS_CONFIG_PATH=" + configPath,

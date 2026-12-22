@@ -6,6 +6,9 @@ useExecutionProvenanceFixture();
 
 const require = createRequire(import.meta.url);
 const { main } = require("./create_issue.cjs");
+const { processMessages } = require("./safe_output_handler_manager.cjs");
+const { main: createCommentHandler } = require("./add_comment.cjs");
+const { emitSafeOutputActionOutputs } = require("./safe_outputs_action_outputs.cjs");
 
 describe("create_issue", () => {
   let mockGithub;
@@ -102,6 +105,7 @@ describe("create_issue", () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     // Restore environment by mutating process.env in place
     for (const key of Object.keys(process.env)) {
       if (!(key in originalEnv)) {
@@ -110,6 +114,280 @@ describe("create_issue", () => {
     }
     Object.assign(process.env, originalEnv);
     vi.clearAllMocks();
+  });
+
+  it.each([true, false])("creates and closes older issues with the same client (handler token: %s)", async useHandlerToken => {
+    const target = useHandlerToken ? { owner: "other-owner", repo: "other-repo" } : mockContext.repo;
+    const slug = `${target.owner}/${target.repo}`;
+    const oldIssue = { number: 99, html_url: `https://github.com/${slug}/issues/99`, body: "<!-- gh-aw-close-key: report -->" };
+    const { create, createComment } = mockGithub.rest.issues;
+    create.mockResolvedValue({ data: { number: 123, html_url: `https://github.com/${slug}/issues/123` } });
+    const search = mockGithub.rest.search.issuesAndPullRequests.mockResolvedValue({ data: { items: [oldIssue] } });
+    const update = (mockGithub.rest.issues.update = vi.fn().mockResolvedValue({ data: oldIssue }));
+    const denied = vi.fn().mockRejectedValue(Object.assign(new Error("Not Found"), { status: 404 }));
+    if (useHandlerToken) {
+      vi.stubGlobal("getOctokit", vi.fn().mockReturnValue(mockGithub));
+      global.github = { rest: { issues: { create: denied, createComment: denied, update: denied }, search: { issuesAndPullRequests: denied } } };
+    }
+
+    const handler = await main({ close_older_issues: true, close_older_key: "report", ...(useHandlerToken && { "github-token": "handler-token", "target-repo": slug }) });
+    const result = await handler({ title: "New report", body: "Report body" });
+
+    expect(result).toMatchObject({ success: true, number: 123 });
+    expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(target));
+    expect(search).toHaveBeenCalledExactlyOnceWith({ q: expect.stringContaining(`repo:${slug} is:issue is:open "gh-aw-close-key: report"`), per_page: 50 });
+    expect(createComment).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...target, issue_number: 99 }));
+    expect(update).toHaveBeenCalledExactlyOnceWith({ ...target, issue_number: 99, state: "closed", state_reason: "not_planned" });
+    if (useHandlerToken) expect(denied).not.toHaveBeenCalled();
+  });
+
+  describe("initial native planning status", () => {
+    const statuses = [
+      { id: 1, name: "Backlog", category: "backlog" },
+      { id: 2, name: "Todo", category: "planned" },
+      { id: 3, name: "In progress", category: "started" },
+      { id: 4, name: "In review", category: "started" },
+      { id: 5, name: "Done", category: "completed" },
+      { id: 6, name: "Not planned", category: "not_planned" },
+      { id: 7, name: "Duplicate", category: "duplicate" },
+    ];
+    const message = { title: "Native planning", body: "A new issue with an initial native planning status." };
+
+    beforeEach(() => {
+      mockGithub.request.mockResolvedValue({ data: statuses });
+      mockGithub.rest.issues.create.mockImplementation(async request => ({
+        data: { id: 100, number: 42, node_id: "I_test", html_url: "https://github.com/test-owner/test-repo/issues/42", state: "open", state_reason: null, status: statuses.find(status => status.name === request.status) },
+      }));
+    });
+
+    it.each(["Todo", "todo", 2])("resolves initial tool status %j and preserves verified outcome metadata", async planning_status => {
+      const handler = await main({});
+      const result = await handler({ ...message, planning_status });
+      expect(result).toMatchObject({ success: true, number: 42, metadata: { planning_status: statuses[1] }, after_state: { planning_status: statuses[1] } });
+      expect(mockGithub.rest.issues.create).toHaveBeenCalledWith(expect.objectContaining({ status: "Todo", headers: { "X-GitHub-Api-Version": "2026-03-10" } }));
+      expect(mockGithub.request).toHaveBeenCalledWith("GET /repos/{owner}/{repo}/planning-statuses", expect.objectContaining({ owner: "test-owner", repo: "test-repo" }));
+    });
+
+    it("uses configured default and accepts mixed name/ID allowlists", async () => {
+      const handler = await main({ planning_status: 2, allowed_statuses: [1, "Todo"] });
+      expect((await handler(message)).success).toBe(true);
+      expect(mockGithub.rest.issues.create.mock.calls[0][0].status).toBe("Todo");
+    });
+
+    it("enforces Draft creation even when the agent requests a different status", async () => {
+      const draft = { id: 0, name: "Draft", category: "backlog" };
+      mockGithub.request.mockResolvedValue({ data: [draft, ...statuses] });
+      mockGithub.rest.issues.create.mockResolvedValue({ data: { id: 100, number: 42, node_id: "I_test", html_url: "https://github.com/test-owner/test-repo/issues/42", state: "open", status: draft } });
+      const handler = await main({ draft: true, allowed_statuses: ["draft"], allow_draft: true });
+      expect(await handler({ ...message, planning_status: "Todo" })).toMatchObject({ success: true, after_state: { state: "open", planning_status: draft } });
+      expect(mockGithub.rest.issues.create).toHaveBeenCalledWith(expect.objectContaining({ status: "Draft" }));
+    });
+
+    it("rejects agent-requested Draft without the feature before creating an issue", async () => {
+      const handler = await main({});
+      expect(await handler({ ...message, planning_status: "Draft" })).toMatchObject({ success: false, error: expect.stringContaining("features.draft-issues: true") });
+      expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+    });
+
+    it("rejects Draft requests when draft is explicitly false, even with the feature enabled", async () => {
+      mockGithub.request.mockResolvedValue({ data: [{ id: 0, name: "Draft", category: "backlog" }, ...statuses] });
+      const handler = await main({ draft: false, allow_draft: true });
+      expect(await handler({ ...message, planning_status: "Draft" })).toMatchObject({ success: false, error: expect.stringContaining("draft: false") });
+      expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+    });
+
+    it("checks the allowlist against the enforced Draft status", async () => {
+      mockGithub.request.mockResolvedValue({ data: [{ id: 0, name: "Draft", category: "backlog" }, ...statuses] });
+      const handler = await main({ draft: true, allowed_statuses: ["Todo"], allow_draft: true });
+      expect(await handler({ ...message, planning_status: "Todo" })).toMatchObject({ success: false, error: expect.stringContaining("allowed list") });
+      expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+    });
+
+    it("does not fall back to Backlog when Draft is unavailable", async () => {
+      const handler = await main({ draft: true, allow_draft: true });
+      expect(await handler(message)).toMatchObject({ success: false, error: expect.stringContaining('Unknown planning status: "Draft"') });
+      expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+    });
+
+    it("matches the configured default and allowlist regardless of case and surrounding whitespace", async () => {
+      const handler = await main({ planning_status: " tOdO ", allowed_statuses: [1, " TODO "] });
+      expect((await handler(message)).success).toBe(true);
+      expect(mockGithub.rest.issues.create.mock.calls[0][0].status).toBe("Todo");
+    });
+
+    it("permits an allowed tool override of the configured default", async () => {
+      const handler = await main({ planning_status: "Backlog", allowed_statuses: [2] });
+      expect((await handler({ ...message, planning_status: 2 })).success).toBe(true);
+    });
+
+    it.each(["Done", "Not planned", "Duplicate", "Unknown", "", null, 0, true])("rejects initial status %j before creating anything", async planning_status => {
+      const handler = await main({});
+      expect((await handler({ ...message, planning_status })).success).toBe(false);
+      expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+      expect(mockGithub.rest.issues.createComment).not.toHaveBeenCalled();
+    });
+
+    it("enforces allowed-statuses before create", async () => {
+      const handler = await main({ allowed_statuses: ["Backlog"] });
+      expect((await handler({ ...message, planning_status: "Todo" })).error).toContain("allowed list");
+      expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+    });
+
+    it("fails closed without preview support and never retries creation", async () => {
+      mockGithub.request.mockRejectedValue(Object.assign(new Error("Not Found"), { status: 404 }));
+      const handler = await main({ planning_status: "Todo" });
+      expect((await handler(message)).error).toContain("unavailable");
+      expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+    });
+
+    it("previews validated initial status without writing", async () => {
+      const handler = await main({ planning_status: "Todo", staged: true });
+      expect(await handler(message)).toMatchObject({ success: true, staged: true, previewInfo: { planning_status: statuses[1] } });
+      expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+    });
+
+    it("validates protected initial-status previews without creating an issue", async () => {
+      const handler = await main({ planning_status: "Unknown" });
+      const result = await handler.validatePreview(message, {}, new Map());
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("Unknown");
+      expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+    });
+
+    it.each([undefined, null, statuses[0], { ...statuses[1], category: "future" }])("reports truthful partial failure when status is ignored (%j)", async status => {
+      mockGithub.rest.issues.create.mockResolvedValue({ data: { id: 100, number: 42, html_url: "https://github.com/test-owner/test-repo/issues/42", state: "open", status } });
+      const handler = await main({ planning_status: "Todo" });
+      const result = await handler(message);
+      expect(result).toMatchObject({ success: false, number: 42, url: "https://github.com/test-owner/test-repo/issues/42", id: 100 });
+      expect(result.error).toContain("was created");
+      expect(mockGithub.rest.issues.create).toHaveBeenCalledTimes(1);
+      expect(mockGithub.rest.issues.createComment).not.toHaveBeenCalled();
+    });
+
+    it("records a created issue before returning a failed status verification", async () => {
+      mockGithub.rest.issues.get = vi.fn().mockResolvedValue({ data: { id: 700, number: 42 } });
+      mockGithub.rest.issues.create.mockResolvedValueOnce({
+        data: { id: 100, number: 42, html_url: "https://github.com/test-owner/test-repo/issues/42", title: message.title, state: "open", status: null },
+      });
+      const handler = await main({ planning_status: "Todo", deduplicate_by_title: true });
+
+      const sharedTemporaryIdMap = new Map();
+      const first = await handler({ ...message, title: "Partial status issue", temporary_id: "aw_created" }, {}, sharedTemporaryIdMap);
+      const duplicate = await handler({ ...message, title: "Partial status issue", temporary_id: "aw_duplicate" });
+      const dependent = await handler({ ...message, title: "Dependent issue", temporary_id: "aw_dependent", blocked_by: "aw_duplicate" });
+
+      expect(first).toMatchObject({ success: false, number: 42, id: 100 });
+      expect(first.error).toContain("planning status was not applied");
+      expect(sharedTemporaryIdMap.get("aw_created")).toEqual({ repo: "test-owner/test-repo", number: 42, url: "https://github.com/test-owner/test-repo/issues/42" });
+      expect(duplicate).toMatchObject({ success: true, dropped_duplicate: true, dedup_source: "within-run", temporaryId: "aw_duplicate", repo: "test-owner/test-repo", number: 42, url: "https://github.com/test-owner/test-repo/issues/42" });
+      expect(mockGithub.rest.issues.create).toHaveBeenCalledTimes(2);
+      expect(mockGithub.request).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by", expect.objectContaining({ issue_number: 42, issue_id: 700 }));
+      expect(dependent.success).toBe(true);
+    });
+
+    it("does not discover or send planning status when unconfigured", async () => {
+      const handler = await main({});
+      expect((await handler(message)).success).toBe(true);
+      expect(mockGithub.request).not.toHaveBeenCalled();
+      expect(mockGithub.rest.issues.create.mock.calls[0][0]).not.toHaveProperty("status");
+    });
+  });
+
+  describe("canonical duplicate reuse", () => {
+    const repo = "test-owner/test-repo";
+    const url = `https://github.com/${repo}/issues/42`;
+
+    beforeEach(() => {
+      mockGithub.rest.issues.get = vi.fn().mockResolvedValue({ data: { id: 700, number: 42 } });
+      mockGithub.rest.issues.listComments = vi.fn().mockResolvedValue({ data: [] });
+      mockGithub.rest.issues.create.mockImplementation(async ({ title }) => ({
+        data: { id: title === "Weekly Audit" ? 700 : 701, number: title === "Weekly Audit" ? 42 : 43, html_url: `https://github.com/${repo}/issues/${title === "Weekly Audit" ? 42 : 43}`, title },
+      }));
+      mockGithub.graphql.mockImplementation(async (_query, variables) => ({ repository: { issue: { id: `I_${variables.issueNumber}` } } }));
+    });
+
+    it.each(["within-run", "repo-level", "mcp-precheck"])("resolves %s duplicate aliases for dependencies, parents, comments, and step outputs", async source => {
+      if (source === "repo-level") {
+        mockGithub.rest.search.issuesAndPullRequests.mockResolvedValue({ data: { total_count: 1, items: [{ title: "Weekly Audit", number: 42, html_url: url }] } });
+      }
+      const handler = await main({ deduplicate_by_title: true, footer: false });
+      const commentHandler = await createCommentHandler({ footer: false, target: "*" });
+      const duplicate = {
+        type: "create_issue",
+        title: "Weekly Audit",
+        body: "Duplicate body #aw_unresolved",
+        temporary_id: "aw_duplicate",
+        ...(source === "mcp-precheck" ? { _dropped_duplicate_by_title: true, _duplicate_title: "Weekly Audit", _duplicate_temporary_id: "aw_canonical" } : {}),
+      };
+      const messages = [
+        ...(source === "repo-level" ? [] : [{ type: "create_issue", title: "Weekly Audit", body: "Canonical body", temporary_id: "aw_canonical" }]),
+        duplicate,
+        { type: "create_issue", title: "Follow-up", body: "Follow-up for #aw_duplicate", temporary_id: "aw_child", blocked_by: ["#aw_duplicate"], parent: "#aw_duplicate" },
+        { type: "add_comment", item_number: "#aw_duplicate", body: "Comment for #aw_duplicate" },
+      ];
+      const onItemCreated = vi.fn();
+      const result = await processMessages(
+        new Map([
+          ["create_issue", handler],
+          ["add_comment", commentHandler],
+        ]),
+        messages,
+        onItemCreated
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.temporaryIdMap.aw_duplicate).toEqual({ repo, number: 42, producerType: "create_issue", url });
+      expect(result.results.find(item => item.result?.dropped_duplicate)?.result).toMatchObject({ success: true, dedup_source: source, temporaryId: "aw_duplicate", repo, number: 42, url });
+      expect(mockGithub.rest.issues.create).toHaveBeenCalledTimes(source === "repo-level" ? 1 : 2);
+      expect(mockGithub.rest.issues.create).toHaveBeenCalledWith(expect.objectContaining({ title: "Follow-up", body: expect.stringContaining("Follow-up for #42") }));
+      expect(mockGithub.request).toHaveBeenCalledWith("POST /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by", expect.objectContaining({ issue_number: 43, issue_id: 700 }));
+      expect(mockGithub.graphql).toHaveBeenCalledWith(expect.stringContaining("mutation AddSubIssue"), { parentId: "I_42", subIssueId: "I_43" });
+      expect(mockGithub.rest.issues.createComment).toHaveBeenCalledWith(expect.objectContaining({ issue_number: 42, body: expect.stringContaining("Comment for #42") }));
+      expect(onItemCreated.mock.calls.filter(([item]) => item.type === "create_issue")).toHaveLength(source === "repo-level" ? 1 : 2);
+      expect(result.outputsWithUnresolvedIds).toEqual([]);
+      emitSafeOutputActionOutputs(result);
+      expect(mockCore.setOutput).toHaveBeenCalledWith("created_issue_number", "42");
+      expect(mockCore.setOutput).toHaveBeenCalledWith("created_issue_url", url);
+    });
+
+    it("defers an MCP alias until its canonical issue is available, then reuses it", async () => {
+      const handler = await main({ deduplicate_by_title: true });
+      const duplicate = { title: "Weekly Audit", temporary_id: "aw_duplicate", _dropped_duplicate_by_title: true, _duplicate_temporary_id: "#aw_canonical" };
+      expect(await handler(duplicate)).toMatchObject({ success: false, deferred: true });
+      await handler({ title: "Weekly Audit", temporary_id: "aw_canonical" });
+      expect(await handler(duplicate, { aw_canonical: { repo, number: 42 } })).toMatchObject({ success: true, dropped_duplicate: true, temporaryId: "aw_duplicate", repo, number: 42, url });
+      expect(mockGithub.rest.issues.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("reuses an MCP canonical issue even when the first request had no explicit temporary ID", async () => {
+      const handler = await main({ deduplicate_by_title: true });
+      await handler({ title: "Weekly Audit" });
+      expect(await handler({ title: "Weekly Audit", temporary_id: "aw_duplicate", _dropped_duplicate_by_title: true, _duplicate_title: "Weekly Audit" })).toMatchObject({
+        dropped_duplicate: true,
+        temporaryId: "aw_duplicate",
+        repo,
+        number: 42,
+        url,
+      });
+    });
+
+    it.each(["within-run", "repo-level"])("preserves canonical handles for labels-only %s deduplication", async source => {
+      if (source === "repo-level") {
+        mockGithub.rest.search.issuesAndPullRequests.mockResolvedValue({ data: { total_count: 1, items: [{ title: "Weekly Audit", number: 42, html_url: url }] } });
+      }
+      const handler = await main({ deduplicate_by_labels: ["automated"] });
+      if (source === "within-run") await handler({ title: "Weekly Audit", labels: ["automated"] });
+      expect(await handler({ title: "Different title", temporary_id: "aw_duplicate" })).toMatchObject({ dropped_duplicate: true, dedup_source: source, temporaryId: "aw_duplicate", repo, number: 42, url });
+    });
+
+    it("does not register a canonical handle for staged duplicates", async () => {
+      const handler = await main({ deduplicate_by_title: true, staged: true });
+      await handler({ title: "Weekly Audit", temporary_id: "aw_canonical" });
+      const duplicate = await handler({ title: "Weekly Audit", temporary_id: "aw_duplicate" });
+      expect(duplicate.dropped_duplicate).toBe(true);
+      expect(duplicate).not.toHaveProperty("number");
+      expect(mockGithub.rest.issues.create).not.toHaveBeenCalled();
+    });
   });
 
   describe("basic issue creation", () => {
@@ -403,6 +681,34 @@ describe("create_issue", () => {
       const mutationCall = mockGithub.graphql.mock.calls.find(([query]) => query.includes("setIssueFieldValue"));
       expect(mutationCall).toBeDefined();
       expect(mutationCall[1].input.issueFields).toEqual([{ fieldId: "FIELD_PRIORITY", singleSelectOptionId: "OPTION_HIGH" }]);
+    });
+
+    it("registers the created issue handle when field application fails", async () => {
+      mockGithub.graphql
+        .mockResolvedValueOnce({
+          repository: {
+            issueFields: {
+              nodes: [{ id: "FIELD_PRIORITY", name: "Priority", dataType: "SINGLE_SELECT", options: [{ id: "OPTION_HIGH", name: "High" }] }],
+            },
+          },
+        })
+        .mockResolvedValueOnce({
+          repository: {
+            issue: { id: "ISSUE_NODE_ID" },
+          },
+        })
+        .mockRejectedValueOnce(new Error("Field mutation failed"));
+
+      const handler = await main({});
+      const sharedTemporaryIdMap = new Map();
+      const result = await handler({ title: "Issue with fields", body: "Body", temporary_id: "aw_field_issue", fields: [{ name: "Priority", value: "High" }] }, {}, sharedTemporaryIdMap);
+
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining("issue fields could not be applied") });
+      expect(sharedTemporaryIdMap.get("aw_field_issue")).toEqual({
+        repo: "test-owner/test-repo",
+        number: 123,
+        url: "https://github.com/owner/repo/issues/123",
+      });
     });
 
     it("should return actionable error for unknown issue field name", async () => {
@@ -1322,6 +1628,46 @@ describe("create_issue", () => {
 
   describe("parent issue relationships", () => {
     it.each([
+      { applied: true, artifactFails: false },
+      { applied: false, artifactFails: false },
+      { applied: false, artifactFails: true },
+    ])("verifies the enforced Draft status on a new group parent ($applied, artifact failure: $artifactFails)", async ({ applied, artifactFails }) => {
+      vi.stubEnv("RUNNER_TEMP", "fixture-runner");
+      const fs = require("fs");
+      const template = fs.readFileSync(new URL("../md/issue_group_parent.md", import.meta.url), "utf8");
+      const originalReadFileSync = fs.readFileSync.bind(fs);
+      const readFileSpy = vi.spyOn(fs, "readFileSync").mockImplementation((file, ...args) => {
+        if (String(file) === "fixture-runner/gh-aw/prompts/issue_group_parent.md") return template;
+        return originalReadFileSync(file, ...args);
+      });
+      const draft = { id: 0, name: "Draft", category: "backlog" };
+      mockGithub.request.mockImplementation(async route => {
+        if (route.startsWith("POST ")) throw new Error("Artifact publication failed");
+        return { data: [draft] };
+      });
+      mockGithub.rest.issues.create
+        .mockResolvedValueOnce({ data: { id: 100, number: 42, node_id: "I_child", html_url: "https://github.com/test-owner/test-repo/issues/42", state: "open", status: draft } })
+        .mockResolvedValueOnce({ data: { id: 101, number: 43, node_id: "I_parent", html_url: "https://github.com/test-owner/test-repo/issues/43", state: "open", status: applied ? draft : null } });
+      try {
+        const handler = await main({ group: true, draft: true, allow_draft: true, allowed_statuses: ["Draft"] });
+        const result = await handler({ title: "Grouped child", body: "Child content", ...(artifactFails ? { artifacts: [{ name: "Plan", body: "Content" }] } : {}) });
+        expect(mockGithub.rest.issues.create).toHaveBeenCalledTimes(2);
+        for (const [request] of mockGithub.rest.issues.create.mock.calls) {
+          expect(request).toMatchObject({ status: "Draft", headers: { "X-GitHub-Api-Version": "2026-03-10" } });
+        }
+        if (applied) {
+          expect(result.success).toBe(true);
+        } else {
+          expect(result).toMatchObject({ success: false, number: 42, error: expect.stringContaining("Parent issue test-owner/test-repo#43 was created, but its planning status was not applied") });
+          if (artifactFails) expect(result.error).toContain("Artifact publication failed");
+          expect(mockGithub.graphql).not.toHaveBeenCalled();
+        }
+      } finally {
+        readFileSpy.mockRestore();
+      }
+    });
+
+    it.each([
       { name: "default footer", footer: undefined, customFooter: undefined },
       { name: "disabled footer", footer: false, customFooter: undefined },
       { name: "custom messages.footer", footer: undefined, customFooter: "Custom grouped issue attribution" },
@@ -1516,6 +1862,52 @@ describe("create_issue", () => {
       expect(body).toContain("<!-- gh-aw-workflow-id: test-workflow -->");
       if (customFooter) expect(body).toContain(customFooter);
       if (footer === false) expect(body).not.toContain("> Generated by");
+    });
+
+    it("registers a grouped issue handle for an MCP duplicate without counting a new issue", async () => {
+      const today = new Date().toISOString().split("T")[0];
+      mockGithub.rest.search.issuesAndPullRequests.mockResolvedValue({
+        data: {
+          total_count: 1,
+          items: [
+            {
+              number: 99,
+              title: "[Contribution Check Report] Contribution Check",
+              html_url: "https://github.com/test-owner/test-repo/issues/99",
+              body: "<!-- gh-aw-workflow-id: test-workflow -->",
+              created_at: `${today}T10:00:00Z`,
+              state: "open",
+            },
+          ],
+        },
+      });
+      const handler = await main({ group_by_day: true, close_older_issues: true, deduplicate_by_title: true });
+      const onItemCreated = vi.fn();
+      const result = await processMessages(
+        new Map([["create_issue", handler]]),
+        [
+          { type: "create_issue", title: "Weekly Audit", body: "Grouped body", temporary_id: "aw_grouped" },
+          {
+            type: "create_issue",
+            title: "Weekly Audit",
+            body: "Duplicate body",
+            temporary_id: "aw_duplicate",
+            _dropped_duplicate_by_title: true,
+            _duplicate_title: "Weekly Audit",
+            _duplicate_temporary_id: "aw_grouped",
+          },
+        ],
+        onItemCreated
+      );
+
+      expect(result.results[0].result).toMatchObject({ grouped: true, temporaryId: "aw_grouped", repo: "test-owner/test-repo", number: 99, url: "https://github.com/test-owner/test-repo/issues/99" });
+      expect(result.results[1].result).toMatchObject({ dropped_duplicate: true, temporaryId: "aw_duplicate", repo: "test-owner/test-repo", number: 99, url: "https://github.com/test-owner/test-repo/issues/99" });
+      expect(result.temporaryIdMap.aw_grouped).toEqual({ repo: "test-owner/test-repo", number: 99, producerType: "create_issue", url: "https://github.com/test-owner/test-repo/issues/99" });
+      expect(result.temporaryIdMap.aw_duplicate).toEqual({ repo: "test-owner/test-repo", number: 99, producerType: "create_issue", url: "https://github.com/test-owner/test-repo/issues/99" });
+      expect(result.outputsWithUnresolvedIds).toEqual([]);
+      expect(onItemCreated).toHaveBeenCalledOnce();
+      expect(onItemCreated).toHaveBeenCalledWith(expect.objectContaining({ type: "create_issue", url: "https://github.com/owner/repo/issues/99#issuecomment-456" }));
+      expect(mockGithub.rest.issues.createComment).toHaveBeenCalledTimes(1);
     });
 
     it("should create issue if no open issue was created today", async () => {
@@ -1880,6 +2272,17 @@ describe("create_issue", () => {
       expect(createCall.body).toContain("@copilot");
       expect(createCall.body).not.toContain("`@copilot`");
       expect(createCall.body).toContain("`@someone-else`");
+    });
+
+    it("should escape allowlisted mentions when the configured mention limit is invalid", async () => {
+      const handler = await main({
+        mentions: { allowTeamMembers: false, allowContext: false, allowed: ["copilot"], max: "invalid" },
+      });
+      await handler({ title: "Test Issue", body: "Please ask @copilot to review this." });
+
+      const createCall = mockGithub.rest.issues.create.mock.calls[0][0];
+      expect(createCall.body).toContain("`@copilot`");
+      expect(createCall.body).not.toMatch(/(?<![`])@copilot(?![`])/);
     });
 
     it.each([

@@ -4,12 +4,15 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/github/gh-aw/pkg/testutil"
 	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
 )
 
 func TestActionKeyVersionConsistency(t *testing.T) {
@@ -19,7 +22,7 @@ func TestActionKeyVersionConsistency(t *testing.T) {
 
 	// Simulate the actions-lock.json structure using ActionCache
 	tmpDir := testutil.TempDir(t, "test-*")
-	cache := workflow.NewActionCache(tmpDir)
+	cache := actioncache.NewActionCache(tmpDir)
 	cache.Set("actions/checkout", "v5.0.0", "oldsha1234567890123456789012345678901234")
 
 	// Simulate an update to a newer version
@@ -61,7 +64,7 @@ func TestActionKeyVersionConsistencyInJSON(t *testing.T) {
 	// there are no key/version mismatches between the map key and the entry's Version field.
 
 	tmpDir := testutil.TempDir(t, "test-*")
-	cache := workflow.NewActionCache(tmpDir)
+	cache := actioncache.NewActionCache(tmpDir)
 	cache.Set("actions/checkout", "v5.0.1", "93cb6efe18208431cddfb8368fd83d5badbf9bfd")
 	cache.Set("actions/setup-node", "v6.1.0", "395ad3262231945c25e8478fd5baf05154b1d79f")
 
@@ -69,7 +72,7 @@ func TestActionKeyVersionConsistencyInJSON(t *testing.T) {
 	if err := cache.Save(); err != nil {
 		t.Fatalf("Failed to save cache: %v", err)
 	}
-	reloaded := workflow.NewActionCache(tmpDir)
+	reloaded := actioncache.NewActionCache(tmpDir)
 	if err := reloaded.Load(); err != nil {
 		t.Fatalf("Failed to reload cache: %v", err)
 	}
@@ -117,7 +120,7 @@ func TestUpdateActions_SafeOutputsInputsPreserved(t *testing.T) {
 	})
 
 	// Build actions-lock.json with a regular action and a safe-outputs action (with cached inputs).
-	cache := workflow.NewActionCache(tmpDir)
+	cache := actioncache.NewActionCache(tmpDir)
 	cache.Set("actions/checkout", "v4", "oldcheckoutsha234567890123456789012345678")
 	cache.Set("owner/my-safe-action", "v1", "mysafesha12345678901234567890123456789012")
 	cache.SetInputs("owner/my-safe-action", "v1", map[string]*workflow.ActionYAMLInput{
@@ -146,7 +149,7 @@ func TestUpdateActions_SafeOutputsInputsPreserved(t *testing.T) {
 	}
 
 	// Reload the saved cache and verify safe-outputs inputs were preserved.
-	saved := workflow.NewActionCache(tmpDir)
+	saved := actioncache.NewActionCache(tmpDir)
 	if err := saved.Load(); err != nil {
 		t.Fatalf("failed to reload cache: %v", err)
 	}
@@ -170,6 +173,51 @@ func TestUpdateActions_SafeOutputsInputsPreserved(t *testing.T) {
 		t.Errorf("safe-outputs action inputs missing 'foo' key; got %v", safeEntry.Inputs)
 	}
 }
+
+func TestUpdateActions_PreservesKeyBasedAppTokenPin(t *testing.T) {
+	tmpDir := testutil.TempDir(t, "test-*")
+	const oldSHA = "oldappsha1234567890123456789012345678901"
+	deps := newActionUpdateDepsWithLatestRelease(func(_ context.Context, repo, currentVersion string, allowMajor, verbose bool) (string, string, error) {
+		if repo == keyBasedAppTokenActionRepo {
+			return "v3.5.0", "newappsha12345678901234567890123456789012", nil
+		}
+		return currentVersion, "", nil
+	})
+	cache := actioncache.NewActionCache(tmpDir)
+	cache.Set(keyBasedAppTokenActionRepo, keyBasedAppTokenActionVersion, oldSHA)
+	if err := cache.Save(); err != nil {
+		t.Fatalf("failed to save initial cache: %v", err)
+	}
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(wd); err != nil {
+			t.Errorf("failed to restore working directory: %v", err)
+		}
+	})
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateActions(context.Background(), deps, false, false, false, 0); err != nil {
+		t.Fatalf("UpdateActions() error = %v", err)
+	}
+
+	saved := actioncache.NewActionCache(tmpDir)
+	if err := saved.Load(); err != nil {
+		t.Fatalf("failed to reload cache: %v", err)
+	}
+	entry, ok := saved.Entries[keyBasedAppTokenActionRepo+"@"+keyBasedAppTokenActionVersion]
+	if !ok {
+		t.Fatal("required key-based App token action pin was removed")
+	}
+	if entry.Version != keyBasedAppTokenActionVersion || entry.SHA != oldSHA {
+		t.Fatalf("required key-based pin changed: version=%s sha=%s", entry.Version, entry.SHA)
+	}
+}
+
 func TestUpdateActions_GhAwNativeActionCappedAtCLIVersion(t *testing.T) {
 	// Set the running CLI version to v0.68.3
 	origVersion := GetVersion()
@@ -200,7 +248,7 @@ func TestUpdateActions_GhAwNativeActionCappedAtCLIVersion(t *testing.T) {
 	}
 
 	tmpDir := testutil.TempDir(t, "test-*")
-	cache := workflow.NewActionCache(tmpDir)
+	cache := actioncache.NewActionCache(tmpDir)
 	cache.Set("github/gh-aw-actions/setup", "v0.68.1", "oldsha1234567890123456789012345678901234a")
 	cache.Set("github/gh-aw/actions/setup", "v0.68.1", "oldsha1234567890123456789012345678901234b")
 	if err := cache.Save(); err != nil {
@@ -224,7 +272,7 @@ func TestUpdateActions_GhAwNativeActionCappedAtCLIVersion(t *testing.T) {
 		t.Fatalf("UpdateActions() error = %v", err)
 	}
 
-	saved := workflow.NewActionCache(tmpDir)
+	saved := actioncache.NewActionCache(tmpDir)
 	if err := saved.Load(); err != nil {
 		t.Fatalf("failed to reload cache: %v", err)
 	}
@@ -282,7 +330,7 @@ func TestUpdateActions_SetupActionPinnedToCompilerVersion(t *testing.T) {
 			}
 
 			tmpDir := testutil.TempDir(t, "test-*")
-			cache := workflow.NewActionCache(tmpDir)
+			cache := actioncache.NewActionCache(tmpDir)
 			cache.Set("github/gh-aw-actions/setup", tt.lockedVersion, "oldsha1234567890123456789012345678901234a")
 			if err := cache.Save(); err != nil {
 				t.Fatalf("failed to save initial cache: %v", err)
@@ -300,7 +348,7 @@ func TestUpdateActions_SetupActionPinnedToCompilerVersion(t *testing.T) {
 				t.Fatalf("updateActions() error = %v", err)
 			}
 
-			saved := workflow.NewActionCache(tmpDir)
+			saved := actioncache.NewActionCache(tmpDir)
 			if err := saved.Load(); err != nil {
 				t.Fatalf("failed to reload cache: %v", err)
 			}
@@ -315,6 +363,138 @@ func TestUpdateActions_SetupActionPinnedToCompilerVersion(t *testing.T) {
 				t.Errorf("stale entry for %s should have been replaced", tt.lockedVersion)
 			}
 		})
+	}
+}
+
+func TestUpdateActions_MandatorySetupPinFailures(t *testing.T) {
+	lookupErr := errors.New("tag lookup failed")
+	gitErr := errors.New("git lookup failed")
+	tests := []struct {
+		name        string
+		repo        string
+		release     bool
+		lookupErr   error
+		sha         string
+		gitErr      error
+		wantErr     string
+		wantCause   error
+		wantUpdated bool
+	}{
+		{name: "setup lookup failure", repo: "github/gh-aw-actions/setup", release: true, lookupErr: lookupErr, wantErr: "cannot resolve SHA for compiler version v0.68.3", wantCause: lookupErr},
+		{name: "legacy setup lookup failure", repo: "github/gh-aw/actions/setup", release: true, lookupErr: lookupErr, wantErr: "cannot resolve SHA for compiler version v0.68.3", wantCause: lookupErr},
+		{name: "empty setup SHA", repo: "github/gh-aw-actions/setup", release: true, wantErr: "could not resolve SHA for compiler version v0.68.3"},
+		{name: "authentication fallback fails", repo: "github/gh-aw-actions/setup", release: true, lookupErr: errors.New("authentication failed"), gitErr: gitErr, wantErr: "via GitHub API and git", wantCause: gitErr},
+		{name: "authentication fallback empty SHA", repo: "github/gh-aw-actions/setup", release: true, lookupErr: errors.New("authentication failed"), wantErr: "could not resolve SHA for compiler version v0.68.3"},
+		{name: "authentication fallback succeeds", repo: "github/gh-aw-actions/setup", release: true, lookupErr: errors.New("authentication failed"), sha: "fallbacksha", wantUpdated: true},
+		{name: "non-release discovery skip", repo: "github/gh-aw-actions/setup"},
+		{name: "ordinary action discovery skip", repo: "owner/action", release: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setReleaseVersionForTest(t, "v0.68.3", tt.release)
+			dir := testutil.TempDir(t, "test-*")
+			cache := actioncache.NewActionCache(dir)
+			cache.Set(tt.repo, "v0.67.0", "originalsha")
+			cache.Set("actions/checkout", "v4", "checkoutold")
+			if err := cache.Save(); err != nil {
+				t.Fatal(err)
+			}
+			wd, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(wd) })
+			if err := os.Chdir(dir); err != nil {
+				t.Fatal(err)
+			}
+
+			deps := newTestActionUpdateDeps()
+			deps.getLatestRelease = func(_ context.Context, repo, _ string, _, _ bool) (string, string, error) {
+				if repo == "actions/checkout" {
+					return "v5", "checkoutnew", nil
+				}
+				return "", "", lookupErr
+			}
+			deps.getActionSHAForTag = func(_ context.Context, _, _ string) (string, error) {
+				return tt.sha, tt.lookupErr
+			}
+			deps.getActionSHAForTagViaGit = func(_ context.Context, _, _ string) (string, error) {
+				return tt.sha, tt.gitErr
+			}
+
+			err = updateActions(context.Background(), deps, false, false, false, 0)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("updateActions() unexpected error: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.repo) || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("updateActions() error = %v, want %s and %s", err, tt.repo, tt.wantErr)
+			}
+			if tt.wantCause != nil && !errors.Is(err, tt.wantCause) {
+				t.Errorf("updateActions() error = %v, want wrapped cause %v", err, tt.wantCause)
+			}
+			saved := actioncache.NewActionCache(dir)
+			if err := saved.Load(); err != nil {
+				t.Fatal(err)
+			}
+			if entry, ok := saved.Entries["actions/checkout@v5"]; !ok || entry.SHA != "checkoutnew" {
+				t.Errorf("unrelated update not saved: %v", saved.Entries)
+			}
+			key, sha := tt.repo+"@v0.67.0", "originalsha"
+			if tt.wantUpdated {
+				key, sha = tt.repo+"@v0.68.3", tt.sha
+			}
+			if entry, ok := saved.Entries[key]; !ok || entry.SHA != sha {
+				t.Errorf("entry %s = %+v, want SHA %s", key, entry, sha)
+			}
+		})
+	}
+}
+
+func TestUpdateActions_MissingLockFileIsSkipped(t *testing.T) {
+	dir := testutil.TempDir(t, "test-*")
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateActions(context.Background(), newTestActionUpdateDeps(), false, false, false, 0); err != nil {
+		t.Fatalf("updateActions() with no lock file: %v", err)
+	}
+}
+
+func TestUpdateActions_ReportsAllMandatorySetupPinFailures(t *testing.T) {
+	setReleaseVersionForTest(t, "v0.68.3", true)
+	dir := testutil.TempDir(t, "test-*")
+	cache := actioncache.NewActionCache(dir)
+	for _, repo := range []string{"github/gh-aw-actions/setup", "github/gh-aw/actions/setup"} {
+		cache.Set(repo, "v0.67.0", "originalsha")
+	}
+	if err := cache.Save(); err != nil {
+		t.Fatal(err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(wd) })
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	first, second := errors.New("first tag lookup failed"), errors.New("second tag lookup failed")
+	deps := newTestActionUpdateDeps()
+	deps.getActionSHAForTag = func(_ context.Context, repo, _ string) (string, error) {
+		if repo == "github/gh-aw-actions" {
+			return "", first
+		}
+		return "", second
+	}
+	err = updateActions(context.Background(), deps, false, false, false, 0)
+	if !errors.Is(err, first) || !errors.Is(err, second) {
+		t.Errorf("updateActions() error = %v, want both lookup errors", err)
 	}
 }
 
@@ -373,7 +553,7 @@ func TestUpdateActions_NeverDowngradesRefreshesCurrentTagSHA(t *testing.T) {
 	}
 
 	tmpDir := testutil.TempDir(t, "test-*")
-	cache := workflow.NewActionCache(tmpDir)
+	cache := actioncache.NewActionCache(tmpDir)
 	const currentSHA = "c96b68fec76a0987cd93957189e9abd0b9a72ff1"
 	cache.Set("actions-ecosystem/action-add-labels", "v1.1.3", currentSHA)
 	if err := cache.Save(); err != nil {
@@ -397,7 +577,7 @@ func TestUpdateActions_NeverDowngradesRefreshesCurrentTagSHA(t *testing.T) {
 		t.Fatalf("UpdateActions() error = %v", err)
 	}
 
-	saved := workflow.NewActionCache(tmpDir)
+	saved := actioncache.NewActionCache(tmpDir)
 	if err := saved.Load(); err != nil {
 		t.Fatalf("failed to reload cache: %v", err)
 	}
@@ -415,7 +595,7 @@ func TestUpdateActions_NeverDowngradesRefreshesCurrentTagSHA(t *testing.T) {
 		t.Error("downgraded entry actions-ecosystem/action-add-labels@v1.1.0 must not appear")
 	}
 }
-func savedEntryKeys(cache *workflow.ActionCache) []string {
+func savedEntryKeys(cache *actioncache.ActionCache) []string {
 	keys := make([]string, 0, len(cache.Entries))
 	for k := range cache.Entries {
 		keys = append(keys, k)
@@ -458,7 +638,7 @@ func TestUpdateActions_CooldownFallbackToOlderRelease(t *testing.T) {
 	}
 
 	tmpDir := testutil.TempDir(t, "test-*")
-	cache := workflow.NewActionCache(tmpDir)
+	cache := actioncache.NewActionCache(tmpDir)
 	cache.Set("ruby/setup-ruby", "v1.300.0", "sha300_12345678901234567890123456789012")
 	if err := cache.Save(); err != nil {
 		t.Fatalf("failed to save initial cache: %v", err)
@@ -477,7 +657,7 @@ func TestUpdateActions_CooldownFallbackToOlderRelease(t *testing.T) {
 		t.Fatalf("updateActions() error = %v", err)
 	}
 
-	saved := workflow.NewActionCache(tmpDir)
+	saved := actioncache.NewActionCache(tmpDir)
 	if err := saved.Load(); err != nil {
 		t.Fatalf("failed to reload cache: %v", err)
 	}
@@ -504,7 +684,7 @@ func TestUpdateActions_EmptyResolvedSHARetainsExistingEntry(t *testing.T) {
 	}
 
 	tmpDir := testutil.TempDir(t, "test-*")
-	cache := workflow.NewActionCache(tmpDir)
+	cache := actioncache.NewActionCache(tmpDir)
 	cache.Set("ruby/setup-ruby", "v1.300.0", "sha300_12345678901234567890123456789012")
 	if err := cache.Save(); err != nil {
 		t.Fatalf("failed to save initial cache: %v", err)
@@ -523,7 +703,7 @@ func TestUpdateActions_EmptyResolvedSHARetainsExistingEntry(t *testing.T) {
 		t.Fatalf("updateActions() error = %v", err)
 	}
 
-	saved := workflow.NewActionCache(tmpDir)
+	saved := actioncache.NewActionCache(tmpDir)
 	if err := saved.Load(); err != nil {
 		t.Fatalf("failed to reload cache: %v", err)
 	}

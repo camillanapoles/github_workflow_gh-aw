@@ -3,22 +3,32 @@
 package workflow
 
 import (
-	"os"
-	"os/exec"
-	"path/filepath"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/workflow/feature/budgets"
+	"github.com/github/gh-aw/pkg/workflow/feature/runner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestNativeCustomCopilotCommandKeepsStandardExternalDetectorInstallation(t *testing.T) {
-	compiler := NewCompiler()
+func TestCodexDetectorRequiresAWFWritePolicy(t *testing.T) {
 	data := &WorkflowData{
-		AI: "copilot",
-		EngineConfig: &EngineConfig{
+		Engine:      &EngineConfig{ID: "codex"},
+		Network:     NetworkPermissions{Firewall: &FirewallConfig{Version: "v0.29.21"}},
+		SafeOutputs: &SafeOutputsConfig{ThreatDetection: &ThreatDetectionConfig{}},
+	}
+	steps := strings.Join(newJobBuilderCompiler().buildExternalDetectorExecutionStep(data), "")
+	require.NotContains(t, steps, "--awf-codex-sandbox")
+	require.NotContains(t, steps, "--candidate")
+}
+
+func TestNativeCustomCopilotCommandKeepsStandardExternalDetectorInstallation(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	data := &WorkflowData{
+		Engine: &EngineConfig{
 			ID:      "copilot",
 			Command: "/opt/custom/copilot",
 		},
@@ -27,17 +37,16 @@ func TestNativeCustomCopilotCommandKeepsStandardExternalDetectorInstallation(t *
 		},
 	}
 	assert.False(t, isArcDindTopology(data))
-	for _, step := range NewCopilotEngine().GetInstallationSteps(data) {
+	for _, step := range NewCopilotEngine().GetInstallationSteps(NewMainEngineRun(data)) {
 		assert.NotContains(t, strings.Join(step, "\n"), "install_copilot_cli.sh")
 	}
-	detection := buildExternalDetectorWorkflowData(data, "copilot")
-	assert.Empty(t, detection.EngineConfig.Command)
-	assert.Equal(t, "/opt/custom/copilot", data.EngineConfig.Command)
+	detection := bundledDetectorSetup(data, "copilot")
+	assert.Empty(t, detection.EngineConfig().Command)
+	assert.Equal(t, "/opt/custom/copilot", data.Engine.Command)
 	install := strings.Join(compiler.buildInstallDetectionEngineForExternalDetectorStep(data), "")
 	assert.Contains(t, install, "install_copilot_cli.sh")
 	assert.Contains(t, install, "--checksums-sha256 "+constants.DefaultCopilotChecksumsSHA256)
 	assert.Contains(t, install, "--prefer-toolcache")
-	assert.Contains(t, strings.Join(compiler.buildInstallThreatDetectStep(data), ""), "install_threat_detect_binary.sh")
 	execution := strings.Join(compiler.buildExternalDetectorExecutionStep(data), "")
 	assert.Contains(t, execution, `command -v copilot`)
 	assert.Contains(t, execution, `cp "$GH_AW_COPILOT_SRC" "$GH_AW_COPILOT_BIN"`)
@@ -45,73 +54,13 @@ func TestNativeCustomCopilotCommandKeepsStandardExternalDetectorInstallation(t *
 	assert.NotContains(t, execution, "/opt/custom/copilot")
 }
 
-func TestNativeRootlessCopilotStagesVerifiedDetectorBeforeCopilot(t *testing.T) {
-	data := &WorkflowData{RunnerConfig: &RunnerConfig{Installation: "rootless"}}
-	setup := NewCompiler().buildExternalDetectorPathSetup(data, "copilot")
-
-	detectorCopy := strings.Index(setup.hostSetup, `cp "$detector" "${RUNNER_TEMP}/gh-aw/bin/threat-detect"`)
-	copilotSetup := strings.Index(setup.hostSetup, `GH_AW_COPILOT_SRC=`)
-	require.NotEqual(t, -1, detectorCopy)
-	require.NotEqual(t, -1, copilotSetup)
-	require.Less(t, detectorCopy, copilotSetup)
-}
-
-func TestNativeRootlessThreatDetectionUsesVerifiedBinary(t *testing.T) {
-	for _, state := range []string{"verified", "missing", "not executable", "symlink", "unset"} {
-		t.Run(state, func(t *testing.T) {
-			root := t.TempDir()
-			home := filepath.Join(root, "runner home")
-			bin := filepath.Join(home, ".local", "bin")
-			require.NoError(t, os.MkdirAll(bin, 0700))
-			verified := filepath.Join(bin, "threat-detect")
-			shadow := filepath.Join(root, "threat-detect")
-			require.NoError(t, os.WriteFile(shadow, []byte("#!/bin/bash\nexit 99\n"), 0700))
-			switch state {
-			case "verified":
-				require.NoError(t, os.WriteFile(verified, []byte("#!/bin/bash\nprintf verified\n"), 0700))
-			case "not executable":
-				require.NoError(t, os.WriteFile(verified, []byte("#!/bin/bash\nexit 99\n"), 0600))
-			case "symlink":
-				require.NoError(t, os.Symlink(shadow, verified))
-			case "unset":
-				verified = ""
-			}
-			// A stale destination symlink must not redirect the verified copy.
-			stagedBin := filepath.Join(root, "gh-aw", "bin")
-			require.NoError(t, os.MkdirAll(stagedBin, 0700))
-			require.NoError(t, os.Symlink(shadow, filepath.Join(stagedBin, "threat-detect")))
-			data := &WorkflowData{RunnerConfig: &RunnerConfig{Installation: "rootless"}}
-			setup := NewCompiler().buildExternalDetectorPathSetup(data, "claude")
-			cmd := exec.Command("bash", "-c", setup.hostSetup+setup.commandPrefix+buildThreatDetectCommand("true", "claude", &ThreatDetectionConfig{}, false))
-			cmd.Env = append(os.Environ(), "RUNNER_TEMP="+root, "HOME="+home,
-				"THREAT_DETECT_BINARY="+verified, "PATH="+root+":"+os.Getenv("PATH"))
-			out, err := cmd.CombinedOutput()
-			if state != "verified" {
-				require.ErrorContains(t, err, "exit status 1", "%s", out)
-				if state == "unset" {
-					require.Contains(t, string(out), "Verified detector path must be supplied by the install step")
-				} else {
-					require.Contains(t, string(out), "ERROR: Verified detector must be a regular executable file")
-				}
-				require.NotContains(t, string(out), "verified")
-				return
-			}
-			require.NoError(t, err, "%s", out)
-			require.Equal(t, "verified", string(out))
-			shadowContent, err := os.ReadFile(shadow)
-			require.NoError(t, err)
-			require.Equal(t, "#!/bin/bash\nexit 99\n", string(shadowContent))
-		})
-	}
-}
-
 func TestExternalDetectorExecutionStepIncludesThreatDetectionContext(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	t.Run("configured prompt", func(t *testing.T) {
 		data := &WorkflowData{
-			AI:          "copilot",
-			Name:        "Threat Detection Test",
+			Engine:      &EngineConfig{ID: "copilot"},
+			DisplayName: "Threat Detection Test",
 			Description: "Checks generated workflows for threats.",
 			SafeOutputs: &SafeOutputsConfig{
 				ThreatDetection: &ThreatDetectionConfig{
@@ -137,7 +86,7 @@ func TestExternalDetectorExecutionStepIncludesThreatDetectionContext(t *testing.
 
 	t.Run("unset prompt", func(t *testing.T) {
 		data := &WorkflowData{
-			AI: "copilot",
+			Engine: &EngineConfig{ID: "copilot"},
 			SafeOutputs: &SafeOutputsConfig{
 				ThreatDetection: &ThreatDetectionConfig{},
 			},
@@ -148,6 +97,50 @@ func TestExternalDetectorExecutionStepIncludesThreatDetectionContext(t *testing.
 			t.Errorf("expected external detector execution step to omit CUSTOM_PROMPT when unset:\n%s", steps)
 		}
 	})
+}
+
+func TestExternalDetectorMaxTurnsSetsAWFInvocationLimit(t *testing.T) {
+	compiler := newJobBuilderCompiler()
+	maxTurns := 3
+	data := &WorkflowData{
+		Engine: &EngineConfig{ID: "claude"},
+		SafeOutputs: &SafeOutputsConfig{
+			ThreatDetection: &ThreatDetectionConfig{MaxTurns: &maxTurns},
+		},
+	}
+
+	detection := bundledDetectorSetup(data, "claude")
+	assert.Equal(t, 3, detection.Budgets().MaxRuns)
+	assert.Contains(t, strings.Join(compiler.buildExternalDetectorExecutionStep(data), ""), `\"maxRuns\":3`)
+}
+
+func TestImportedDetectorProxyBudget(t *testing.T) {
+	c := newJobBuilderCompiler()
+	require.NoError(t, c.registerNamedEngineDefinitionFromJSON(`{"id":"fixture-agent","display-name":"Fixture","models":{"default":"copilot/gpt-5.2"},"detection-engine":"fixture-agent","behaviors":{"execution":{"command-name":"fixture","step-name":"Run fixture"},"secret-strategy":"universal-llm-consumer","harness-script":"/* does not consume GH_AW_MAX_TURNS */"}}`))
+	three, zero := 3, 0
+	for _, tt := range []struct {
+		name        string
+		maxTurns    *int
+		wantMaxRuns int
+	}{
+		{"explicit", &three, 3},
+		{"unset", nil, 50},
+		{"zero still caps proxy", &zero, 50},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			detector := &ThreatDetectionConfig{MaxTurns: tt.maxTurns}
+			data := &WorkflowData{
+				Model:       "copilot/gpt-5.2",
+				Engine:      &EngineConfig{ID: "fixture-agent"},
+				Budgets:     budgets.Config{MaxRuns: 700},
+				SafeOutputs: &SafeOutputsConfig{ThreatDetection: detector},
+			}
+			step := strings.Join(c.buildExternalDetectorExecutionStep(data), "")
+			require.Contains(t, step, `stage_threat_detection_runtime.cjs" fixture-agent`)
+			require.Contains(t, step, fmt.Sprintf(`\"maxRuns\":%d,`, tt.wantMaxRuns))
+			require.Equal(t, 700, data.Budgets.MaxRuns)
+		})
+	}
 }
 
 func containsExternalDetectorCopilotPathPrefix(steps string) bool {
@@ -168,7 +161,7 @@ func TestBuildExternalDetectorPathSetup(t *testing.T) {
 		{
 			name: "copilot on standard topology stages binary and prepends PATH",
 			data: &WorkflowData{
-				AI: "copilot",
+				Engine: &EngineConfig{ID: "copilot"},
 				SafeOutputs: &SafeOutputsConfig{
 					ThreatDetection: &ThreatDetectionConfig{},
 				},
@@ -180,10 +173,8 @@ func TestBuildExternalDetectorPathSetup(t *testing.T) {
 		{
 			name: "copilot on arc-dind prepends PATH without host staging",
 			data: &WorkflowData{
-				AI: "copilot",
-				RunnerConfig: &RunnerConfig{
-					Topology: RunnerTopologyArcDind,
-				},
+				Engine: &EngineConfig{ID: "copilot"},
+				Runner: runner.Config{Topology: runner.TopologyArcDind},
 				SafeOutputs: &SafeOutputsConfig{
 					ThreatDetection: &ThreatDetectionConfig{},
 				},
@@ -195,7 +186,7 @@ func TestBuildExternalDetectorPathSetup(t *testing.T) {
 		{
 			name: "copilot custom command still stages standard binary",
 			data: &WorkflowData{
-				AI: "copilot",
+				Engine: &EngineConfig{ID: "copilot"},
 				SafeOutputs: &SafeOutputsConfig{
 					ThreatDetection: &ThreatDetectionConfig{
 						EngineConfig: &EngineConfig{
@@ -212,7 +203,7 @@ func TestBuildExternalDetectorPathSetup(t *testing.T) {
 		{
 			name: "non-copilot engine skips setup",
 			data: &WorkflowData{
-				AI: "claude",
+				Engine: &EngineConfig{ID: "claude"},
 				SafeOutputs: &SafeOutputsConfig{
 					ThreatDetection: &ThreatDetectionConfig{},
 				},
@@ -225,7 +216,7 @@ func TestBuildExternalDetectorPathSetup(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := compiler.buildExternalDetectorPathSetup(buildExternalDetectorWorkflowData(tt.data, tt.engineID), tt.engineID)
+			got := compiler.buildExternalDetectorPathSetup(bundledDetectorSetup(tt.data, tt.engineID), tt.engineID)
 			if hasHostSetup := strings.Contains(got.hostSetup, "GH_AW_COPILOT_SRC"); hasHostSetup != tt.wantHostSetup {
 				t.Errorf("host setup presence = %v, want %v; setup:\n%s", hasHostSetup, tt.wantHostSetup, got.hostSetup)
 			}
@@ -237,9 +228,9 @@ func TestBuildExternalDetectorPathSetup(t *testing.T) {
 }
 
 func TestExternalDetectorExecutionStepStagesInstalledCopilotBinary(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	data := &WorkflowData{
-		AI: "copilot",
+		Engine: &EngineConfig{ID: "copilot"},
 		SafeOutputs: &SafeOutputsConfig{
 			ThreatDetection: &ThreatDetectionConfig{},
 		},
@@ -258,9 +249,9 @@ func TestExternalDetectorExecutionStepStagesInstalledCopilotBinary(t *testing.T)
 }
 
 func TestExternalDetectorExecutionStepStagesInstalledCopilotBinaryForCustomCommand(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	data := &WorkflowData{
-		AI: "copilot",
+		Engine: &EngineConfig{ID: "copilot"},
 		SafeOutputs: &SafeOutputsConfig{
 			ThreatDetection: &ThreatDetectionConfig{
 				EngineConfig: &EngineConfig{
@@ -281,10 +272,10 @@ func TestExternalDetectorExecutionStepStagesInstalledCopilotBinaryForCustomComma
 }
 
 func TestBuildExternalDetectorExecutionStepDefaultsHarnessMaxRetriesToZero(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	data := &WorkflowData{
-		AI: "codex",
+		Engine: &EngineConfig{ID: "codex"},
 		SafeOutputs: &SafeOutputsConfig{
 			ThreatDetection: &ThreatDetectionConfig{},
 		},
@@ -299,11 +290,10 @@ func TestBuildExternalDetectorExecutionStepDefaultsHarnessMaxRetriesToZero(t *te
 }
 
 func TestBuildExternalDetectorExecutionStepRespectsExplicitHarnessMaxRetries(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	data := &WorkflowData{
-		AI: "codex",
-		EngineConfig: &EngineConfig{
+		Engine: &EngineConfig{
 			ID:                "codex",
 			HarnessMaxRetries: "5",
 		},
@@ -321,14 +311,12 @@ func TestBuildExternalDetectorExecutionStepRespectsExplicitHarnessMaxRetries(t *
 }
 
 func TestBuildExternalDetectorExecutionStepPropagatesRunnerTopology(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	t.Run("arc-dind uses daemon-visible AWF paths", func(t *testing.T) {
 		data := &WorkflowData{
-			AI: "copilot",
-			RunnerConfig: &RunnerConfig{
-				Topology: RunnerTopologyArcDind,
-			},
+			Engine: &EngineConfig{ID: "copilot"},
+			Runner: runner.Config{Topology: runner.TopologyArcDind},
 			SafeOutputs: &SafeOutputsConfig{
 				ThreatDetection: &ThreatDetectionConfig{},
 			},
@@ -365,7 +353,7 @@ func TestBuildExternalDetectorExecutionStepPropagatesRunnerTopology(t *testing.T
 
 	t.Run("non-arc-dind keeps standard AWF paths", func(t *testing.T) {
 		data := &WorkflowData{
-			AI: "copilot",
+			Engine: &EngineConfig{ID: "copilot"},
 			SafeOutputs: &SafeOutputsConfig{
 				ThreatDetection: &ThreatDetectionConfig{},
 			},
@@ -394,9 +382,9 @@ func TestBuildExternalDetectorExecutionStepPropagatesRunnerTopology(t *testing.T
 // detection path. Without it the detection job only relies on GH_AW_TIMEOUT_MINUTES,
 // which the binary can only honour once it is running.
 func TestBuildExternalDetectorExecutionStepEmitsTimeoutMinutes(t *testing.T) {
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 	data := &WorkflowData{
-		AI: "copilot",
+		Engine: &EngineConfig{ID: "copilot"},
 		SafeOutputs: &SafeOutputsConfig{
 			ThreatDetection: &ThreatDetectionConfig{},
 		},
@@ -418,7 +406,7 @@ func TestBuildExternalDetectorExecutionStepEmitsTimeoutMinutes(t *testing.T) {
 }
 
 func TestBuildThreatDetectCommandOmitsUnsetOptionalFlags(t *testing.T) {
-	cmd := buildThreatDetectCommand("setup-path", "copilot", &ThreatDetectionConfig{}, false)
+	cmd := buildThreatDetectCommand("setup-path", &ThreatDetectionConfig{}, false, false)
 
 	if strings.Contains(cmd, "--engine-timeout") {
 		t.Fatalf("expected --engine-timeout to be omitted when unset, got: %s", cmd)
@@ -432,7 +420,7 @@ func TestBuildThreatDetectCommandOmitsUnsetOptionalFlags(t *testing.T) {
 }
 
 func TestBuildThreatDetectCommandEmitsConfiguredOptionalFlags(t *testing.T) {
-	cmd := buildThreatDetectCommand("setup-path", "copilot", &ThreatDetectionConfig{
+	cmd := buildThreatDetectCommand("setup-path", &ThreatDetectionConfig{
 		EngineTimeout: strPtr("10m"),
 		MaxTurns: func() *int {
 			v := 100
@@ -442,7 +430,7 @@ func TestBuildThreatDetectCommandEmitsConfiguredOptionalFlags(t *testing.T) {
 			v := 1
 			return &v
 		}(),
-	}, false)
+	}, false, false)
 
 	for _, want := range []string{
 		"--engine-timeout 10m",
@@ -456,20 +444,12 @@ func TestBuildThreatDetectCommandEmitsConfiguredOptionalFlags(t *testing.T) {
 	}
 }
 
-func TestBuildThreatDetectCommandShellEscapesEngineID(t *testing.T) {
-	cmd := buildThreatDetectCommand("setup-path", "copilot next", &ThreatDetectionConfig{}, false)
-
-	if !strings.Contains(cmd, "--engine 'copilot next'") {
-		t.Fatalf("expected engine argument to be shell-escaped as a single argument, got: %s", cmd)
-	}
-}
-
 // TestBuildInstallAWFForExternalDetectorStepUsesRootless verifies that the detection
 // job installs the AWF binary in the same mode used to invoke awf in that job.
 func TestBuildInstallAWFForExternalDetectorStepUsesRootless(t *testing.T) {
 	compiler := NewCompiler()
 	data := &WorkflowData{
-		AI: "copilot",
+		Engine: &EngineConfig{ID: "copilot"},
 		SafeOutputs: &SafeOutputsConfig{
 			ThreatDetection: &ThreatDetectionConfig{},
 		},

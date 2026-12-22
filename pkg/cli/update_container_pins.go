@@ -18,7 +18,7 @@ import (
 	"github.com/github/gh-aw/pkg/fileutil"
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/actioncache"
 )
 
 var containerPinsLog = logger.New("cli:update_container_pins")
@@ -145,7 +145,7 @@ func updateContainerPins(ctx context.Context, deps containerPinUpdateDeps, workf
 
 	// Load the action cache.
 	actionsLockPath := filepath.Join(".github", "aw", "actions-lock.json")
-	actionCache := workflow.NewActionCache(".")
+	actionCache := actioncache.NewActionCache(".")
 	if fileutil.FileExists(actionsLockPath) {
 		if loadErr := actionCache.Load(); loadErr != nil {
 			return false, fmt.Errorf("failed to load actions-lock.json: %w", loadErr)
@@ -464,11 +464,13 @@ func resolveDigestViaCrane(ctx context.Context, image string) (string, error) {
 	// crane digest IMAGE outputs a single line like: sha256:abc123...
 	ctx, cancel := context.WithTimeout(ctx, dockerCmdTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "crane", "digest", image).CombinedOutput()
+	stdout, stderr, err := runCommandSeparateStreams(exec.CommandContext(ctx, "crane", "digest", image))
 	if err != nil {
-		return "", fmt.Errorf("crane digest failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("crane digest failed: %w: %s", err, strings.TrimSpace(string(combineDiagnostics(stdout, stderr))))
 	}
-	digest := strings.TrimSpace(string(out))
+	// Parse stdout only: crane may write warnings to stderr on success, and those
+	// lines must not be mistaken for the digest.
+	digest := strings.TrimSpace(string(stdout))
 	if !strings.HasPrefix(digest, "sha256:") {
 		return "", fmt.Errorf("unexpected digest format from crane: %q", digest)
 	}

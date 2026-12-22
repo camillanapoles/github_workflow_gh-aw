@@ -25,7 +25,17 @@ which do not count toward eligible backlog coverage.
 AW discussions updated in the last 14 days, including closed reports and every
 deep-report briefing, supplement the issue evidence. Older discussions explicitly
 linked from open AW issues are also fetched. Full dossiers stay on disk; the
-agent starts from excerpts, references, and 30 deterministic TF-IDF/medoid seeds.
+collector produces deterministic TF-IDF/medoid seeds and at least four compact
+review shards, each containing at most 20 issue groups and reports combined.
+Exact repeated title/body evidence is collapsed while retaining every issue
+number. At most eight inline readers run concurrently and checkpoint results after
+each batch of at most five dossiers. Readers perform first-pass evidence review;
+the parent verifies proposed fixes. An incomplete shard gets one fresh-reader
+retry using its checkpoint; if coverage remains incomplete, the run reports
+`report_incomplete` instead of publishing a partial plan.
+Full dossiers remain available
+for ambiguous evidence and deep reports. Seeds and repeated text are hypotheses,
+not proof that issues share a fix.
 Nonexistent linked discussions generate an explicit warning and cannot be cited;
 authentication, rate-limit, or other collection errors fail the run.
 Semantic synthesis may split or merge seeds, but every eligible issue must appear

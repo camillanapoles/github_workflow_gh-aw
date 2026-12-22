@@ -7,17 +7,34 @@ For first-time setup, see [Using OpenAI Codex](/gh-aw/engines/codex/). Shared op
 
 ## Selection and authentication
 
-Use `engine: codex` with `CODEX_API_KEY`, `OPENAI_API_KEY`, or [OpenAI Workload Identity Federation](#openai-workload-identity-federation). [GitHub Copilot inference](#github-copilot-inference) uses separate GitHub authentication. ChatGPT subscription login is unsupported. The default CLI pin is `0.169.0`; override it with `engine.version`.
+Use `engine: codex` with `CODEX_API_KEY`, `OPENAI_API_KEY`, or [OpenAI Workload Identity Federation](#openai-workload-identity-federation). [GitHub Copilot inference](#github-copilot-inference) uses separate GitHub authentication. ChatGPT subscription login is unsupported. The default CLI pin is `0.171.0`; override it with `engine.version`.
 
 With the native OpenAI provider, Codex has no default model; set a specific `model`, set [`model: router`](/gh-aw/reference/model-routing/#native-anthropic-and-openai-routing) to route on OpenAI, or configure the repository's model-selection variables (see [model selection](/gh-aw/reference/model-tables/)).
 
 With `model-provider: github`, an eligible Codex workflow that sets no model is routed by default; see [GitHub Copilot inference](#github-copilot-inference) and [default routing for workflows without a model](/gh-aw/reference/model-routing/#default-routing-for-workflows-without-a-model).
 
+## OpenAI Daybreak Blue
+
+`engine.features.codex-daybreak-blue` is off by default. It requires Codex with the OpenAI provider, a Trusted Access for Cyber API key, and an AWF release that includes [OpenAI proxy support for Daybreak Blue](https://github.com/github/gh-aw-firewall/pull/13244). AWF `v0.29.29` ignores the opt-in.
+
+```aw
+engine:
+  id: codex
+  features:
+    codex-daybreak-blue: true
+  model: gpt-6-sol
+  env:
+    CODEX_API_KEY: ${{ secrets.OPENAI_TRUSTED_API_KEY }}
+    OPENAI_API_KEY: ${{ secrets.OPENAI_TRUSTED_API_KEY }}
+```
+
+Use a regular model ID. Remove `daybreak=true` and the corresponding provider capability from `engine.args`. The compiler sets `AWF_OPENAI_CYBER_ACCESS_PROGRAM=daybreak_blue` on the AWF host so the proxy adds `access_programs.cyber` to OpenAI Responses requests without exposing the key to Codex. The flag has no effect with GitHub inference, OIDC authentication, or `sandbox.agent: false`.
+
 ## OpenAI Workload Identity Federation
 
 With `engine.auth.type: github-oidc` and `engine.auth.provider: openai`, the AWF API proxy exchanges a GitHub Actions OIDC token for an OpenAI service-account access token. Codex inference does not require `CODEX_API_KEY` or `OPENAI_API_KEY`; the OIDC and OpenAI credentials remain outside the agent container.
 
-This mode requires the OpenAI inference provider, `permissions.id-token: write`, and an enabled AWF sandbox at `v0.29.11` or newer. `sandbox.agent: false` is unsupported. Explicit AWF versions and API-proxy image tags must use a full semantic version at or above that minimum; tags such as `latest` or `stable` do not establish WIF support. `engine.version` selects the Codex CLI, not AWF.
+This mode requires the OpenAI inference provider, `permissions.id-token: write`, and an enabled AWF sandbox at `v0.29.21` or newer. `sandbox.agent: false` is unsupported. Explicit AWF versions and API-proxy image tags must use a full semantic version at or above that minimum; tags such as `latest` or `stable` do not establish WIF support. `engine.version` selects the Codex CLI, not AWF.
 
 The proxy reaches `auth.openai.com` through its dedicated egress path. Neither that host nor the `codex-vendor` network opt-in is required in `network.allowed` for WIF. Startup refuses to launch Codex unless fresh AWF reflection confirms the configured OpenAI WIF endpoint.
 

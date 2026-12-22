@@ -5,17 +5,19 @@ package workflow
 import (
 	"strings"
 	"testing"
+
+	"github.com/github/gh-aw/pkg/workflow/permissions"
 )
 
 func TestBranchNormalizationInlinedInMainJob(t *testing.T) {
 	// Test that normalization logic is inlined in upload_assets.cjs when upload-assets is configured
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	// Create test workflow data with upload-assets configured
 	data := &WorkflowData{
-		Name:        "Test Workflow",
-		On:          "on:\n  push:\n",
-		Permissions: "permissions:\n  contents: read\n",
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{YAML: "on:\n  push:\n"},
+		Permissions: permissions.NewContentsRead(),
 		SafeOutputs: &SafeOutputsConfig{
 			UploadAssets: &UploadAssetsConfig{
 				BranchName:  "assets/${{ github.workflow }}",
@@ -23,24 +25,23 @@ func TestBranchNormalizationInlinedInMainJob(t *testing.T) {
 				AllowedExts: []string{".png", ".jpg"},
 			},
 		},
-		AI:              "copilot",
-		EngineConfig:    &EngineConfig{ID: "copilot"},
-		MarkdownContent: "Test content",
+		Engine: &EngineConfig{ID: "copilot"},
+		Prompt: PromptConfig{MarkdownContent: "Test content"},
 	}
 
 	// Build the main job
-	job, err := compiler.buildMainJob(data, false)
+	job, _, err := compiler.buildMainJob(data, activationResult{})
 	if err != nil {
 		t.Fatalf("Failed to build main job: %v", err)
 	}
 
 	// Check that the job has steps
-	if len(job.Steps) == 0 {
+	if len(job.stepFragments()) == 0 {
 		t.Fatal("Expected job to have steps")
 	}
 
 	// Convert steps to string
-	stepsContent := strings.Join(job.Steps, "\n")
+	stepsContent := strings.Join(job.stepFragments(), "\n")
 
 	// Verify that the separate normalization step is NOT present
 	if strings.Contains(stepsContent, "Normalize GH_AW_ASSETS_BRANCH") {
@@ -50,34 +51,33 @@ func TestBranchNormalizationInlinedInMainJob(t *testing.T) {
 
 func TestBranchNormalizationStepNotAddedWhenNoUploadAssets(t *testing.T) {
 	// Test that no normalization-related content appears when upload-assets is not configured
-	compiler := NewCompiler()
+	compiler := newJobBuilderCompiler()
 
 	// Create test workflow data WITHOUT upload-assets
 	data := &WorkflowData{
-		Name:        "Test Workflow",
-		On:          "on:\n  push:\n",
-		Permissions: "permissions:\n  contents: read\n",
+		DisplayName: "Test Workflow",
+		Triggers:    TriggerSummary{YAML: "on:\n  push:\n"},
+		Permissions: permissions.NewContentsRead(),
 		SafeOutputs: &SafeOutputsConfig{
 			CreateIssues: &CreateIssuesConfig{},
 		},
-		AI:              "copilot",
-		EngineConfig:    &EngineConfig{ID: "copilot"},
-		MarkdownContent: "Test content",
+		Engine: &EngineConfig{ID: "copilot"},
+		Prompt: PromptConfig{MarkdownContent: "Test content"},
 	}
 
 	// Build the main job
-	job, err := compiler.buildMainJob(data, false)
+	job, _, err := compiler.buildMainJob(data, activationResult{})
 	if err != nil {
 		t.Fatalf("Failed to build main job: %v", err)
 	}
 
 	// Check that the job has steps
-	if len(job.Steps) == 0 {
+	if len(job.stepFragments()) == 0 {
 		t.Fatal("Expected job to have steps")
 	}
 
 	// Convert steps to string
-	stepsContent := strings.Join(job.Steps, "\n")
+	stepsContent := strings.Join(job.stepFragments(), "\n")
 
 	// Verify that the normalization step is NOT present
 	if strings.Contains(stepsContent, "Normalize GH_AW_ASSETS_BRANCH") {

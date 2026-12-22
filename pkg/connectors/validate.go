@@ -35,13 +35,25 @@ func (s *ConnectorSpec) Validate() error {
 	if err := s.validateTriggers(); err != nil {
 		return err
 	}
+	if err := s.validateInference(); err != nil {
+		return err
+	}
 	return s.validateOperations()
+}
+
+func (s *ConnectorSpec) ValidateDeclaration() error {
+	for name, trigger := range s.Triggers {
+		if trigger.Config != nil {
+			return fmt.Errorf("trigger %q: config is compiler-generated and cannot be declared", name)
+		}
+	}
+	return s.Validate()
 }
 
 func (s *ConnectorSpec) validateCredentials() error {
 	for name, credential := range s.Credentials {
-		if !namePattern.MatchString(name) || (credential.Phase != "agent" && credential.Phase != "safe-output" && credential.Phase != "context") {
-			return fmt.Errorf("credential %q requires phase agent, safe-output or context", name)
+		if !namePattern.MatchString(name) || (credential.Phase != "agent" && credential.Phase != "safe-output" && credential.Phase != "context" && credential.Phase != "inference") {
+			return fmt.Errorf("credential %q requires phase agent, safe-output, context or inference", name)
 		}
 		if credential.Header != "Authorization" && credential.Header != "X-API-Key" && credential.Header != "PRIVATE-TOKEN" {
 			return fmt.Errorf("credential %q has unsupported authentication header", name)
@@ -63,6 +75,9 @@ func (s *ConnectorSpec) validateTriggers() error {
 		}
 		if len(trigger.ResourceOrigins) > 16 {
 			return fmt.Errorf("trigger %q resourceOrigins must contain at most 16 fixed HTTPS origins", name)
+		}
+		if err := validateTriggerConfigDeclaration(trigger); err != nil {
+			return fmt.Errorf("trigger %q: %w", name, err)
 		}
 		for _, origin := range trigger.ResourceOrigins {
 			parsed, err := url.Parse(origin)
@@ -121,7 +136,7 @@ func (s *ConnectorSpec) validateOperations() error {
 	if err := s.validateCreatedResources(); err != nil {
 		return err
 	}
-	if len(s.Triggers)+len(s.MCP)+len(s.HTTPMCP)+len(s.SafeOutputs)+len(s.Context) == 0 {
+	if len(s.Triggers)+len(s.MCP)+len(s.HTTPMCP)+len(s.SafeOutputs)+len(s.Context)+len(s.Inference) == 0 {
 		return errors.New("connector must declare at least one capability")
 	}
 	return nil

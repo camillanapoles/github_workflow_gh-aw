@@ -11,7 +11,6 @@ const { buildIssueReport, renderIssueParameters, createReportIssue } = require("
 const { renderReport, normalizeReport } = require("./report_ast.cjs");
 const { parseReportMarkdown } = require("./report_markdown.cjs");
 const { createExpirationLine, extractExpirationDate } = require("./ephemerals.cjs");
-const { mutateIssues } = require("./work_queue_issue_api.cjs");
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -166,7 +165,7 @@ describe("issue report publication boundary", () => {
     const client = { rest: { issues: { create: vi.fn().mockRejectedValueOnce(error).mockResolvedValue(response) } } };
     await expect(createReportIssue(client, parameters)).rejects.toBe(error);
     expect(await createReportIssue(client, parameters)).toBe(response);
-    expect(render).toHaveBeenCalledExactlyOnceWith(report);
+    expect(render).toHaveBeenCalledExactlyOnceWith(report, { warnOnNestedAlerts: true });
     expect(client.rest.issues.create.mock.calls.every(([request]) => request === parameters)).toBe(true);
   });
 
@@ -189,7 +188,7 @@ describe("issue report publication boundary", () => {
     parameters.body = "Changed body";
     expect(() => createReportIssue(client, parameters)).toThrow("Prepared issue target or headers changed");
     expect(() => createReportIssue(client, parameters, report)).toThrow("Prepared issue target or headers changed");
-    expect(render).toHaveBeenCalledExactlyOnceWith(report);
+    expect(render).toHaveBeenCalledExactlyOnceWith(report, { warnOnNestedAlerts: true });
     expect(client.rest.issues.create).not.toHaveBeenCalled();
   });
 
@@ -257,22 +256,6 @@ describe("issue report publication boundary", () => {
     const error = new Error("Forbidden");
     const client = { rest: { issues: { create: vi.fn().mockRejectedValue(error) } } };
     await expect(createReportIssue(client, { owner: "o", repo: "r", title: "Report", body: "Content" })).rejects.toBe(error);
-  });
-
-  it("renders GraphQL issue creation before batching without changing other operations or retry identity", async () => {
-    const github = { graphql: vi.fn().mockResolvedValue({ m0: { issue: { id: "id" } }, m1: { issue: { id: "other" } } }) };
-    const operations = [
-      { name: "createIssue", type: "CreateIssueInput", input: { repositoryId: "repo", title: " Work\n title ", body: "<img src=x>\n\n<!-- work-id: abc -->", labelIds: ["label"] }, selection: "issue { id }" },
-      { name: "updateIssue", type: "UpdateIssueInput", input: { id: "other", state: "CLOSED" }, selection: "issue { id }" },
-    ];
-    const copy = structuredClone(operations);
-    const result = await mutateIssues(github, operations);
-    const [, variables] = github.graphql.mock.calls[0];
-    expect(variables.m0).toEqual({ ...operations[0].input, title: "Work title", body: "&lt;img src=x&gt;\n\n<!-- work-id: abc -->" });
-    expect(variables.m1).toBe(operations[1].input);
-    expect(operations).toEqual(copy);
-    expect(result.results[0].operation).toBe(operations[0]);
-    expect(result.ambiguous).toBe(false);
   });
 });
 

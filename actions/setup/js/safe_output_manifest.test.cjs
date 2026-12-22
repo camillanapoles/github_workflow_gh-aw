@@ -1,7 +1,9 @@
 // @ts-check
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
 import path from "path";
+import { buildSafeOutputExecutions } from "./safe_output_execution.cjs";
+import { normalizeUnifiedSessionEvent } from "./unified_session_payload.cjs";
 import {
   MANIFEST_FILE_PATH,
   TEMPORARY_ID_MAP_FILE_PATH,
@@ -14,6 +16,7 @@ import {
   writeTemporaryIdMapFile,
   writeSafeOutputErrorReport,
   writeMergePullRequestDecision,
+  redactManifestValue,
 } from "./safe_output_manifest.cjs";
 
 describe("safe_output_manifest", () => {
@@ -34,6 +37,72 @@ describe("safe_output_manifest", () => {
     } catch (_err) {
       // Ignore cleanup errors
     }
+  });
+
+  it("publishes only verified PR artifact metadata through manifest and execution events", () => {
+    const type = "create_pull_request_artifact";
+    const artifact = { identifier: 3, name: "Checks", artifact_type: "generic", repository: "org/repo", pull_request_number: 4, commit_oid: "a".repeat(40), size_bytes: 42, sha256: "b".repeat(64), outcome: "versioned" };
+    const url = "https://github.com/org/repo/pull/4/artifacts/3";
+    const privateFields = { content: "PRIVATE", file: "PRIVATE.md", attachments: [{ data: "PRIVATE" }] };
+    const result = { success: true, url: `${url}?token=PRIVATE`, artifact: { ...artifact, ...privateFields }, metadata: privateFields, ...privateFields };
+    const item = extractCreatedItemFromResult(type, result);
+    expect(item).toMatchObject({ repo: "org/repo", number: 4, id: 3, artifact, url });
+    if (!item) throw new Error("missing artifact");
+    createManifestLogger(testManifestFile)(item);
+    const manifest = JSON.parse(fs.readFileSync(testManifestFile, "utf8"));
+    const [execution] = buildSafeOutputExecutions([{ type, messageIndex: 1, success: true, result }]);
+    const request = normalizeUnifiedSessionEvent({ type: "safe_output.request", data: { type, ...result } });
+    expect(request.data).toEqual({ type });
+    for (const [eventType, data] of [
+      ["safe_output.result", manifest],
+      ["safe_output.execution", execution],
+    ]) {
+      expect(JSON.stringify(data)).not.toContain("PRIVATE");
+      expect(normalizeUnifiedSessionEvent({ type: eventType, data }).data).toMatchObject({ type, artifact, url, status: "success" });
+    }
+    expect(extractCreatedItemFromResult(type, { ...result, staged: true })).toBeNull();
+    expect(extractCreatedItemFromResult(type, { ...result, artifact: { identifier: 0 } })).toBeNull();
+  });
+
+  it("persists bounded inline PR artifact outcomes with the created pull request", () => {
+    const url = "https://github.com/org/repo/pull/4/artifacts/3";
+    const result = {
+      success: true,
+      repo: "org/repo",
+      number: 4,
+      url: "https://github.com/org/repo/pull/4",
+      artifacts: [{ name: "Report", success: true, number: 3, url: `${url}?token=PRIVATE`, content: "PRIVATE" }, { name: "Bad\nName", success: false, number: -1, error: "not published", private: "PRIVATE" }, { toString: null }],
+    };
+    const item = extractCreatedItemFromResult("create_pull_request", result);
+    if (!item) throw new Error("missing pull request");
+    expect(item).toMatchObject({
+      repo: "org/repo",
+      number: 4,
+      artifacts: [{ name: "Report", success: true, number: 3, url }, { success: false, error: "not published" }, { success: false }],
+    });
+    createManifestLogger(testManifestFile)(item);
+    expect(fs.readFileSync(testManifestFile, "utf8")).not.toContain("PRIVATE");
+
+    const [execution] = buildSafeOutputExecutions([{ type: "create_pull_request", messageIndex: 0, success: true, result }]);
+    expect(execution).toMatchObject({ status: "success", artifacts: item.artifacts });
+    expect(normalizeUnifiedSessionEvent({ type: "safe_output.execution", data: execution }).data).toMatchObject({ type: "create_pull_request", status: "success", artifacts: item.artifacts });
+  });
+
+  it("redacts a configured secret that extends beyond a built-in token match", () => {
+    const secret = `sk-proj-${"a".repeat(64)}${"b".repeat(16)}`;
+    expect(redactManifestValue({ message: secret }, [secret])).toEqual({ message: "***REDACTED***" });
+  });
+
+  it("redacts an escaped configured secret in a nested JSON string", () => {
+    const secret = `ghs_${"a".repeat(40)}"private\\suffix`;
+    const message = JSON.stringify({ credential: secret });
+    const redacted = redactManifestValue({ message }, [secret]);
+    expect(JSON.parse(redacted.message)).toEqual({ credential: "***REDACTED***" });
+  });
+
+  it("preserves literal add-mask text in decoded manifest values", () => {
+    const message = "Use ::add-mask:: to hide a value";
+    expect(redactManifestValue({ message }, [])).toEqual({ message });
   });
 
   describe("MANIFEST_FILE_PATH", () => {
@@ -265,6 +334,10 @@ describe("safe_output_manifest", () => {
       expect(CREATE_ITEM_TYPES.has("create_discussion")).toBe(true);
       expect(CREATE_ITEM_TYPES.has("create_pull_request")).toBe(true);
       expect(CREATE_ITEM_TYPES.has("create_project")).toBe(true);
+      expect(CREATE_ITEM_TYPES.has("create_code_scanning_alert")).toBe(true);
+      expect(CREATE_ITEM_TYPES.has("autofix_code_scanning_alert")).toBe(true);
+      expect(CREATE_ITEM_TYPES.has("create_security_advisory")).toBe(false);
+      expect(CREATE_ITEM_TYPES.has("add_security_advisory_comment")).toBe(false);
     });
 
     it("should not include update/delete types", () => {
@@ -463,27 +536,39 @@ describe("safe_output_manifest", () => {
       global.core = { info: () => {}, warning: message => warnings.push(message) };
 
       const log = createManifestLogger(testManifestFile);
+      const commitSha = "a".repeat(40);
+      const headSha = "b".repeat(40);
       // A circular metadata object makes the recursive redaction walk blow the call
       // stack, forcing the logger's redaction catch branch to run.
       const circular = { secretLookingField: "should-not-leak" };
       circular.self = circular;
-      log({
-        type: "create_issue",
-        number: 7,
-        provider: "github",
-        repo: "owner/repo",
-        url: "https://github.com/owner/repo/issues/7",
-        metadata: circular,
-      });
+      vi.stubEnv("GH_AW_SECRET_NAMES", "CUSTOM_TEST");
+      vi.stubEnv("SECRET_CUSTOM_TEST", commitSha);
+      try {
+        log({
+          type: "create_pull_request",
+          number: 7,
+          provider: "github",
+          repo: "owner/repo",
+          url: "https://github.com/owner/repo/pull/7",
+          head_repo: "owner/fork",
+          commit_sha: commitSha,
+          head_sha: headSha,
+          revision_status: "confirmed",
+          metadata: circular,
+        });
 
-      const content = fs.readFileSync(testManifestFile, "utf8");
-      const entry = JSON.parse(content.trim());
-      expect(entry).toEqual({ type: "create_issue", provider: "github", number: 7, timestamp: entry.timestamp });
-      expect(content).not.toContain("should-not-leak");
-      expect(warnings).toHaveLength(1);
-      expect(warnings[0]).toContain("create_issue");
-
-      delete global.core;
+        const content = fs.readFileSync(testManifestFile, "utf8");
+        const entry = JSON.parse(content.trim());
+        expect(entry).toEqual({ type: "create_pull_request", provider: "github", number: 7, timestamp: entry.timestamp });
+        expect(content).not.toContain(commitSha);
+        expect(content).not.toContain("should-not-leak");
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toContain("create_pull_request");
+      } finally {
+        vi.unstubAllEnvs();
+        delete global.core;
+      }
     });
 
     it("should throw when the manifest file cannot be written", () => {
@@ -501,7 +586,89 @@ describe("safe_output_manifest", () => {
   describe("ensureManifestExists", () => {
     it("preserves executed milestone and pushed commit identities", () => {
       expect(extractCreatedItemFromResult("assign_milestone", { success: true, issue_number: 1, milestone_number: 2 })?.metadata).toEqual({ milestone_number: 2 });
-      expect(extractCreatedItemFromResult("push_to_pull_request_branch", { success: true, number: 1, commit_sha: "abcdef123", metadata: { note: "kept" } })?.metadata).toEqual({ commit_sha: "abcdef123", note: "kept" });
+      const commitSha = "a".repeat(40);
+      const headSha = "b".repeat(40);
+      const result = extractCreatedItemFromResult("push_to_pull_request_branch", {
+        success: true,
+        number: 1,
+        repo: "product/app",
+        head_repo: "automation/app-fork",
+        commit_sha: commitSha,
+        head_sha: headSha,
+        revision_status: "confirmed",
+        metadata: { note: "kept" },
+      });
+      expect(result?.metadata).toEqual({ commit_sha: commitSha, note: "kept" });
+      expect(result).toMatchObject({ repo: "product/app", head_repo: "automation/app-fork", commit_sha: commitSha, head_sha: headSha, revision_status: "confirmed" });
+
+      const log = createManifestLogger(testManifestFile);
+      log(result);
+      expect(JSON.parse(fs.readFileSync(testManifestFile, "utf8"))).toMatchObject({
+        repo: "product/app",
+        head_repo: "automation/app-fork",
+        commit_sha: commitSha,
+        head_sha: headSha,
+        revision_status: "confirmed",
+      });
+    });
+
+    it("marks an unconfirmed final branch head unavailable without discarding the code commit", () => {
+      const commitSha = "a".repeat(40);
+      expect(
+        extractCreatedItemFromResult("create_pull_request", {
+          success: true,
+          commit_sha: commitSha,
+          revision_status: "unavailable",
+        })
+      ).toMatchObject({ commit_sha: commitSha, revision_status: "unavailable" });
+      expect(
+        extractCreatedItemFromResult("create_pull_request", {
+          success: true,
+          commit_sha: commitSha,
+          head_sha: "not-a-full-sha",
+          revision_status: "confirmed",
+        })
+      ).toMatchObject({ commit_sha: commitSha, revision_status: "unavailable" });
+      const legacyResult = extractCreatedItemFromResult("push_to_pull_request_branch", { success: true, commit_sha: commitSha });
+      expect(legacyResult).not.toHaveProperty("commit_sha");
+      expect(legacyResult?.metadata).toEqual({ commit_sha: commitSha });
+    });
+
+    it("does not promote a legacy local commit SHA to published revision evidence", () => {
+      const localHead = "a".repeat(40);
+      const remoteHead = "b".repeat(40);
+      const result = extractCreatedItemFromResult("push_to_pull_request_branch", {
+        success: true,
+        commit_sha: localHead,
+        commit_sha_unconfirmed: true,
+        head_sha: remoteHead,
+        revision_status: "confirmed",
+        metadata: { commit_sha: localHead, note: "kept" },
+      });
+      expect(result).toMatchObject({ head_sha: remoteHead, revision_status: "confirmed" });
+      expect(result).not.toHaveProperty("commit_sha");
+      expect(result?.metadata).toEqual({ note: "kept" });
+    });
+
+    it("preserves the fallback PR head repository without revision evidence", () => {
+      const result = extractCreatedItemFromResult("push_to_pull_request_branch", {
+        success: true,
+        fallback_used: true,
+        fallback_type: "pull_request",
+        repo: "product/app",
+        head_repo: "automation/app-fork",
+        pull_request_number: 7,
+      });
+      expect(result).toMatchObject({ repo: "product/app", head_repo: "automation/app-fork", number: 7 });
+      expect(result).not.toHaveProperty("revision_status");
+    });
+
+    it("does not infer an omitted or invalid head repository from the target repository", () => {
+      for (const head_repo of [undefined, "product", "product/app/extra", "product/app\n"]) {
+        const result = extractCreatedItemFromResult("create_pull_request", { success: true, repo: "product/app", head_repo, revision_status: "unavailable" });
+        expect(result).toMatchObject({ repo: "product/app", revision_status: "unavailable" });
+        expect(result).not.toHaveProperty("head_repo");
+      }
     });
 
     it("should create an empty file if the manifest does not exist", () => {
@@ -528,6 +695,39 @@ describe("safe_output_manifest", () => {
   });
 
   describe("extractCreatedItemFromResult", () => {
+    it("does not count a reused duplicate issue as a new creation", () => {
+      expect(extractCreatedItemFromResult("create_issue", { success: true, dropped_duplicate: true, temporaryId: "aw_duplicate", repo: "owner/repo", number: 42, url: "https://github.com/owner/repo/issues/42" })).toBeNull();
+    });
+
+    it("persists an explicit create-pull-request fallback issue discriminator", () => {
+      const item = extractCreatedItemFromResult("create_pull_request", {
+        success: true,
+        fallback_used: true,
+        issue_number: 42,
+        issue_url: "https://github.com/owner/repo/issues/42",
+      });
+      const log = createManifestLogger(testManifestFile);
+      log(item);
+      expect(JSON.parse(fs.readFileSync(testManifestFile, "utf8"))).toMatchObject({
+        type: "create_pull_request",
+        status: "success",
+        url: "https://github.com/owner/repo/issues/42",
+        number: 42,
+        metadata: { fallback_used: true },
+      });
+    });
+
+    it.each([undefined, false, "true", 1])("does not infer fallback from an issue URL or metadata when fallback_used is %j", fallback_used => {
+      const item = extractCreatedItemFromResult("create_pull_request", {
+        success: true,
+        fallback_used,
+        issue_number: 42,
+        issue_url: "https://github.com/owner/repo/issues/42",
+        metadata: { fallback_used: true, note: "kept" },
+      });
+      expect(item?.metadata).toEqual({ note: "kept" });
+    });
+
     it.each([123456, "123456"])("preserves dispatched run %s for outcome evaluation", runId => {
       const item = extractCreatedItemFromResult("dispatch_workflow", {
         success: true,
@@ -557,6 +757,59 @@ describe("safe_output_manifest", () => {
       ["linear_create_issue", { provider: "linear", id: "linear-id", identifier: "ENG-8" }, { provider: "linear", id: "linear-id", identifier: "ENG-8" }],
     ])("should preserve identity for %s", (type, result, expected) => {
       expect(extractCreatedItemFromResult(type, result)).toMatchObject(expected);
+    });
+
+    it("preserves the applied project status update identity returned by its handler", () => {
+      expect(extractCreatedItemFromResult("create_project_status_update", { success: true, status_update_id: "PVTSU_123", project_id: "PVT_456", status: "ON_TRACK" })).toEqual({
+        type: "create_project_status_update",
+        status: "success",
+        provider: "github",
+        id: "PVTSU_123",
+      });
+    });
+
+    it("preserves the applied autofix resource returned by its handler", () => {
+      expect(extractCreatedItemFromResult("autofix_code_scanning_alert", { success: true, alertNumber: 12, autofixUrl: "https://github.com/owner/repo/security/code-scanning/12" })).toEqual({
+        type: "autofix_code_scanning_alert",
+        status: "success",
+        provider: "github",
+        url: "https://github.com/owner/repo/security/code-scanning/12",
+        number: 12,
+        target: { provider: "github", number: 12 },
+      });
+    });
+
+    it("preserves the created review reply rather than its parent comment identity", () => {
+      expect(extractCreatedItemFromResult("reply_to_pull_request_review_comment", { success: true, comment_id: 123, reply_id: 456, reply_url: "https://github.com/owner/repo/pull/7#discussion_r456" })).toEqual({
+        type: "reply_to_pull_request_review_comment",
+        status: "success",
+        provider: "github",
+        url: "https://github.com/owner/repo/pull/7#discussion_r456",
+        id: 456,
+      });
+    });
+
+    it("preserves a grouped create-issue comment rather than inventing a newly created issue", () => {
+      expect(
+        extractCreatedItemFromResult("create_issue", {
+          success: true,
+          grouped: true,
+          repo: "owner/repo",
+          number: 12,
+          url: "https://github.com/owner/repo/issues/12",
+          existingIssueNumber: 12,
+          existingIssueUrl: "https://github.com/owner/repo/issues/12",
+          commentUrl: "https://github.com/owner/repo/issues/12#issuecomment-456",
+        })
+      ).toEqual({
+        type: "create_issue",
+        status: "success",
+        provider: "github",
+        number: 12,
+        repo: "owner/repo",
+        target: { provider: "github", repository: "owner/repo", number: 12 },
+        url: "https://github.com/owner/repo/issues/12#issuecomment-456",
+      });
     });
 
     it.each(["linear", "jira", "aw.github.com/linear", "custom-tracker"])("should preserve trusted %s connector identity from the runtime result", connector => {

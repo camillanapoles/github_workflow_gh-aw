@@ -55,7 +55,7 @@ imports:
   - shared/otlp.md
   - shared/reporting.md
 features:
-  gh-aw-detection: false
+  system-prompt: lazy
 ---
 
 # Guard Policy Smoke Test: all/merged (most restrictive)

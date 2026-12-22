@@ -140,6 +140,14 @@ const (
 	// FilePermOwnerReadOnly is owner-only read access for immutable snapshots.
 	FilePermOwnerReadOnly fs.FileMode = 0o400
 
+	// FilePermPublicReadOnly is world read-only (0o444). Use for immutable files
+	// another user reads, such as the work queue activation snapshot.
+	FilePermPublicReadOnly fs.FileMode = 0o444
+
+	// FilePermUmask is the default create mode (0o666) that the process umask
+	// narrows. Use only where files must match Node's default fs permissions.
+	FilePermUmask fs.FileMode = 0o666
+
 	// FilePermPublic is owner read/write + world read (0o644). Use for files that
 	// are intentionally world-readable (e.g. generated files for inspection).
 	FilePermPublic fs.FileMode = 0o644
@@ -157,6 +165,10 @@ const (
 
 	// DirPermPublic is standard non-sensitive directory access (0o755).
 	DirPermPublic fs.FileMode = 0o755
+
+	// DirPermUmask is the default directory create mode (0o777) that the process
+	// umask narrows. Use only where directories must match Node's defaults.
+	DirPermUmask fs.FileMode = 0o777
 )
 
 // Network port constants
@@ -243,18 +255,25 @@ const OTELSentryEndpointSecretName = "GH_AW_OTEL_SENTRY_ENDPOINT"
 // Strict security (no sudo) is the default since AWF v0.27.32.
 const AWFDefaultCommand CommandPrefix = "awf"
 
-// AWFPrivilegedCommand names exported variables explicitly because sudo-rs ignores
+// privilegedAWFEnv names exported variables explicitly because sudo-rs ignores
 // whole-environment preservation (-E). Only names, never credential values, enter
 // sudo's arguments. Restore PATH for host tools but execute the trusted system AWF.
-const AWFPrivilegedCommand = `sudo --preserve-env="$(compgen -e | paste -sd, -)" /usr/bin/env PATH="$PATH" /usr/local/bin/awf`
+const privilegedAWFEnv = `sudo --preserve-env="$(compgen -e | paste -sd, -)" /usr/bin/env PATH="$PATH"`
+
+// AWFPrivilegedCommand runs the trusted system AWF with the invoking environment.
+const AWFPrivilegedCommand = privilegedAWFEnv + ` /usr/local/bin/awf`
+
+// AWF checks the runner identity on the host before launching a microVM. Pass
+// the runner-provided values across sudo even if its environment policy drops them.
+const privilegedMicroVMAWFCommand = privilegedAWFEnv + ` GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" RUNNER_ENVIRONMENT="${RUNNER_ENVIRONMENT:-}" /usr/local/bin/awf`
 
 // AWFCloudHypervisorCommand runs AWF with the host privileges required to
 // create a Cloud Hypervisor VM while preserving the runner paths it consumes.
 // sudo supplies SUDO_UID and SUDO_GID for AWF to recover the invoking identity.
-const AWFCloudHypervisorCommand = AWFPrivilegedCommand
+const AWFCloudHypervisorCommand = privilegedMicroVMAWFCommand
 
 // AWFNVXCommand runs AWF with the host privileges required to create NVX microVMs.
-const AWFNVXCommand = AWFPrivilegedCommand
+const AWFNVXCommand = privilegedMicroVMAWFCommand
 
 // DefaultCloudHypervisorVCPUs and DefaultCloudHypervisorMemoryMiB are the
 // minimum viable guest sizing defaults for the Cloud Hypervisor agent runtime.
@@ -521,7 +540,6 @@ var SharedWorkflowForbiddenFields = []string{
 	"if",              // Conditional execution
 	"name",            // Workflow name
 	"run-name",        // Run display name
-	"runs-on",         // Runner specification
 	"strict",          // Strict mode
 	"timeout-minutes", // Timeout in minutes
 	"tracker-id",      // Tracker ID
@@ -572,8 +590,9 @@ const TmpGhAwDir = "/tmp/gh-aw"
 // WorkQueueSnapshotPath is the activation artifact mounted into the queue MCP server.
 const WorkQueueSnapshotPath = TmpGhAwDir + "/work-queue.snapshot.json"
 const WorkQueueFinishIntentPath = TmpGhAwDir + "/work-queue.finish.jsonl"
-const WorkQueueAuthorizationPath = TmpGhAwDir + "/work-queue.authorizations.json"
-const WorkQueueDeliveryReceiptPath = TmpGhAwDir + "/work-queue.deliveries.json"
+
+// WorkQueueEffectsPath records one line per Claim-scoped effect applied by Process Safe Outputs.
+const WorkQueueEffectsPath = TmpGhAwDir + "/work-queue.effects.jsonl"
 const WorkQueueIntentPath = TmpGhAwDir + "/work-queue.intents.jsonl"
 const WorkQueueClaimArtifactsPath = TmpGhAwDir + "/claims"
 const WorkQueueFinishIntentDir = GhAwRootDirShell + "/safeoutputs/work-queue"
@@ -667,18 +686,8 @@ const ThreatDetectionDir = TmpGhAwDir + "/threat-detection"
 // ThreatDetectionInputDir contains only prepared threat detection inputs.
 const ThreatDetectionInputDir = TmpGhAwDir + "/threat-detection-inputs"
 
-// ThreatDetectionResultPath is the structured verdict output file written by the
-// external threat-detect binary (enabled by default; set features.gh-aw-detection to false
-// to use the inline path). The binary writes
-// a four-field JSON verdict to this path via --output; threat-detect conclude reads it.
+// ThreatDetectionResultPath is the staged verdict the host reads after sandboxed detection.
 const ThreatDetectionResultPath = TmpGhAwDir + "/threat-detection/detection_result.json"
-
-// ThreatDetectionStepSummaryPath is the path used as the step-summary target inside the
-// AWF sandbox for the external threat-detect binary. The sandbox cannot write to the
-// runner's real GITHUB_STEP_SUMMARY path (the _runner_file_commands directory is not
-// mounted), so threat-detect is invoked with --step-summary pointing here instead.
-// A post-execution host step then appends this file to the real $GITHUB_STEP_SUMMARY.
-const ThreatDetectionStepSummaryPath = TmpGhAwDir + "/step-summary.md"
 
 // TmpProxyLogsDir is the DIFC proxy logs directory (with trailing slash).
 const TmpProxyLogsDir = TmpGhAwDir + "/proxy-logs/"
@@ -759,5 +768,5 @@ func GetWorkflowDir() string {
 const MaxSymlinkDepth = 5
 
 // DefaultAllowedMemoryExtensions is the default list of allowed file extensions for cache-memory and repo-memory storage.
-// An empty slice means all file extensions are allowed. When this is empty, the validation step is not emitted.
+// An empty slice means all file extensions are allowed; custom validation may still run.
 var DefaultAllowedMemoryExtensions = []string{}

@@ -40,7 +40,7 @@ describe("observed model attribution", () => {
     const infoPath = path.join(root, "aw_info.json");
     try {
       writeJSONL(path.join(root, "usage/aw_session.jsonl"), [
-        ...["gemini-3.8-flash", "gemini-3.8-flash", "google/gemini-3.8-flash", "Gemini-3.8-Flash", "claude-sonnet-5", "auto", "<script>"].map(model => ({
+        ...["gemini-3.8-flash", "gemini-3.8-flash-lite", "gemini-3.8-flash", "google/gemini-3.8-flash", "Gemini-3.8-Flash", "claude-sonnet-5", "auto", "<script>"].map(model => ({
           type: "firewall.token_usage",
           data: { model, purpose: "agent" },
           provenance: { component: "firewall", phase: "agent" },
@@ -50,7 +50,8 @@ describe("observed model attribution", () => {
         { type: "firewall.token_usage", data: { model: "detector" }, provenance: { component: "firewall", phase: "detection" } },
         { type: "firewall.token_usage", data: { model: "forged" }, provenance: { component: "agent", phase: "agent" } },
       ]);
-      expect(getEffectiveModelLabel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "auto" })).toBe("auto (Gemini 3.8 Flash, Claude Sonnet 5)");
+      expect(getEffectiveModelLabel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "auto" })).toBe("auto (Gemini 3.8 Flash, Gemini 3.8 Flash Lite, Claude Sonnet 5)");
+      expect(getEffectiveModelLabel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "auto" }, { format: "full" })).toBe("auto (gemini-3.8-flash, gemini-3.8-flash-lite, claude-sonnet-5)");
       expect(getEffectiveModelLabel(infoPath, "detection", { GH_AW_ENGINE_MODEL: "auto" })).toBe("auto");
       expect(getEffectiveModelLabel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "gpt-5.4" })).toBe("gpt54");
     } finally {
@@ -77,6 +78,7 @@ describe("observed model attribution", () => {
         fs.writeFileSync(infoPath, JSON.stringify({ requested_model: "auto" }));
         writeJSONL(path.join(root, relativePath), [tokenUsageRecord({})]);
         expect(fs.existsSync(path.join(root, "usage"))).toBe(false);
+        expect(resolveEffectiveModel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "auto" }).hasModelEvidence).toBe(true);
         expect(getEffectiveModelLabel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "auto" })).toBe("auto (Claude Sonnet 5.5)");
       } finally {
         fs.rmSync(root, { recursive: true, force: true });
@@ -105,6 +107,7 @@ describe("observed model attribution", () => {
     const infoPath = path.join(root, "aw_info.json");
     try {
       writeJSONL(path.join(root, "usage/aw_session.jsonl"), [{ type: "firewall.token_usage", data: tokenUsageRecord({ purpose: "agent" }), provenance: { component: "firewall", phase: "agent" } }]);
+      expect(resolveEffectiveModel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "auto" }).hasModelEvidence).toBe(true);
       expect(getEffectiveModelLabel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "auto" })).toBe("auto (Claude Sonnet 5.5)");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -115,6 +118,7 @@ describe("observed model attribution", () => {
     const root = createRoot();
     const infoPath = path.join(root, "aw_info.json");
     try {
+      expect(resolveEffectiveModel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "auto" }).hasModelEvidence).toBe(false);
       expect(getEffectiveModelLabel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "auto" })).toBe("auto");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -202,6 +206,101 @@ describe("observed model attribution", () => {
         })
       );
       expect(getEffectiveModelLabel(infoPath, "agent", {})).toBe("observed: sonnet50 (routed: gem38)");
+      expect(getEffectiveModelLabel(infoPath, "agent", {}, { format: "full" })).toBe("routed: gemini-3.8-flash · observed: claude-sonnet-5");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the recorded fallback and separately labels a substituted observed model", () => {
+    const root = createRoot();
+    const infoPath = path.join(root, "aw_info.json");
+    try {
+      fs.writeFileSync(
+        infoPath,
+        JSON.stringify({
+          requested_model: "gemini-3.8-flash",
+          fallback_model: "gemini-3.8-flash-lite",
+          model_selection: { status: "substituted", effective_model: "claude-sonnet-5" },
+        })
+      );
+      expect(getEffectiveModelLabel(infoPath, "agent", {}, { format: "full" })).toBe("requested: gemini-3.8-flash · fallback: gemini-3.8-flash-lite · observed: claude-sonnet-5");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves fallback and substituted model labels for auto and routed selections", () => {
+    const root = createRoot();
+    const infoPath = path.join(root, "aw_info.json");
+    try {
+      fs.writeFileSync(
+        infoPath,
+        JSON.stringify({
+          requested_model: "auto",
+          fallback_model: "gemini-3.8-flash-lite",
+          model_routing: { status: "selected", wire_model: "gemini-3.8-flash" },
+          model_selection: { status: "substituted", effective_model: "claude-sonnet-5" },
+        })
+      );
+      expect(getEffectiveModelLabel(infoPath, "agent", {}, { format: "full" })).toBe("requested: auto · routed: gemini-3.8-flash · fallback: gemini-3.8-flash-lite · observed: claude-sonnet-5");
+      fs.writeFileSync(
+        infoPath,
+        JSON.stringify({
+          requested_model: "auto",
+          fallback_model: "gemini-3.8-flash-lite",
+          model_selection: { status: "substituted", effective_model: "claude-sonnet-5" },
+        })
+      );
+      expect(getEffectiveModelLabel(infoPath, "agent", {}, { format: "full" })).toBe("requested: auto · fallback: gemini-3.8-flash-lite · observed: claude-sonnet-5");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not display an empty requested identifier for unpinned models", () => {
+    const root = createRoot();
+    const infoPath = path.join(root, "aw_info.json");
+    try {
+      fs.writeFileSync(infoPath, JSON.stringify({ model_selection: { status: "substituted", effective_model: "claude-sonnet-5" } }));
+      expect(getEffectiveModelLabel(infoPath, "agent", { GH_AW_ENGINE_MODEL: "" }, { format: "full" })).toBe("claude-sonnet-5");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("retains full model IDs for auto and distinguishes routed IDs that share an alias", () => {
+    const root = createRoot();
+    const infoPath = path.join(root, "aw_info.json");
+    try {
+      fs.writeFileSync(
+        infoPath,
+        JSON.stringify({
+          requested_model: "auto",
+          model_routing: { status: "selected", wire_model: "gemini-3.8-flash" },
+          model_selection: { status: "substituted", effective_model: "gemini-3.8-flash-lite" },
+        })
+      );
+      expect(getEffectiveModelLabel(infoPath, "agent", {}, { format: "full" })).toBe("requested: auto · routed: gemini-3.8-flash · observed: gemini-3.8-flash-lite");
+      expect(getEffectiveModelLabel(infoPath, "agent", {})).toBe("observed: gem38 (routed: gem38)");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves the requested and fallback model IDs in publication labels", () => {
+    const root = createRoot();
+    const infoPath = path.join(root, "aw_info.json");
+    try {
+      fs.writeFileSync(
+        infoPath,
+        JSON.stringify({
+          requested_model: "gemini-3.8-flash",
+          fallback_model: "gemini-3.8-flash-lite",
+          model_routing: { status: "selected", wire_model: "gemini-3.8-flash" },
+        })
+      );
+      expect(getEffectiveModelLabel(infoPath, "agent", {}, { format: "full" })).toBe("requested: gemini-3.8-flash · routed: gemini-3.8-flash · fallback: gemini-3.8-flash-lite");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -444,6 +543,214 @@ describe("resolveModelRoutingSummary", () => {
       ]);
 
       expect(resolveModelRoutingSummary({ sessionPath, infoPath, ghAwDir: root }).classifier_aic).toBe(0.25);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("recordModelRouting fallback provenance allowlist", () => {
+  const { recordModelRouting, getModelRouting } = require("./model_attribution.cjs");
+
+  it("persists validated selection_source, fallback_reason, and fallback_tier and omits null or invalid values", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "model-attr-fallback-"));
+    const infoPath = path.join(root, "aw_info.json");
+    try {
+      const fallback = recordModelRouting(
+        {
+          status: "selected",
+          provider: "copilot",
+          model: "github-copilot/gpt-5.3-codex",
+          wire_model: "gpt-5.3-codex",
+          effort: "medium",
+          endpoint: "/responses",
+          selection_source: "fallback",
+          fallback_reason: "no_route",
+          fallback_tier: "standard",
+        },
+        {},
+        infoPath
+      );
+      expect(fallback).toMatchObject({
+        status: "selected",
+        selection_source: "fallback",
+        fallback_reason: "no_route",
+        fallback_tier: "standard",
+      });
+      expect(getModelRouting(infoPath)).toMatchObject({
+        selection_source: "fallback",
+        fallback_reason: "no_route",
+        fallback_tier: "standard",
+      });
+
+      const routerPick = recordModelRouting(
+        {
+          status: "selected",
+          wire_model: "gpt-5.6-luna",
+          selection_source: "router",
+          fallback_reason: null,
+          fallback_tier: null,
+        },
+        {},
+        infoPath
+      );
+      expect(routerPick.selection_source).toBe("router");
+      expect(routerPick.fallback_reason).toBeNull();
+      expect(routerPick.fallback_tier).toBeNull();
+
+      const olderAwf = recordModelRouting(
+        {
+          status: "selected",
+          wire_model: "gpt-5.6-luna",
+        },
+        {},
+        infoPath
+      );
+      expect(olderAwf).not.toHaveProperty("selection_source");
+      expect(olderAwf).not.toHaveProperty("fallback_reason");
+      expect(olderAwf).not.toHaveProperty("fallback_tier");
+
+      const invalid = recordModelRouting(
+        {
+          status: "selected",
+          wire_model: "gpt-5.6-luna",
+          selection_source: "bogus",
+          fallback_reason: "contains spaces",
+          fallback_tier: "mega",
+        },
+        {},
+        infoPath
+      );
+      expect(invalid).not.toHaveProperty("selection_source");
+      expect(invalid).not.toHaveProperty("fallback_reason");
+      expect(invalid).not.toHaveProperty("fallback_tier");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolveAdaptiveRoutingTelemetry and selection_source summary", () => {
+  const { resolveModelRoutingSummary, resolveAdaptiveRoutingTelemetry, resolveRoutingSelectionProvenance } = require("./model_attribution.cjs");
+
+  it("exposes selection_source and fallback_reason on resolveModelRoutingSummary and reads ARC/DinD RUNNER_TEMP logs", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "model-attr-adaptive-"));
+    const runnerTemp = fs.mkdtempSync(path.join(os.tmpdir(), "runner-temp-arc-"));
+    const infoPath = path.join(root, "aw_info.json");
+    try {
+      fs.writeFileSync(
+        infoPath,
+        JSON.stringify({
+          run_id: "44156334376",
+          run_attempt: "1",
+          model_routing: { status: "selected", wire_model: "gpt-5.6-luna", provider: "copilot", effort: "high", selection_source: "fallback", fallback_reason: "no_route" },
+        })
+      );
+      const arcProxyDir = path.join(runnerTemp, "gh-aw", "sandbox/firewall/logs/api-proxy-logs");
+      fs.mkdirSync(arcProxyDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(arcProxyDir, "model-routing.jsonl"),
+        JSON.stringify({ _schema: "model-routing/v0.29.21", stage: "selection", selected_provider: "copilot", wire_model: "gpt-5.6-luna", selected_effort: "high", selection_source: "fallback", fallback_reason: "no_route" }) + "\n"
+      );
+      fs.writeFileSync(
+        path.join(arcProxyDir, "adaptive-selection.jsonl"),
+        JSON.stringify({
+          event: "adaptive_selection",
+          v: 2,
+          workflow: "triage",
+          run: { id: "44156334376", attempt: 1 },
+          mode: "live",
+          role: "test",
+          selected: "github-copilot/gpt-5.6-luna@high",
+          ordinary: "github-copilot/model-b@high",
+          would: null,
+          reason: "challenger_hopeful_clears_need",
+        }) + "\n"
+      );
+
+      // An empty log file under GH_AW_TMP_DIR must not mask populated protected logs under RUNNER_TEMP/gh-aw.
+      const emptyPrimaryDir = path.join(root, "sandbox/firewall/logs/api-proxy-logs");
+      fs.mkdirSync(emptyPrimaryDir, { recursive: true });
+      fs.writeFileSync(path.join(emptyPrimaryDir, "model-routing.jsonl"), "");
+      fs.writeFileSync(path.join(emptyPrimaryDir, "adaptive-selection.jsonl"), "");
+
+      const summary = resolveModelRoutingSummary({ infoPath, sessionPath: path.join(root, "missing.jsonl"), ghAwDir: root, env: { RUNNER_TEMP: runnerTemp } });
+      expect(summary.selection_source).toBe("fallback");
+      expect(summary.fallback_reason).toBe("no_route");
+
+      const env = { RUNNER_TEMP: runnerTemp, GITHUB_RUN_ID: "44156334376", GITHUB_RUN_ATTEMPT: "1", GH_AW_ADAPTIVE_ROUTING_EXPLORE_REASON: "clear" };
+      const telemetry = resolveAdaptiveRoutingTelemetry({ ghAwDir: root, env });
+      expect(telemetry).toEqual({
+        role: "test",
+        reason: "challenger_hopeful_clears_need",
+        selection_differs: true,
+        explore_reason: "clear",
+      });
+
+      // Without a protected model-routing.jsonl selection, receipt attributes and
+      // protected selection provenance are omitted even if aw_info or legacy firewall-audit-logs has records.
+      const legacyDir = path.join(root, "sandbox/firewall-audit-logs/api-proxy-logs");
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(legacyDir, "model-routing.jsonl"),
+        JSON.stringify({ _schema: "model-routing/v0.29.21", stage: "selection", selected_provider: "copilot", wire_model: "spoofed", selected_effort: "high", selection_source: "fallback", fallback_reason: "spoofed" }) + "\n"
+      );
+      fs.rmSync(path.join(arcProxyDir, "model-routing.jsonl"));
+      expect(resolveRoutingSelectionProvenance({ ghAwDir: root, env: { RUNNER_TEMP: runnerTemp } })).toBeNull();
+      const unbound = resolveAdaptiveRoutingTelemetry({ ghAwDir: root, env });
+      expect(unbound).toEqual({ explore_reason: "clear" });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(runnerTemp, { recursive: true, force: true });
+    }
+  });
+
+  it("emits only bound live receipt attributes or the ordinary missing-evidence diagnostic", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "model-attr-adaptive-"));
+    try {
+      const proxyDir = path.join(root, "sandbox/firewall/logs/api-proxy-logs");
+      fs.mkdirSync(proxyDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(proxyDir, "model-routing.jsonl"),
+        JSON.stringify({ _schema: "model-routing/v0.29.21", stage: "selection", selected_provider: "copilot", wire_model: "model-a", selected_effort: "high", selection_source: "fallback", fallback_reason: "no_route" }) + "\n"
+      );
+      const receipt = {
+        event: "adaptive_selection",
+        v: 2,
+        workflow: "triage",
+        run: { id: "9001", attempt: 1 },
+        mode: "live",
+        role: "ordinary",
+        selected: "github-copilot/model-a@high",
+        ordinary: "github-copilot/model-a@high",
+        reason: "selection_rejected",
+      };
+      const writeReceipt = (fields = {}) => fs.writeFileSync(path.join(proxyDir, "adaptive-selection.jsonl"), JSON.stringify({ ...receipt, ...fields }) + "\n");
+      const env = { GITHUB_RUN_ID: "9001", GITHUB_RUN_ATTEMPT: "1" };
+      const resolve = (overrides = {}) => resolveAdaptiveRoutingTelemetry({ ghAwDir: root, env: { ...env, GH_AW_ADAPTIVE_ROUTING_EXPLORE_REASON: "clear", ...overrides } });
+      writeReceipt();
+      expect(resolveAdaptiveRoutingTelemetry({ ghAwDir: root, env })).toBeNull();
+      expect(resolve({ GH_AW_ADAPTIVE_ROUTING_EXPLORE_REASON: "observe" })).toBeNull();
+      expect(resolve()).toEqual({
+        role: "ordinary",
+        reason: "selection_rejected",
+        selection_differs: false,
+        explore_reason: "clear",
+      });
+
+      expect(resolve({ GITHUB_RUN_ID: "9002" })).toEqual({ explore_reason: "clear" });
+      expect(resolve({ GITHUB_RUN_ATTEMPT: "2" })).toEqual({ explore_reason: "clear" });
+      for (const fields of [{ selected: "github-copilot/other-model@high" }, { mode: "observe" }, { role: "observe" }]) {
+        writeReceipt(fields);
+        expect(resolve()).toEqual({ explore_reason: "clear" });
+      }
+
+      writeReceipt({ mode: null, reason: "summary_missing" });
+      expect(resolve({ GH_AW_ADAPTIVE_ROUTING_EXPLORE_REASON: "state_unreadable" })).toEqual({
+        role: "ordinary",
+        reason: "summary_missing",
+        explore_reason: "state_unreadable",
+      });
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

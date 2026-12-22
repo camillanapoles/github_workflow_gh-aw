@@ -11,12 +11,17 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "max_attempts": { "type": "integer", "minimum": 1, "maximum": 16 },
-        "backoff_seconds": { "type": "integer", "minimum": 1, "maximum": 3600 }
+        "max_attempts": { "type": "integer", "minimum": 1, "maximum": 16 }
       }
     }
   },
   "properties": {
+    "gh_aw_version": {
+      "description": "Required gh aw compiler SemVer range. All space- or comma-separated comparisons must match.",
+      "type": "string",
+      "pattern": "\\S",
+      "examples": [">=1.2.0 <2.0.0"]
+    },
     "issue_label": {
       "description": "Label used to create and find gh-aw's own issues. Recompile workflows after changing this setting.",
       "type": "string",
@@ -48,6 +53,17 @@
       "default": false,
       "description": "Enable the activation admission check and conclusion callback for all workflows without changing job permissions. An explicit setting overrides workflow frontmatter. If unset, workflows use on.admission, which defaults to false."
     },
+    "model_routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adaptive"],
+      "properties": {
+        "adaptive": {
+          "type": "boolean",
+          "description": "Repository default for model-routing.adaptive. Set true to enable adaptive routing on eligible workflows or false to turn it off. Ineligible workflows are skipped. A workflow or import setting wins. Recompile workflows after changing this default."
+        }
+      }
+    },
     "safe_output_authorization": {
       "description": "Require fail-closed authorization for non-diagnostic safe outputs in every workflow. Use true to load GH_AW_DEFAULT_SAFE_OUTPUT_AUTHORIZATION_URL and GH_AW_DEFAULT_SAFE_OUTPUT_AUTHORIZATION_AUDIENCE at runtime, or supply a literal authority. Conflicting workflow/import authorities fail compilation. Recompile workflows after changing this setting.",
       "oneOf": [
@@ -69,15 +85,51 @@
       "description": "Experimental. Enable nested on.gateway-dispatch triggers delivered through repository_dispatch by an approved gateway server. Disabled unless explicitly true. This setting does not deploy a server or grant dispatch authority."
     },
     "work_queue": {
-      "description": "Global scheduling and backing Issue/label overrides. AW supplies authorization and approved worker routes. Missing settings use one pool, concurrency 16, pending limit 4096 and three attempts with 30-second backoff.",
+      "description": "Global scheduling and backing Issue/label overrides. AW supplies authorization and approved worker routes. Missing settings use one pool, concurrency 1, pending limit 4096 and one attempt (no retries). Pool limits take effect on the next run after recompilation.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "concurrency": { "type": "integer", "minimum": 1, "maximum": 4096 },
         "pending_limit": { "type": "integer", "minimum": 1, "maximum": 4096 },
+        "prune_claim_branches": {
+          "type": "boolean",
+          "default": false,
+          "description": "Delete unchanged Claim snapshot branches when maintenance checkpoints their completed Claims out of the ledger."
+        },
         "retry": { "$ref": "#/definitions/workQueueRetry" },
+        "runs_on": {
+          "description": "The runner or runners for the dispatch job of every generated wq-<pool>.yml work queue dispatcher. Defaults to maintenance.runs_on, then ubuntu-slim; it is the only way to select a runner when maintenance is disabled. Accepts a single label string or an array of labels.",
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\r\\n\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]+$",
+              "examples": ["ubuntu-latest", "self-hosted"]
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[^\\r\\n\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]+$"
+              },
+              "minItems": 1,
+              "examples": [["self-hosted", "linux"]]
+            }
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["issue", "project"],
+          "default": "issue",
+          "description": "Repository default tracker mode for every pool. issue tracks Work with task Issues and a board Issue per pool when issues projection is enabled; project tracks Work with task Issues labelled <label>:<pool> for a GitHub Project that follows their issue statuses, with no board Issue, and turns on issues projection with its defaults when issues is absent."
+        },
+        "deadline": {
+          "oneOf": [{ "const": false }, { "type": "string", "pattern": "^[1-9][0-9]{0,5} ?(m|minutes?|h|hours?|d|days?|w|weeks?)$" }],
+          "description": "How long Work may wait before the pool dispatcher cancels it, counted from submission: a duration such as \"3 days\" or \"12h\", or false for none. Pools with a daily frequency default to 3 days."
+        },
         "issues": {
-          "description": "Global backing Issue projection, label prefix, and age threshold for flagging tracked Issues without matching Work. Omitted or false disables projection; true uses work and work:<status> labels.",
+          "description": "Best-effort backing Issue projection: one labelled Issue per pending Work, closed when the Work completes or is cancelled. Omitted or false disables projection; true uses label work and title prefix [WQ]. orphaned_after_days is accepted but unused.",
           "oneOf": [
             { "type": "boolean" },
             {
@@ -91,9 +143,6 @@
             }
           ]
         },
-        "mode": { "type": "string", "enum": ["weighted-priority", "strict-priority"] },
-        "class_weights": { "type": "array", "minItems": 5, "maxItems": 5, "items": { "type": "integer", "minimum": 1, "maximum": 1000 } },
-        "accounting_weights": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 1000 } },
         "pools": {
           "type": "object",
           "maxProperties": 64,
@@ -102,8 +151,24 @@
             "additionalProperties": false,
             "properties": {
               "concurrency": { "type": "integer", "minimum": 1, "maximum": 4096 },
-              "per_account_limit": { "type": "integer", "minimum": 1, "maximum": 4096 },
-              "retry": { "$ref": "#/definitions/workQueueRetry" }
+              "retry": { "$ref": "#/definitions/workQueueRetry" },
+              "mode": {
+                "type": "string",
+                "enum": ["issue", "project"],
+                "default": "issue",
+                "description": "Tracker mode of this pool, overriding work_queue.mode. project labels the pool's task Issues <label>:<pool> for a GitHub Project and gives the pool no board Issue."
+              },
+              "frequency": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9:+*/, -]{1,128}$",
+                "description": "When the generated wq-<pool>.yml dispatcher workflow claims and launches this pool's Work, in on.schedule syntax: a fuzzy schedule such as \"every 10m\", \"hourly\", \"daily\", \"daily around 9:00\", or \"weekly on monday\", scattered deterministically per repository, or a 5-field cron expression. Defaults to \"every 1h\". The compiler validates schedule syntax and interval constraints."
+              },
+              "deadline": {
+                "oneOf": [{ "const": false }, { "type": "string", "pattern": "^[1-9][0-9]{0,5} ?(m|minutes?|h|hours?|d|days?|w|weeks?)$" }],
+                "description": "How long Work may wait before the pool dispatcher cancels it, counted from submission: a duration such as \"3 days\" or \"12h\", or false for none. Pools with a daily frequency default to 3 days."
+              }
             }
           }
         }
@@ -247,7 +312,7 @@
           "additionalProperties": false,
           "properties": {
             "runs_on": {
-              "description": "The runner or runners to use for maintenance workflow jobs. Accepts a single label string or an array of labels.",
+              "description": "The runner or runners to use for maintenance workflow jobs, and for generated wq-<pool>.yml work queue dispatcher jobs unless work_queue.runs_on is set. Accepts a single label string or an array of labels.",
               "oneOf": [
                 {
                   "type": "string",

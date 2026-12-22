@@ -18,12 +18,16 @@ Schema validation, import resolution, and typed workflow configuration remain th
 | `JobDependencyGraph`, `StatusOnlyViolation` | Transitive job dependency graph and structured status-only validation diagnostic. |
 | `Parse` | Parses authored Markdown into a `Document`. |
 | `Emit` | Emits a `Document`, retaining unchanged source and deterministically serializing edits. |
+| `Document.Clone`, `SourceLocation.Clone` | Copy the document or source-location data for independent edits. |
+| `CloneYAMLValue` | Clones supported YAML values recursively. |
 | `ParseActionsExpression` | Parses exactly one nonempty Actions expression into its syntax tree without semantic validation. |
 | `ExecutionBlocks` | Extracts execution blocks from an authored document for workflow analysis. |
+| `AgentStepSections` | Yields authored agent step lists by path: `jobs.agent.setup-steps` and `jobs.agent.pre-steps`, then root `pre-steps`, `steps`, `pre-agent-steps`, and `post-steps`. Call once per source document. |
 | `AuthoredJobDependencies` | Builds the dependency graph for authored custom jobs. |
 | `JobDependencyGraph.DependsOn` | Reports whether a job depends directly or transitively on another job; safe to call before cycle validation. |
 | `JobDependencyGraph.IsPreAgentCustomJob` | Reports whether graph edges prove a custom job runs before agent without depending on agent or detection data. |
 | `ExecutionBlock.FieldPath` | Joins a field name to the execution block's source path. |
+| `StepSections` | Lists the authored step-list keys visited by `ExecutionBlocks`: `setup-steps`, `pre-steps`, `steps`, `pre-agent-steps`, and `post-steps`. |
 | `IsStatusOnlyJob` | Reports whether a custom job opts to continue after detection errors. |
 | `HasSuccessfulDetectionCondition` | Reports whether a job condition requires detection success on every branch; an empty condition is considered successful. |
 | `ValidateStatusOnlyJob` | Validates status-only job access to agent data and returns structured violations. |
@@ -35,3 +39,8 @@ that need its source locations and diagnostics.
 ## Dependencies
 
 The package uses the shared frontmatter parser and does not resolve imports or validate workflow schemas itself.
+
+**Internal**:
+- `github.com/github/gh-aw/pkg/constants` — shared workflow constants
+- `github.com/github/gh-aw/pkg/parser` — frontmatter parsing
+- `github.com/github/gh-aw/pkg/workflow/actionslanguageservice` — Actions expression parsing

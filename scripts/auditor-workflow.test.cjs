@@ -16,6 +16,17 @@ const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const collect = new AsyncFunction("require", "process", "context", "github", "core", "Date", script);
 const now = new Date().toISOString();
 const timeoutError = () => Object.assign(new Error("spawnSync gh ETIMEDOUT"), { code: "ETIMEDOUT" });
+
+test("final PR refresh includes pagination headers and fails closed", () => {
+  const refresh = workflow.split("Immediately before publication refresh")[1].split("## Make one focused fix")[0];
+  assert.match(refresh, /gh api --include/);
+  assert.match(refresh, /sort=created&direction=asc&per_page=100&page=N/);
+  assert.match(refresh, /response Link headers/);
+  assert.match(refresh, /Stop after ten pages/);
+  assert.match(refresh, /identities\s+repeat/);
+  assert.match(refresh, /call `noop`/);
+});
+
 const run = (id, overrides = {}) => ({
   id,
   run_attempt: 1,
@@ -95,7 +106,7 @@ async function fixture(t, options = {}) {
             throw new Error("Rate limit unavailable");
           }
           return {
-            data: { resources: { core: { remaining: 1000, used, reset: 9999 } } },
+            data: { resources: { core: { remaining: 1000, used, reset: (options.rateResetCalls || []).includes(rateLimitCalls) ? 10000 : 9999 } } },
           };
         },
       },
@@ -111,6 +122,7 @@ async function fixture(t, options = {}) {
         assert.ok(!args.includes("all"));
         if (args[1] === "health") {
           if (options.healthTimeout) throw timeoutError();
+          assert.ok(args.includes("--full"));
           assert.equal(args[args.indexOf("--repo") + 1], "example/repo");
           const start = args[args.indexOf("--start-date") + 1];
           const end = args[args.indexOf("--end-date") + 1];
@@ -119,34 +131,37 @@ async function fixture(t, options = {}) {
           const recent = runs.filter(r => Date.parse(r.created_at) >= Date.parse(start) && Date.parse(r.created_at) <= Date.parse(end) && r.path.endsWith(".lock.yml"));
           clock.time = new Date(Date.parse(clock.time) + (options.healthElapsedMs || 0)).toISOString();
           return JSON.stringify({
-            collection: {
+            schema_version: 1,
+            coverage: {
               partial: false,
-              failure_listing_complete: true,
-              failure_pass_complete: true,
-              potential_issues: recent
-                .filter(r => r.conclusion === "failure")
-                .map(r => ({
-                  workflow_path: r.path,
-                  representative_run_id: r.id,
-                  representative_status: options.representativeStatus || "revision_checked",
-                })),
-              ...options.healthCollection,
+              inventory_complete: true,
+              verification_complete: true,
+              ...options.healthCoverage,
             },
-            workflows: recent.map(r => ({
-              workflow_path: r.path,
-              intentional_failure: options.intentional,
-              revisions: [{ current: { run_ids: options.representativeStatus === "superseded" ? [] : [r.id] } }],
-            })),
+            details: {
+              failure_representatives: recent.filter(r => r.conclusion === "failure" && !options.representativeStatus).map(r => ({ workflow_path: r.path, run_id: r.id })),
+              workflows: recent.map(r => ({
+                workflow_path: r.path,
+                intentional_failure: options.intentional,
+                revisions: [
+                  {
+                    status: options.representativeStatus === "revision_unknown" ? "revision_unknown" : "failures_observed",
+                    current: { run_ids: options.representativeStatus === "superseded" ? [] : [r.id] },
+                  },
+                ],
+              })),
+            },
           });
         }
         if (args[1] === "logs") {
           clock.time = new Date(Date.parse(clock.time) + (options.logElapsedMs || 0)).toISOString();
           used += options.logCost || 0;
           const id = Number(args[args.indexOf("--after-run-id") + 1]) + 1;
-          assert.equal(args[args.indexOf("--count") + 1], "1");
+          assert.equal(args[args.indexOf("--count") + 1], "2");
           const timeout = (options.logTimeouts || []).find(item => item.id === id && item.audit === args.includes("--audit"));
           if (timeout?.kind === "subprocess") throw timeoutError();
           const selected = runs.find(item => item.id === id);
+          assert.equal(args[args.indexOf("--end-date") + 1], new Date(Date.parse(selected.created_at) + 1000).toISOString());
           const report = {
             runs: [
               {
@@ -168,10 +183,10 @@ async function fixture(t, options = {}) {
               },
             ],
             ...(options.partial ? { continuation: { before_run_id: id } } : {}),
-            ...(timeout?.kind === "cli" ? { continuation: { message: "Timeout reached. Use these parameters to continue fetching more logs.", before_run_id: id } } : {}),
+            ...(timeout?.kind === "cli" ? { runs: [], partial: true, continuation: { message: "Timeout reached. Use these parameters to continue fetching more logs.", before_run_id: id + 1 } } : {}),
             ...(options.changedAttempt ? { runs: [{ run_id: id, run_attempt: "2" }] } : {}),
           };
-          if (args.includes("--audit")) {
+          if (args.includes("--audit") && report.runs.length) {
             const output = args[args.indexOf("--output") + 1];
             fs.mkdirSync(output, { recursive: true });
             const auditFile = path.join(output, "audit.json");
@@ -311,9 +326,11 @@ test("PR pagination includes human and draft PRs on subsequent pages", async t =
 });
 
 for (const [name, options] of [
-  ["health API error", { healthCollection: { partial: true, reason: "api_error" } }],
-  ["incomplete request-budget discovery", { healthCollection: { partial: true, reason: "request_budget", failure_listing_complete: true, failure_pass_complete: false } }],
-  ["missing health completeness", { healthCollection: { partial: undefined } }],
+  ["health API error", { healthCoverage: { partial: true, reason: "api_error" } }],
+  ["incomplete request-budget discovery", { healthCoverage: { partial: true, reason: "request_budget", verification_complete: false } }],
+  ["boundary cap with incomplete inventory", { healthCoverage: { partial: true, reason: "revision_boundary_incomplete", inventory_complete: false } }],
+  ["boundary cap with incomplete verification", { healthCoverage: { partial: true, reason: "revision_boundary_incomplete", verification_complete: false } }],
+  ["missing health completeness", { healthCoverage: { partial: undefined } }],
   ["incomplete PR pagination", { prOverflow: true }],
   ["PR access denied", { prError: true }],
   ["partial logs query", { runs: [run(42)], partial: true }],
@@ -324,6 +341,9 @@ for (const [name, options] of [
     await assert.rejects(f.execute());
     assert.equal(f.outputs.has_new_failures, "false");
     assert.equal(fs.existsSync(path.join(f.cache, "checkpoint.json")), false);
+    if (options.changedAttempt) {
+      assert.equal(fs.existsSync(path.join(f.cache, "queries", `42-1-${now.replaceAll(":", "-")}`, "report.json")), false);
+    }
   });
 }
 
@@ -388,7 +408,7 @@ for (const [name, age] of [
       backlog: [],
       pending: [42],
     };
-    const f = await fixture(t, { state, healthCollection: { partial: true, reason: "api_error" } });
+    const f = await fixture(t, { state, healthCoverage: { partial: true, reason: "api_error" } });
     await assert.rejects(f.execute(), /checkpoint|scope/);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.cache, "checkpoint.json"))), state);
     assert.equal(f.outputs.has_new_failures, "false");
@@ -581,6 +601,54 @@ test("shared API budget interruption checkpoints a resumable evidence batch", as
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.data, "manifest.json"))).clusters[0].count, 6);
 });
 
+test("near-exhausted API budget defers audits and resumes from cached reports", async t => {
+  const f = await fixture(t, {
+    runs: Array.from({ length: 5 }, (_, n) => run(n + 1)),
+    logCost: 25,
+  });
+  await f.execute();
+  let state = JSON.parse(fs.readFileSync(path.join(f.cache, "checkpoint.json")));
+  let manifest = JSON.parse(fs.readFileSync(path.join(f.data, "manifest.json")));
+  assert.deepEqual(state.seen, []);
+  assert.deepEqual(state.pending, [1, 2, 3, 4, 5]);
+  assert.equal(state.backlog.length, 5);
+  assert.equal(manifest.evidence_complete, false);
+  assert.equal(manifest.deferred_failures, 5);
+  assert.equal(f.outputs.has_new_failures, "false");
+  assert.equal(f.calls.filter(call => call.includes("--audit")).length, 0);
+  assert.ok(f.warnings.some(message => message.includes("deferring audits")));
+
+  await f.execute();
+  state = JSON.parse(fs.readFileSync(path.join(f.cache, "checkpoint.json")));
+  manifest = JSON.parse(fs.readFileSync(path.join(f.data, "manifest.json")));
+  assert.equal(state.seen.length, 5);
+  assert.deepEqual(state.pending, []);
+  assert.equal(manifest.evidence_complete, true);
+  assert.equal(f.outputs.has_new_failures, "true");
+  assert.equal(f.calls.filter(call => call[1] === "logs" && !call.includes("--audit")).length, 5);
+  assert.equal(f.calls.filter(call => call.includes("--audit")).length, 1);
+});
+
+test("exceeded API budget or reset during audit leaves the checkpoint unchanged", async t => {
+  for (const options of [{ logCost: 151 }, { rateResetCalls: [3] }]) {
+    await t.test(JSON.stringify(options), async t => {
+      const state = {
+        version: 1,
+        repository: "example/repo",
+        checkpoint: new Date(Date.parse(now) - 3600000).toISOString(),
+        seen: [],
+        backlog: [],
+        pending: [],
+      };
+      const f = await fixture(t, { state, runs: [run(42)], ...options });
+      await assert.rejects(f.execute(), /API (budget exceeded or reset|rate window reset)/);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.cache, "checkpoint.json"))), state);
+      assert.equal(f.outputs.has_new_failures, "false");
+      assert.equal(f.calls.filter(call => call.includes("--audit")).length, 0);
+    });
+  }
+});
+
 test("initial rate-limit lookup failure does not advance the checkpoint", async t => {
   const state = {
     version: 1,
@@ -661,32 +729,46 @@ for (const status of ["superseded", "jobless", "unverified", "revision_unknown"]
   });
 }
 
-test("bounded health inventory keeps verified failures actionable and reports partial coverage", async t => {
+for (const status of ["superseded", "revision_unknown"]) {
+  test(`historic boundary cap does not make ${status} representatives actionable`, async t => {
+    const f = await fixture(t, {
+      runs: [run(42)],
+      representativeStatus: status,
+      healthCoverage: { partial: true, reason: "revision_boundary_incomplete", workflows_with_incomplete_revision_evidence: 2 },
+    });
+    await f.execute();
+    assert.equal(f.outputs.has_new_failures, "false");
+    assert.equal(f.calls.filter(call => call[1] === "logs").length, 0);
+  });
+}
+
+test("historic boundary probe cap keeps revision-verified current failures actionable", async t => {
   const f = await fixture(t, {
     runs: [run(42)],
-    healthCollection: { partial: true, reason: "failure_listing_limit", failure_listing_complete: false, failure_pass_complete: false },
+    healthCoverage: { partial: true, reason: "revision_boundary_incomplete", workflows_with_incomplete_revision_evidence: 2 },
   });
   await f.execute();
   assert.equal(f.outputs.has_new_failures, "true");
   const manifest = JSON.parse(fs.readFileSync(path.join(f.data, "manifest.json")));
   assert.equal(manifest.discovery.partial, true);
-  assert.equal(manifest.discovery.reason, "failure_listing_limit");
+  assert.equal(manifest.discovery.reason, "revision_boundary_incomplete");
+  assert.equal(manifest.discovery.workflows_with_incomplete_revision_evidence, 2);
+  assert.ok(fs.existsSync(path.join(f.cache, "checkpoint.json")));
 });
 
-for (const reason of ["time_budget", "request_budget"]) {
-  test(`${reason} after failure passes does not block a verified failure inventory`, async t => {
-    const f = await fixture(t, {
-      runs: [run(42)],
-      healthCollection: { partial: true, reason },
-    });
-    await f.execute();
-    assert.equal(f.outputs.has_new_failures, "true");
-    assert.equal(JSON.parse(fs.readFileSync(path.join(f.data, "manifest.json"))).evidence_complete, true);
-    assert.equal(fs.existsSync(path.join(f.cache, "health-retry.json")), false);
+test("missing job-step details keep revision-verified failures actionable", async t => {
+  const f = await fixture(t, {
+    runs: [run(42)],
+    healthCoverage: { partial: true, reason: "job_evidence_incomplete" },
   });
-}
+  await f.execute();
+  assert.equal(f.outputs.has_new_failures, "true");
+  const manifest = JSON.parse(fs.readFileSync(path.join(f.data, "manifest.json")));
+  assert.equal(manifest.discovery.partial, true);
+  assert.equal(manifest.discovery.reason, "job_evidence_incomplete");
+});
 
-for (const incomplete of ["failure_listing_complete", "failure_pass_complete"]) {
+for (const incomplete of ["inventory_complete", "verification_complete"]) {
   test(`timed-out ${incomplete} defers and retries without losing checkpoint state`, async t => {
     const options = { runs: [run(42)] };
     const f = await fixture(t, options);
@@ -695,7 +777,7 @@ for (const incomplete of ["failure_listing_complete", "failure_pass_complete"]) 
     const previous = JSON.parse(checkpoint);
     const reportFile = path.join(f.cache, previous.backlog[0].report_file);
     const report = fs.readFileSync(reportFile, "utf8");
-    options.healthCollection = { partial: true, reason: "time_budget", [incomplete]: false };
+    options.healthCoverage = { partial: true, reason: "time_budget", [incomplete]: false };
     f.calls.length = 0;
     for (const [timeout, nextTimeout] of [
       [300, 600],
@@ -712,11 +794,11 @@ for (const incomplete of ["failure_listing_complete", "failure_pass_complete"]) 
       const manifest = JSON.parse(fs.readFileSync(path.join(f.data, "manifest.json")));
       assert.equal(manifest.complete, false);
       assert.equal(manifest.evidence_complete, false);
-      assert.equal(JSON.parse(fs.readFileSync(path.join(f.data, "health.json"))).collection[incomplete], false);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(f.data, "health.json"))).coverage[incomplete], false);
     }
     assert.equal(f.calls.filter(call => call[1] === "logs" || call[0] === "tracked" || call[0] === "prs").length, 0);
     assert.match(f.warnings.at(-1), /maximum was reached.*unverified/);
-    options.healthCollection = undefined;
+    options.healthCoverage = undefined;
     await f.execute();
     assert.equal(fs.existsSync(path.join(f.cache, "health-retry.json")), false);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.cache, "checkpoint.json"))).seen, previous.seen);
@@ -730,7 +812,7 @@ for (const incomplete of ["failure_listing_complete", "failure_pass_complete"]) 
 test("deferred bootstrap resumes validated initial state without fabricating a successful checkpoint", async t => {
   const options = {
     runs: [run(42)],
-    healthCollection: { partial: true, reason: "time_budget", failure_pass_complete: false },
+    healthCoverage: { partial: true, reason: "time_budget", verification_complete: false },
   };
   const f = await fixture(t, options);
   await f.execute();
@@ -738,7 +820,7 @@ test("deferred bootstrap resumes validated initial state without fabricating a s
   const retry = JSON.parse(fs.readFileSync(path.join(f.cache, "health-retry.json")));
   assert.equal(retry.initial_state.checkpoint, new Date(Date.parse(now) - 3600000).toISOString());
   options.previousRun = "success";
-  options.healthCollection = undefined;
+  options.healthCoverage = undefined;
   f.calls.length = 0;
   await f.execute();
   assert.equal(f.calls.filter(call => call[0] === "prior-history").length, 0);
@@ -748,12 +830,12 @@ test("deferred bootstrap resumes validated initial state without fabricating a s
 });
 
 test("retry cannot conceal a later API error or advance its saved checkpoint", async t => {
-  const options = { healthCollection: { partial: true, reason: "time_budget", failure_pass_complete: false } };
+  const options = { healthCoverage: { partial: true, reason: "time_budget", verification_complete: false } };
   const f = await fixture(t, options);
   await f.execute();
   const retry = fs.readFileSync(path.join(f.cache, "health-retry.json"), "utf8");
-  options.healthCollection = { partial: true, reason: "api_error" };
-  await assert.rejects(f.execute(), /Incomplete or invalid health discovery/);
+  options.healthCoverage = { partial: true, reason: "api_error" };
+  await assert.rejects(f.execute(), /Incomplete health discovery/);
   assert.equal(fs.readFileSync(path.join(f.cache, "health-retry.json"), "utf8"), retry);
   assert.equal(fs.existsSync(path.join(f.cache, "checkpoint.json")), false);
   assert.equal(f.outputs.has_new_failures, "false");
@@ -838,20 +920,22 @@ for (const kind of ["subprocess", "cli"]) {
   });
 }
 
-test("audit timeout leaves new failures pending without activating", async t => {
-  const options = { runs: [run(42)], logTimeouts: [{ id: 42, audit: true, kind: "subprocess" }] };
-  const f = await fixture(t, options);
-  await f.execute();
-  let state = JSON.parse(fs.readFileSync(path.join(f.cache, "checkpoint.json")));
-  assert.deepEqual(state.seen, []);
-  assert.deepEqual(state.pending, [42]);
-  assert.equal(state.backlog.length, 1);
-  assert.equal(f.outputs.has_new_failures, "false");
-  assert.match(f.warnings.join("\n"), /Deferred audit of run 42/);
-  options.logTimeouts = [];
-  await f.execute();
-  assert.equal(f.outputs.has_new_failures, "true");
-});
+for (const kind of ["subprocess", "cli"]) {
+  test(`${kind} audit timeout leaves new failures pending without activating`, async t => {
+    const options = { runs: [run(42)], logTimeouts: [{ id: 42, audit: true, kind }] };
+    const f = await fixture(t, options);
+    await f.execute();
+    let state = JSON.parse(fs.readFileSync(path.join(f.cache, "checkpoint.json")));
+    assert.deepEqual(state.seen, []);
+    assert.deepEqual(state.pending, [42]);
+    assert.equal(state.backlog.length, 1);
+    assert.equal(f.outputs.has_new_failures, "false");
+    assert.match(f.warnings.join("\n"), /Deferred audit of run 42/);
+    options.logTimeouts = [];
+    await f.execute();
+    assert.equal(f.outputs.has_new_failures, "true");
+  });
+}
 
 test("health subprocess timeout uses the bounded retry path", async t => {
   const f = await fixture(t, { healthTimeout: true });

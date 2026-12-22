@@ -5,7 +5,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { readLockFileHeaders } from "./work_queue_provisioning.cjs";
+import { readLockFileHeaders } from "./lock_file_headers.cjs";
 
 const require = createRequire(import.meta.url);
 const { buildCopilotSDKPermissionHandler } = require("./copilot_sdk_permissions.cjs");
@@ -40,6 +40,16 @@ const stepScript = name =>
 const indexScript = stepScript("Index scan logs with fixed queries");
 
 describe("daily container image scan analysis", () => {
+  it("instructs the agent to report incomplete when required issue data is filtered or unavailable", () => {
+    const normalizedSource = source.replace(/\s+/g, " ");
+    expect(normalizedSource).toContain("integrity-filtered search or read that prevents verifying a family tracker or duplicates, stop immediately");
+    expect(normalizedSource).toContain("Call `report_incomplete` with the blocker and unfinished work");
+    expect(normalizedSource).toContain("do not retry filtered reads, create an unverified tracker, close issues, or call `noop`");
+    expect(normalizedSource).toContain("Never treat filtered search results as proof that an issue does not exist");
+    expect(normalizedSource).toContain("This also applies if a required safe-output call fails");
+    expect(JSON.parse(JSON.parse(handlerConfigLine[1])).report_incomplete).toBeDefined();
+  });
+
   it.each(["ghcr.io/github/gh-aw-node", "node:lts-alpine"])("uses the same immutable %s pin in the compiler caches and every compiled manifest", async image => {
     const cachePaths = ["../../../.github/aw/actions-lock.json", "../../../pkg/actionpins/data/action_pins.json", "../../../pkg/workflow/data/action_pins.json"];
     const pins = cachePaths.map(path => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8")).containers[image].pinned_image);
@@ -50,6 +60,8 @@ describe("daily container image scan analysis", () => {
       const blockedDigest = "ghcr.io/github/gh-aw-node@sha256:23746305eeded20dc2726ab18bb081962d66ee3b2e09a54291afd1869ab3ef6d";
       // This build contains the vulnerable brotli-libs and libcurl packages found by the scanner.
       expect(pins[0], `Do not use ${blockedDigest}: it contains vulnerable brotli-libs and libcurl packages`).not.toBe(blockedDigest);
+    } else if (image === "node:lts-alpine") {
+      expect(pins[0], "Node.js 26.14.0 is affected by CVE-2026-143945").not.toBe("node:lts-alpine@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f");
     }
     const workflowDir = new URL("../../../.github/workflows/", import.meta.url);
     let references = 0;
@@ -64,6 +76,27 @@ describe("daily container image scan analysis", () => {
       }
     }
     expect(references).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ["26.13.1", true],
+    ["26.15.0", true],
+    ["26.15.0-rc.1", true],
+    ["26.15.1-rc.1", true],
+    ["26.15.1", false],
+    ["26.16.0", false],
+  ])("checks Node.js %s during the safe-output build", (version, rejected) => {
+    const dockerfile = readFileSync(new URL("./Dockerfile.safe-outputs-mcp", import.meta.url), "utf8");
+    const check = dockerfile.replaceAll("\\\n", "").match(/RUN node -e '([^']+)'/);
+    expect(check).not.toBeNull();
+    const result = spawnSync(process.execPath, ["-e", `Object.defineProperty(process.versions, "node", { value: process.argv[1] }); ${check[1]}`, version]);
+    expect(result.status).toBe(rejected ? 1 : 0);
+  });
+
+  it("checks the selected base image at build time, including NODE_IMAGE overrides", () => {
+    const dockerfile = readFileSync(new URL("./Dockerfile.safe-outputs-mcp", import.meta.url), "utf8");
+    expect(dockerfile).toContain("ARG NODE_IMAGE=node:lts-alpine\nFROM ${NODE_IMAGE}");
+    expect(dockerfile.indexOf("FROM ${NODE_IMAGE}")).toBeLessThan(dockerfile.indexOf("RUN node -e"));
   });
 
   it("requires fixed brotli, zlib, libexpat, and undici versions in the vendored Node rebuild", () => {
@@ -295,9 +328,9 @@ fi
         "ghcr.io/github/gh-aw-node-other:v1:1:1: error: [Critical] CVE-2026-7777: package@1",
         `Running grype on ${vendored}`,
         ...["Low", "Negligible", "Unknown"].map(severity => `${vendored}:1:1: info: [${severity}] CVE-2026-8888: package@1`),
-        ...vendoredFindings.map(finding => `${vendored}:1:1: ${finding}`),
         ...Array(10000).fill(`${vendored}:1:1: info: [Low] CVE-2026-9999: package@1`),
         `syft scanned ${vendored}`,
+        ...vendoredFindings.map(finding => `${vendored}:1:1: ${finding}`),
       ];
       const fixture = join(directory, "compile-output.txt");
       const log = `${lines.join("\n")}\n`;
@@ -308,6 +341,32 @@ fi
       expect(result.status, result.stdout + result.stderr).toBe(status);
       if (message) expect(result.stdout).toContain(message);
       else expect(result.stdout).not.toContain("::error::");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("gates a late unterminated vendored Critical after earlier non-critical findings", () => {
+    const directory = mkdtempSync(join(tmpdir(), "image-late-gate-"));
+    try {
+      const vendored = "ghcr.io/github/gh-aw-node@sha256:committed";
+      const lines = [
+        `${vendored}:1:1: warning: [High] CVE-2026-1111: openssl@1`,
+        `${vendored}:1:1: warning: [Medium] CVE-2026-2222: zlib@1 (fix: 2)`,
+        "ghcr.io/github/gh-aw-node-other:v1:1:1: error: [Critical] CVE-2026-7777: package@1",
+        ...Array(20000).fill(`${vendored}:1:1: info: [Low] CVE-2026-9999: package@1 progress`),
+        `${vendored}:1:1: error: [Critical] CVE-2026-4444: openssl@1`,
+      ];
+      const fixture = join(directory, "compile-output.txt");
+      const log = lines.join("\n");
+      expect(Buffer.byteLength(log)).toBeGreaterThan(500000);
+      writeFileSync(fixture, log);
+      const result = spawnSync("bash", ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", gate.replaceAll(scanLog, fixture)], { encoding: "utf8", timeout: 10000 });
+      expect(result.error).toBeUndefined();
+      expect(result.signal).toBeNull();
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stdout.match(/::error::/g)).toHaveLength(1);
+      expect(result.stdout).toContain("Critical vulnerabilities");
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

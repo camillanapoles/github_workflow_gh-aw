@@ -14,11 +14,10 @@ const { getBlockedDomains, generateBlockedDomainsReportSection } = require("./fi
 const { getDifcFilteredEvents, generateDifcFilteredReportSection } = require("./gateway_difc_filtered.cjs");
 const { formatCompactInteger } = require("./compact_numbers.cjs");
 const { formatEstimatedAIC } = require("./model_costs.cjs");
-const { reduceModelNameToIdentifier } = require("./model_aliases.cjs");
 const { getDetectionWarningMessage } = require("./messages_run_status.cjs");
 const { getEffectiveDetectionConclusion } = require("./threat_detection_warning.cjs");
 const { getEffectiveModelLabel, resolveEffectiveModel, validateModelIdentifier } = require("./model_attribution.cjs");
-const { currentClaimHandle, claimIdentity, currentClaimFooterLinks } = require("./work_queue_claim_scope.cjs");
+const { currentClaimHandle, claimIdentity } = require("./work_queue_client.cjs");
 const reportAST = require("./report_ast.cjs");
 const { parseReportMarkdown } = require("./report_markdown.cjs");
 
@@ -32,16 +31,6 @@ function buildWorkQueueClaimFooter() {
   const handle = currentClaimHandle();
   if (!handle) return [];
   const { work_id, claim_id } = claimIdentity(handle);
-  const links = currentClaimFooterLinks();
-  if (links?.work_created || links?.claim_finished) {
-    const children = [];
-    if (links.work_created) children.push({ type: "link", url: links.work_created, children: [{ type: "text", value: "Work created", agentTainted: false }] });
-    if (links.claim_finished) {
-      if (children.length) children.push({ type: "text", value: " · " });
-      children.push({ type: "link", url: links.claim_finished, children: [{ type: "text", value: "Claim finished", agentTainted: false }] });
-    }
-    return [{ type: "quote_line", children }];
-  }
   return [
     {
       type: "quote_line",
@@ -65,7 +54,7 @@ function footerHistoryLink(url) {
     children: url
       ? [
           { type: "text", value: " · ", agentTainted: false },
-          { type: "link", url, children: [{ type: "text", value: "◷", agentTainted: false }], agentTainted: false },
+          { type: "link", url, children: [{ type: "text", value: "history", agentTainted: false }], agentTainted: false },
         ]
       : [],
   };
@@ -199,11 +188,11 @@ function getAmbientContextFromEnv() {
  */
 function buildAICEntry(label, value, modelAlias) {
   const formatted = typeof value === "number" && value > 0 ? formatEstimatedAIC(value) : undefined;
-  const prefix = [label, modelAlias].filter(Boolean).join(" ");
+  const prefix = [formatted ? label : "", modelAlias].filter(Boolean).join(" ");
   return {
     value,
     formatted,
-    suffix: formatted ? ` · ${prefix ? `${prefix}${modelAlias ? " · " : " "}` : ""}${formatted} AIC` : "",
+    suffix: formatted ? ` · ${prefix ? `${prefix}${modelAlias ? " · " : " "}` : ""}${formatted} AIC` : prefix ? ` · ${prefix}` : "",
   };
 }
 
@@ -219,6 +208,7 @@ function buildAICEntry(label, value, modelAlias) {
  *   compressedModelName: string|undefined,
  *   agenticEngine: string|undefined,
  *   agentModelIdentifier: string,
+ *   hasModelEvidence: boolean,
  *   agentAiCredits: number|undefined,
  *   agentAiCreditsFormatted: string|undefined,
  *   agentAiCreditsSuffix: string,
@@ -234,20 +224,22 @@ function getAICFromEnv() {
   const attribution = resolveEffectiveModel();
   const aiModel = attribution.model || undefined;
   const compressedModelName = getEffectiveModelLabel();
+  const publicationModelName = getEffectiveModelLabel(undefined, undefined, undefined, { format: "full" });
+  const hasModelEvidence = attribution.hasModelEvidence;
   const agenticEngine = process.env.GH_AW_ENGINE_ID || undefined;
-  const agentModelIdentifier = [agenticEngine, compressedModelName].filter(Boolean).join(" · ");
+  const agentModelIdentifier = [agenticEngine, publicationModelName].filter(Boolean).join(" · ");
   const totalAIC = parsePositiveAIC(process.env.GH_AW_AIC);
   const explicitAgentAIC = parsePositiveAIC(process.env.GH_AW_AGENT_AIC);
   const evalsAIC = parsePositiveAIC(process.env.GH_AW_EVALS_AIC);
   const threatDetectionAIC = parsePositiveAIC(process.env.GH_AW_THREAT_DETECTION_AIC);
   const agentAIC = typeof explicitAgentAIC === "number" ? explicitAgentAIC : totalAIC;
-  const agentEntry = buildAICEntry("", agentAIC, agentModelIdentifier);
+  const agentEntry = buildAICEntry("", agentAIC, hasModelEvidence || typeof agentAIC === "number" ? agentModelIdentifier : undefined);
   const evalsEntry = buildAICEntry("◇", evalsAIC);
   const threatDetectionEntry = buildAICEntry("⌖", threatDetectionAIC);
   const useBreakdown = threatDetectionEntry.suffix.length > 0 || evalsEntry.suffix.length > 0;
   const aiCredits = useBreakdown ? (agentAIC || 0) + (threatDetectionAIC || 0) + (evalsAIC || 0) : typeof totalAIC === "number" ? totalAIC : agentAIC;
   const aiCreditsFormatted = typeof aiCredits === "number" ? formatEstimatedAIC(aiCredits) : undefined;
-  const aiCreditsSuffix = useBreakdown ? `${agentEntry.suffix}${threatDetectionEntry.suffix}${evalsEntry.suffix}` : buildAICEntry("", aiCredits, agentModelIdentifier).suffix;
+  const aiCreditsSuffix = useBreakdown ? `${agentEntry.suffix}${threatDetectionEntry.suffix}${evalsEntry.suffix}` : buildAICEntry("", aiCredits, hasModelEvidence || typeof aiCredits === "number" ? agentModelIdentifier : undefined).suffix;
 
   return {
     aiCredits,
@@ -257,6 +249,7 @@ function getAICFromEnv() {
     aiModelShort: compressedModelName,
     compressedModelName,
     agentModelIdentifier,
+    hasModelEvidence,
     agenticEngine,
     agentAiCredits: agentEntry.value,
     agentAiCreditsFormatted: agentEntry.formatted,
@@ -280,7 +273,7 @@ function getAICFromEnv() {
  * @property {number|string} [triggeringNumber] - Issue, PR, or discussion number that triggered this workflow
  * @property {"issue"|"PR"|"discussion"} [triggeringType] - Triggering item type used in the default footer
  * @property {string} [historyUrl] - GitHub search URL for items created by this workflow (for the history link)
- * @property {string} [historyLink] - Pre-formatted markdown history link (e.g. " · [◷](url)"), or "" if unavailable
+ * @property {string} [historyLink] - Pre-formatted markdown history link (e.g. " · [history](url)"), or "" if unavailable
  * @property {number|string} [aiCredits] - Total AI Credits cost for the run (1 AIC == 0.01 USD)
  * @property {string} [emoji] - Optional emoji representing the workflow (from frontmatter)
  * @property {string} [slashCommand] - Slash command name (without leading slash) for the run-again hint, when applicable
@@ -313,6 +306,7 @@ function getFooterMessageParts(ctx) {
     aiModelShort,
     compressedModelName,
     agentModelIdentifier,
+    hasModelEvidence,
     agenticEngine,
     agentAiCredits,
     agentAiCreditsFormatted,
@@ -342,7 +336,7 @@ function getFooterMessageParts(ctx) {
   let aiCreditsSuffix = envAICSuffix;
   if (hasExplicitContextAIC) {
     aiCreditsFormatted = explicitContextAIC ? formatEstimatedAIC(explicitContextAIC) : undefined;
-    aiCreditsSuffix = buildAICEntry("", explicitContextAIC, agentModelIdentifier).suffix;
+    aiCreditsSuffix = buildAICEntry("", explicitContextAIC, hasModelEvidence || (explicitContextAIC || 0) > 0 ? agentModelIdentifier : undefined).suffix;
   }
   const aiCreditsSuffixForTemplate = `${aiCreditsSuffix}${envAmbientContextSuffix}`;
 
@@ -401,7 +395,7 @@ function getFooterMessageParts(ctx) {
     const prefix = ctx.triggeringType === "discussion" ? "discussion " : "";
     children.push({ type: "text", value: ` for ${prefix}`, agentTainted: false }, { type: "issue_reference", number: String(ctx.triggeringNumber), agentTainted: false });
   }
-  if (aiCredits) {
+  if (aiCreditsSuffix) {
     children.push({ type: "text", value: aiCreditsSuffix, agentTainted: false });
   }
   if (ambientContext) {
@@ -409,7 +403,7 @@ function getFooterMessageParts(ctx) {
   }
   // Append history link when available
   if (ctx.historyUrl) {
-    children.push({ type: "text", value: " · ", agentTainted: false }, { type: "link", url: ctx.historyUrl, children: [{ type: "text", value: "◷", agentTainted: false }], agentTainted: false });
+    children.push({ type: "text", value: " · ", agentTainted: false }, { type: "link", url: ctx.historyUrl, children: [{ type: "text", value: "history", agentTainted: false }], agentTainted: false });
   }
   return [{ type: "quote_line", children }, ...getFooterHints()];
 }
@@ -576,6 +570,7 @@ function getFooterAgentFailureIssueTemplate(ctx) {
     aiModelShort,
     compressedModelName,
     agentModelIdentifier,
+    hasModelEvidence,
     agentAiCredits,
     agentAiCreditsFormatted,
     agentAiCreditsSuffix,
@@ -591,7 +586,7 @@ function getFooterAgentFailureIssueTemplate(ctx) {
   const explicitContextAIC = parseExplicitContextAIC(ctx.aiCredits);
   const aiCredits = hasExplicitContextAIC ? explicitContextAIC : envAIC;
   const aiCreditsFormatted = hasExplicitContextAIC ? (explicitContextAIC ? formatEstimatedAIC(explicitContextAIC) : undefined) : envAICFormatted;
-  const aiCreditsSuffix = hasExplicitContextAIC ? buildAICEntry("", explicitContextAIC, agentModelIdentifier).suffix : envAICSuffix;
+  const aiCreditsSuffix = hasExplicitContextAIC ? buildAICEntry("", explicitContextAIC, hasModelEvidence || (explicitContextAIC || 0) > 0 ? agentModelIdentifier : undefined).suffix : envAICSuffix;
   const aiCreditsSuffixForTemplate = `${aiCreditsSuffix}${ambientContextSuffix}`;
   const detectionConclusion = process.env.GH_AW_DETECTION_CONCLUSION || undefined;
   const detectionReason = process.env.GH_AW_DETECTION_REASON || undefined;
@@ -621,7 +616,7 @@ function getFooterAgentFailureIssueTemplate(ctx) {
     ambientContext,
     ambientContextFormatted,
     ambientContextSuffix,
-    failureMetricsSuffix: `${aiCredits ? aiCreditsSuffix : ""}${ambientContext ? ambientContextSuffix : ""}`,
+    failureMetricsSuffix: `${aiCreditsSuffix}${ambientContext ? ambientContextSuffix : ""}`,
   });
 
   // Use custom agent failure issue footer if configured, otherwise use default footer
@@ -639,7 +634,7 @@ function getFooterAgentFailureIssueTemplate(ctx) {
     template = "> Generated from [{workflow_name}]({run_url}){failure_metrics_suffix}";
     // Append history link when available
     if (ctx.historyUrl) {
-      template += " · [◷]({history_url})";
+      template += " · [history]({history_url})";
     }
   }
 
@@ -682,6 +677,7 @@ function getFooterAgentFailureCommentTemplate(ctx) {
     aiModelShort,
     compressedModelName,
     agentModelIdentifier,
+    hasModelEvidence,
     agentAiCredits,
     agentAiCreditsFormatted,
     agentAiCreditsSuffix,
@@ -697,7 +693,7 @@ function getFooterAgentFailureCommentTemplate(ctx) {
   const explicitContextAIC = parseExplicitContextAIC(ctx.aiCredits);
   const aiCredits = hasExplicitContextAIC ? explicitContextAIC : envAIC;
   const aiCreditsFormatted = hasExplicitContextAIC ? (explicitContextAIC ? formatEstimatedAIC(explicitContextAIC) : undefined) : envAICFormatted;
-  const aiCreditsSuffix = hasExplicitContextAIC ? buildAICEntry("", explicitContextAIC, agentModelIdentifier).suffix : envAICSuffix;
+  const aiCreditsSuffix = hasExplicitContextAIC ? buildAICEntry("", explicitContextAIC, hasModelEvidence || (explicitContextAIC || 0) > 0 ? agentModelIdentifier : undefined).suffix : envAICSuffix;
   const aiCreditsSuffixForTemplate = `${aiCreditsSuffix}${ambientContextSuffix}`;
   const detectionConclusion = process.env.GH_AW_DETECTION_CONCLUSION || undefined;
   const detectionReason = process.env.GH_AW_DETECTION_REASON || undefined;
@@ -736,7 +732,7 @@ function getFooterAgentFailureCommentTemplate(ctx) {
   } else {
     // Default footer template with link to workflow run
     let defaultFooter = "> Generated from [{workflow_name}]({run_url})";
-    if (aiCredits) {
+    if (aiCreditsSuffix) {
       defaultFooter += "{agent_failure_ai_credits_suffix}";
       templateContext.agent_failure_ai_credits_suffix = aiCreditsSuffix;
     }
@@ -745,7 +741,7 @@ function getFooterAgentFailureCommentTemplate(ctx) {
     }
     // Append history link when available
     if (ctx.historyUrl) {
-      defaultFooter += " · [◷]({history_url})";
+      defaultFooter += " · [history]({history_url})";
     }
     footer = defaultFooter;
   }

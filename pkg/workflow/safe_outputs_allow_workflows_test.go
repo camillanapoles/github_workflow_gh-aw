@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -78,7 +79,7 @@ func TestAllowWorkflowsPermission(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			permissions := ComputePermissionsForSafeOutputs(tt.safeOutputs)
+			permissions := safeoutputs.ComputePermissionsForSafeOutputs(tt.safeOutputs)
 			require.NotNil(t, permissions, "Permissions should not be nil")
 
 			level, ok := permissions.GetExplicit(PermissionWorkflows)
@@ -259,7 +260,8 @@ Test workflow with allow-workflows on push-to-pull-request-branch.
 // TestAllowWorkflowsAppTokenPermission tests that when allow-workflows is true
 // and a GitHub App is configured, the compiled output includes permission-workflows: write.
 func TestAllowWorkflowsAppTokenPermission(t *testing.T) {
-	compiler := NewCompiler(WithVersion("1.0.0"))
+	host := NewCompiler(WithVersion("1.0.0"))
+	compiler := withTestJobs(host)
 
 	markdown := `---
 on: issues
@@ -285,7 +287,7 @@ Test workflow checking permission-workflows: write in GitHub App token.
 	err := os.WriteFile(testFile, []byte(markdown), 0644)
 	require.NoError(t, err, "Failed to write test file")
 
-	workflowData, err := compiler.ParseWorkflowFile(testFile)
+	workflowData, err := host.ParseWorkflowFile(testFile)
 	require.NoError(t, err, "Failed to parse workflow")
 	require.NotNil(t, workflowData.SafeOutputs, "SafeOutputs should not be nil")
 
@@ -293,7 +295,7 @@ Test workflow checking permission-workflows: write in GitHub App token.
 	require.NoError(t, err, "Failed to build safe_outputs job")
 	require.NotNil(t, job, "Job should not be nil")
 
-	stepsStr := strings.Join(job.Steps, "")
+	stepsStr := strings.Join(job.stepFragments(), "")
 	assert.Contains(t, stepsStr, "permission-workflows: write", "GitHub App token should include workflows write permission")
 }
 

@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+
+	"github.com/github/gh-aw/actions/setup"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 )
 
 func validateAddLabelsItemSchema(config *SafeOutputsConfig) error {
 	if config == nil || config.AddLabels == nil || config.AddLabels.ItemSchema == nil {
 		return nil
 	}
-	_, err := normalizedAddLabelsItemSchema(config.AddLabels.ItemSchema, issueIntentRequired(config.AddLabels.IssueIntent))
+	_, err := normalizedAddLabelsItemSchema(config.AddLabels.ItemSchema, safeoutputs.IssueIntentRequired(config.AddLabels.IssueIntent))
 	return err
 }
 
@@ -92,7 +95,7 @@ func configuredAddLabelsSampleItemSchema(config *AddLabelsConfig) (map[string]an
 	if config == nil {
 		return nil, nil
 	}
-	requireIssueIntent := issueIntentRequired(config.IssueIntent)
+	requireIssueIntent := safeoutputs.IssueIntentRequired(config.IssueIntent)
 	if config.ItemSchema != nil {
 		return normalizedAddLabelsItemSchema(config.ItemSchema, requireIssueIntent)
 	}
@@ -143,7 +146,8 @@ func addLabelsBaseItemSchema(itemType any) (map[string]any, error) {
 		} `json:"inputSchema"`
 	}
 	var tools []toolDefinition
-	if err := json.Unmarshal([]byte(safeOutputsToolsJSONContent), &tools); err != nil {
+	if err := json.Unmarshal([]byte(setup.SafeOutputsTools), &tools); err != nil {
+
 		return nil, fmt.Errorf("safe-outputs.add-labels.item-schema: unable to load built-in schema: %w", err)
 	}
 	requestedType, ok := itemType.(string)

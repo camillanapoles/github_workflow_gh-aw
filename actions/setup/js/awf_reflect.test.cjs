@@ -18,6 +18,8 @@ const {
   AWF_PROVIDER_LISTENER_READY_PROBE_TIMEOUT_MS,
   DEFAULT_API_PROXY_HOST_BRIDGE,
   GEMINI_MODEL_NAME_PREFIX,
+  REFLECT_PROVIDER_ALIASES,
+  canonicalProviderName,
   deriveBaseUrlFromModelsURL,
   enrichReflectModels,
   extractModelIds,
@@ -31,6 +33,7 @@ const {
   inferProviderTypeForModel,
   inferWireApiForModel,
   parseReflectTimeoutMs,
+  reflectProviderAliases,
   resolveOpenAICompatibleEndpointFromReflect,
   resolveProviderEndpointFromReflect,
   resolveMultiProviderFromReflect,
@@ -38,6 +41,46 @@ const {
 } = require("./awf_reflect.cjs");
 
 describe("awf_reflect.cjs", () => {
+  describe("canonicalProviderName and reflectProviderAliases", () => {
+    it.each([
+      ["github", "copilot"],
+      ["copilot", "copilot"],
+      ["github-copilot", "copilot"],
+      ["github_models", "copilot"],
+      [" COPILOT ", "copilot"],
+      ["openai", "openai"],
+      ["codex", "openai"],
+      ["anthropic", "anthropic"],
+      ["gemini", "gemini"],
+      ["google", "gemini"],
+      ["openrouter", "openrouter"],
+      ["", ""],
+    ])("normalizes %j to %j", (input, expected) => {
+      expect(canonicalProviderName(input)).toBe(expected);
+    });
+
+    it("normalizes fallback values when provider is empty", () => {
+      expect(canonicalProviderName("", "github")).toBe("copilot");
+      expect(canonicalProviderName(undefined, " Google ")).toBe("gemini");
+      expect(canonicalProviderName(null, "codex")).toBe("openai");
+    });
+
+    it("returns the shared /reflect alias set for any spelling of a known provider", () => {
+      for (const spelling of ["github", "copilot", "github-copilot", "github_models"]) {
+        expect(reflectProviderAliases(spelling)).toBe(REFLECT_PROVIDER_ALIASES.github);
+      }
+      for (const spelling of ["openai", "codex"]) {
+        expect(reflectProviderAliases(spelling)).toBe(REFLECT_PROVIDER_ALIASES.openai);
+      }
+      expect(reflectProviderAliases("anthropic")).toBe(REFLECT_PROVIDER_ALIASES.anthropic);
+      for (const spelling of ["gemini", "google"]) {
+        expect(reflectProviderAliases(spelling)).toBe(REFLECT_PROVIDER_ALIASES.gemini);
+      }
+      expect(reflectProviderAliases("openrouter")).toBeNull();
+      expect(reflectProviderAliases("")).toBeNull();
+    });
+  });
+
   describe("hasAzureOIDCProviderEndpoint", () => {
     it("requires a configured resolved endpoint using Azure OIDC", () => {
       const endpoint = { provider: "openai", configured: true, auth_type: "github-oidc/azure", port: 10000 };
@@ -429,6 +472,12 @@ describe("awf_reflect.cjs", () => {
           host: "http://api-proxy:10002",
           basePath: "chat/completions",
         });
+        expect(resolveOpenAICompatibleEndpointFromReflect({ provider: "copilot", reflectData, logger: () => {} })).toEqual({
+          provider: "copilot",
+          endpointProvider: "copilot",
+          host: "http://api-proxy:10002",
+          basePath: "chat/completions",
+        });
       });
 
       it("preserves the OpenAI v1 path", () => {
@@ -695,7 +744,36 @@ describe("awf_reflect.cjs", () => {
       expect(logs).toContain("awf-reflect: disabled by GH_AW_SKIP_REFLECT");
     });
 
-    it("saves enriched reflect data when api-proxy returns null models for configured provider", async () => {
+    it("saves reflect metadata without fetching models when the model catalog is disabled", async () => {
+      vi.stubEnv("GH_AW_MODEL_CATALOG", "false");
+      const reflectPayload = {
+        endpoints: [{ provider: "copilot", port: 10002, configured: true, models: null, models_url: "http://api-proxy:10002/models" }],
+        models_fetch_complete: false,
+      };
+      const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => reflectPayload });
+      vi.stubGlobal("fetch", fetchMock);
+      const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), "awf-reflect-test-"));
+      const outputPath = path.join(outputDir, "awf-reflect.json");
+
+      try {
+        const result = await fetchAWFReflect({
+          outputPath,
+          logger: () => {},
+        });
+
+        expect(result.ok).toBe(true);
+        expect(result.reflectData).toEqual(reflectPayload);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock).toHaveBeenCalledWith(AWF_API_PROXY_REFLECT_URL, { signal: expect.any(AbortSignal) });
+        expect(JSON.parse(fs.readFileSync(outputPath, "utf8"))).toEqual(reflectPayload);
+        expect(result.reflectData.endpoints[0].models).toBeNull();
+      } finally {
+        fs.rmSync(outputDir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([undefined, "", "true"])("saves enriched reflect data when the model catalog setting is %j", async catalogSetting => {
+      vi.stubEnv("GH_AW_MODEL_CATALOG", catalogSetting);
       const modelData = { data: [{ id: "gpt-4o" }, { id: "gpt-4o-mini" }] };
       const reflectPayload = {
         endpoints: [{ provider: "openai", port: 10000, configured: true, models: null, models_url: "http://api-proxy:10000/v1/models" }],
@@ -987,6 +1065,11 @@ describe("awf_reflect.cjs", () => {
       configured: true,
       port: 10002,
       models: ["claude-haiku-4.5", "gpt-5.6-luna", "gpt-5-mini", "gpt-4o", "unsupported"],
+      model_metadata: [
+        { id: "claude-haiku-4.5", capabilities: { supports: { vision: true } } },
+        { id: "gpt-5.6-luna", capabilities: { supports: { vision: true } } },
+        { id: "gpt-5-mini", capabilities: { supports: { vision: false } } },
+      ],
       routing_models: [
         { model_id: "claude-haiku-4.5", supported_endpoints: ["/chat/completions", "/v1/messages"] },
         { model_id: "gpt-5.6-luna", supported_endpoints: ["/responses", "ws:/responses"] },
@@ -1003,12 +1086,36 @@ describe("awf_reflect.cjs", () => {
         { name: "copilot-completions", type: "openai", baseUrl: "http://api-proxy:10002", wireApi: "completions" },
       ]);
       expect(result.models).toEqual([
-        { id: "claude-haiku-4.5", provider: "copilot-completions" },
-        { id: "gpt-5.6-luna", provider: "copilot-responses" },
+        { id: "claude-haiku-4.5", provider: "copilot-completions", capabilities: { supports: { vision: true } } },
+        { id: "gpt-5.6-luna", provider: "copilot-responses", capabilities: { supports: { vision: true } } },
         { id: "gpt-5-mini", provider: "copilot-responses" },
         { id: "gpt-4o", provider: "copilot-completions" },
       ]);
       expect(result.model).toBe("copilot-responses/gpt-5.6-luna");
+    });
+
+    it("uses explicit catalog vision only when reflect does not contradict it", () => {
+      const modelsJson = {
+        providers: {
+          "github-copilot": {
+            models: {
+              "gpt-4o": { capabilities: { supports: { vision: true } } },
+              "gpt-5-mini": { capabilities: { supports: { vision: true } } },
+            },
+          },
+        },
+      };
+      const result = resolveMultiProviderFromReflect({ reflectData: { endpoints: [splitEndpoint] }, modelsJson });
+      expect(result.models).toContainEqual({ id: "gpt-4o", provider: "copilot-completions", capabilities: { supports: { vision: true } } });
+      expect(result.models).toContainEqual({ id: "gpt-5-mini", provider: "copilot-responses" });
+    });
+
+    it("does not advertise vision for embeddings in legacy reflect data", () => {
+      const reflectData = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "test_data/awf_reflect/run-29812420778-legacy-awf-reflect.json"), "utf8"));
+      const result = resolveMultiProviderFromReflect({ reflectData });
+      const embeddings = result.models.filter(model => model.id.startsWith("text-embedding-"));
+      expect(embeddings.length).toBe(3);
+      expect(embeddings.every(model => !model.capabilities)).toBe(true);
     });
 
     it.each(["gpt-5.6-luna", "copilot/gpt-5.6-luna", "copilot-responses/gpt-5.6-luna"])("rejects an unsupported endpoint override for %s", model => {
@@ -1184,7 +1291,10 @@ describe("awf_reflect.cjs", () => {
       it("case 5: configured qualified live copilot-completions/gpt-5.4 keeps its wire API", () => {
         const result = resolve("copilot-completions/gpt-5.4");
         expect(result.model).toBe("copilot-completions/gpt-5.4");
-        expect(result.models).toContainEqual({ id: "gpt-5.4", provider: "copilot-completions" });
+        expect(result.models).toContainEqual({
+          id: "gpt-5.4",
+          provider: "copilot-completions",
+        });
         expect(result.providers.find(provider => provider.name === "copilot-completions")).toMatchObject({ wireApi: "completions" });
       });
 
@@ -1337,8 +1447,14 @@ describe("awf_reflect.cjs", () => {
       };
       const result = resolveMultiProviderFromReflect({ reflectData });
       expect(result.providers.map(provider => provider.name)).toEqual(["copilot-responses", "copilot-completions", "copilot-responses-1", "copilot-completions-1"]);
-      expect(result.models[0]).toEqual({ id: "gpt-5.4", provider: "copilot-responses" });
-      expect(result.models[1]).toEqual({ id: "gpt-5.5", provider: "copilot-responses-1" });
+      expect(result.models[0]).toEqual({
+        id: "gpt-5.4",
+        provider: "copilot-responses",
+      });
+      expect(result.models[1]).toEqual({
+        id: "gpt-5.5",
+        provider: "copilot-responses-1",
+      });
     });
 
     it("skips endpoints with no resolvable baseUrl", () => {

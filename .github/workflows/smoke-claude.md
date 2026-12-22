@@ -42,6 +42,7 @@ imports:
   - shared/github-mcp-app.md
   - shared/otlp.md
   - shared/token-telemetry-check.md
+  - shared/check-detection-verdict.md
   - shared/smoke-test-brevity.md
   - shared/playwright-title-test.md
   - shared/reporting.md
@@ -76,7 +77,7 @@ tools:
     - "*"
 runtimes:
   go:
-    version: "1.27.4"
+    version: "1.27.5"
 checkout:
   fetch: ["*"]
   fetch-depth: 0
@@ -91,7 +92,7 @@ safe-outputs:
       group: true
       close-older-issues: true
       close-older-key: "smoke-claude"
-      labels: [automation, testing]
+      labels: [automation, testing, "backlog:smoke-tests"]
     add-labels:
       allowed: [smoke-claude]
     create-code-scanning-alert:
@@ -151,8 +152,6 @@ safe-outputs:
           core.info(`[FICTITIOUS SLACK] → ${targetChannel}: ${text}`);
           return { success: true, channel: targetChannel, message: text };
 timeout-minutes: 10
-features:
-  gh-aw-detection: false
 post-steps:
   - name: Assert unified-session contract
     if: always()

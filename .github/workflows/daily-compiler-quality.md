@@ -69,6 +69,10 @@ name: Daily Compiler Quality Check
 strict: true
 timeout-minutes: 30
 tools:
+  lsp:
+    agent: false
+    mcp: true
+    languages: [go]
   work-queue:
     worker: true
     require-assignment: true
@@ -104,8 +108,6 @@ tools:
     toolsets:
     - discussions
 tracker-id: daily-compiler-quality
-features:
-  gh-aw-detection: true
 sandbox:
   agent:
     id: awf

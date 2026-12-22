@@ -6,39 +6,16 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
-	"sync"
 
 	"github.com/github/gh-aw/pkg/constants"
+	"github.com/github/gh-aw/pkg/parser"
 	"github.com/github/gh-aw/pkg/setutil"
 	"github.com/github/gh-aw/pkg/sliceutil"
 	"github.com/github/gh-aw/pkg/stringutil"
-	"github.com/github/gh-aw/pkg/typeutil"
+	tokenperms "github.com/github/gh-aw/pkg/workflow/permissions"
 	"github.com/goccy/go-yaml"
 )
-
-var allPermissionScopeNames = sync.OnceValue(func() []string {
-	ghTokenScopes := GetAllPermissionScopes()
-	appOnlyScopes := GetAllGitHubAppOnlyScopes()
-	// +1 for copilot-requests which is not in GetAllPermissionScopes
-	all := make([]string, 0, typeutil.SafeAllocationCapacity(len(ghTokenScopes), len(appOnlyScopes), 1))
-	for _, scope := range ghTokenScopes {
-		all = append(all, string(scope))
-	}
-	for _, scope := range appOnlyScopes {
-		all = append(all, string(scope))
-	}
-	// copilot-requests is valid even though not in GetAllPermissionScopes
-	all = append(all, string(PermissionCopilotRequests))
-	return all
-})
-
-// getAllPermissionScopeNames returns all valid permission scope names for fuzzy matching.
-// The values are computed once and cached across calls.
-func getAllPermissionScopeNames() []string {
-	return slices.Clone(allPermissionScopeNames())
-}
 
 // validPermissionMetaKeys is the set of meta-keys accepted in permissions shorthand contexts.
 // Defined once at package level to avoid per-call map allocation.
@@ -218,7 +195,7 @@ func formatMissingPermissionsMessage(result *PermissionsValidationResult) string
 	for scope := range result.MissingPermissions {
 		scopes = append(scopes, string(scope))
 	}
-	sort.Strings(scopes)
+	slices.Sort(scopes)
 
 	var lines []string
 
@@ -240,7 +217,7 @@ func formatMissingPermissionsMessage(result *PermissionsValidationResult) string
 
 		// Format: "- scope: level (required by toolset1, toolset2)"
 		if len(requiredBy) > 0 {
-			sort.Strings(requiredBy)
+			slices.Sort(requiredBy)
 			permLines = append(permLines, fmt.Sprintf("  - %s: %s (required by %s)", scope, level, strings.Join(requiredBy, ", ")))
 		} else {
 			permLines = append(permLines, fmt.Sprintf("  - %s: %s", scope, level))
@@ -285,6 +262,22 @@ func formatMissingPermissionsMessage(result *PermissionsValidationResult) string
 	return strings.Join(lines, "\n")
 }
 
+// validateImportedPermissions validates that the main workflow permissions satisfy
+// all imported workflow permission maps from ordered imported frontmatters.
+func (c *Compiler) validateImportedPermissions(mainFrontmatter map[string]any, imports []parser.ImportedFrontmatter) error {
+	var importedMaps []map[string]any
+	for _, imp := range imports {
+		if permsMap, ok := imp.Frontmatter["permissions"].(map[string]any); ok && len(permsMap) > 0 {
+			importedMaps = append(importedMaps, permsMap)
+		}
+	}
+	if len(importedMaps) == 0 {
+		return nil
+	}
+	permissionsValidationLog.Printf("Validating permissions from %d imported frontmatter(s)", len(importedMaps))
+	return validateRequiredPermissionMaps(extractPermissions(mainFrontmatter), importedMaps)
+}
+
 // ValidateIncludedPermissions validates that the main workflow permissions satisfy the imported
 // workflow requirements. This function is specifically used when merging included/imported workflow
 // files to ensure the main workflow has sufficient permissions to support all imported files.
@@ -301,25 +294,11 @@ func (c *Compiler) ValidateIncludedPermissions(topPermissionsYAML string, import
 		return nil
 	}
 
-	// Parse top-level permissions
-	var topPerms *Permissions
-	if topPermissionsYAML != "" {
-		topPerms = NewPermissionsParser(topPermissionsYAML).ToPermissions()
-	} else {
-		topPerms = NewPermissions()
-	}
-
-	// Track missing permissions
-	missingPermissions := make(map[PermissionScope]PermissionLevel)
-	insufficientPermissions := make(map[PermissionScope]struct {
-		required PermissionLevel
-		current  PermissionLevel
-	})
-
 	// Split by newlines to handle multiple JSON objects from different imports
 	lines := strings.Split(importedPermissionsJSON, "\n")
 	permissionsValidationLog.Printf("Processing %d permission definition lines", len(lines))
 
+	var importedMaps []map[string]any
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" || line == "{}" {
@@ -332,7 +311,25 @@ func (c *Compiler) ValidateIncludedPermissions(topPermissionsYAML string, import
 			permissionsValidationLog.Printf("Skipping malformed permission entry: %q (error: %v)", line, err)
 			continue
 		}
+		importedMaps = append(importedMaps, importedPermsMap)
+	}
 
+	return validateRequiredPermissionMaps(tokenperms.NewParser(topPermissionsYAML).ToPermissions(), importedMaps)
+}
+
+func validateRequiredPermissionMaps(topPerms *Permissions, importedMaps []map[string]any) error {
+	if len(importedMaps) == 0 {
+		return nil
+	}
+
+	// Track missing permissions
+	missingPermissions := make(map[PermissionScope]PermissionLevel)
+	insufficientPermissions := make(map[PermissionScope]struct {
+		required PermissionLevel
+		current  PermissionLevel
+	})
+
+	for _, importedPermsMap := range importedMaps {
 		// Check each permission from the imported map
 		for scopeStr, levelValue := range importedPermsMap {
 			scope := PermissionScope(scopeStr)
@@ -378,7 +375,7 @@ func (c *Compiler) ValidateIncludedPermissions(topPermissionsYAML string, import
 			for scope := range missingPermissions {
 				scopes = append(scopes, scope)
 			}
-			SortPermissionScopes(scopes)
+			tokenperms.SortScopes(scopes)
 			for _, scope := range scopes {
 				level := missingPermissions[scope]
 				fmt.Fprintf(&errorMsg, "  - %s: %s\n", scope, level)
@@ -393,7 +390,7 @@ func (c *Compiler) ValidateIncludedPermissions(topPermissionsYAML string, import
 			for scope := range insufficientPermissions {
 				scopes = append(scopes, scope)
 			}
-			SortPermissionScopes(scopes)
+			tokenperms.SortScopes(scopes)
 			for _, scope := range scopes {
 				info := insufficientPermissions[scope]
 				fmt.Fprintf(&errorMsg, "  - %s: has %s, requires %s\n", scope, info.current, info.required)
@@ -415,7 +412,7 @@ func (c *Compiler) ValidateIncludedPermissions(topPermissionsYAML string, import
 		for scope := range allRequired {
 			scopes = append(scopes, scope)
 		}
-		SortPermissionScopes(scopes)
+		tokenperms.SortScopes(scopes)
 		for _, scope := range scopes {
 			level := allRequired[scope]
 			fmt.Fprintf(&errorMsg, "  %s: %s\n", scope, level)
@@ -460,21 +457,26 @@ func ValidatePermissionScopeNames(permissionsYAML string) error {
 		return nil
 	}
 
-	for scopeKey := range permsMap {
+	return validatePermissionScopeNames(permsMap)
+}
+
+func validatePermissionScopeNames[K ~string, V any](permsMap map[K]V) error {
+	for scope := range permsMap {
+		scopeKey := string(scope)
 		if setutil.Contains(validPermissionMetaKeys, scopeKey) {
 			continue
 		}
-		if _, ok := validPermissionScopes[scopeKey]; ok {
+		if tokenperms.IsValidScope(scopeKey) {
 			continue
 		}
 
 		// Unknown scope key — retrieve all valid scopes lazily (only on the error path)
-		allScopes := getAllPermissionScopeNames()
+		allScopes := tokenperms.ScopeNames()
 
 		// Check for a case-only difference first (e.g. "Contents" → "contents")
 		lowerScopeKey := strings.ToLower(scopeKey)
 		if lowerScopeKey != scopeKey {
-			if _, ok := validPermissionScopes[lowerScopeKey]; ok {
+			if tokenperms.IsValidScope(lowerScopeKey) {
 				return fmt.Errorf(
 					"unknown permission scope %q.\n\nDid you mean: %s?\n\nValid permission scopes include: %s\n\nSee: %s",
 					scopeKey,

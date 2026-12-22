@@ -12,7 +12,7 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/envutil"
 	"github.com/github/gh-aw/pkg/logger"
-	"github.com/github/gh-aw/pkg/workflow"
+	"github.com/github/gh-aw/pkg/workflow/ghcli"
 )
 
 var addInteractiveLog = logger.New("cli:add_interactive")
@@ -146,7 +146,7 @@ func (c *AddInteractiveConfig) configureDefaultGHHostFromRemote() {
 		return
 	}
 	addInteractiveLog.Printf("Auto-detected GHES host from git remote: %s", detectedHost)
-	workflow.SetDefaultGHHost(detectedHost)
+	ghcli.SetDefaultGHHost(detectedHost)
 	if c.Verbose {
 		fmt.Fprintln(os.Stderr, console.FormatInfoMessage("Auto-detected GitHub Enterprise host: "+detectedHost))
 	}
@@ -350,7 +350,7 @@ func (c *AddInteractiveConfig) determineFilesToAdd() (workflowFiles []string, in
 	addInteractiveLog.Printf("Determined %d workflow file(s) to add", len(workflowFiles))
 	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("Workflow files ready to add:"))
 	for _, f := range workflowFiles {
-		fmt.Fprintf(os.Stderr, "  • .github/workflows/%s\n", f)
+		fmt.Fprintln(os.Stderr, console.FormatListItem(constants.GithubDir+"workflows/"+f))
 	}
 
 	return workflowFiles, initFiles, nil
@@ -418,7 +418,7 @@ func (c *AddInteractiveConfig) confirmChanges(workflowFiles, initFiles []string)
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "The repository will also be initialized with:")
 		for _, f := range initFiles {
-			fmt.Fprintf(os.Stderr, "  • %s\n", f)
+			fmt.Fprintln(os.Stderr, console.FormatListItem(f))
 		}
 	}
 
@@ -448,9 +448,9 @@ func (c *AddInteractiveConfig) confirmChanges(workflowFiles, initFiles []string)
 // and the workflow files are live on GitHub.
 func (c *AddInteractiveConfig) showFinalInstructions() {
 	fmt.Fprintln(os.Stderr, "")
-	fmt.Fprintln(os.Stderr, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+	fmt.Fprintln(os.Stderr, console.FormatRule(40))
 	fmt.Fprintln(os.Stderr, console.FormatSuccessMessage("🎉 Addition complete!"))
-	fmt.Fprintln(os.Stderr, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+	fmt.Fprintln(os.Stderr, console.FormatRule(40))
 	fmt.Fprintln(os.Stderr, "")
 
 	// Show summary with workflow name(s)

@@ -147,6 +147,21 @@ github/gh-aw-firewall v0.29.13 checksums.txt 8b26d786ec7fef8b44d9d71b8ba52627c86
 github/gh-aw-firewall v0.29.14 checksums.txt 63de9cabca7739d852315932a01ffb3cc6e0bd639887afe6f5d1fc920ff315f6
 github/gh-aw-firewall v0.29.16 checksums.txt 6891cd50542511cbae92fc89adbec0bbe0586d332d038bd494e582be76afa478
 github/gh-aw-firewall v0.29.17 checksums.txt f56a82090eb65c9afba912c43fb2aa08de2ca54f8776f27a3fb851bbac21fa92
+github/gh-aw-firewall v0.29.18 checksums.txt bd7b3b0ed6d7a29d5711e1b7ce066e229c2a38577be0c363da899ef17b036b86
+github/gh-aw-firewall v0.29.20 checksums.txt 344d3c3dda4c1ee5cbd2ce9090ad2e5fc3482770494efd07f32565f8bb218cfd
+github/gh-aw-firewall v0.29.21 checksums.txt 322c4b494c42174384f2879ab536c62e1291500396b0f16e3400105e4b4c770d
+github/gh-aw-firewall v0.29.22 checksums.txt f372effed5c4b3c3dbe3f60250804d89773d21f24fd21963724f19253d74f197
+github/copilot-cli v1.0.115 SHA256SUMS.txt ed34c70ab8194027aae48a728f80952fc10889bf4d81f21313b359acc8a8d034
+github/gh-aw-firewall v0.29.23 checksums.txt d22c9d571fbfa4c2ea773621610e66599fd26fb584f21f71db023c268a4d442f
+github/gh-aw-firewall v0.29.24 checksums.txt d6f68b0cd777e74f2aa4c12703c1c808996dd883f4f9822bc4e316d703ffbc74
+github/gh-aw-firewall v0.29.25 checksums.txt e8b5d99f400951a9e033b093481084d1492fbe53f2292f3c60618ed1fb492bfe
+github/gh-aw-firewall v0.29.26 checksums.txt 3a7a9c21fae016d9cf42341fafc4466063d7ec4e8a8295cb768d575ba2b18713
+github/gh-aw-firewall v0.29.28 checksums.txt 784540a049c88edcd0bb2cd72db545644b0a983367cdda8cd86727f9dd408b9a
+github/gh-aw-firewall v0.29.29 checksums.txt be320d830756ccfd91b79130aa92659bb6965006453c5e11c6bc3ae5a617274d
+github/gh-aw-firewall v0.29.30 checksums.txt 61e538237534003e21706ee78e330b4b8c092656f9dbed8981060445906a3f62
+github/gh-aw-firewall v0.29.31 checksums.txt 7abbff8e0ae3c309fb45bf2e5e03be0ffd91563a9bd1431eb445172d945bc390
+github/gh-aw-firewall v0.29.32 checksums.txt e3a66b8ebedf809582fba703e9c85cd11a68a404776774b4a9b3426e9e9467e3
+github/gh-aw-firewall v0.30.0 checksums.txt c15d525281c6eeb57a5f0d9761b08f456e361cd518e25847043988917fdbef30
 PINS
     ) || {
       local config_field="engine"

@@ -1,4 +1,4 @@
-# Console Package
+# console Package
 
 > Terminal UI formatting, rendering, and interactive console helpers for `gh-aw`.
 
@@ -46,6 +46,7 @@ The package is designed to adapt to the execution environment. Native builds det
 | `FormatFileSize` | `func FormatFileSize(size int64) string` | Formats byte counts into human-readable sizes. |
 | `FormatInfoMessage` | `func FormatInfoMessage(message string) string` | Formats an informational message with an `i` prefix. |
 | `FormatInfoMessageStderr` | `func FormatInfoMessageStderr(message string) string` | Formats an informational message for stderr styling. |
+| `FormatLightRule` | `func FormatLightRule(width int) string` | Returns a plain table separator of the requested width. |
 | `FormatListHeader` | `func FormatListHeader(header string) string` | Formats a list header in WASM builds. |
 | `FormatListItem` | `func FormatListItem(item string) string` | Formats a bullet list item. |
 | `FormatListItemStderr` | `func FormatListItemStderr(item string) string` | Formats a bullet list item for stderr styling. |
@@ -54,6 +55,7 @@ The package is designed to adapt to the execution environment. Native builds det
 | `FormatProgressMessage` | `func FormatProgressMessage(message string) string` | Formats a progress/activity message with a `▸` prefix. |
 | `FormatProgressMessageStderr` | `func FormatProgressMessageStderr(message string) string` | Formats a progress/activity message for stderr styling. |
 | `FormatPromptMessage` | `func FormatPromptMessage(message string) string` | Formats a prompt message with a `?` prefix. |
+| `FormatRule` | `func FormatRule(width int) string` | Returns a plain section rule of the requested width. |
 | `FormatSectionHeader` | `func FormatSectionHeader(header string) string` | Formats a section header. |
 | `FormatSectionHeaderStderr` | `func FormatSectionHeaderStderr(header string) string` | Formats a section header for stderr styling. |
 | `FormatSuccessMessage` | `func FormatSuccessMessage(message string) string` | Formats a success message with a checkmark prefix. |
@@ -96,8 +98,8 @@ The package is designed to adapt to the execution environment. Native builds det
 | `RenderComposedSections` | `func RenderComposedSections(sections []string)` | Writes multiple rendered sections to stderr with spacing and terminal-aware composition. |
 | `RenderErrorBox` | `func RenderErrorBox(title string) []string` | Renders an error-emphasis box, with TTY and plain-text variants. |
 | `RenderInfoSection` | `func RenderInfoSection(content string) []string` | Renders an informational section with left-border emphasis or plain indentation. |
-| `RenderStruct` | `func RenderStruct(v any) string` | Reflectively renders structs, slices, arrays, and maps into structured console output. |
-| `RenderTableStdout` | `func RenderTableStdout(config TableConfig) string` | Renders a table using stdout terminal/color detection; companion `Format*Stdout` helpers exist for the unsuffixed message formatters. |
+| `RenderStruct` | `func RenderStruct(v any) string` | Reflectively renders structs, slices, arrays, and maps as formatted terminal text. |
+| `RenderTableStdout` | `func RenderTableStdout(config TableConfig) string` | Renders a table using stdout terminal/color detection; companion `Format*Stdout` helpers exist for the unsuffixed message formatters. `FormatErrorChain`, `FormatErrorTextStderr`, `FormatTableHeaderStderr`, and the WASM-only `FormatLocationMessage` are stderr-only. |
 | `RenderStructStdout` | `func RenderStructStdout(v any) string` | Renders reflected data and nested tables using stdout terminal/color detection (via `RenderTableStdout`). |
 | `RenderStructWithOptions` | `func RenderStructWithOptions(v any, options RenderOptions) string` | Propagates an explicit destination and width budget through reflected output and nested tables. |
 | `RenderTable` | `func RenderTable(config TableConfig) string` | Renders a table from `TableConfig`, optionally including a title and total row. |
@@ -112,6 +114,7 @@ The package is designed to adapt to the execution environment. Native builds det
 | `ToRelativePath` | `func ToRelativePath(path string) string` | Converts an absolute path to a cwd-relative display path when possible. |
 | `FormatCommandMessageStdout` | `func FormatCommandMessageStdout(command string) string` | Formats a command execution message using stdout terminal and color settings. |
 | `FormatErrorStdout` | `func FormatErrorStdout(err CompilerError) string` | Formats a `CompilerError` using stdout terminal and color settings. |
+| `FormatErrorMessageStdout` | `func FormatErrorMessageStdout(message string) string` | Formats a simple error message using stdout styling. |
 | `FormatListItemStdout` | `func FormatListItemStdout(item string) string` | Formats a list item using stdout terminal and color settings. |
 | `FormatProgressMessageStdout` | `func FormatProgressMessageStdout(message string) string` | Formats a progress message using stdout terminal and color settings. |
 | `FormatPromptMessageStdout` | `func FormatPromptMessageStdout(message string) string` | Formats a prompt message using stdout terminal and color settings. |
@@ -124,7 +127,7 @@ The package is designed to adapt to the execution environment. Native builds det
 
 | Constant | Type | Value | Description |
 |----------|------|-------|-------------|
-| `DefaultTableWidth` | `int` | `80` | Recommended opt-in display-width budget for human-facing tables. |
+| `DefaultTableWidth` | untyped numeric constant | `80` | Recommended opt-in display-width budget for human-facing tables. |
 
 ## Usage Examples
 
@@ -186,6 +189,8 @@ spinner.StopWithMessage("✓ Workflow compiled")
 ```
 
 Native spinners render on stderr only when stderr is a TTY and accessibility mode is not enabled.
+The internal `spinnerModel.Init` and `spinnerModel.View` methods implement the
+spinner's Bubble Tea lifecycle and are excluded from the public API.
 
 ### Progress bars
 

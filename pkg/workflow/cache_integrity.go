@@ -4,11 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/github/gh-aw/pkg/logger"
 	"github.com/github/gh-aw/pkg/sliceutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
 )
 
 var cacheIntegrityLog = logger.New("workflow:cache_integrity")
@@ -110,7 +111,7 @@ func canonicalUserList(users []string) string {
 	deduped := sliceutil.Deduplicate(normalized)
 
 	// Sort
-	sort.Strings(deduped)
+	slices.Sort(deduped)
 
 	return strings.Join(deduped, "\n")
 }
@@ -132,7 +133,7 @@ func canonicalReposScope(repos GitHubReposScope) string {
 		strs[i] = strings.ToLower(repo)
 	}
 	strs = sliceutil.Deduplicate(strs)
-	sort.Strings(strs)
+	slices.Sort(strs)
 	return strings.Join(strs, "\n")
 }
 
@@ -167,7 +168,7 @@ func computeIntegrityCacheKey(cache CacheMemoryEntry, githubConfig *GitHubToolCo
 
 	// If a custom key was explicitly set, prefix it with the integrity/policy namespace
 	// to prevent cross-integrity or cross-policy cache sharing.
-	if cache.Key != "" && cache.Key != generateDefaultCacheKey(cache.ID) {
+	if cache.Key != "" && cache.Key != memory.DefaultCacheKey(cache.ID) {
 		customKey := cache.Key
 		runIdSuffix := "-${{ github.run_id }}"
 		if !strings.HasSuffix(customKey, runIdSuffix) {

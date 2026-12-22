@@ -32,6 +32,7 @@ sed -e "s/0b03f6ea5b638356a799fa541ade4fd7902a6ac8d7c3f0252ee09d8259a4ce8f/$mani
     -e "s/372f0c8d3d50076455cd19ef080dc59dc2a32401d8b2d4f77ce190c8ab13bc59/$copilot_digest/" \
     -e "s/018625eac68670d66ede904b9b82cdcd6ab8f87ba20e6e1fbdf0b62c8295d5be/$copilot_digest/" \
     -e "s/26cd3e4b32cde498e4961fb4d48e7b85d7859fc69af1a645a19201fdd577bdb2/$copilot_digest/" \
+    -e "s/ed34c70ab8194027aae48a728f80952fc10889bf4d81f21313b359acc8a8d034/$copilot_digest/" \
   "$SCRIPT_DIR/release_integrity.sh" >"$TEMP_DIR/scripts/release_integrity.sh"
 
 cat >"$TEMP_DIR/bin/curl" <<'EOF'
@@ -67,6 +68,9 @@ if [ "${AWF_TEST_FAIL_ASSET:-}" = "${url##*/}" ]; then
   exit "${AWF_TEST_CURL_EXIT:-22}"
 fi
 case "$url" in
+  https://api.github.com/repos/github/copilot-cli/releases/*)
+    if [ "${COPILOT_TEST_METADATA_FAIL:-}" = true ]; then exit 22; fi
+    cp "$TEST_ROOT/release-metadata.json" "$out" ;;
   */compat.json) cp "$TEST_ROOT/compat.json" "$out" ;;
   */checksums.txt) cp "$TEST_ROOT/checksums.txt" "$out" ;;
   */SHA256SUMS.txt) cp "$TEST_ROOT/SHA256SUMS.txt" "$out" ;;
@@ -176,12 +180,43 @@ echo "PASS: failed platform-binary downloads cannot install or execute partial f
 
 run_copilot --rootless
 test -x "$COPILOT_INSTALL_DIR/copilot"
-grep -q '/v1.0.103/copilot-linux-x64.tar.gz' "$TEMP_DIR/curl.log"
+grep -q '/v1.0.115/copilot-linux-x64.tar.gz' "$TEMP_DIR/curl.log"
 echo "PASS: default Copilot release installs with its reviewed manifest pin"
 run_copilot 1.0.98 --rootless
 test -x "$COPILOT_INSTALL_DIR/copilot"
 rm -f "$COPILOT_INSTALL_DIR/copilot"
 echo "PASS: authenticated Copilot archive installs and executes"
+
+printf '%s\n' '{"draft":false,"tag_name":"v1.0.98","published_at":"2020-01-01T00:00:00Z"}' >"$TEMP_DIR/release-metadata.json"
+for server in https://github.com https://example.ghe.com ''; do
+  rm -f "$TEMP_DIR/curl.log"
+  GITHUB_SERVER_URL="$server" GITHUB_TOKEN=workflow-test-token run_copilot 1.0.98 --rootless --cooldown-days 7
+  metadata_request="$(grep -F 'https://api.github.com/repos/github/copilot-cli/releases/tags/v1.0.98' "$TEMP_DIR/curl.log")"
+  if [ "$server" = https://github.com ]; then
+    [[ "$metadata_request" = *'Authorization:'* ]]
+    [[ "$metadata_request" = *'workflow-test-token'* ]]
+  else
+    [[ "$metadata_request" != *'Authorization:'* ]]
+    [[ "$metadata_request" != *'workflow-test-token'* ]]
+  fi
+done
+rm -f "$TEMP_DIR/curl.log"
+GITHUB_SERVER_URL=https://github.com GITHUB_TOKEN='' run_copilot 1.0.98 --rootless --cooldown-days 7
+metadata_request="$(grep -F 'https://api.github.com/repos/github/copilot-cli/releases/tags/v1.0.98' "$TEMP_DIR/curl.log")"
+[[ "$metadata_request" != *'Authorization:'* ]]
+echo "PASS: Copilot release-age checks authenticate only with github.com workflow tokens"
+
+printf '%s\n' '{"draft":false,"tag_name":"v1.0.98","published_at":"2999-01-01T00:00:00Z"}' >"$TEMP_DIR/release-metadata.json"
+if GITHUB_SERVER_URL=https://example.ghe.com GITHUB_TOKEN=workflow-test-token run_copilot 1.0.98 --rootless --cooldown-days 7; then
+  echo "FAIL: Copilot release-age check accepted a recent release" >&2; exit 1
+fi
+grep -q 'release metadata is invalid or the release is too recent' "$TEMP_DIR/output"
+if GITHUB_SERVER_URL=https://example.ghe.com GITHUB_TOKEN=workflow-test-token COPILOT_TEST_METADATA_FAIL=true \
+  run_copilot 1.0.98 --rootless --cooldown-days 7; then
+  echo "FAIL: Copilot release-age check accepted unavailable metadata" >&2; exit 1
+fi
+grep -q 'GitHub release metadata is unavailable' "$TEMP_DIR/output"
+echo "PASS: Copilot release-age checks fail closed for recent releases and unavailable metadata"
 
 cat >"$TEMP_DIR/bin/id" <<'EOF'
 #!/usr/bin/env bash
@@ -206,23 +241,23 @@ echo "PASS: native UID 12345/GID 31 installs a checksum-verified Copilot archive
 rm -f "$TEMP_DIR/bin/id" "$TEMP_DIR/bin/chown" "$COPILOT_INSTALL_DIR/copilot"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$TEMP_DIR/bin/sudo"
 
-printf '%s\n' '{"agent-compat-v1":{"copilot":[{"min-gh-aw":"0.72.0","max-gh-aw":"*","min-agent":"1.0.21","max-agent":"1.0.103"}]}}' >"$TEMP_DIR/compat.json"
+printf '%s\n' '{"agent-compat-v1":{"copilot":[{"min-gh-aw":"0.72.0","max-gh-aw":"*","min-agent":"1.0.21","max-agent":"1.0.115"}]}}' >"$TEMP_DIR/compat.json"
 PIN_TEST_COMPILED_VERSION=v0.93.0 PIN_TEST_MIN_VERSION=1.0.35 run_copilot --rootless
 grep -q 'installation complete' "$TEMP_DIR/output"
 echo "PASS: compat-selected release installs on a runner with an empty toolcache"
 
-sed 's/1.0.103/9.9.9/' "$TEMP_DIR/compat.json" >"$TEMP_DIR/compat-next.json"
+sed 's/1.0.115/9.9.9/' "$TEMP_DIR/compat.json" >"$TEMP_DIR/compat-next.json"
 cp "$TEMP_DIR/compat-next.json" "$TEMP_DIR/compat.json"
 rm -f "$TEMP_DIR/curl.log"
 PIN_TEST_COMPILED_VERSION=v0.93.0 PIN_TEST_MIN_VERSION=1.0.35 run_copilot --rootless
-grep -q 'falling back to reviewed default 1.0.103' "$TEMP_DIR/output"
-grep -q '/v1.0.103/copilot-linux-x64.tar.gz' "$TEMP_DIR/curl.log"
+grep -q 'falling back to reviewed default 1.0.115' "$TEMP_DIR/output"
+grep -q '/v1.0.115/copilot-linux-x64.tar.gz' "$TEMP_DIR/curl.log"
 if grep -q '/v9.9.9/' "$TEMP_DIR/curl.log"; then
   echo "FAIL: downloaded an unreviewed compat target" >&2; exit 1
 fi
 echo "PASS: unpinned compat target falls back to an authenticated in-window default"
 
-for bounds in '1.0.104 9.9.9' '1.0.21 1.0.97'; do
+for bounds in '1.0.116 9.9.9' '1.0.21 1.0.97'; do
   read -r min_agent max_agent <<<"$bounds"
   printf '{"agent-compat-v1":{"copilot":[{"min-gh-aw":"0.72.0","max-gh-aw":"*","min-agent":"%s","max-agent":"%s"}]}}\n' \
     "$min_agent" "$max_agent" >"$TEMP_DIR/compat.json"
@@ -234,7 +269,7 @@ for bounds in '1.0.104 9.9.9' '1.0.21 1.0.97'; do
 done
 cp "$TEMP_DIR/compat-next.json" "$TEMP_DIR/compat.json"
 rm -f "$TEMP_DIR/curl.log"
-if PIN_TEST_COMPILED_VERSION=v0.93.0 PIN_TEST_MIN_VERSION=1.0.104 run_copilot --rootless; then
+if PIN_TEST_COMPILED_VERSION=v0.93.0 PIN_TEST_MIN_VERSION=1.0.116 run_copilot --rootless; then
   echo "FAIL: default fallback bypassed the feature minimum" >&2; exit 1
 fi
 test "$(wc -l <"$TEMP_DIR/curl.log" | tr -d ' ')" = 1
@@ -373,11 +408,13 @@ if run_awf latest --rootless || run_awf v9.9.9 --rootless; then
   echo "FAIL: AWF accepted an unreviewed release" >&2; exit 1
 fi
 test ! -e "$TEMP_DIR/curl.log"
+printf '%s\n' '{"draft":false,"tag_name":"v9.9.9","published_at":"2020-01-01T00:00:00Z"}' >"$TEMP_DIR/release-metadata.json"
 if run_copilot latest --rootless; then
   echo "FAIL: Copilot accepted an unreviewed latest download" >&2; exit 1
 fi
-test ! -e "$TEMP_DIR/curl.log"
-echo "PASS: unreviewed/latest release downloads fail before network access"
+test "$(wc -l <"$TEMP_DIR/curl.log" | tr -d ' ')" = 1
+grep -q 'api.github.com/repos/github/copilot-cli/releases/latest' "$TEMP_DIR/curl.log"
+echo "PASS: unreviewed downloads fail before fetching release assets"
 
 for repository in github/copilot-cli github/gh-aw-firewall; do
   manifest=SHA256SUMS.txt
@@ -409,6 +446,34 @@ test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.16 checksums.txt)" =
   "6891cd50542511cbae92fc89adbec0bbe0586d332d038bd494e582be76afa478"
 test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.17 checksums.txt)" = \
   "f56a82090eb65c9afba912c43fb2aa08de2ca54f8776f27a3fb851bbac21fa92"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.18 checksums.txt)" = \
+  "bd7b3b0ed6d7a29d5711e1b7ce066e229c2a38577be0c363da899ef17b036b86"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.20 checksums.txt)" = \
+  "344d3c3dda4c1ee5cbd2ce9090ad2e5fc3482770494efd07f32565f8bb218cfd"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.21 checksums.txt)" = \
+  "322c4b494c42174384f2879ab536c62e1291500396b0f16e3400105e4b4c770d"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.22 checksums.txt)" = \
+  "f372effed5c4b3c3dbe3f60250804d89773d21f24fd21963724f19253d74f197"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.23 checksums.txt)" = \
+  "d22c9d571fbfa4c2ea773621610e66599fd26fb584f21f71db023c268a4d442f"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.24 checksums.txt)" = \
+  "d6f68b0cd777e74f2aa4c12703c1c808996dd883f4f9822bc4e316d703ffbc74"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.25 checksums.txt)" = \
+  "e8b5d99f400951a9e033b093481084d1492fbe53f2292f3c60618ed1fb492bfe"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.26 checksums.txt)" = \
+  "3a7a9c21fae016d9cf42341fafc4466063d7ec4e8a8295cb768d575ba2b18713"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.28 checksums.txt)" = \
+  "784540a049c88edcd0bb2cd72db545644b0a983367cdda8cd86727f9dd408b9a"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.29 checksums.txt)" = \
+  "be320d830756ccfd91b79130aa92659bb6965006453c5e11c6bc3ae5a617274d"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.30 checksums.txt)" = \
+  "61e538237534003e21706ee78e330b4b8c092656f9dbed8981060445906a3f62"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.31 checksums.txt)" = \
+  "7abbff8e0ae3c309fb45bf2e5e03be0ffd91563a9bd1431eb445172d945bc390"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.29.32 checksums.txt)" = \
+  "e3a66b8ebedf809582fba703e9c85cd11a68a404776774b4a9b3426e9e9467e3"
+test "$(release_artifact_sha256 github/gh-aw-firewall v0.30.0 checksums.txt)" = \
+  "c15d525281c6eeb57a5f0d9761b08f456e361cd518e25847043988917fdbef30"
 for version in v0.29.10 0.29.10; do
   test "$(release_artifact_sha256 github/gh-aw-firewall "$version" checksums.txt)" = \
     "a60c61e67aad4810e9a4f52ae26d3b2a58a7cf190aff66aeb338238b7b0e1467"
@@ -417,6 +482,11 @@ test "$(release_artifact_sha256 github/copilot-cli v1.0.101 SHA256SUMS.txt)" = \
   "018625eac68670d66ede904b9b82cdcd6ab8f87ba20e6e1fbdf0b62c8295d5be"
 test "$(release_artifact_sha256 github/copilot-cli v1.0.103 SHA256SUMS.txt)" = \
   "26cd3e4b32cde498e4961fb4d48e7b85d7859fc69af1a645a19201fdd577bdb2"
+sdk_companion_pin="854036b59b745d4f4b44a169327ffc0eab007f39e74b3dc3670f4d609a6c1072"
+test "$(release_artifact_sha256 github/copilot-cli v1.0.113 SHA256SUMS.txt "$sdk_companion_pin")" = "$sdk_companion_pin"
+if release_artifact_sha256 github/copilot-cli v1.0.113 SHA256SUMS.txt >/dev/null 2>&1; then
+  echo "FAIL: SDK companion release resolved without its compiler-supplied pin" >&2; exit 1
+fi
 if release_artifact_sha256 github/gh-aw-firewall v0.28.62 wrong-asset >/dev/null 2>&1; then
   echo "FAIL: digest pin was not asset-bound" >&2; exit 1
 fi

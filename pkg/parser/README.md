@@ -18,8 +18,9 @@ Actions expressions use the native `actionslanguageservice` grammar and quote-aw
 
 | Type | Kind | Description |
 |------|------|-------------|
+| `EngineModelSelection` | struct | Build-time metadata serialized with a repository engine definition: endpoint allowlist and override policy, candidate models, supported efforts and minimum versions, effort mappings, and selector providers. It is not a workflow override. |
 | `FrontmatterResult` | struct | Result of extracting frontmatter from markdown content |
-| `ImportCache` | struct | Thread-safe cache of resolved imports to avoid redundant fetches |
+| `ImportCache` | struct | Per-compilation cache of resolved imports to avoid redundant fetches |
 | `ImportDirectiveMatch` | struct | Parsed `@import` or `@include` directive line |
 | `ImportError` | struct | Structured error for import resolution failures |
 | `ImportCycleError` | struct | Structured error for circular import chains |
@@ -27,7 +28,7 @@ Actions expressions use the native `actionslanguageservice` grammar and quote-aw
 | `ImportsResult` | struct | Result of `ProcessImportsFromFrontmatterWithSource`, including connector registrations |
 | `ConnectorImport` | struct | Import source and its connector registrations after input substitution |
 | `ImportInputDefinition` | struct | Input definition from an imported workflow fragment |
-| `ImportSpec` | struct | Resolved import specification (path, ref, optional flag) |
+| `ImportSpec` | struct | Import specification with `Path` (required) and `Inputs map[string]any` (optional input values passed to the imported workflow) |
 | `GitHubURLType` | string alias | Classifies a GitHub URL (`tree`, `blob`, `raw`, `run`, `pr`, etc.) |
 | `GitHubURLComponents` | struct | Parsed components of a GitHub URL (owner, repo, ref, path, etc.) |
 | `JSONPathLocation` | struct | Line/column location of a JSON path in YAML content |
@@ -39,6 +40,7 @@ Actions expressions use the native `actionslanguageservice` grammar and quote-aw
 | `ScheduleParser` | struct | Converts natural-language schedules to cron expressions |
 | `DeprecatedField` | struct | A deprecated frontmatter field with migration guidance |
 | `FileReader` | func type | `func(filePath string) ([]byte, error)` — abstraction for file reading |
+| `FrontmatterOption` | struct | Import context used when validating imported frontmatter constants; construct it with `WithFrontmatterImports`. |
 | `InlineSubAgent` | struct | A single inline sub-agent definition extracted via the `## agent: \`name\`` syntax |
 | `InlineSkill` | struct | A single inline skill definition extracted via the `## skill: \`name\`` syntax |
 | `MarkdownMetadataBlock` | struct | Authored document or inline agent/skill metadata frontmatter, including its source and parse error |
@@ -52,12 +54,11 @@ Actions expressions use the native `actionslanguageservice` grammar and quote-aw
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `ExtractFrontmatterFromContent` | `func(content string) (*FrontmatterResult, error)` | Extracts YAML frontmatter between `---` delimiters from markdown |
+| `ExtractFrontmatterFromContent` | `func(content string, options ...FrontmatterOption) (*FrontmatterResult, error)` | Extracts YAML frontmatter between `---` delimiters from markdown |
 | `ExtractFrontmatterFromBuiltinFile` | `func(path string, content []byte) (*FrontmatterResult, error)` | Extracts frontmatter from an embedded/built-in workflow file |
 | `ExtractMarkdownContent` | `func(content string) (string, error)` | Returns the markdown body (everything after frontmatter) |
 | `ExtractMarkdownSection` | `func(content, sectionName string) (string, error)` | Extracts a named `##` section from markdown |
 | `ExtractWorkflowNameFromMarkdownBody` | `func(markdownBody, virtualPath string) (string, error)` | Derives the workflow name from the first `#` heading |
-| `ExtractWorkflowNameFromContent` | `func(content, virtualPath string) (string, error)` | Combines frontmatter extraction and name derivation |
 | `ExtractMarkdownMetadataBlocks` | `func(content string) []MarkdownMetadataBlock` | Extracts document-level and inline agent/skill metadata blocks, stopping at each first closing fence |
 | `CompileMarkdownMetadata` | `func(source string) (any, error)` | Parses bounded YAML metadata into JSON-compatible values without runtime YAML parsing |
 | `CompileAgentMetadata` | `func(source string) (any, error)` | Compiles agent metadata and retains only the supported `name`, `model`, and `tools` fields when the value is a mapping |
@@ -69,12 +70,13 @@ Actions expressions use the native `actionslanguageservice` grammar and quote-aw
 | `ProcessImportsFromFrontmatterWithSource` | `func(frontmatter map[string]any, baseDir string, cache *ImportCache, ...) (*ImportsResult, error)` | Resolves all `@import` directives in frontmatter, merging imported configs |
 | `ParseImportDirective` | `func(line string) *ImportDirectiveMatch` | Parses a single `@import` or `@include` line |
 | `NewImportCache` | `func(repoRoot string) *ImportCache` | Creates a new import cache rooted at the repository |
+| `(*ImportCache).SetRequireStablePaths` | `func(required bool)` | Requires remote imports to use stable cache paths when enabled |
 | `(*ImportCache).SetReadOnly` | `func(readOnly bool)` | Prevents cache writes and downloads while allowing existing cached content to be read |
 | `(*ImportCache).ReadFile` | `func(path string) ([]byte, error)` | Reads a cache path through confined directory handles; rejects symlinks and non-regular files |
-| `ExpandIncludesWithManifest` | `func(content, baseDir string, extractTools bool) (string, []string, error)` | Expands `@include` directives in markdown body and returns included file paths |
-| `ExpandIncludesForEngines` | `func(content, baseDir string) ([]string, error)` | Returns engine names referenced via `@include` |
-| `ExpandIncludesForSafeOutputs` | `func(content, baseDir string) ([]string, error)` | Returns safe output types referenced via `@include` |
-| `ExtractBodyLevelImportPaths` | `func(content, baseDir string) []BodyLevelImport` | Scans markdown body for `{{#runtime-import}}` directives and returns them as workspace-root-relative `BodyLevelImport` entries |
+| `ExpandIncludesWithManifest` | `func(content, baseDir string, extractTools bool, caches ...*ImportCache) (string, []string, error)` | Expands `@include` directives in markdown body and returns included file paths |
+| `ExpandIncludesForEngines` | `func(content, baseDir string, caches ...*ImportCache) ([]string, error)` | Returns engine names referenced via `@include` |
+| `ExpandIncludesForSafeOutputs` | `func(content, baseDir string, caches ...*ImportCache) ([]string, error)` | Returns safe output types referenced via `@include` |
+| `ExtractBodyLevelImportPaths` | `func(content, baseDir string) ([]BodyLevelImport, error)` | Scans markdown body for `{{#runtime-import}}` directives and returns them as workspace-root-relative `BodyLevelImport` entries |
 
 Native import-cache lookups reject symlink entries and symlink parent directories,
 including dangling links. Writes publish complete files atomically without
@@ -133,6 +135,7 @@ triggers are recognized only when a registration declares an `on` list.
 |----------|-----------|-------------|
 | `ExtractMCPConfigurations` | `func(frontmatter map[string]any, serverFilter string) ([]RegistryMCPServerConfig, error)` | Extracts all MCP server configurations from frontmatter |
 | `ParseMCPConfig` | `func(toolName string, mcpSection any, toolConfig map[string]any) (RegistryMCPServerConfig, error)` | Parses a single MCP server entry |
+| `ParseMCPAuthConfig` | `func(value any, toolName string) (*types.MCPAuthConfig, error)` | Parses and validates HTTP MCP authentication fields, including direct GitHub OIDC and Azure OIDC configuration. |
 | `IsMCPType` | `func(typeStr string) bool` | Validates an MCP transport type string |
 | `IsSimpleSecretExpression` | `func(value string) bool` | Reports whether `value` is a direct `${{ secrets.NAME }}` GitHub Actions reference without additional expression operators |
 
@@ -140,7 +143,9 @@ triggers are recognized only when a registration declares an `on` list.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
+| `NormalizeScheduleExpression` | `func NormalizeScheduleExpression(input string) (string, error)` | Validates a cron or fuzzy schedule expression of at most 128 allowed characters, collapses whitespace, and returns the normalized expression without compiling it to cron. |
 | `ParseSchedule` | `func(input string) (cron, original string, err error)` | Parses natural-language or cron schedule to a cron expression |
+| `DoubleSchedule` | `func DoubleSchedule(fuzzyCron string) (string, error)` | Doubles a fuzzy schedule's interval, rounding up to the next expressible interval and dropping time, weekday, and window hints. Returns `ErrScheduleNotDoublable` when the result exceeds 12 months. |
 | `ScatterSchedule` | `func(fuzzyCron, workflowIdentifier string) (string, error)` | Deterministically scatters a daily/hourly cron to reduce thundering herd |
 | `IsDailyCron` | `func(cron string) bool` | Detects whether a cron expression runs daily |
 | `IsHourlyCron` | `func(cron string) bool` | Detects whether a cron expression runs hourly |
@@ -172,6 +177,7 @@ triggers are recognized only when a registration declares an `on` list.
 | `ComputeFrontmatterHashFromFile` | `func(filePath string, cache *ImportCache) (string, error)` | Computes a stable hash of a workflow's frontmatter (including imports) |
 | `ComputeFrontmatterHashFromParsedContent` | `func(frontmatterText, markdownBody string, parsedFrontmatter map[string]any, baseDir string, cache *ImportCache, fileReader FileReader) (string, error)` | Computes hash from already-extracted frontmatter text and markdown body |
 | `ComputeFrontmatterHashFromFileWithParsedFrontmatter` | `func(filePath string, parsedFrontmatter map[string]any, ...) (string, error)` | Computes hash from already-parsed frontmatter |
+| `ComputeRoutingFrontmatterHash` | `func(frontmatterText, markdownBody string, parsedFrontmatter map[string]any, importedFiles []string, importedDocs []RoutingHashImport, baseDir string, cache *ImportCache, fileReader FileReader) (string, error)` | Computes a routing-generation frontmatter hash excluding routing-only tier, goal, and learning settings. Associates imported content with its stable path and uses compiler-resolved frontmatter for external constants. |
 | `ComputeFrontmatterHashFromFileWithReader` | `func(filePath string, cache *ImportCache, fileReader FileReader) (string, error)` | Computes hash with a custom file reader |
 | `ComputeBodyHashFromParsedContent` | `func(markdownBody, frontmatterText, baseDir string, fileReader FileReader) (string, error)` | Computes a stable hash of a workflow's markdown body, including the bodies of all transitively imported files |
 | `ComputeBodyHashFromFile` | `func(filePath string) (string, error)` | Computes the body hash for a workflow file from disk |
@@ -246,6 +252,12 @@ Inline skills are secondary skill definitions embedded in the same markdown file
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `ActionPinSourceVersions` | `func(content []byte) map[string]string` | Collects inline version labels for SHA-pinned action references in YAML. |
+| `ExpandIncludesWithSeparatedToolsAndMCPServers` | `func(content, baseDir string, caches ...*ImportCache) (string, string, []string, error)` | Expands included tools and MCP servers independently and returns the visited files. |
+| `ExtractMarkdownBody` | `func(content string) (string, error)` | Strips frontmatter without decoding YAML after frontmatter has already been validated. |
+| `LegacyModelRoutingWarning` | `func(frontmatter map[string]any) string` | Describes the authored main-agent model-routing declaration, excluding synthesized router settings. |
+| `WithFrontmatterImports` | `func(baseDir string, cache *ImportCache) FrontmatterOption` | Creates the import context for frontmatter constant validation. |
+| `ImportCache.ResolvedLocalFiles` | `func() []string` | Returns canonical filenames resolved in local-only mode, independently of display paths and section selectors. |
+| `ImportCache.SetLocalOnlyRoot` | `func(root string)` | Enables local-only import resolution, rejecting remote dependencies and local imports outside the configured root. |
 | `ExtractSubAgentModels` | `func(body string) []SubAgentModel` | Reads model declarations from inline sub-agent frontmatter; malformed frontmatter is handled as an advisory. |
 | `ParseMCPCACertFile` | `func(config map[string]any, serverType, name string) (string, error)` | Validates and returns an optional per-server CA certificate path from MCP configuration. |
 | `ValidateMCPCACertFile` | `func(value string) error` | Validates an author-controlled CA certificate path before it is used by generated shell content. |
@@ -260,6 +272,7 @@ Inline skills are secondary skill definitions embedded in the same markdown file
 | `LegacyIncludeDirectivePattern` | `*regexp.Regexp` | Matches legacy `@import`/`@include` forms |
 | `DefaultFileReader` | `FileReader` | Default parser reader, including confined native import-cache reads |
 | `RepoConfigSchema` | `string` | Embedded JSON schema for repo-level configuration |
+| `ErrRemovedGitHubRepos` | `error` | Migration error for the removed `tools.github.repos` alias; use `tools.github.allowed-repos`. |
 
 ## Usage Examples
 
@@ -343,6 +356,10 @@ Import caching is crucial for performance and cycle detection. The `ImportCache`
 - `github.com/github/gh-aw/pkg/sliceutil` — slice helper utilities for validation and merging
 - `github.com/github/gh-aw/pkg/stringutil` — string normalization and ANSI/format helpers
 - `github.com/github/gh-aw/pkg/syncutil` — thread-safe one-shot caching (used for lazy JSON schema compilation)
+- `github.com/github/gh-aw/pkg/workflow/actionslanguageservice` — Actions expression parsing used in frontmatter and import processing
+- `github.com/github/gh-aw/pkg/ctxutil` — non-nil `context.Context` fallback for optional context options
+- `github.com/github/gh-aw/pkg/githubapi` — repository-standard go-gh REST client options
+- `github.com/github/gh-aw/pkg/validationerror` — structured validation errors exposed by parsing APIs
 
 **Test-only**:
 - `github.com/github/gh-aw/pkg/testutil` — shared test fixtures and assertion helpers used by parser package tests
@@ -370,13 +387,14 @@ This appendix is generated from the current non-test Go source files in this pac
 | Constants | 10 |
 | Variables | 7 |
 | Functions and methods | 107 |
-| Additional symbols documented in this appendix | 22 |
+| Additional symbols documented in this appendix | 23 |
 
 ### Additional types
 
 | File | Symbol | Declaration | Description |
 |------|--------|-------------|-------------|
 | `mcp.go` | `MCPRootInfo` | `type MCPRootInfo struct { URI string Name string }` | MCPRootInfo contains display metadata inferred from MCP server roots. |
+| `import_processor.go` | `EnginePrerequisites` | `type EnginePrerequisites struct { Runtimes map[string]any PreAgentSteps string }` | Prerequisites declared with an imported engine definition. `Runtimes` holds its runtime configuration and `PreAgentSteps` holds its pre-agent setup steps; `ImportsResult.EnginePrerequisites` maps engine names to these values. |
 
 ### Additional constants and variables
 
@@ -413,7 +431,7 @@ This appendix is generated from the current non-test Go source files in this pac
 
 ## Source Synchronization
 
-Reviewed against recent source updates on 2026-07-24; no additional public-contract deltas were identified beyond the sections above. Re-verified on 2026-08-14; no public-contract changes since the last review (only internal schema-suggestions refactoring landed). Re-verified on 2026-08-29; no public-contract deltas since the last review. Re-verified on 2026-09-03; no public-contract deltas since the last review. Re-verified on 2026-09-08; documented Linear toolset support and secret-expression validation. Re-verified on 2026-09-13; no public-contract changes since the last review. Re-verified on 2026-09-23; added the `ValidationError` type and `NewValidationError` constructor to the Public API section, added the exported `Error() string` methods (`*ImportCycleError`, `*FormattedParserError`, `*ValidationError`) to the export-coverage appendix, and corrected the export-coverage summary counts to match current source (26 types, 107 functions/methods, 22 additional appendix symbols). Re-verified on 2026-09-28; no public-contract deltas since the last review. Re-verified on 2026-11-10; documented `MarkdownMetadataBlock`, metadata extraction/compilation functions, and `ImportCache.SetReadOnly`. Re-verified on 2026-11-12; removed obsolete MCP API entries not defined by the package.
+Reviewed against recent source updates on 2026-07-24; no additional public-contract deltas were identified beyond the sections above. Re-verified on 2026-08-14; no public-contract changes since the last review (only internal schema-suggestions refactoring landed). Re-verified on 2026-08-29; no public-contract deltas since the last review. Re-verified on 2026-09-03; no public-contract deltas since the last review. Re-verified on 2026-09-08; documented Linear toolset support and secret-expression validation. Re-verified on 2026-09-13; no public-contract changes since the last review. Re-verified on 2026-09-23; added the `ValidationError` type and `NewValidationError` constructor to the Public API section, added the exported `Error() string` methods (`*ImportCycleError`, `*FormattedParserError`, `*ValidationError`) to the export-coverage appendix, and corrected the export-coverage summary counts to match current source (26 types, 107 functions/methods, 22 additional appendix symbols). Re-verified on 2026-09-28; no public-contract deltas since the last review. Re-verified on 2026-11-10; documented `MarkdownMetadataBlock`, metadata extraction/compilation functions, and `ImportCache.SetReadOnly`. Re-verified on 2026-11-12; removed obsolete MCP API entries not defined by the package. Re-verified on 2026-12-03; documented `EngineModelSelection` and `NormalizeScheduleExpression`. Re-verified on 2026-12-10; corrected documented signatures for `ExtractFrontmatterFromContent` and the `ExpandIncludes*` functions (variadic `caches`), `ExtractBodyLevelImportPaths` (returns `error`), and `ImportSpec` fields (`Path`, `Inputs`).
 
 ---
 

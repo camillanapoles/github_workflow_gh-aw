@@ -5,12 +5,103 @@ package workflow
 import (
 	"os"
 	"path/filepath"
-	"reflect"
 	"testing"
 
+	"github.com/github/gh-aw/pkg/workflow/feature/memory"
+	"github.com/github/gh-aw/pkg/workflow/safeoutputs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGenerateDynamicLedgerTools(t *testing.T) {
+	tests := []struct {
+		name         string
+		ledgers      []LedgerConfig
+		mapNames     []string
+		noteNames    []string
+		mapRequired  [][]string
+		noteRequired [][]string
+	}{
+		{
+			name:     "single per type",
+			ledgers:  []LedgerConfig{{Name: "note", Type: "notes"}, {Name: "cache", Type: "map"}},
+			mapNames: []string{"cache"}, noteNames: []string{"note"},
+			mapRequired:  [][]string{{"key", "value"}, {"key"}},
+			noteRequired: [][]string{{"subject", "note", "reason", "citations"}, {"note_id", "vote"}},
+		},
+		{
+			name: "multiple per type",
+			ledgers: []LedgerConfig{
+				{Name: "z-note", Type: "notes"}, {Name: "z-map", Type: "map"},
+				{Name: "events", Type: "log"}, {Name: "a-note", Type: "notes"}, {Name: "a-map", Type: "map"},
+			},
+			mapNames: []string{"a-map", "z-map"}, noteNames: []string{"a-note", "z-note"},
+			mapRequired:  [][]string{{"ledger", "key", "value"}, {"ledger", "key"}},
+			noteRequired: [][]string{{"subject", "note", "reason", "citations", "ledger"}, {"note_id", "vote", "ledger"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := &WorkflowData{
+				SafeOutputs: &SafeOutputsConfig{},
+				Tools:       &ToolsConfig{Memory: memory.Config{Ledger: &LedgerToolConfig{Ledgers: tt.ledgers}}},
+			}
+			tools, err := generateDynamicTools(new(workflowReadRecorder), data, "")
+			require.NoError(t, err)
+			require.Len(t, tools, 4)
+			for i, expected := range []struct {
+				name, description, ledgerType, operation, selectorDescription string
+				names, required                                               []string
+				properties                                                    []string
+			}{
+				{"ledger_map_put", "put a map ledger entry. Persistence follows trusted validation.", "map", "put", "Target ledger name; optional when there is only one ledger of this type, required otherwise.", tt.mapNames, tt.mapRequired[0], []string{"ledger", "temp_id", "key", "value"}},
+				{"ledger_map_delete", "delete a map ledger entry. Persistence follows trusted validation.", "map", "delete", "Target ledger name; optional when there is only one ledger of this type, required otherwise.", tt.mapNames, tt.mapRequired[1], []string{"ledger", "temp_id", "key"}},
+				{"ledger_note_add", "Add a note in a notes ledger. Persistence follows trusted validation.", "notes", "note", "Target notes ledger; optional when only one notes ledger exists, required otherwise.", tt.noteNames, tt.noteRequired[0], []string{"ledger", "temp_id", "subject", "note", "reason", "citations"}},
+				{"ledger_note_vote", "Vote on a note in a notes ledger. Persistence follows trusted validation.", "notes", "vote", "Target notes ledger; optional when only one notes ledger exists, required otherwise.", tt.noteNames, tt.noteRequired[1], []string{"ledger", "note_id", "vote", "reason"}},
+			} {
+				tool := tools[i]
+				require.Equal(t, expected.name, tool["name"])
+				require.Equal(t, expected.description, tool["description"])
+				require.Equal(t, expected.ledgerType, tool["_ledger_type"])
+				require.Equal(t, expected.operation, tool["_ledger_operation"])
+				schema := tool["inputSchema"].(map[string]any)
+				require.Equal(t, "object", schema["type"])
+				require.Equal(t, false, schema["additionalProperties"])
+				require.Equal(t, expected.required, schema["required"])
+				properties := schema["properties"].(map[string]any)
+				require.Len(t, properties, len(expected.properties))
+				for _, property := range expected.properties {
+					require.Contains(t, properties, property)
+				}
+				require.Equal(t, map[string]any{
+					"type": "string", "description": expected.selectorDescription, "enum": expected.names,
+				}, properties["ledger"])
+			}
+		})
+	}
+}
+
+func TestGenerateDynamicLedgerToolsMissingTypes(t *testing.T) {
+	tests := []struct {
+		name      string
+		config    *LedgerToolConfig
+		toolNames []string
+	}{
+		{"map only", &LedgerToolConfig{Ledgers: []LedgerConfig{{Name: "cache", Type: "map"}}}, []string{"ledger_map_put", "ledger_map_delete"}},
+		{"notes only", &LedgerToolConfig{Ledgers: []LedgerConfig{{Name: "note", Type: "notes"}}}, []string{"ledger_note_add", "ledger_note_vote"}},
+		{"no ledger config", nil, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tools, err := generateDynamicTools(new(workflowReadRecorder), &WorkflowData{SafeOutputs: &SafeOutputsConfig{}, Tools: &ToolsConfig{Memory: memory.Config{Ledger: tt.config}}}, "")
+			require.NoError(t, err)
+			require.Len(t, tools, len(tt.toolNames))
+			for i, name := range tt.toolNames {
+				require.Equal(t, name, tools[i]["name"])
+			}
+		})
+	}
+}
 
 // TestGenerateCustomJobToolDefinitionBasic tests the basic structure of a generated custom tool.
 func TestGenerateCustomJobToolDefinitionBasic(t *testing.T) {
@@ -102,8 +193,12 @@ func TestGenerateCustomJobToolDefinitionBooleanInput(t *testing.T) {
 	assert.Equal(t, "boolean", dryRunProp["type"], "boolean type should map to boolean")
 }
 
-// TestAddRepoParameterIfNeededCreatesIssueWithRepos tests that repo param is added for create_issue
-// when allowed_repos is configured.
+func addRepoParameterIfNeeded(tool map[string]any, toolName string, safeOutputs *SafeOutputsConfig) {
+	if param := safeoutputs.ComputeRepoParamForTool(toolName, safeOutputs); param != nil {
+		tool["inputSchema"].(map[string]any)["properties"].(map[string]any)["repo"] = param
+	}
+}
+
 func TestAddRepoParameterIfNeededCreatesIssueWithRepos(t *testing.T) {
 	tool := map[string]any{
 		"name": "create_issue",
@@ -257,46 +352,6 @@ func TestAddRepoParameterIfNeededClosePullRequestWithAllowedRepos(t *testing.T) 
 	assert.Contains(t, repoProp["description"].(string), "org/default-repo", "description should include default repo")
 }
 
-func TestRepoTargetAccessorsMatchHandlerMetadata(t *testing.T) {
-	accessors := getRepoTargetAccessors()
-	for _, handler := range safeOutputHandlers {
-		if !isRepoTargetHandler(handler) {
-			continue
-		}
-
-		t.Run(handler.ToolName, func(t *testing.T) {
-			config := &SafeOutputsConfig{}
-			output := reflect.ValueOf(config).Elem().FieldByName(handler.StructField)
-			require.True(t, output.IsValid(), "handler struct field must exist")
-
-			output.Set(reflect.New(output.Type().Elem()))
-			output = output.Elem()
-			output.FieldByName("AllowedRepos").Set(reflect.ValueOf([]string{handler.ToolName + "/allowed"}))
-			output.FieldByName("TargetRepoSlug").SetString(handler.ToolName + "/target")
-
-			accessor, ok := accessors[handler.ToolName]
-			require.True(t, ok, "repo target handler must have an accessor")
-			targetConfig := accessor(config)
-			require.NotNil(t, targetConfig)
-			assert.Equal(t, []string{handler.ToolName + "/allowed"}, targetConfig.allowedRepos)
-			assert.Equal(t, handler.ToolName+"/target", targetConfig.targetRepoSlug)
-		})
-	}
-}
-
-func TestParseUpdateIssuesConfigWithWildcardTargetRepo(t *testing.T) {
-	compiler := &Compiler{}
-	outputMap := map[string]any{
-		"update-issue": map[string]any{
-			"target-repo": "*",
-		},
-	}
-
-	result := compiler.parseUpdateIssuesConfig(outputMap)
-	require.NotNil(t, result, "parseUpdateIssuesConfig should return non-nil for wildcard target-repo")
-	assert.Equal(t, "*", result.TargetRepoSlug, "TargetRepoSlug should be '*'")
-}
-
 // TestGenerateDispatchWorkflowToolBasic tests basic dispatch workflow tool generation.
 func TestGenerateDispatchWorkflowToolBasic(t *testing.T) {
 	workflowInputs := map[string]any{
@@ -418,6 +473,36 @@ func TestGenerateDispatchWorkflowToolWithAllowedRefs(t *testing.T) {
 	assert.Contains(t, desc, "silencer/*", "tool description should mention allowed ref patterns")
 }
 
+func TestGenerateDispatchWorkflowToolRefAliasCollision(t *testing.T) {
+	tool := generateDispatchWorkflowTool("worker", map[string]any{
+		"ref":            map[string]any{"type": "boolean", "required": true},
+		"dispatch_ref":   map[string]any{"type": "number", "required": true},
+		"DISPATCH_REF_2": map[string]any{"type": "string"},
+	}, []string{"main"}, false)
+
+	assert.Equal(t, "dispatch-ref-3", tool["_dispatch_ref_parameter"])
+	schema := tool["inputSchema"].(map[string]any)
+	assert.Equal(t, []string{"dispatch_ref", "ref"}, schema["required"])
+	properties := schema["properties"].(map[string]any)
+	assert.Equal(t, "boolean", properties["ref"].(map[string]any)["type"])
+	assert.Equal(t, "number", properties["dispatch_ref"].(map[string]any)["type"])
+	assert.Equal(t, "string", properties["DISPATCH_REF_2"].(map[string]any)["type"])
+	assert.Equal(t, "string", properties["dispatch-ref-3"].(map[string]any)["type"])
+}
+
+func TestGenerateDispatchWorkflowToolNormalizedRefInput(t *testing.T) {
+	tool := generateDispatchWorkflowTool("worker", map[string]any{
+		"REF": map[string]any{"type": "boolean", "required": true},
+	}, []string{"main"}, false)
+
+	assert.Equal(t, "dispatch-ref", tool["_dispatch_ref_parameter"])
+	schema := tool["inputSchema"].(map[string]any)
+	assert.Equal(t, []string{"REF"}, schema["required"])
+	properties := schema["properties"].(map[string]any)
+	assert.Equal(t, "boolean", properties["REF"].(map[string]any)["type"])
+	assert.Equal(t, "string", properties["dispatch-ref"].(map[string]any)["type"])
+}
+
 // TestGenerateDispatchWorkflowToolNoRefWithoutAllowedRefs tests that no 'ref' property
 // is added when allowed-refs is not configured (nil or empty).
 func TestGenerateDispatchWorkflowToolNoRefWithoutAllowedRefs(t *testing.T) {
@@ -451,11 +536,11 @@ func TestGenerateDispatchWorkflowToolNoRefWithoutAllowedRefs(t *testing.T) {
 // close-discussion produces a required field removal for the body field.
 func TestComputeRequiredFieldRemovalsCloseDiscussion(t *testing.T) {
 	f := false
-	removals := computeRequiredFieldRemovals(&SafeOutputsConfig{
+	removals := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseDiscussions: &CloseDiscussionsConfig{
 			AllowBody: &f,
 		},
-	})
+	}).RequiredFieldRemovals
 
 	require.Contains(t, removals, "close_discussion", "expected close_discussion key")
 	assert.Equal(t, []string{"body"}, removals["close_discussion"])
@@ -466,11 +551,11 @@ func TestComputeRequiredFieldRemovalsCloseDiscussion(t *testing.T) {
 // close-issue produces a required field removal for the body field.
 func TestComputeRequiredFieldRemovalsCloseIssue(t *testing.T) {
 	f := false
-	removals := computeRequiredFieldRemovals(&SafeOutputsConfig{
+	removals := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseIssues: &CloseIssuesConfig{
 			AllowBody: &f,
 		},
-	})
+	}).RequiredFieldRemovals
 
 	require.Contains(t, removals, "close_issue", "expected close_issue key")
 	assert.Equal(t, []string{"body"}, removals["close_issue"])
@@ -481,21 +566,21 @@ func TestComputeRequiredFieldRemovalsCloseIssue(t *testing.T) {
 // does NOT produce any required field removals.
 func TestComputeRequiredFieldRemovalsAllowBodyTrue(t *testing.T) {
 	tr := true
-	removals := computeRequiredFieldRemovals(&SafeOutputsConfig{
+	removals := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseDiscussions: &CloseDiscussionsConfig{
 			AllowBody: &tr,
 		},
 		CloseIssues: &CloseIssuesConfig{
 			AllowBody: &tr,
 		},
-	})
+	}).RequiredFieldRemovals
 
 	assert.Empty(t, removals, "no removals expected when allow-body is true")
 }
 
 // TestComputeRequiredFieldRemovalsNilConfig verifies that a nil config returns empty removals.
 func TestComputeRequiredFieldRemovalsNilConfig(t *testing.T) {
-	removals := computeRequiredFieldRemovals(nil)
+	removals := safeoutputs.NewToolsMeta(nil).RequiredFieldRemovals
 	assert.Empty(t, removals)
 }
 
@@ -503,20 +588,20 @@ func TestComputeRequiredFieldRemovalsNilConfig(t *testing.T) {
 // produces removals for both.
 func TestComputeRequiredFieldRemovals_BothFalse(t *testing.T) {
 	f := false
-	removals := computeRequiredFieldRemovals(&SafeOutputsConfig{
+	removals := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseDiscussions: &CloseDiscussionsConfig{AllowBody: &f},
 		CloseIssues:      &CloseIssuesConfig{AllowBody: &f},
-	})
+	}).RequiredFieldRemovals
 
 	assert.Equal(t, []string{"body"}, removals["close_discussion"])
 	assert.Equal(t, []string{"body"}, removals["close_issue"])
 }
 
 func TestComputeRequiredFieldAdditionsRequireTemporaryID(t *testing.T) {
-	additions := computeRequiredFieldAdditions(&SafeOutputsConfig{
+	additions := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CreateIssues:       &CreateIssuesConfig{RequireTemporaryID: true},
 		CreatePullRequests: &CreatePullRequestsConfig{RequireTemporaryID: true},
-	})
+	}).RequiredFieldAdditions
 
 	require.Contains(t, additions, "create_issue")
 	require.Contains(t, additions, "create_pull_request")
@@ -525,39 +610,39 @@ func TestComputeRequiredFieldAdditionsRequireTemporaryID(t *testing.T) {
 }
 
 func TestComputeRequiredFieldAdditionsDisabledByDefault(t *testing.T) {
-	additions := computeRequiredFieldAdditions(&SafeOutputsConfig{
+	additions := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CreateIssues:       &CreateIssuesConfig{},
 		CreatePullRequests: &CreatePullRequestsConfig{},
-	})
+	}).RequiredFieldAdditions
 	assert.Empty(t, additions)
 }
 
 func TestComputeRequiredFieldAdditionsSubmitPRReviewEventRequiredWhenCommentDisallowed(t *testing.T) {
-	additions := computeRequiredFieldAdditions(&SafeOutputsConfig{
+	additions := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		SubmitPullRequestReview: &SubmitPullRequestReviewConfig{
 			AllowedEvents: []string{"APPROVE"},
 		},
-	})
+	}).RequiredFieldAdditions
 
 	assert.Equal(t, []string{"event"}, additions["submit_pull_request_review"])
 }
 
 func TestComputeRequiredFieldAdditionsSubmitPRReviewEventOptionalWhenCommentAllowed(t *testing.T) {
-	additions := computeRequiredFieldAdditions(&SafeOutputsConfig{
+	additions := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		SubmitPullRequestReview: &SubmitPullRequestReviewConfig{
 			AllowedEvents: []string{"COMMENT", "REQUEST_CHANGES"},
 		},
-	})
+	}).RequiredFieldAdditions
 
 	assert.NotContains(t, additions, "submit_pull_request_review")
 }
 
 func TestComputeRequiredFieldAdditionsIssueIntentDefaultDisabled(t *testing.T) {
-	additions := computeRequiredFieldAdditions(&SafeOutputsConfig{
+	additions := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseIssues:   &CloseIssuesConfig{},
 		AssignToUser:  &AssignToUserConfig{},
 		AssignToAgent: &AssignToAgentConfig{},
-	})
+	}).RequiredFieldAdditions
 
 	assert.NotContains(t, additions, "close_issue")
 	assert.NotContains(t, additions, "assign_to_user")
@@ -566,11 +651,11 @@ func TestComputeRequiredFieldAdditionsIssueIntentDefaultDisabled(t *testing.T) {
 
 func TestComputeRequiredFieldAdditionsIssueIntentOptIn(t *testing.T) {
 	enabled := true
-	additions := computeRequiredFieldAdditions(&SafeOutputsConfig{
+	additions := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseIssues:   &CloseIssuesConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{IssueIntent: &enabled}},
 		AssignToUser:  &AssignToUserConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{IssueIntent: &enabled}},
 		AssignToAgent: &AssignToAgentConfig{BaseSafeOutputConfig: BaseSafeOutputConfig{IssueIntent: &enabled}},
-	})
+	}).RequiredFieldAdditions
 
 	assert.Equal(t, []string{"rationale", "confidence"}, additions["close_issue"])
 	assert.Equal(t, []string{"rationale", "confidence"}, additions["assign_to_user"])
@@ -580,9 +665,9 @@ func TestComputeRequiredFieldAdditionsIssueIntentOptIn(t *testing.T) {
 // TestComputePropertyInjectionsOmittedStateReason verifies that when close-issue has no
 // state-reason configured, state_reason is injected with all three supported values.
 func TestComputePropertyInjectionsOmittedStateReason(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseIssues: &CloseIssuesConfig{},
-	})
+	}).PropertyInjections
 
 	require.Contains(t, injections, "close_issue")
 	require.Contains(t, injections["close_issue"], "state_reason")
@@ -595,11 +680,11 @@ func TestComputePropertyInjectionsOmittedStateReason(t *testing.T) {
 // TestComputePropertyInjectionsListStateReason verifies that a list state-reason injects
 // only the configured values into the state_reason enum.
 func TestComputePropertyInjectionsListStateReason(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseIssues: &CloseIssuesConfig{
 			AllowedStateReason: []string{"not_planned", "duplicate"},
 		},
-	})
+	}).PropertyInjections
 
 	require.Contains(t, injections, "close_issue")
 	prop, ok := injections["close_issue"]["state_reason"].(map[string]any)
@@ -610,44 +695,44 @@ func TestComputePropertyInjectionsListStateReason(t *testing.T) {
 // TestComputePropertyInjectionsScalarStateReason verifies that a scalar state-reason does
 // NOT inject state_reason (the agent cannot choose).
 func TestComputePropertyInjectionsScalarStateReason(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseIssues: &CloseIssuesConfig{
 			StateReason: "not_planned",
 		},
-	})
+	}).PropertyInjections
 
 	assert.NotContains(t, injections, "close_issue", "scalar state-reason should not inject state_reason into tool schema")
 }
 
 // TestComputePropertyInjectionsNilConfig verifies that nil config returns empty map.
 func TestComputePropertyInjectionsNilConfig(t *testing.T) {
-	injections := computePropertyInjections(nil)
+	injections := safeoutputs.NewToolsMeta(nil).PropertyInjections
 	assert.Empty(t, injections)
 }
 
 // TestComputePropertyInjectionsNilCloseIssues verifies that nil close issues returns empty map.
 func TestComputePropertyInjectionsNilCloseIssues(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{})
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{}).PropertyInjections
 	assert.Empty(t, injections)
 }
 
 // TestComputePropertyInjectionsNilSubmitPRReview verifies that nil submit-pull-request-review
 // does not add submit_pull_request_review property injections.
 func TestComputePropertyInjectionsNilSubmitPRReview(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		SubmitPullRequestReview: nil,
-	})
+	}).PropertyInjections
 	assert.NotContains(t, injections, "submit_pull_request_review")
 }
 
 // TestComputePropertyInjectionsAllowedEventsSubmitPRReview verifies that a configured
 // allowed-events list narrows the submit_pull_request_review event enum in the tool schema.
 func TestComputePropertyInjectionsAllowedEventsSubmitPRReview(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		SubmitPullRequestReview: &SubmitPullRequestReviewConfig{
 			AllowedEvents: []string{"COMMENT"},
 		},
-	})
+	}).PropertyInjections
 
 	require.Contains(t, injections, "submit_pull_request_review")
 	prop, ok := injections["submit_pull_request_review"]["event"].(map[string]any)
@@ -658,11 +743,11 @@ func TestComputePropertyInjectionsAllowedEventsSubmitPRReview(t *testing.T) {
 // TestComputePropertyInjectionsAllowedEventsMultipleSubmitPRReview verifies multiple allowed
 // events are all present in the narrowed enum.
 func TestComputePropertyInjectionsAllowedEventsMultipleSubmitPRReview(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		SubmitPullRequestReview: &SubmitPullRequestReviewConfig{
 			AllowedEvents: []string{"COMMENT", "REQUEST_CHANGES"},
 		},
-	})
+	}).PropertyInjections
 
 	prop, ok := injections["submit_pull_request_review"]["event"].(map[string]any)
 	require.True(t, ok, "event should be a property map")
@@ -672,89 +757,21 @@ func TestComputePropertyInjectionsAllowedEventsMultipleSubmitPRReview(t *testing
 // TestComputePropertyInjectionsNoAllowedEventsSubmitPRReview verifies that no injection
 // happens when allowed-events is not configured, so the static schema's full enum applies.
 func TestComputePropertyInjectionsNoAllowedEventsSubmitPRReview(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		SubmitPullRequestReview: &SubmitPullRequestReviewConfig{},
-	})
+	}).PropertyInjections
 
 	assert.NotContains(t, injections, "submit_pull_request_review", "no allowed-events should not inject an event enum")
-}
-
-// TestPreprocessStateReasonListSlice verifies that a []any slice is converted to allowed-state-reason.
-func TestPreprocessStateReasonListSlice(t *testing.T) {
-	configData := map[string]any{
-		"state-reason": []any{"not_planned", "duplicate"},
-	}
-	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
-	assert.True(t, result)
-	assert.NotContains(t, configData, "state-reason", "state-reason key should be removed")
-	assert.Equal(t, []string{"not_planned", "duplicate"}, configData["allowed-state-reason"])
-}
-
-// TestPreprocessStateReasonListStringSlice verifies that a []string slice is converted to allowed-state-reason.
-func TestPreprocessStateReasonListStringSlice(t *testing.T) {
-	configData := map[string]any{
-		"state-reason": []string{"completed", "not_planned"},
-	}
-	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
-	assert.True(t, result)
-	assert.NotContains(t, configData, "state-reason")
-	assert.Equal(t, []string{"completed", "not_planned"}, configData["allowed-state-reason"])
-}
-
-// TestPreprocessStateReasonListScalarNotConverted verifies that a scalar string is not touched.
-func TestPreprocessStateReasonListScalarNotConverted(t *testing.T) {
-	configData := map[string]any{
-		"state-reason": "not_planned",
-	}
-	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
-	assert.False(t, result)
-	assert.Equal(t, "not_planned", configData["state-reason"], "scalar should remain unchanged")
-	assert.NotContains(t, configData, "state-reasons")
-}
-
-// TestPreprocessStateReasonListEmptyAnySlice verifies that an empty []any leaves configData unchanged.
-// An empty list must not silently escalate to unrestricted (omitted) mode.
-func TestPreprocessStateReasonListEmptyAnySlice(t *testing.T) {
-	configData := map[string]any{
-		"state-reason": []any{},
-	}
-	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
-	assert.False(t, result, "empty []any slice should return false")
-	assert.Contains(t, configData, "state-reason", "state-reason key must be preserved")
-	assert.NotContains(t, configData, "allowed-state-reason")
-}
-
-// TestPreprocessStateReasonListEmptyStringSlice verifies that an empty []string leaves configData unchanged.
-func TestPreprocessStateReasonListEmptyStringSlice(t *testing.T) {
-	configData := map[string]any{
-		"state-reason": []string{},
-	}
-	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
-	assert.False(t, result, "empty []string slice should return false")
-	assert.Contains(t, configData, "state-reason", "state-reason key must be preserved")
-	assert.NotContains(t, configData, "allowed-state-reason")
-}
-
-// TestPreprocessStateReasonListAllNonStringElements verifies that a []any with no string elements
-// leaves configData unchanged, preventing a silent escalation to unrestricted mode.
-func TestPreprocessStateReasonListAllNonStringElements(t *testing.T) {
-	configData := map[string]any{
-		"state-reason": []any{42, true, nil},
-	}
-	result := preprocessStateReasonList(configData, configData["state-reason"], nil)
-	assert.False(t, result, "all-non-string []any should return false")
-	assert.Contains(t, configData, "state-reason", "state-reason key must be preserved")
-	assert.NotContains(t, configData, "allowed-state-reason")
 }
 
 // TestComputePropertyInjectionsFiltersInvalidStateReasons verifies that invalid values in
 // AllowedStateReason are silently dropped so only supported API values reach the tool schema.
 func TestComputePropertyInjectionsFiltersInvalidStateReasons(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseIssues: &CloseIssuesConfig{
 			AllowedStateReason: []string{"not_planned", "wontfix", "done"},
 		},
-	})
+	}).PropertyInjections
 
 	require.Contains(t, injections, "close_issue")
 	prop, ok := injections["close_issue"]["state_reason"].(map[string]any)
@@ -767,20 +784,20 @@ func TestComputePropertyInjectionsFiltersInvalidStateReasons(t *testing.T) {
 // values are invalid, computePropertyInjections falls back to the full supported set so the
 // tool schema remains functional.
 func TestComputePropertyInjectionsAllInvalidFallsBackToFullSet(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		CloseIssues: &CloseIssuesConfig{
 			AllowedStateReason: []string{"done", "wontfix"},
 		},
-	})
+	}).PropertyInjections
 
 	require.Contains(t, injections, "close_issue")
 	prop, ok := injections["close_issue"]["state_reason"].(map[string]any)
 	require.True(t, ok)
-	assert.Equal(t, closeIssueStateReasonValues, prop["enum"])
+	assert.Equal(t, safeoutputs.CloseIssueStateReasonValues, prop["enum"])
 }
 
 func TestComputePropertyInjectionsAddsDataSchemaForBodyTypes(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{
 		DataEnabled: true,
 		NormalizedDataSchema: map[string]any{
 			"type": "object",
@@ -789,9 +806,9 @@ func TestComputePropertyInjectionsAddsDataSchemaForBodyTypes(t *testing.T) {
 			},
 			"additionalProperties": false,
 		},
-	})
+	}).PropertyInjections
 
-	for _, typeName := range dataSchemaBodyTypes {
+	for _, typeName := range safeoutputs.DataSchemaBodyTypes {
 		require.Contains(t, injections, typeName)
 		prop, ok := injections[typeName]["data"].(map[string]any)
 		require.True(t, ok)
@@ -800,9 +817,9 @@ func TestComputePropertyInjectionsAddsDataSchemaForBodyTypes(t *testing.T) {
 }
 
 func TestComputePropertyInjectionsAddsGenericDataForBodyTypes(t *testing.T) {
-	injections := computePropertyInjections(&SafeOutputsConfig{DataEnabled: true})
+	injections := safeoutputs.NewToolsMeta(&SafeOutputsConfig{DataEnabled: true}).PropertyInjections
 
-	for _, typeName := range dataSchemaBodyTypes {
+	for _, typeName := range safeoutputs.DataSchemaBodyTypes {
 		require.Contains(t, injections, typeName)
 		prop, ok := injections[typeName]["data"].(map[string]any)
 		require.True(t, ok)
@@ -833,7 +850,7 @@ func TestGenerateDynamicTools_DispatchWorkflow_YAMLExtension(t *testing.T) {
 		},
 	}
 
-	tools, err := generateDynamicTools(data, markdownPath)
+	tools, err := generateDynamicTools(new(workflowReadRecorder), data, markdownPath)
 	require.NoError(t, err)
 
 	// WorkflowFiles must use .yaml, not .yml
@@ -869,7 +886,7 @@ func TestGenerateDynamicTools_CallWorkflow_YAMLExtension(t *testing.T) {
 		},
 	}
 
-	tools, err := generateDynamicTools(data, markdownPath)
+	tools, err := generateDynamicTools(new(workflowReadRecorder), data, markdownPath)
 	require.NoError(t, err)
 
 	// WorkflowFiles relative path must use .yaml, not .yml

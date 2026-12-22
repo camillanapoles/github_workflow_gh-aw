@@ -4,7 +4,8 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { execSync } from "child_process";
-import { createHandlers, hasUpdatePullRequestFields } from "./safe_outputs_handlers.cjs";
+import { createRequire } from "node:module";
+import { createHandlers, hasUpdatePullRequestFields, resolveVerifiedBaseSha } from "./safe_outputs_handlers.cjs";
 import { main as createLedgerAppendHandler, transactionPath } from "./ledger_append.cjs";
 import { validateTransactions } from "./push_ledger_changes.cjs";
 import { resolveTransportPaths } from "./resolve_transport_paths.cjs";
@@ -20,6 +21,10 @@ import {
   validateCreatePullRequestIntent,
   validatePushToPullRequestBranchIntent,
 } from "./intent_probe.cjs";
+
+const require = createRequire(import.meta.url);
+const { claimArtifactPath, withClaimExecution } = require("./work_queue_client.cjs");
+const { workerQueue } = require("./work_queue_client.test_helpers.cjs");
 
 const LARGE_CONTENT_BODY = "A".repeat(70000);
 const outputId = expect.stringMatching(/^so_[A-Za-z0-9_-]{12}$/);
@@ -83,6 +88,49 @@ describe("safe_outputs_handlers", () => {
     process.env.GH_AW_WORKFLOW_ID = "test-workflow";
 
     handlers = createHandlers(mockServer, mockAppendSafeOutput);
+  });
+
+  describe("create_issue_artifact", () => {
+    it("records the full body and a temporary issue ID in the same structured item", () => {
+      const configured = createHandlers(mockServer, mockAppendSafeOutput, { create_issue_artifact: { target: "*" } });
+      const artifact = { type: "plan", name: "Plan", body: "Implementation plan" };
+      configured.createIssueArtifactHandler({ issue_number: "aw_report", artifact });
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "create_issue_artifact", issue_number: "aw_report", artifact }));
+    });
+
+    it("rejects unsafe paths before recording an artifact", () => {
+      expect(() => handlers.createIssueArtifactHandler({ artifact: { name: "Notes", path: "../notes.md" } })).toThrow(/absolute file path/);
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+    });
+
+    it("rejects an oversized body before recording it", () => {
+      const configured = createHandlers(mockServer, mockAppendSafeOutput, { create_issue_artifact: { target: "123", max_size: 2 } });
+      expect(() => configured.createIssueArtifactHandler({ artifact: { name: "Notes", body: "éa" } })).toThrow("3 UTF-8 bytes, exceeding max-size");
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+    });
+
+    it("requires allowed types before reading files or recording artifacts, including implicit generic", () => {
+      const configured = createHandlers(mockServer, mockAppendSafeOutput, { create_issue_artifact: { target: "123", allowed_types: ["plan"] } });
+      expect(() => configured.createIssueArtifactHandler({ artifact: { name: "Notes", path: "/not-read.md" } })).toThrow(/"generic" is not permitted by allowed-types/);
+      expect(() => configured.createIssueArtifactHandler({ artifact: { name: "Notes", type: "embedded_html", body: "Notes" } })).toThrow(/"embedded_html" is not permitted by allowed-types/);
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+      configured.createIssueArtifactHandler({ artifact: { name: "Plan", type: "plan", body: "Notes" } });
+      expect(mockAppendSafeOutput).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not record a sixth artifact when the resolved max is five", () => {
+      const configured = createHandlers(mockServer, mockAppendSafeOutput, { create_issue_artifact: { target: "123", max: "5" } });
+      for (let index = 0; index < 5; index++) configured.createIssueArtifactHandler({ artifact: { name: `Notes ${index}`, body: "Notes" } });
+      expect(() => configured.createIssueArtifactHandler({ artifact: { name: "Sixth", body: "Notes" } })).toThrow(/5 of 5/);
+      expect(mockAppendSafeOutput).toHaveBeenCalledTimes(5);
+    });
+
+    it("uses the bounded agent-side maximum when a dynamic publication limit is unresolved", () => {
+      const configured = createHandlers(mockServer, mockAppendSafeOutput, { create_issue_artifact: { target: "123", max: "" } });
+      for (let index = 0; index < 5; index++) configured.createIssueArtifactHandler({ artifact: { name: `Notes ${index}`, body: "Notes" } });
+      expect(() => configured.createIssueArtifactHandler({ artifact: { name: "Sixth", body: "Notes" } })).toThrow(/5 of 5/);
+      expect(mockAppendSafeOutput).toHaveBeenCalledTimes(5);
+    });
   });
 
   describe("update_issue artifact paths", () => {
@@ -1239,7 +1287,7 @@ describe("safe_outputs_handlers", () => {
       expect(() => handlers.uploadArtifactHandler({ path: linkPath })).toThrow(expect.objectContaining({ message: expect.stringContaining("symlinks are not allowed") }));
     });
 
-    it("should not overwrite existing staged file on duplicate call", () => {
+    it("should allow an identical file to be staged more than once", () => {
       const srcFile = path.join(testWorkspaceDir, "chart.png");
       fs.writeFileSync(srcFile, "original");
 
@@ -1249,21 +1297,33 @@ describe("safe_outputs_handlers", () => {
       const stagedPath = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-artifacts", "chart.png");
       expect(fs.readFileSync(stagedPath, "utf8")).toBe("original");
 
-      // Second call with modified source should not overwrite
-      fs.writeFileSync(srcFile, "updated");
-      handlers.uploadArtifactHandler({ path: srcFile });
+      // Re-staging identical content is safe.
+      expect(() => handlers.uploadArtifactHandler({ path: srcFile })).not.toThrow();
       expect(fs.readFileSync(stagedPath, "utf8")).toBe("original");
+    });
+
+    it("should reject different files with the same basename", () => {
+      const firstFile = path.join(testWorkspaceDir, "first", "report.png");
+      const secondFile = path.join(testWorkspaceDir, "second", "report.png");
+      fs.mkdirSync(path.dirname(firstFile), { recursive: true });
+      fs.mkdirSync(path.dirname(secondFile), { recursive: true });
+      fs.writeFileSync(firstFile, "first report");
+      fs.writeFileSync(secondFile, "second report");
+
+      handlers.uploadArtifactHandler({ path: firstFile });
+
+      expect(() => handlers.uploadArtifactHandler({ path: secondFile })).toThrow(expect.objectContaining({ message: expect.stringContaining("staging name conflict for report.png") }));
     });
 
     it("should wrap staging copy failures for absolute-path files", () => {
       const srcFile = path.join(testWorkspaceDir, "copy-fail.png");
       fs.writeFileSync(srcFile, "png data");
-      const originalCopyFileSync = fs.copyFileSync;
-      const copySpy = vi.spyOn(fs, "copyFileSync").mockImplementation((source, destination, mode) => {
-        if (source === srcFile) {
+      const originalOpenSync = fs.openSync;
+      const copySpy = vi.spyOn(fs, "openSync").mockImplementation((filename, ...args) => {
+        if (String(filename).endsWith(`${path.sep}copy-fail.png`)) {
           throw new Error("disk full");
         }
-        return originalCopyFileSync.call(fs, source, destination, mode);
+        return originalOpenSync.call(fs, filename, ...args);
       });
 
       try {
@@ -1371,6 +1431,52 @@ describe("safe_outputs_handlers", () => {
       expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "upload_artifact", path: "charts" }));
     });
 
+    it("should return early when the staged directory is identical", () => {
+      const srcDir = path.join(testWorkspaceDir, "charts");
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.writeFileSync(path.join(srcDir, "chart.png"), "same chart");
+      handlers.uploadArtifactHandler({ path: srcDir });
+
+      const stageSpy = vi.spyOn(fs, "mkdtempSync");
+      expect(() => handlers.uploadArtifactHandler({ path: srcDir })).not.toThrow();
+
+      expect(stageSpy).not.toHaveBeenCalled();
+    });
+
+    it("should remove a partial directory copy so the same source can be retried", () => {
+      const srcDir = path.join(testWorkspaceDir, "retry-charts");
+      fs.mkdirSync(path.join(srcDir, "sub"), { recursive: true });
+      fs.writeFileSync(path.join(srcDir, "a.png"), "first chart");
+      const secondFile = path.join(srcDir, "sub", "b.png");
+      fs.writeFileSync(secondFile, "second chart");
+      const originalOpenSync = fs.openSync;
+      const copySpy = vi.spyOn(fs, "openSync").mockImplementation((filename, ...args) => {
+        if (String(filename).endsWith(`${path.sep}b.png`)) throw new Error("disk full");
+        return originalOpenSync.call(fs, filename, ...args);
+      });
+
+      expect(() => handlers.uploadArtifactHandler({ path: srcDir })).toThrow(/disk full/);
+      const stagedDir = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-artifacts", "retry-charts");
+      expect(fs.existsSync(stagedDir)).toBe(false);
+      copySpy.mockRestore();
+
+      expect(() => handlers.uploadArtifactHandler({ path: srcDir })).not.toThrow();
+      expect(fs.readFileSync(path.join(stagedDir, "sub", "b.png"), "utf8")).toBe("second chart");
+    });
+
+    it("should reject different directories with the same basename", () => {
+      const firstDir = path.join(testWorkspaceDir, "first", "charts");
+      const secondDir = path.join(testWorkspaceDir, "second", "charts");
+      fs.mkdirSync(firstDir, { recursive: true });
+      fs.mkdirSync(secondDir, { recursive: true });
+      fs.writeFileSync(path.join(firstDir, "first.png"), "first chart");
+      fs.writeFileSync(path.join(secondDir, "second.png"), "second chart");
+
+      handlers.uploadArtifactHandler({ path: firstDir });
+
+      expect(() => handlers.uploadArtifactHandler({ path: secondDir })).toThrow(expect.objectContaining({ message: expect.stringContaining("staging name conflict for charts") }));
+    });
+
     it("should reject absolute path outside GITHUB_WORKSPACE and staging directory", () => {
       const outsideDir = path.join(testScratchRoot, "gh-aw-outside-handler-" + Math.random().toString(36).substring(7));
       try {
@@ -1400,6 +1506,20 @@ describe("safe_outputs_handlers", () => {
       fs.writeFileSync(gitConfig, "[core]\n  repositoryformatversion = 0\n");
 
       expect(() => handlers.uploadArtifactHandler({ path: gitConfig })).toThrow(expect.objectContaining({ message: expect.stringContaining("sensitive repository metadata") }));
+    });
+
+    it("should validate nested sensitive paths before comparing an existing directory", () => {
+      const sourceDir = path.join(testWorkspaceDir, "project");
+      const sourceConfig = path.join(sourceDir, ".git", "config");
+      const stagedConfig = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-artifacts", "project", ".git", "config");
+      fs.mkdirSync(path.dirname(sourceConfig), { recursive: true });
+      fs.mkdirSync(path.dirname(stagedConfig), { recursive: true });
+      fs.writeFileSync(sourceConfig, "sensitive metadata");
+      fs.writeFileSync(stagedConfig, "sensitive metadata");
+      const open = vi.spyOn(fs, "openSync");
+
+      expect(() => handlers.uploadArtifactHandler({ path: sourceDir })).toThrow(expect.objectContaining({ message: expect.stringContaining("sensitive repository metadata") }));
+      expect(open).not.toHaveBeenCalled();
     });
 
     it("should reject absolute path under system directories like /etc", () => {
@@ -1489,7 +1609,7 @@ describe("safe_outputs_handlers", () => {
       expect(() => handlers.uploadCodeCoverageHandler({ file: srcDir, language: "Go", label: "l" })).toThrow(expect.objectContaining({ message: expect.stringContaining("must be a regular file") }));
     });
 
-    it("should not overwrite existing staged file on duplicate call", () => {
+    it("should reject a changed file without overwriting the staged file", () => {
       const coverageDir = path.join(testWorkspaceDir, "coverage");
       fs.mkdirSync(coverageDir, { recursive: true });
       const srcFile = path.join(coverageDir, "cobertura.xml");
@@ -1501,8 +1621,140 @@ describe("safe_outputs_handlers", () => {
       expect(fs.readFileSync(stagedPath, "utf8")).toBe("original");
 
       fs.writeFileSync(srcFile, "updated");
-      handlers.uploadCodeCoverageHandler({ file: srcFile, language: "Go", label: "l" });
+      expect(() => handlers.uploadCodeCoverageHandler({ file: srcFile, language: "Go", label: "l" })).toThrow(expect.objectContaining({ code: -32602, message: expect.stringContaining("staging name conflict for cobertura.xml") }));
       expect(fs.readFileSync(stagedPath, "utf8")).toBe("original");
+      expect(mockAppendSafeOutput).toHaveBeenCalledTimes(1);
+    });
+
+    it("should reject different files with the same basename and accept identical retries", () => {
+      const firstDir = path.join(testWorkspaceDir, "coverage", "a");
+      const secondDir = path.join(testWorkspaceDir, "coverage", "b");
+      fs.mkdirSync(firstDir, { recursive: true });
+      fs.mkdirSync(secondDir, { recursive: true });
+      const firstFile = path.join(firstDir, "lcov.info");
+      const secondFile = path.join(secondDir, "lcov.info");
+      fs.writeFileSync(firstFile, "first");
+      fs.writeFileSync(secondFile, "second");
+
+      handlers.uploadCodeCoverageHandler({ file: "coverage/a/lcov.info", language: "Go", label: "l" });
+      expect(() => handlers.uploadCodeCoverageHandler({ file: "coverage/b/lcov.info", language: "Go", label: "l" })).toThrow(expect.objectContaining({ code: -32602, message: expect.stringContaining("use a different file basename") }));
+      const stagedPath = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-code-coverage", "lcov.info");
+      expect(fs.readFileSync(stagedPath, "utf8")).toBe("first");
+      expect(mockAppendSafeOutput).toHaveBeenCalledTimes(1);
+
+      fs.writeFileSync(secondFile, "first");
+      const result = handlers.uploadCodeCoverageHandler({ file: "coverage/b/lcov.info", language: "Go", label: "l" });
+      expect(JSON.parse(result.content[0].text).result).toBe("success");
+      expect(mockAppendSafeOutput).toHaveBeenCalledTimes(2);
+      expect(mockAppendSafeOutput).toHaveBeenLastCalledWith(expect.objectContaining({ file: "lcov.info" }));
+    });
+
+    it("should accept retries through symlinked coverage and staging parents", () => {
+      const coverageDir = path.join(testWorkspaceDir, "coverage");
+      const sourceDir = path.join(coverageDir, "reports");
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.writeFileSync(path.join(sourceDir, "lcov.info"), "coverage");
+      fs.symlinkSync(sourceDir, path.join(coverageDir, "latest"), "dir");
+      const actualTemp = path.join(testStagingDir, "actual");
+      fs.mkdirSync(actualTemp, { recursive: true });
+      const aliasTemp = path.join(testStagingDir, "alias");
+      fs.symlinkSync(actualTemp, aliasTemp, "dir");
+      process.env.RUNNER_TEMP = aliasTemp;
+
+      handlers.uploadCodeCoverageHandler({ file: "coverage/latest/lcov.info" });
+      handlers.uploadCodeCoverageHandler({ file: "coverage/latest/lcov.info" });
+
+      expect(mockAppendSafeOutput).toHaveBeenCalledTimes(2);
+      expect(fs.readFileSync(path.join(actualTemp, "gh-aw", "safeoutputs", "upload-code-coverage", "lcov.info"), "utf8")).toBe("coverage");
+    });
+
+    it.each(["same", "different"])("should publish complete reports during overlapping %s uploads", kind => {
+      const firstFile = path.join(testWorkspaceDir, "coverage", "a", "lcov.info");
+      const secondFile = path.join(testWorkspaceDir, "coverage", "b", "lcov.info");
+      fs.mkdirSync(path.dirname(firstFile), { recursive: true });
+      fs.mkdirSync(path.dirname(secondFile), { recursive: true });
+      fs.writeFileSync(firstFile, "complete report");
+      fs.writeFileSync(secondFile, kind === "same" ? "complete report" : "");
+      const stagedPath = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-code-coverage", "lcov.info");
+      const originalFchmod = fs.fchmodSync;
+      let overlapped = false;
+      // fchmodSync runs once the first temporary copy is fully written, before it is published.
+      const copySpy = vi.spyOn(fs, "fchmodSync").mockImplementation((fd, mode) => {
+        if (!overlapped) {
+          overlapped = true;
+          handlers.uploadCodeCoverageHandler({ file: secondFile });
+          expect(fs.readFileSync(stagedPath, "utf8")).toBe(kind === "same" ? "complete report" : "");
+        }
+        return originalFchmod.call(fs, fd, mode);
+      });
+
+      try {
+        if (kind === "same") {
+          handlers.uploadCodeCoverageHandler({ file: firstFile });
+          expect(mockAppendSafeOutput).toHaveBeenCalledTimes(2);
+        } else {
+          expect(() => handlers.uploadCodeCoverageHandler({ file: firstFile })).toThrow(expect.objectContaining({ code: -32602, message: expect.stringContaining("staging name conflict") }));
+          expect(mockAppendSafeOutput).toHaveBeenCalledTimes(1);
+        }
+        expect(fs.readFileSync(stagedPath, "utf8")).toBe(kind === "same" ? "complete report" : "");
+        expect(fs.statSync(stagedPath).mode & 0o777).toBe(0o600);
+        expect(fs.readdirSync(path.dirname(stagedPath))).toEqual(["lcov.info"]);
+      } finally {
+        copySpy.mockRestore();
+      }
+    });
+
+    it.each(["copy", "chmod"])("should clean up after a failed %s and allow a retry", failure => {
+      const source = path.join(testWorkspaceDir, "coverage", "lcov.info");
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.writeFileSync(source, "complete report");
+      const stagedDir = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-code-coverage");
+      const failureSpy =
+        failure === "copy"
+          ? vi.spyOn(fs, "writeSync").mockImplementation(() => {
+              throw new Error("disk full");
+            })
+          : vi.spyOn(fs, "fchmodSync").mockImplementation(() => {
+              throw new Error("disk full");
+            });
+      try {
+        expect(() => handlers.uploadCodeCoverageHandler({ file: source })).toThrow(/disk full/);
+        expect(fs.readdirSync(stagedDir)).toEqual([]);
+        expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+      } finally {
+        failureSpy.mockRestore();
+      }
+      handlers.uploadCodeCoverageHandler({ file: source });
+      expect(fs.readFileSync(path.join(stagedDir, "lcov.info"), "utf8")).toBe("complete report");
+    });
+
+    it("should accept an identical retry while the publishing link is removed", () => {
+      const source = path.join(testWorkspaceDir, "coverage", "lcov.info");
+      fs.mkdirSync(path.dirname(source), { recursive: true });
+      fs.writeFileSync(source, "complete report");
+      const originalLink = fs.linkSync;
+      const originalRead = fs.readSync;
+      let publishingFile;
+      const readSpy = vi.spyOn(fs, "readSync").mockImplementation((...args) => {
+        if (publishingFile) {
+          fs.unlinkSync(publishingFile);
+          publishingFile = undefined;
+        }
+        return originalRead.call(fs, ...args);
+      });
+      const linkSpy = vi.spyOn(fs, "linkSync").mockImplementation((existing, destination) => {
+        originalLink.call(fs, existing, destination);
+        publishingFile = existing;
+        handlers.uploadCodeCoverageHandler({ file: source });
+      });
+      try {
+        handlers.uploadCodeCoverageHandler({ file: source });
+        expect(mockAppendSafeOutput).toHaveBeenCalledTimes(2);
+        expect(fs.readFileSync(path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-code-coverage", "lcov.info"), "utf8")).toBe("complete report");
+      } finally {
+        linkSpy.mockRestore();
+        readSpy.mockRestore();
+      }
     });
 
     it("should accept relative path already staged in upload-code-coverage staging directory", () => {
@@ -1517,6 +1769,105 @@ describe("safe_outputs_handlers", () => {
 
       const responseData = JSON.parse(result.content[0].text);
       expect(responseData.result).toBe("success");
+    });
+
+    it("should copy a nested staged report to the recorded basename", () => {
+      const stagingDir = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-code-coverage");
+      const nestedDir = path.join(stagingDir, "coverage");
+      fs.mkdirSync(nestedDir, { recursive: true });
+      const report = Buffer.from("<coverage></coverage>");
+      fs.writeFileSync(path.join(nestedDir, "cobertura.xml"), report);
+
+      const result = handlers.uploadCodeCoverageHandler({ file: "coverage/cobertura.xml", language: "Go", label: "l" });
+
+      expect(JSON.parse(result.content[0].text).result).toBe("success");
+      const [[entry]] = mockAppendSafeOutput.mock.calls;
+      expect(entry).toMatchObject({ type: "upload_code_coverage", file: "cobertura.xml" });
+      expect(fs.readFileSync(path.join(stagingDir, entry.file))).toEqual(report);
+    });
+
+    it("should reject a nested staged report if the root basename has different contents", () => {
+      const stagingDir = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-code-coverage");
+      const nestedDir = path.join(stagingDir, "coverage");
+      fs.mkdirSync(nestedDir, { recursive: true });
+      fs.writeFileSync(path.join(nestedDir, "cobertura.xml"), "<coverage id='1'/>");
+      const rootFile = path.join(stagingDir, "cobertura.xml");
+      fs.writeFileSync(rootFile, "<coverage id='2'/>");
+
+      expect(() => handlers.uploadCodeCoverageHandler({ file: "coverage/cobertura.xml", language: "Go", label: "l" })).toThrow(
+        expect.objectContaining({ code: -32602, message: expect.stringContaining("staging name conflict for cobertura.xml") })
+      );
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+      expect(fs.readFileSync(rootFile, "utf8")).toBe("<coverage id='2'/>");
+    });
+
+    it("should reuse an identical root report for a nested staged report", () => {
+      const stagingDir = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-code-coverage");
+      const nestedDir = path.join(stagingDir, "coverage");
+      const report = Buffer.from("<coverage></coverage>");
+      fs.mkdirSync(nestedDir, { recursive: true });
+      fs.writeFileSync(path.join(nestedDir, "cobertura.xml"), report);
+      const rootFile = path.join(stagingDir, "cobertura.xml");
+      fs.writeFileSync(rootFile, report);
+
+      const result = handlers.uploadCodeCoverageHandler({ file: "coverage/cobertura.xml", language: "Go", label: "l" });
+
+      expect(JSON.parse(result.content[0].text).result).toBe("success");
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "upload_code_coverage", file: "cobertura.xml" }));
+      expect(fs.readFileSync(rootFile)).toEqual(report);
+    });
+
+    it("keeps Claim coverage staging private from ordinary uploads", () => {
+      const queue = workerQueue();
+      const claimHandle = queue.assignment.claims[0].handle;
+      const stagingRoot = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-code-coverage");
+      let claimFile;
+      let claimStagingDir;
+
+      withClaimExecution({ assignment: queue.assignment, claim_handle: claimHandle }, () => {
+        claimStagingDir = claimArtifactPath(stagingRoot, claimHandle);
+        const nestedDir = path.join(claimStagingDir, "coverage");
+        fs.mkdirSync(nestedDir, { recursive: true });
+        claimFile = path.join(nestedDir, "cobertura.xml");
+        fs.writeFileSync(claimFile, "<coverage claim='1'/>");
+
+        const result = handlers.uploadCodeCoverageHandler({ file: "coverage/cobertura.xml", language: "Go", label: "claim" });
+        expect(JSON.parse(result.content[0].text).result).toBe("success");
+      });
+
+      expect(fs.readFileSync(path.join(claimStagingDir, "cobertura.xml"), "utf8")).toBe("<coverage claim='1'/>");
+      expect(fs.existsSync(path.join(stagingRoot, "cobertura.xml"))).toBe(false);
+      expect(mockAppendSafeOutput).toHaveBeenCalledTimes(1);
+
+      expect(() => handlers.uploadCodeCoverageHandler({ file: claimFile, language: "Go", label: "ordinary" })).toThrow(
+        expect.objectContaining({ code: -32602, message: expect.stringContaining("ordinary uploads cannot use Claim-scoped staging files") })
+      );
+      expect(mockAppendSafeOutput).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(path.join(stagingRoot, "cobertura.xml"))).toBe(false);
+    });
+
+    it("should reject copies on non-Linux platforms while accepting a root report", () => {
+      const stagingDir = path.join(testStagingDir, "gh-aw", "safeoutputs", "upload-code-coverage");
+      const nestedDir = path.join(stagingDir, "coverage");
+      fs.mkdirSync(nestedDir, { recursive: true });
+      fs.writeFileSync(path.join(nestedDir, "nested.xml"), "<coverage nested='1'/>");
+      const rootFile = path.join(stagingDir, "root.xml");
+      fs.writeFileSync(rootFile, "<coverage root='1'/>");
+      const platform = Object.getOwnPropertyDescriptor(process, "platform");
+      Object.defineProperty(process, "platform", { value: "darwin" });
+
+      try {
+        expect(() => handlers.uploadCodeCoverageHandler({ file: "coverage/nested.xml", language: "Go", label: "l" })).toThrow(/Copying coverage reports into staging requires Linux/);
+        expect(fs.existsSync(path.join(stagingDir, "nested.xml"))).toBe(false);
+        expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+
+        const result = handlers.uploadCodeCoverageHandler({ file: "root.xml", language: "Go", label: "l" });
+        expect(JSON.parse(result.content[0].text).result).toBe("success");
+        expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ file: "root.xml" }));
+        expect(fs.readFileSync(rootFile, "utf8")).toBe("<coverage root='1'/>");
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+      }
     });
 
     it("should resolve workspace-relative coverage path, stage file, and rewrite to basename", () => {
@@ -1592,6 +1943,15 @@ describe("safe_outputs_handlers", () => {
       expect(mockAppendSafeOutput).not.toHaveBeenCalled();
     });
 
+    it("should require explicit discussion_number when close_discussion target is '*'", () => {
+      const wildcardHandlers = createHandlers(mockServer, mockAppendSafeOutput, { close_discussion: { target: "*" } });
+      const result = wildcardHandlers.closeDiscussionHandler({ body: "Resolved." });
+
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text).error).toContain("requires discussion_number");
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+    });
+
     it("should require explicit pull_request_number when close_pull_request target is '*'", () => {
       const wildcardHandlers = createHandlers(mockServer, mockAppendSafeOutput, {
         close_pull_request: {
@@ -1645,8 +2005,8 @@ describe("safe_outputs_handlers", () => {
       }
       process.env.GITHUB_BASE_REF = "main";
       const branch = `transport-${crypto.randomUUID()}`;
-      const patchPath = getPatchPathForBranchInRepo(branch, "test-owner/test-repo");
-      const bundlePath = getBundlePathForBranchInRepo(branch, "test-owner/test-repo");
+      let patchPath = getPatchPathForBranchInRepo(branch, "test-owner/test-repo");
+      let bundlePath = getBundlePathForBranchInRepo(branch, "test-owner/test-repo");
       try {
         execSync("git init -b main && git config user.email test@example.com && git config user.name Test", { cwd: testWorkspaceDir, stdio: "pipe" });
         fs.writeFileSync(path.join(testWorkspaceDir, "file.txt"), "base\n");
@@ -1664,9 +2024,11 @@ describe("safe_outputs_handlers", () => {
         const result = await producer[handlerName]({ repo, branch, title: "Transport changes", body: "Changes", pull_request_number: 123 });
         expect(result.isError, result.content[0].text).not.toBe(true);
         const response = JSON.parse(result.content[0].text);
+        const entry = mockAppendSafeOutput.mock.calls[0][0];
+        patchPath = getPatchPathForBranchInRepo(branch, "test-owner/test-repo", entry.transport_artifact_id);
+        bundlePath = getBundlePathForBranchInRepo(branch, "test-owner/test-repo", entry.transport_artifact_id);
         expect(response.patch.path).toBe(patchPath);
         expect(response.bundle.path).toBe(bundlePath);
-        const entry = mockAppendSafeOutput.mock.calls[0][0];
         expect(resolveTransportPaths(entry, "test-owner/test-repo")).toEqual({ patchPath, bundlePath });
       } finally {
         fs.rmSync(patchPath, { force: true });
@@ -1681,6 +2043,56 @@ describe("safe_outputs_handlers", () => {
   describe("createPullRequestHandler", () => {
     beforeEach(() => {
       process.env.GITHUB_REPOSITORY = "test-owner/test-repo";
+    });
+
+    it("isolates concurrent colliding branches and repeated calls, including a rejected call", async () => {
+      const suffix = crypto.randomBytes(6).toString("hex");
+      const branches = [`Case/${suffix}`, `case-${suffix}`];
+      process.env.GITHUB_BASE_REF = "main";
+      fs.mkdirSync("/tmp/gh-aw", { recursive: true });
+      const existingFiles = new Set(fs.readdirSync("/tmp/gh-aw"));
+      try {
+        execSync("git init -b main && git config user.email test@example.com && git config user.name Test", { cwd: testWorkspaceDir, stdio: "pipe" });
+        fs.writeFileSync(path.join(testWorkspaceDir, "file.txt"), "base\n");
+        execSync("git add file.txt && git commit -m base && git update-ref refs/remotes/origin/main HEAD", { cwd: testWorkspaceDir, stdio: "pipe" });
+        for (const [index, branch] of branches.entries()) {
+          execSync(`git checkout -b ${branch} main`, { cwd: testWorkspaceDir, stdio: "pipe" });
+          fs.writeFileSync(path.join(testWorkspaceDir, "file.txt"), `change-${index}\n`);
+          execSync(`git add file.txt && git commit -m change-${index}`, { cwd: testWorkspaceDir, stdio: "pipe" });
+        }
+        const producer = createHandlers(mockServer, mockAppendSafeOutput, { create_pull_request: { base_branch: "main", patch_format: "bundle", max: 3 } });
+        const results = await Promise.all([branches[0], branches[1], branches[0]].map(branch => producer.createPullRequestHandler({ branch, title: "Transport changes", body: "Changes" })));
+        const responses = results.map(result => JSON.parse(result.content[0].text));
+        expect(responses.map(response => response.result)).toEqual(["success", "success", "success"]);
+        expect(new Set(responses.map(response => response.patch.path)).size).toBe(3);
+        expect(new Set(responses.map(response => response.bundle.path)).size).toBe(3);
+        for (const entry of mockAppendSafeOutput.mock.calls.map(call => call[0])) {
+          const paths = resolveTransportPaths(entry, "test-owner/test-repo");
+          expect(fs.readFileSync(paths.patchPath, "utf8")).toContain(entry.branch === branches[0] ? "change-0" : "change-1");
+          expect(fs.existsSync(paths.bundlePath)).toBe(true);
+        }
+        const before = responses.map(response => fs.readFileSync(response.patch.path, "utf8"));
+        await expect(producer.createPullRequestHandler({ branch: branches[0], title: "Transport changes", body: "Changes" })).rejects.toMatchObject({ message: expect.stringContaining("E002") });
+        expect(responses.map(response => fs.readFileSync(response.patch.path, "utf8"))).toEqual(before);
+        const appendLimited = vi.fn();
+        const limited = createHandlers(mockServer, appendLimited, { create_pull_request: { base_branch: "main", patch_format: "bundle", max: 1 } });
+        const concurrent = await Promise.allSettled([0, 1].map(() => limited.createPullRequestHandler({ branch: branches[0], title: "Transport changes", body: "Changes" })));
+        expect(concurrent.filter(result => result.status === "fulfilled")).toHaveLength(1);
+        expect(concurrent.filter(result => result.status === "rejected")).toHaveLength(1);
+        expect(appendLimited).toHaveBeenCalledTimes(1);
+        const winner = resolveTransportPaths(appendLimited.mock.calls[0][0], "test-owner/test-repo");
+        expect(fs.readFileSync(winner.patchPath, "utf8")).toContain("change-0");
+        expect(fs.existsSync(winner.bundlePath)).toBe(true);
+        const publishedIds = [...mockAppendSafeOutput.mock.calls, ...appendLimited.mock.calls].map(call => call[0].transport_artifact_id);
+        const files = fs.readdirSync("/tmp/gh-aw").filter(file => !existingFiles.has(file) && file.startsWith("aw-test-owner-test-repo-"));
+        expect(files).toHaveLength(8);
+        expect(files.every(file => publishedIds.some(id => file.includes(id)))).toBe(true);
+      } finally {
+        for (const file of fs.readdirSync("/tmp/gh-aw")) {
+          if (!existingFiles.has(file) && file.startsWith("aw-test-owner-test-repo-")) fs.rmSync(path.join("/tmp/gh-aw", file), { force: true });
+        }
+        delete process.env.GITHUB_BASE_REF;
+      }
     });
 
     /**
@@ -1791,6 +2203,22 @@ describe("safe_outputs_handlers", () => {
       expect(responseData.result).toBe("error");
       expect(responseData.error).toContain("requires 'temporary_id'");
       expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+    });
+
+    it("rejects pull request artifacts by default", async () => {
+      handlers = createHandlers(mockServer, mockAppendSafeOutput, { create_pull_request: { allow_empty: true } });
+      const result = await handlers.createPullRequestHandler({ branch: "feature/test-change", title: "Test PR", body: "Test description", artifacts: [{ name: "Report", content: "ok" }] });
+      expect(result.isError).toBe(true);
+      expect(JSON.parse(result.content[0].text).error).toContain("disabled by max-artifacts");
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+    });
+
+    it("queues inline pull request artifacts after opt-in", async () => {
+      handlers = createHandlers(mockServer, mockAppendSafeOutput, { create_pull_request: { allow_empty: true, max_artifacts: 1 } });
+      const artifacts = [{ name: "Report", content: "See #aw_pr1" }];
+      const result = await handlers.createPullRequestHandler({ branch: "feature/test-change", title: "Test PR", body: "Test description", temporary_id: "aw_pr1", artifacts });
+      expect(result.isError).toBeUndefined();
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "create_pull_request", artifacts }));
     });
 
     it("should accept temporary_id when required and provided", async () => {
@@ -2201,6 +2629,49 @@ describe("safe_outputs_handlers", () => {
       expect(responseData.error).toContain("does not match allowed-branches");
       expect(responseData.error).toContain("feature/*");
       expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { pattern: "*", branch: "fix-foo", allowed: true },
+      { pattern: "*", branch: "fix/foo", allowed: false },
+      { pattern: "**", branch: "fix-foo", allowed: true },
+      { pattern: "**", branch: "fix/foo", allowed: true },
+    ])("matches branch $branch against allowed-branches pattern $pattern (allowed: $allowed)", async ({ pattern, branch, allowed }) => {
+      handlers = createHandlers(mockServer, mockAppendSafeOutput, {
+        create_pull_request: { allow_empty: true, base_branch: "main", allowed_branches: [pattern] },
+      });
+
+      const result = await handlers.createPullRequestHandler({ branch, title: "Test PR", body: "Test description" });
+
+      if (allowed) {
+        expect(result.isError).toBeUndefined();
+        expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "create_pull_request", branch }));
+      } else {
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content[0].text).error).toContain("does not match allowed-branches");
+        expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+      }
+    });
+
+    it.each([
+      { branch: "fix-foo", allowed: true },
+      { branch: "fix/foo", allowed: false },
+      { branch: "signed/fix-foo", allowed: false },
+    ])("checks $branch against allowed-branches before applying branch-prefix (allowed: $allowed)", async ({ branch, allowed }) => {
+      handlers = createHandlers(mockServer, mockAppendSafeOutput, {
+        create_pull_request: { allow_empty: true, base_branch: "main", branch_prefix: "signed/", allowed_branches: ["*"] },
+      });
+
+      const result = await handlers.createPullRequestHandler({ branch, title: "Test PR", body: "Test description" });
+
+      if (allowed) {
+        expect(result.isError).toBeUndefined();
+        expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "create_pull_request", branch }));
+      } else {
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content[0].text).error).toContain("does not match allowed-branches");
+        expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+      }
     });
 
     it.each(["-", "---", " --- "])("rejects dash-only branch %s even when empty PRs are allowed", async branch => {
@@ -2623,6 +3094,38 @@ describe("safe_outputs_handlers", () => {
 
     afterEach(() => {
       delete process.env.GITHUB_REF_NAME;
+    });
+
+    it("accepts only matching trusted base evidence and rejects symlinks", () => {
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pr-base-evidence-"));
+      const sha = "a".repeat(40);
+      const eventSha = "b".repeat(40);
+      vi.stubEnv("RUNNER_TEMP", temp);
+      vi.stubEnv("GITHUB_REF", "refs/heads/not-develop");
+      vi.stubEnv("GITHUB_SHA", "c".repeat(40));
+      const baselinePath = path.join(temp, "gh-aw", "safeoutputs", "pr-base-baseline.json");
+      try {
+        fs.mkdirSync(path.dirname(baselinePath), { recursive: true });
+        fs.writeFileSync(baselinePath, JSON.stringify({ base_ref: "develop", base_sha: sha, base_repo: "test-owner/test-repo", pr_number: 123 }));
+        const issueContext = { payload: { issue: { number: 123 } } };
+        expect(resolveVerifiedBaseSha(issueContext, "test-owner/test-repo", "develop", 123)).toBe(sha);
+        expect(resolveVerifiedBaseSha(issueContext, "test-owner/test-repo", "develop", 124)).toBeUndefined();
+        expect(resolveVerifiedBaseSha(issueContext, "test-owner/test-repo", "main", 123)).toBeUndefined();
+        expect(resolveVerifiedBaseSha(issueContext, "other/repo", "develop", 123)).toBeUndefined();
+        const prContext = { payload: { pull_request: { number: 123, base: { ref: "develop", sha: eventSha, repo: { full_name: "test-owner/test-repo" } } } } };
+        expect(resolveVerifiedBaseSha(prContext, "test-owner/test-repo", "develop", 123)).toBe(eventSha);
+        fs.rmSync(baselinePath);
+        fs.symlinkSync(path.join(temp, "missing"), baselinePath);
+        expect(resolveVerifiedBaseSha(issueContext, "test-owner/test-repo", "develop", 123)).toBeUndefined();
+        vi.stubEnv("GITHUB_REF", "refs/heads/develop");
+        expect(resolveVerifiedBaseSha(issueContext, "test-owner/test-repo", "develop", 123)).toBeUndefined();
+        const boundContext = { payload: { pull_request: { number: 123, base: { ref: "develop", repo: { full_name: "test-owner/test-repo" } } } } };
+        expect(resolveVerifiedBaseSha(boundContext, "test-owner/test-repo", "develop", 123)).toBe("c".repeat(40));
+        expect(resolveVerifiedBaseSha(boundContext, "test-owner/test-repo", "develop", 124)).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(temp, { recursive: true, force: true });
+      }
     });
 
     function createSideRepoWithTrackedAndLocalCommits() {
@@ -3060,8 +3563,8 @@ describe("safe_outputs_handlers", () => {
         expect(result.isError).toBeFalsy();
         const responseData = JSON.parse(result.content[0].text);
         expect(responseData.result).toBe("success");
-        expect(path.basename(responseData.bundle.path)).toBe("aw-test-owner-test-repo-feature-test-change.bundle");
-        expect(path.basename(responseData.patch.path)).toBe("aw-test-owner-test-repo-feature-test-change.patch");
+        expect(responseData.bundle.path).toBe(getBundlePathForBranchInRepo("feature/test-change", "test-owner/test-repo"));
+        expect(responseData.patch.path).toBe(getPatchPathForBranchInRepo("feature/test-change", "test-owner/test-repo"));
 
         expect(mockAppendSafeOutput).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -3158,7 +3661,7 @@ describe("safe_outputs_handlers", () => {
       }
     });
 
-    it("uses recorded PR-head baseline when persisting fork PR branch updates", async () => {
+    it.each(["triggering", "fixed", "prefixed"])("uses recorded PR-head baseline for %s target when persisting fork PR branch updates", async target => {
       const repoDir = path.join(testWorkspaceDir, "fork-pr-repo");
       fs.mkdirSync(repoDir, { recursive: true });
       execSync("git init -b main", { cwd: repoDir, stdio: "pipe" });
@@ -3179,8 +3682,8 @@ describe("safe_outputs_handlers", () => {
 
       const originalEventName = mockContext.eventName;
       const originalPayload = mockContext.payload;
-      mockContext.eventName = "pull_request";
-      mockContext.payload = { pull_request: { number: 123 } };
+      mockContext.eventName = target === "triggering" ? "pull_request" : "workflow_dispatch";
+      mockContext.payload = target === "triggering" ? { pull_request: { number: 123 } } : { inputs: { pull_request_number: "123" } };
       process.env.GITHUB_WORKSPACE = repoDir;
       process.env.GITHUB_BASE_REF = "main";
       process.env.GITHUB_REPOSITORY = "test-owner/test-repo";
@@ -3190,10 +3693,8 @@ describe("safe_outputs_handlers", () => {
       process.env.GH_AW_PR_HEAD_BASE_SHA = prHeadSha;
       process.env.GH_AW_PR_HEAD_BASE_PR_NUMBER = "123";
       try {
-        const result = await handlers.pushToPullRequestBranchHandler({
-          branch: "feature/fork-only",
-          pull_request_number: 123,
-        });
+        const selectedHandlers = target === "triggering" ? handlers : createHandlers(mockServer, mockAppendSafeOutput, { push_to_pull_request_branch: { target: target === "fixed" ? "123" : "#123" } });
+        const result = await selectedHandlers.pushToPullRequestBranchHandler({ message: "Sample update" });
 
         expect(result.isError).toBeFalsy();
         const responseData = JSON.parse(result.content[0].text);
@@ -3324,9 +3825,11 @@ describe("safe_outputs_handlers", () => {
       process.env.GH_AW_PR_HEAD_BASE_SHA = prHeadSha;
       process.env.GH_AW_PR_HEAD_BASE_PR_NUMBER = "123";
       try {
-        const result = await handlers.pushToPullRequestBranchHandler({
+        const wildcardHandlers = createHandlers(mockServer, mockAppendSafeOutput, { push_to_pull_request_branch: { target: "*" } });
+        const result = await wildcardHandlers.pushToPullRequestBranchHandler({
           branch: "feature/fork-only",
           pull_request_number: 456,
+          repo: "test-owner/test-repo",
         });
 
         // The mismatched baseline must not be reused: with no origin/<branch> present
@@ -3357,7 +3860,7 @@ describe("safe_outputs_handlers", () => {
      * origin/<branch>..<branch> therefore contains a merge commit. With bundle
      * now the default transport, this succeeds without requiring an auto-switch.
      */
-    function createSideRepoWithMergeCommitInIncrementalRange() {
+    function createSideRepoWithMergeCommitInIncrementalRange({ keepLargeUpstream = true } = {}) {
       process.env.GITHUB_REPOSITORY = "owner/repo";
       const targetRepoDir = path.join(testWorkspaceDir, "target-repo-merge");
       fs.mkdirSync(targetRepoDir, { recursive: true });
@@ -3374,7 +3877,8 @@ describe("safe_outputs_handlers", () => {
       // Create the feature branch with one commit
       execSync("git checkout -b feature/test-change", { cwd: targetRepoDir, stdio: "pipe" });
       fs.writeFileSync(path.join(targetRepoDir, "feature.md"), "feature work\n");
-      execSync("git add feature.md", { cwd: targetRepoDir, stdio: "pipe" });
+      fs.writeFileSync(path.join(targetRepoDir, "README.md"), "PR edit\n");
+      execSync("git add feature.md README.md", { cwd: targetRepoDir, stdio: "pipe" });
       execSync("git commit -m 'feature commit'", { cwd: targetRepoDir, stdio: "pipe" });
       const featureCommit = execSync("git rev-parse HEAD", { cwd: targetRepoDir, stdio: "pipe" }).toString().trim();
 
@@ -3385,29 +3889,102 @@ describe("safe_outputs_handlers", () => {
 
       // Advance main with new commits (simulating "branch falls behind")
       execSync("git checkout main", { cwd: targetRepoDir, stdio: "pipe" });
-      fs.writeFileSync(path.join(targetRepoDir, "main-update.md"), "main moved on\n");
-      execSync("git add main-update.md", { cwd: targetRepoDir, stdio: "pipe" });
+      fs.writeFileSync(path.join(targetRepoDir, "main-update.md"), "main moved on\n".repeat(4096));
+      fs.writeFileSync(path.join(targetRepoDir, "README.md"), "upstream edit\n");
+      execSync("git add main-update.md README.md", { cwd: targetRepoDir, stdio: "pipe" });
       execSync("git commit -m 'main update'", { cwd: targetRepoDir, stdio: "pipe" });
+      if (!keepLargeUpstream) {
+        fs.writeFileSync(path.join(targetRepoDir, "main-update.md"), "small upstream change\n");
+        execSync("git commit -am 'Reduce upstream content'", { cwd: targetRepoDir, stdio: "pipe" });
+      }
+      execSync("git update-ref refs/remotes/origin/main main", { cwd: targetRepoDir, stdio: "pipe" });
 
       // Agent merges main into feature branch (creates a merge commit)
       execSync("git checkout feature/test-change", { cwd: targetRepoDir, stdio: "pipe" });
-      execSync("git merge --no-ff main -m 'Merge main into feature'", { cwd: targetRepoDir, stdio: "pipe" });
+      expect(() => execSync("git merge --no-ff main", { cwd: targetRepoDir, stdio: "pipe" })).toThrow();
+      fs.writeFileSync(path.join(targetRepoDir, "README.md"), "resolved edit\n");
+      execSync("git add README.md && git commit -m 'Resolve merge conflict'", { cwd: targetRepoDir, stdio: "pipe" });
 
       // Agent makes one more commit on top of the merge
       fs.writeFileSync(path.join(targetRepoDir, "feature.md"), "feature work updated\n");
       execSync("git add feature.md", { cwd: targetRepoDir, stdio: "pipe" });
       execSync("git commit -m 'follow-up after merge'", { cwd: targetRepoDir, stdio: "pipe" });
+      return targetRepoDir;
     }
 
+    it.each([
+      { name: "PR payload", source: "payload", base: "develop", excludesUpstream: true },
+      { name: "issue comment baseline", source: "baseline", base: "develop", excludesUpstream: true },
+      { name: "explicit configuration", source: "payload", configured: "main", base: "main", excludesUpstream: false },
+      { name: "different payload PR", source: "wrong-pr", base: "main", excludesUpstream: false },
+      { name: "different payload repository", source: "wrong-payload-repo", base: "main", excludesUpstream: false },
+      { name: "different baseline repository", source: "wrong-repo", base: "main", excludesUpstream: false },
+      { name: "different baseline PR", source: "wrong-baseline-pr", base: "main", excludesUpstream: false },
+      { name: "missing baseline SHA", source: "missing-sha", base: "develop", excludesUpstream: false },
+    ])("selects the incremental base using $name", async ({ source, configured, base, excludesUpstream }) => {
+      const cwd = createSideRepoWithMergeCommitInIncrementalRange();
+      const { _resetCache } = require("./checkout_manifest.cjs");
+      const { withGitCommandLimits } = require("./git_helpers.cjs");
+      const originalPayload = mockContext.payload;
+      const originalEventName = mockContext.eventName;
+      const baseSha = execSync("git rev-parse refs/remotes/origin/main", { cwd, encoding: "utf8" }).trim();
+      const safeoutputs = path.join(testWorkspaceDir, "runner", "gh-aw", "safeoutputs");
+      fs.mkdirSync(safeoutputs, { recursive: true });
+      fs.writeFileSync(
+        path.join(safeoutputs, "checkout-manifest.json"),
+        JSON.stringify({
+          "test-owner/test-repo": { repository: "test-owner/test-repo", path: "target-repo-merge", default_branch: "main" },
+        })
+      );
+      vi.stubEnv("RUNNER_TEMP", path.join(testWorkspaceDir, "runner"));
+      vi.stubEnv("GITHUB_BASE_REF", "main");
+      vi.stubEnv("GITHUB_REF", "refs/heads/unrelated");
+      vi.stubEnv("GH_AW_CHECKOUT_MANIFEST", path.join(safeoutputs, "checkout-manifest.json"));
+      _resetCache();
+      const evidence = { base_ref: "develop", base_sha: baseSha, base_repo: "test-owner/test-repo", pr_number: 123 };
+      if (source === "wrong-repo") evidence.base_repo = "other/repo";
+      if (source === "wrong-baseline-pr") evidence.pr_number = 124;
+      if (source === "missing-sha") delete evidence.base_sha;
+      if (["baseline", "wrong-repo", "wrong-baseline-pr", "missing-sha"].includes(source)) {
+        fs.writeFileSync(path.join(safeoutputs, "pr-base-baseline.json"), JSON.stringify(evidence));
+        mockContext.eventName = "issue_comment";
+        mockContext.payload = { issue: { number: 123 } };
+      } else {
+        mockContext.eventName = "pull_request";
+        mockContext.payload = { pull_request: { number: 123, base: { ref: "develop", sha: baseSha, repo: { full_name: source === "wrong-payload-repo" ? "other/repo" : "test-owner/test-repo" } } } };
+      }
+      try {
+        const pushConfig = { target: source === "wrong-pr" ? "124" : "triggering" };
+        if (configured) pushConfig.base_branch = configured;
+        const configuredHandlers = createHandlers(mockServer, mockAppendSafeOutput, { push_to_pull_request_branch: pushConfig });
+        const invoke = () => configuredHandlers.pushToPullRequestBranchHandler({ branch: "feature/test-change", repo: "test-owner/test-repo" });
+        const result = excludesUpstream ? await withGitCommandLimits({ maxBuffer: 8 * 1024 }, invoke) : await invoke();
+        expect(result.isError).toBeFalsy();
+        const response = JSON.parse(result.content[0].text);
+        const preview = fs.readFileSync(response.patch.path, "utf8");
+        const bundleHeader = fs.readFileSync(response.bundle.path).subarray(0, 2048).toString("utf8").split("\n\n")[0];
+        expect(mockAppendSafeOutput.mock.calls[0][0].base_branch).toBe(base);
+        expect(preview).toContain("++resolved edit");
+        expect(preview.includes("main-update.md")).toBe(!excludesUpstream);
+        expect(bundleHeader.includes(`-${baseSha} `)).toBe(excludesUpstream);
+      } finally {
+        mockContext.payload = originalPayload;
+        mockContext.eventName = originalEventName;
+        vi.unstubAllEnvs();
+        _resetCache();
+      }
+    });
+
     it("uses bundle transport by default when patch_format is not set", async () => {
-      createSideRepoWithMergeCommitInIncrementalRange();
+      const cwd = createSideRepoWithMergeCommitInIncrementalRange();
+      const { withGitCommandLimits } = require("./git_helpers.cjs");
+      const originalPayload = mockContext.payload;
+      const baseSha = execSync("git rev-parse refs/remotes/origin/main", { cwd, encoding: "utf8" }).trim();
+      mockContext.payload = { pull_request: { number: 123, base: { ref: "main", sha: baseSha, repo: { full_name: "test-owner/test-repo" } } } };
 
       process.env.GITHUB_BASE_REF = "main";
       try {
-        const result = await handlers.pushToPullRequestBranchHandler({
-          branch: "feature/test-change",
-          repo: "test-owner/test-repo",
-        });
+        const result = await withGitCommandLimits({ maxBuffer: 8 * 1024 }, () => handlers.pushToPullRequestBranchHandler({ branch: "feature/test-change", repo: "test-owner/test-repo" }));
 
         expect(result.isError).toBeFalsy();
         const responseData = JSON.parse(result.content[0].text);
@@ -3417,6 +3994,12 @@ describe("safe_outputs_handlers", () => {
         expect(responseData.patch).toBeDefined();
         expect(responseData.bundle.path).toMatch(/\.bundle$/);
         expect(responseData.patch.path).toMatch(/\.patch$/);
+        const preview = fs.readFileSync(responseData.patch.path, "utf8");
+        expect(preview).toContain("++resolved edit");
+        expect(preview).not.toContain("main-update.md");
+        execSync(`git fetch ${responseData.bundle.path} refs/heads/feature/test-change:refs/test/bundled-tip`, { cwd, stdio: "pipe" });
+        expect(execSync("git rev-parse refs/test/bundled-tip", { cwd })).toEqual(execSync("git rev-parse HEAD", { cwd }));
+        expect(execSync("git show refs/test/bundled-tip:README.md", { cwd, encoding: "utf8" })).toBe("resolved edit\n");
 
         // Default mode is already bundle, so no auto-switch message is required
         const autoSwitchCalls = mockServer.debug.mock.calls.filter(c => typeof c[0] === "string" && c[0].includes("auto-switching to bundle transport"));
@@ -3435,12 +4018,14 @@ describe("safe_outputs_handlers", () => {
         expect(typeof appended.diff_size).toBe("number");
         expect(appended.diff_size).toBeGreaterThanOrEqual(0);
       } finally {
+        mockContext.payload = originalPayload;
         delete process.env.GITHUB_BASE_REF;
       }
     });
 
     it("respects explicit patch_format: am even when incremental range contains a merge commit", async () => {
-      createSideRepoWithMergeCommitInIncrementalRange();
+      const cwd = createSideRepoWithMergeCommitInIncrementalRange({ keepLargeUpstream: false });
+      const { withGitCommandLimits } = require("./git_helpers.cjs");
 
       handlers = createHandlers(mockServer, mockAppendSafeOutput, {
         push_to_pull_request_branch: {
@@ -3450,23 +4035,45 @@ describe("safe_outputs_handlers", () => {
 
       process.env.GITHUB_BASE_REF = "main";
       try {
-        const result = await handlers.pushToPullRequestBranchHandler({
-          branch: "feature/test-change",
-          repo: "test-owner/test-repo",
-        });
+        const result = await withGitCommandLimits({ maxBuffer: 8 * 1024 }, () => handlers.pushToPullRequestBranchHandler({ branch: "feature/test-change", repo: "test-owner/test-repo" }));
 
-        // The user explicitly requested "am", so we must respect it and produce a patch
-        // even though the range contains a merge commit. (The patch may later fail to
-        // apply, but that is the user's explicit choice.)
+        // The explicit am transport must reproduce the tree without the merge topology.
         expect(result.isError).toBeFalsy();
         const responseData = JSON.parse(result.content[0].text);
         expect(responseData.result).toBe("success");
         expect(responseData.patch).toBeDefined();
         expect(responseData.bundle).toBeUndefined();
+        const expectedTree = execSync("git rev-parse HEAD^{tree}", { cwd });
+        execSync("git checkout --detach origin/feature/test-change", { cwd, stdio: "pipe" });
+        execSync(`git am --3way ${responseData.patch.path}`, { cwd, stdio: "pipe" });
+        expect(execSync("git rev-parse HEAD^{tree}", { cwd })).toEqual(expectedTree);
 
         // Auto-switch debug must NOT have fired
         const autoSwitchCalls = mockServer.debug.mock.calls.filter(c => typeof c[0] === "string" && c[0].includes("auto-switching to bundle transport"));
         expect(autoSwitchCalls).toHaveLength(0);
+      } finally {
+        delete process.env.GITHUB_BASE_REF;
+      }
+    });
+
+    it("distinguishes patch buffer overflow from zero commits", async () => {
+      const cwd = createSideRepoWithMergeCommitInIncrementalRange();
+      const { withGitCommandLimits } = require("./git_helpers.cjs");
+      const args = { branch: "feature/test-change", repo: "test-owner/test-repo" };
+      process.env.GITHUB_BASE_REF = "main";
+      try {
+        fs.writeFileSync(path.join(cwd, "feature.md"), "agent edit\n".repeat(4096));
+        execSync("git add feature.md && git commit -m 'Large agent edit'", { cwd, stdio: "pipe" });
+        const overflow = await withGitCommandLimits({ maxBuffer: 8 * 1024 }, () => handlers.pushToPullRequestBranchHandler(args));
+        expect(overflow.isError).toBe(true);
+        expect(JSON.parse(overflow.content[0].text).error).toMatch(/too large.*ENOBUFS/i);
+        expect(overflow.content[0].text).not.toContain("No commits were found");
+
+        execSync("git update-ref refs/remotes/origin/feature/test-change HEAD", { cwd });
+        const noCommits = await handlers.pushToPullRequestBranchHandler(args);
+        expect(noCommits.isError).toBe(true);
+        expect(JSON.parse(noCommits.content[0].text).details).toContain("No commits were found");
+        expect(mockAppendSafeOutput).not.toHaveBeenCalled();
       } finally {
         delete process.env.GITHUB_BASE_REF;
       }
@@ -4142,6 +4749,18 @@ describe("safe_outputs_handlers", () => {
       expect(JSON.parse(second.content[0].text).result).toBe(expected);
     });
 
+    it.each([" aw_canonical ", "invalid-id", undefined])("keeps the canonical temporary ID consistent for MCP duplicate aliases (%j)", temporary_id => {
+      const h = createHandlers(mockServer, mockAppendSafeOutput, { create_issue: { deduplicate_by_title: true } });
+      h.createIssueHandler({ title: "Weekly Audit", temporary_id });
+      h.createIssueHandler({ title: "Weekly Audit", temporary_id: "aw_duplicate" });
+      const canonical = mockAppendSafeOutput.mock.calls[0][0];
+      const duplicate = mockAppendSafeOutput.mock.calls[1][0];
+      expect(canonical.temporary_id).toMatch(/^aw_[A-Za-z0-9_]{3,12}$/);
+      expect(duplicate._duplicate_temporary_id).toBe(canonical.temporary_id);
+      expect(duplicate.temporary_id).toBe("aw_duplicate");
+      if (temporary_id === " aw_canonical ") expect(canonical.temporary_id).toBe("aw_canonical");
+    });
+
     it("should deduplicate against fallback title derived from first meaningful body line", () => {
       const h = createHandlers(mockServer, mockAppendSafeOutput, {
         create_issue: {
@@ -4149,7 +4768,7 @@ describe("safe_outputs_handlers", () => {
         },
       });
 
-      const first = h.createIssueHandler({ body: "\n\n## Incident Summary\n\nBody A details" });
+      const first = h.createIssueHandler({ body: "\n\n## Incident Summary\n\nBody A details", temporary_id: "aw_canonical" });
       const second = h.createIssueHandler({ title: "Incident Summary", body: "Body B details" });
 
       const firstResponse = JSON.parse(first.content[0].text);
@@ -4158,6 +4777,7 @@ describe("safe_outputs_handlers", () => {
       expect(secondResponse.result).toBe("duplicate_dropped");
       const droppedEntry = mockAppendSafeOutput.mock.calls[1][0];
       expect(droppedEntry._dropped_duplicate_by_title).toBe(true);
+      expect(droppedEntry._duplicate_temporary_id).toBe("aw_canonical");
     });
 
     it("should fall back to Agent Output when title and body are blank", () => {
@@ -5784,10 +6404,14 @@ describe("safe_outputs_handlers", () => {
       }
     });
 
-    it("should write entry when explicit discussion_number is provided", () => {
+    it("should reject an explicit discussion_number without discussion context", () => {
       const result = handlers.updateDiscussionHandler({ discussion_number: 7, body: "Updated body" });
-      expect(result.isError).toBeUndefined();
-      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "update_discussion", discussion_number: 7 }));
+      expect(result.isError).toBe(true);
+      const responseData = JSON.parse(result.content[0].text);
+      expect(responseData.error).toContain('"push"');
+      expect(responseData.error).toContain("update-discussion: target: '*'");
+      expect(responseData.error).toContain("discussion_number");
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
     });
 
     it("should write entry when in discussion context with no explicit number", () => {
@@ -5832,10 +6456,14 @@ describe("safe_outputs_handlers", () => {
       }
     });
 
-    it("should write entry when explicit discussion_number is provided", () => {
+    it("should reject an explicit discussion_number without discussion context", () => {
       const result = handlers.closeDiscussionHandler({ discussion_number: 2 });
-      expect(result.isError).toBeUndefined();
-      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: "close_discussion", discussion_number: 2 }));
+      expect(result.isError).toBe(true);
+      const responseData = JSON.parse(result.content[0].text);
+      expect(responseData.error).toContain('"push"');
+      expect(responseData.error).toContain("close-discussion: target: '*'");
+      expect(responseData.error).toContain("discussion_number");
+      expect(mockAppendSafeOutput).not.toHaveBeenCalled();
     });
 
     it("should write entry when in discussion context with no explicit number", () => {
@@ -5848,6 +6476,51 @@ describe("safe_outputs_handlers", () => {
       } finally {
         global.context = savedContext;
       }
+    });
+  });
+
+  describe.each([
+    ["update_discussion", "updateDiscussionHandler", { body: "Updated" }],
+    ["close_discussion", "closeDiscussionHandler", { body: "Resolved" }],
+  ])("%s target context validation", (toolName, handlerName, args) => {
+    it("rejects an explicit number with explicitly configured triggering target on schedule", () => {
+      const savedContext = global.context;
+      global.context = { ...global.context, eventName: "schedule", payload: {} };
+      try {
+        const h = createHandlers(mockServer, mockAppendSafeOutput, { [toolName]: { target: "triggering" } });
+        const result = h[handlerName]({ ...args, discussion_number: 42 });
+        expect(result.isError).toBe(true);
+        expect(JSON.parse(result.content[0].text).error).toContain('"schedule"');
+        expect(mockAppendSafeOutput).not.toHaveBeenCalled();
+      } finally {
+        global.context = savedContext;
+      }
+    });
+
+    it.each(["discussion", "discussion_comment"])("accepts an explicit number in %s context", eventName => {
+      const savedContext = global.context;
+      global.context = { ...global.context, eventName, payload: { discussion: { number: 3 } } };
+      try {
+        const result = handlers[handlerName]({ ...args, discussion_number: 42 });
+        expect(result.isError).toBeUndefined();
+        expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: toolName, discussion_number: 42 }));
+      } finally {
+        global.context = savedContext;
+      }
+    });
+
+    it("accepts a wildcard target with an explicit number without discussion context", () => {
+      const h = createHandlers(mockServer, mockAppendSafeOutput, { [toolName]: { target: "*" } });
+      const result = h[handlerName]({ ...args, discussion_number: 42 });
+      expect(result.isError).toBeUndefined();
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: toolName, discussion_number: 42 }));
+    });
+
+    it("accepts a fixed target without discussion context", () => {
+      const h = createHandlers(mockServer, mockAppendSafeOutput, { [toolName]: { target: "42" } });
+      const result = h[handlerName](args);
+      expect(result.isError).toBeUndefined();
+      expect(mockAppendSafeOutput).toHaveBeenCalledWith(expect.objectContaining({ type: toolName, ...args }));
     });
   });
 

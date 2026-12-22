@@ -3,34 +3,110 @@
 package workflow
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/modelpolicy"
+	"github.com/github/gh-aw/pkg/workflow/feature/sandbox"
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestExtractAgentSandboxConfigVersion(t *testing.T) {
-	compiler := &Compiler{}
+func testDecodeAgentSandbox(t *testing.T, agentVal any) *AgentSandboxConfig {
+	t.Helper()
+	cfg, err := sandbox.Decode(map[string]any{"agent": agentVal})
+	require.NoError(t, err)
+	return cfg.Agent
+}
 
+func testDecodeMCPGateway(t *testing.T, mcpVal any) *sandbox.MCPConfig {
+	t.Helper()
+	cfg, err := sandbox.Decode(map[string]any{"mcp": mcpVal})
+	require.NoError(t, err)
+	return cfg.MCP
+}
+
+func TestSandboxTargetAuthSchemeFrontmatterToAWFConfig(t *testing.T) {
+	for _, provider := range []string{"openai", "anthropic"} {
+		for _, tc := range []struct {
+			name       string
+			version    string
+			schemeLine string
+			wantScheme string
+			wantError  bool
+		}{
+			{name: "supported", version: "v0.29.21", schemeLine: "auth-scheme: Bearer", wantScheme: "Bearer"},
+			{name: "older version rejected", version: "v0.29.20", schemeLine: "auth-scheme: Bearer", wantScheme: "Bearer", wantError: true},
+			{name: "omitted", version: "v0.29.20"},
+		} {
+			t.Run(provider+"/"+tc.name, func(t *testing.T) {
+				frontmatterYAML := fmt.Sprintf(`sandbox:
+  agent:
+    version: %s
+    targets:
+      %s:
+        auth-header: Authorization
+        %s
+`, tc.version, provider, tc.schemeLine)
+				var frontmatter map[string]any
+				require.NoError(t, yaml.Unmarshal([]byte(frontmatterYAML), &frontmatter))
+				sandboxSlice, err := NewCompiler().resolveSandbox(frontmatter, nil)
+				require.NoError(t, err)
+				data := &WorkflowData{Sandbox: sandboxSlice}
+				require.True(t, data.Sandbox.Configured())
+				require.NotNil(t, data.Sandbox.Agent)
+				require.Contains(t, data.Sandbox.Agent.Targets, provider)
+				assert.Equal(t, tc.wantScheme, data.Sandbox.Agent.Targets[provider].AuthScheme)
+
+				err = validateTargetAuthSchemes(data)
+				if tc.wantError {
+					require.ErrorContains(t, err, "sandbox.agent.targets."+provider+".auth-scheme")
+					require.ErrorContains(t, err, "v0.29.21")
+					return
+				}
+				require.NoError(t, err)
+
+				configJSON, err := BuildAWFConfigJSON(AWFCommandConfig{Run: NewMainEngineRun(data)})
+				require.NoError(t, err)
+				var config struct {
+					APIProxy struct {
+						Targets map[string]map[string]any `json:"targets"`
+					} `json:"apiProxy"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(configJSON), &config))
+				require.Contains(t, config.APIProxy.Targets, provider)
+				target := config.APIProxy.Targets[provider]
+				assert.Equal(t, "Authorization", target["authHeader"])
+				if tc.wantScheme == "" {
+					assert.NotContains(t, target, "authScheme")
+				} else {
+					assert.Equal(t, tc.wantScheme, target["authScheme"])
+				}
+			})
+		}
+	}
+}
+
+func TestExtractAgentSandboxConfigVersion(t *testing.T) {
 	t.Run("extracts sandbox.agent.version from object format", func(t *testing.T) {
 		agentObj := map[string]any{
 			"id":      "awf",
 			"version": "v0.30.1",
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		assert.Equal(t, "v0.30.1", config.Version, "Should extract sandbox.agent.version")
 	})
 }
 
 func TestExtractMCPGatewayConfigAgentID(t *testing.T) {
-	compiler := &Compiler{}
-
-	config := compiler.extractMCPGatewayConfig(map[string]any{
+	config := testDecodeMCPGateway(t, map[string]any{
 		"container": "ghcr.io/github/gh-aw-mcpg",
 		"agent-id":  "configured-agent-id",
 	})
@@ -40,25 +116,21 @@ func TestExtractMCPGatewayConfigAgentID(t *testing.T) {
 }
 
 func TestExtractAgentSandboxConfigPlatform(t *testing.T) {
-	compiler := &Compiler{}
-
 	t.Run("extracts sandbox.agent.platform from object format", func(t *testing.T) {
 		agentObj := map[string]any{
 			"id":       "awf",
 			"platform": "ghes",
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		assert.Equal(t, "ghes", config.Platform, "Should extract sandbox.agent.platform")
 	})
 }
 
 func TestExtractAgentSandboxConfigRuntimeProfile(t *testing.T) {
-	compiler := &Compiler{}
-
 	t.Run("omitted runtime resolves to the secure docker profile", func(t *testing.T) {
-		config := compiler.extractAgentSandboxConfig(map[string]any{"id": "awf"})
+		config := testDecodeAgentSandbox(t, map[string]any{"id": "awf"})
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		assert.Equal(t, AgentRuntime(""), config.Runtime, "Runtime should stay unset when omitted")
 
@@ -70,7 +142,7 @@ func TestExtractAgentSandboxConfigRuntimeProfile(t *testing.T) {
 	})
 
 	t.Run("extracts sandbox.agent.runtime: docker-sudo-iptables", func(t *testing.T) {
-		config := compiler.extractAgentSandboxConfig(map[string]any{
+		config := testDecodeAgentSandbox(t, map[string]any{
 			"id":      "awf",
 			"runtime": string(AgentRuntimeDockerSudoIptables),
 		})
@@ -84,7 +156,7 @@ func TestExtractAgentSandboxConfigRuntimeProfile(t *testing.T) {
 	})
 
 	t.Run("removed sudo and legacy-security fields are ignored", func(t *testing.T) {
-		config := compiler.extractAgentSandboxConfig(map[string]any{
+		config := testDecodeAgentSandbox(t, map[string]any{
 			"id":              "awf",
 			"sudo":            true,
 			"legacy-security": "enable",
@@ -97,9 +169,7 @@ func TestExtractAgentSandboxConfigRuntimeProfile(t *testing.T) {
 }
 
 func TestExtractAgentSandboxConfigAllowHostPorts(t *testing.T) {
-	compiler := &Compiler{}
-
-	config := compiler.extractAgentSandboxConfig(map[string]any{
+	config := testDecodeAgentSandbox(t, map[string]any{
 		"id":               "awf",
 		"allow-host-ports": []any{8080, 9090},
 	})
@@ -109,18 +179,16 @@ func TestExtractAgentSandboxConfigAllowHostPorts(t *testing.T) {
 }
 
 func TestExtractAgentSandboxConfigModelFallback(t *testing.T) {
-	compiler := &Compiler{}
-
 	t.Run("extracts sandbox.agent.model-fallback false", func(t *testing.T) {
 		agentObj := map[string]any{
 			"id":             "awf",
 			"model-fallback": false,
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		require.NotNil(t, config.ModelFallback, "Should extract model-fallback")
-		assert.Equal(t, "false", config.ModelFallback.String(), "Should normalize false to string form")
+		assert.Equal(t, "false", *config.ModelFallback, "Should normalize false to string form")
 	})
 
 	t.Run("extracts sandbox.agent.model-fallback true", func(t *testing.T) {
@@ -129,10 +197,10 @@ func TestExtractAgentSandboxConfigModelFallback(t *testing.T) {
 			"model-fallback": true,
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		require.NotNil(t, config.ModelFallback, "Should extract model-fallback")
-		assert.Equal(t, "true", config.ModelFallback.String(), "Should normalize true to string form")
+		assert.Equal(t, "true", *config.ModelFallback, "Should normalize true to string form")
 	})
 
 	t.Run("extracts sandbox.agent.model-fallback expression", func(t *testing.T) {
@@ -142,10 +210,10 @@ func TestExtractAgentSandboxConfigModelFallback(t *testing.T) {
 			"model-fallback": expr,
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		require.NotNil(t, config.ModelFallback, "Should extract model-fallback")
-		assert.Equal(t, expr, config.ModelFallback.String(), "Should preserve expression")
+		assert.Equal(t, expr, *config.ModelFallback, "Should preserve expression")
 	})
 
 	t.Run("model-fallback is nil when absent", func(t *testing.T) {
@@ -153,7 +221,7 @@ func TestExtractAgentSandboxConfigModelFallback(t *testing.T) {
 			"id": "awf",
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		assert.Nil(t, config.ModelFallback, "ModelFallback should be nil when not configured")
 	})
@@ -164,7 +232,7 @@ func TestExtractAgentSandboxConfigModelFallback(t *testing.T) {
 			"model-fallback": "not-an-expression",
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		assert.Nil(t, config.ModelFallback, "ModelFallback should be nil for invalid strings")
 	})
@@ -175,17 +243,15 @@ func TestExtractAgentSandboxConfigModelFallback(t *testing.T) {
 			"model-fallback": map[string]any{"enabled": false},
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		assert.Nil(t, config.ModelFallback, "ModelFallback should be nil for object value")
 	})
 }
 
 func TestExtractAgentSandboxConfigTokenSteering(t *testing.T) {
-	compiler := &Compiler{}
-
 	t.Run("extracts sandbox.agent.token-steering false", func(t *testing.T) {
-		config := compiler.extractAgentSandboxConfig(map[string]any{
+		config := testDecodeAgentSandbox(t, map[string]any{
 			"id":             "awf",
 			"token-steering": false,
 		})
@@ -196,7 +262,7 @@ func TestExtractAgentSandboxConfigTokenSteering(t *testing.T) {
 	})
 
 	t.Run("token-steering is nil when absent", func(t *testing.T) {
-		config := compiler.extractAgentSandboxConfig(map[string]any{"id": "awf"})
+		config := testDecodeAgentSandbox(t, map[string]any{"id": "awf"})
 
 		require.NotNil(t, config)
 		assert.Nil(t, config.TokenSteering)
@@ -204,10 +270,8 @@ func TestExtractAgentSandboxConfigTokenSteering(t *testing.T) {
 }
 
 func TestExtractAgentSandboxConfigCACert(t *testing.T) {
-	compiler := &Compiler{}
-
 	t.Run("extracts sandbox.agent.ca-cert", func(t *testing.T) {
-		config := compiler.extractAgentSandboxConfig(map[string]any{
+		config := testDecodeAgentSandbox(t, map[string]any{
 			"id":      "awf",
 			"ca-cert": "/etc/ssl/certs/internal-ca.pem",
 		})
@@ -217,14 +281,14 @@ func TestExtractAgentSandboxConfigCACert(t *testing.T) {
 	})
 
 	t.Run("ca-cert is empty when absent", func(t *testing.T) {
-		config := compiler.extractAgentSandboxConfig(map[string]any{"id": "awf"})
+		config := testDecodeAgentSandbox(t, map[string]any{"id": "awf"})
 
 		require.NotNil(t, config)
 		assert.Empty(t, config.CACert)
 	})
 
 	t.Run("ca-cert is empty when value is not a string", func(t *testing.T) {
-		config := compiler.extractAgentSandboxConfig(map[string]any{
+		config := testDecodeAgentSandbox(t, map[string]any{
 			"id":      "awf",
 			"ca-cert": 42,
 		})
@@ -235,15 +299,13 @@ func TestExtractAgentSandboxConfigCACert(t *testing.T) {
 }
 
 func TestExtractAgentSandboxConfigMemory(t *testing.T) {
-	compiler := &Compiler{}
-
 	t.Run("extracts sandbox.agent.memory string", func(t *testing.T) {
 		agentObj := map[string]any{
 			"id":     "awf",
 			"memory": "48g",
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		assert.Equal(t, "48g", config.Memory, "Should extract sandbox.agent.memory")
 	})
@@ -253,7 +315,7 @@ func TestExtractAgentSandboxConfigMemory(t *testing.T) {
 			"id": "awf",
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		assert.Empty(t, config.Memory, "Memory should be empty when not configured")
 	})
@@ -264,7 +326,7 @@ func TestExtractAgentSandboxConfigMemory(t *testing.T) {
 			"memory": 48,
 		}
 
-		config := compiler.extractAgentSandboxConfig(agentObj)
+		config := testDecodeAgentSandbox(t, agentObj)
 		require.NotNil(t, config, "Should extract agent sandbox config")
 		assert.Empty(t, config.Memory, "Memory should be empty for non-string value")
 	})
@@ -302,6 +364,13 @@ sandbox:
 }
 
 func TestExtractDefaultAiCreditsPricingFromModels(t *testing.T) {
+	decodePricing := func(t *testing.T, frontmatter map[string]any) *AiCreditsPricingConfig {
+		t.Helper()
+		cfg := modelpolicy.Decode(modelPolicySection(frontmatter))
+		require.NoError(t, cfg.Validate())
+		return cfg.DefaultPricing
+	}
+
 	t.Run("extracts zero pricing for self-hosted BYOK model", func(t *testing.T) {
 		frontmatter := map[string]any{
 			"models": map[string]any{
@@ -312,7 +381,7 @@ func TestExtractDefaultAiCreditsPricingFromModels(t *testing.T) {
 			},
 		}
 
-		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		pricing := decodePricing(t, frontmatter)
 		require.NotNil(t, pricing, "Should extract default-ai-credits-pricing")
 		assert.InDelta(t, 0.0, pricing.Input, 1e-9, "Input should be 0")
 		assert.InDelta(t, 0.0, pricing.Output, 1e-9, "Output should be 0")
@@ -330,7 +399,7 @@ func TestExtractDefaultAiCreditsPricingFromModels(t *testing.T) {
 			},
 		}
 
-		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		pricing := decodePricing(t, frontmatter)
 		require.NotNil(t, pricing, "Should extract default-ai-credits-pricing")
 		assert.InDelta(t, 3.0, pricing.Input, 1e-9, "Input should be 3.0")
 		assert.InDelta(t, 15.0, pricing.Output, 1e-9, "Output should be 15.0")
@@ -345,14 +414,14 @@ func TestExtractDefaultAiCreditsPricingFromModels(t *testing.T) {
 			"models": map[string]any{},
 		}
 
-		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		pricing := decodePricing(t, frontmatter)
 		assert.Nil(t, pricing, "Should be nil when default-ai-credits-pricing is absent")
 	})
 
 	t.Run("default-ai-credits-pricing is nil when models is absent", func(t *testing.T) {
 		frontmatter := map[string]any{}
 
-		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		pricing := decodePricing(t, frontmatter)
 		assert.Nil(t, pricing, "Should be nil when models is absent")
 	})
 
@@ -363,7 +432,7 @@ func TestExtractDefaultAiCreditsPricingFromModels(t *testing.T) {
 			},
 		}
 
-		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		pricing := decodePricing(t, frontmatter)
 		assert.Nil(t, pricing, "Should be nil for non-object value")
 	})
 
@@ -377,7 +446,7 @@ func TestExtractDefaultAiCreditsPricingFromModels(t *testing.T) {
 			},
 		}
 
-		pricing := extractDefaultAiCreditsPricingFromModels(frontmatter)
+		pricing := decodePricing(t, frontmatter)
 		require.NotNil(t, pricing, "Should extract default-ai-credits-pricing")
 		assert.InDelta(t, 2.0, pricing.Input, 1e-9, "Input should be 2")
 		assert.InDelta(t, 10.0, pricing.Output, 1e-9, "Output should be 10")
@@ -385,6 +454,18 @@ func TestExtractDefaultAiCreditsPricingFromModels(t *testing.T) {
 }
 
 func TestResolveDefaultAiCreditsPricing(t *testing.T) {
+	resolvePricing := func(t *testing.T, frontmatter map[string]any, imported map[string]any) *AiCreditsPricingConfig {
+		t.Helper()
+		mainCfg := modelpolicy.Decode(modelPolicySection(frontmatter))
+		require.NoError(t, mainCfg.Validate())
+		impCfg := modelpolicy.DecodeImport(modelPolicySection(map[string]any{
+			"models": map[string]any{"default-ai-credits-pricing": imported},
+		}), "import.md")
+		resolved, _, err := modelpolicy.Resolve(mainCfg, []modelpolicy.ImportEntry{{Path: "import.md", Config: impCfg}}, modelpolicy.ResolveOptions{})
+		require.NoError(t, err)
+		return resolved.DefaultPricing
+	}
+
 	t.Run("falls back to imported default pricing when main is absent", func(t *testing.T) {
 		frontmatter := map[string]any{}
 		imported := map[string]any{
@@ -392,7 +473,7 @@ func TestResolveDefaultAiCreditsPricing(t *testing.T) {
 			"output": 25.0,
 		}
 
-		pricing := resolveDefaultAiCreditsPricing(frontmatter, imported)
+		pricing := resolvePricing(t, frontmatter, imported)
 		require.NotNil(t, pricing)
 		assert.InDelta(t, 5.0, pricing.Input, 1e-9)
 		assert.InDelta(t, 25.0, pricing.Output, 1e-9)
@@ -412,7 +493,7 @@ func TestResolveDefaultAiCreditsPricing(t *testing.T) {
 			"output": 25.0,
 		}
 
-		pricing := resolveDefaultAiCreditsPricing(frontmatter, imported)
+		pricing := resolvePricing(t, frontmatter, imported)
 		require.NotNil(t, pricing)
 		assert.InDelta(t, 1.0, pricing.Input, 1e-9)
 		assert.InDelta(t, 2.0, pricing.Output, 1e-9)
@@ -422,14 +503,12 @@ func TestResolveDefaultAiCreditsPricing(t *testing.T) {
 // TestExtractMCPGatewayConfigPayloadFields tests extraction of payload-related fields
 // from MCP gateway frontmatter configuration
 func TestExtractMCPGatewayConfigPayloadFields(t *testing.T) {
-	compiler := &Compiler{}
-
 	t.Run("extracts payloadDir using camelCase key", func(t *testing.T) {
 		mcpObj := map[string]any{
 			"container":  "ghcr.io/github/gh-aw-mcpg",
 			"payloadDir": "/custom/payloads",
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, "/custom/payloads", config.PayloadDir, "Should extract payloadDir")
 	})
@@ -439,7 +518,7 @@ func TestExtractMCPGatewayConfigPayloadFields(t *testing.T) {
 			"container":   "ghcr.io/github/gh-aw-mcpg",
 			"payload-dir": "/custom/payloads",
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, "/custom/payloads", config.PayloadDir, "Should extract payload-dir")
 	})
@@ -449,7 +528,7 @@ func TestExtractMCPGatewayConfigPayloadFields(t *testing.T) {
 			"container":         "ghcr.io/github/gh-aw-mcpg",
 			"payloadPathPrefix": "/workspace/payloads",
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, "/workspace/payloads", config.PayloadPathPrefix, "Should extract payloadPathPrefix")
 	})
@@ -459,7 +538,7 @@ func TestExtractMCPGatewayConfigPayloadFields(t *testing.T) {
 			"container":           "ghcr.io/github/gh-aw-mcpg",
 			"payload-path-prefix": "/workspace/payloads",
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, "/workspace/payloads", config.PayloadPathPrefix, "Should extract payload-path-prefix")
 	})
@@ -469,7 +548,7 @@ func TestExtractMCPGatewayConfigPayloadFields(t *testing.T) {
 			"container":            "ghcr.io/github/gh-aw-mcpg",
 			"payloadSizeThreshold": 65536,
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, 65536, config.PayloadSizeThreshold, "Should extract payloadSizeThreshold")
 	})
@@ -479,7 +558,7 @@ func TestExtractMCPGatewayConfigPayloadFields(t *testing.T) {
 			"container":              "ghcr.io/github/gh-aw-mcpg",
 			"payload-size-threshold": 65536,
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, 65536, config.PayloadSizeThreshold, "Should extract payload-size-threshold")
 	})
@@ -489,7 +568,7 @@ func TestExtractMCPGatewayConfigPayloadFields(t *testing.T) {
 			"container":            "ghcr.io/github/gh-aw-mcpg",
 			"payloadSizeThreshold": float64(65536),
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, 65536, config.PayloadSizeThreshold, "Should extract payloadSizeThreshold from float64")
 	})
@@ -501,7 +580,7 @@ func TestExtractMCPGatewayConfigPayloadFields(t *testing.T) {
 			"payloadPathPrefix":    "/workspace/payloads",
 			"payloadSizeThreshold": 1048576,
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, "/custom/payloads", config.PayloadDir, "Should extract payloadDir")
 		assert.Equal(t, "/workspace/payloads", config.PayloadPathPrefix, "Should extract payloadPathPrefix")
@@ -512,7 +591,7 @@ func TestExtractMCPGatewayConfigPayloadFields(t *testing.T) {
 		mcpObj := map[string]any{
 			"container": "ghcr.io/github/gh-aw-mcpg",
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Empty(t, config.PayloadDir, "PayloadDir should be empty when not specified")
 		assert.Empty(t, config.PayloadPathPrefix, "PayloadPathPrefix should be empty when not specified")
@@ -522,14 +601,12 @@ func TestExtractMCPGatewayConfigPayloadFields(t *testing.T) {
 
 // TestExtractMCPGatewayConfigTrustedBots tests extraction of trustedBots from MCP gateway frontmatter
 func TestExtractMCPGatewayConfigTrustedBots(t *testing.T) {
-	compiler := &Compiler{}
-
 	t.Run("does not extract gateway JSON camelCase key", func(t *testing.T) {
 		mcpObj := map[string]any{
 			"container":   "ghcr.io/github/gh-aw-mcpg",
 			"trustedBots": []any{"github-actions[bot]", "copilot-swe-agent[bot]"},
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Nil(t, config.TrustedBots, "trustedBots is not a frontmatter field")
 	})
@@ -539,7 +616,7 @@ func TestExtractMCPGatewayConfigTrustedBots(t *testing.T) {
 			"container":    "ghcr.io/github/gh-aw-mcpg",
 			"trusted-bots": []any{"github-actions[bot]", "copilot-swe-agent[bot]", "my-bot"},
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, []string{"github-actions[bot]", "copilot-swe-agent[bot]", "my-bot"}, config.TrustedBots, "Should extract trusted-bots")
 	})
@@ -548,7 +625,7 @@ func TestExtractMCPGatewayConfigTrustedBots(t *testing.T) {
 		mcpObj := map[string]any{
 			"container": "ghcr.io/github/gh-aw-mcpg",
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Nil(t, config.TrustedBots, "TrustedBots should be nil when not specified")
 	})
@@ -556,14 +633,12 @@ func TestExtractMCPGatewayConfigTrustedBots(t *testing.T) {
 
 // TestExtractMCPGatewayConfigKeepaliveInterval tests extraction of keepalive-interval from MCP gateway frontmatter
 func TestExtractMCPGatewayConfigKeepaliveInterval(t *testing.T) {
-	compiler := &Compiler{}
-
 	t.Run("extracts keepaliveInterval using camelCase key", func(t *testing.T) {
 		mcpObj := map[string]any{
 			"container":         "ghcr.io/github/gh-aw-mcpg",
 			"keepaliveInterval": 300,
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, 300, config.KeepaliveInterval, "Should extract keepaliveInterval")
 	})
@@ -573,7 +648,7 @@ func TestExtractMCPGatewayConfigKeepaliveInterval(t *testing.T) {
 			"container":          "ghcr.io/github/gh-aw-mcpg",
 			"keepalive-interval": 600,
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, 600, config.KeepaliveInterval, "Should extract keepalive-interval")
 	})
@@ -583,7 +658,7 @@ func TestExtractMCPGatewayConfigKeepaliveInterval(t *testing.T) {
 			"container":         "ghcr.io/github/gh-aw-mcpg",
 			"keepaliveInterval": -1,
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, -1, config.KeepaliveInterval, "Should extract -1 as keepalive disabled sentinel")
 	})
@@ -592,7 +667,7 @@ func TestExtractMCPGatewayConfigKeepaliveInterval(t *testing.T) {
 		mcpObj := map[string]any{
 			"container": "ghcr.io/github/gh-aw-mcpg",
 		}
-		config := compiler.extractMCPGatewayConfig(mcpObj)
+		config := testDecodeMCPGateway(t, mcpObj)
 		require.NotNil(t, config, "Should extract MCP gateway config")
 		assert.Equal(t, 0, config.KeepaliveInterval, "KeepaliveInterval should be 0 when not specified")
 	})

@@ -11,6 +11,7 @@ import (
 	"github.com/github/gh-aw/pkg/constants"
 	"github.com/github/gh-aw/pkg/stringutil"
 	"github.com/github/gh-aw/pkg/testutil"
+	"github.com/github/gh-aw/pkg/workflow/feature/commands"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -279,9 +280,10 @@ engine: copilot
 	assert.Contains(t, activationJobSection, "discussions: write", "activation job should include discussions: write for discussion status comments")
 	assert.NotContains(t, activationJobSection, "issues: write", "activation job should not include issues: write when status-comment.issues is false and reactions are disabled")
 	assert.NotContains(t, activationJobSection, "pull-requests: write", "activation job should not include pull-requests: write when status-comment.issues is false and reactions are disabled")
-	assert.Contains(t, activationJobSection, "github.event_name == 'discussion'", "status comment condition should include discussion events when status-comment.issues is false")
-	assert.NotContains(t, activationJobSection, "github.event_name == 'issues'", "status comment condition should not include issue events when status-comment.issues is false")
-	assert.NotContains(t, activationJobSection, "github.event_name == 'issue_comment'", "status comment condition should not include issue_comment events when status-comment.issues is false")
+	statusCommentStep := extractWorkflowStepByName(t, activationJobSection, "Add comment with workflow run link")
+	assert.Contains(t, statusCommentStep, "github.event_name == 'discussion'", "status comment condition should include discussion events when status-comment.issues is false")
+	assert.NotContains(t, statusCommentStep, "github.event_name == 'issues'", "status comment condition should not include issue events when status-comment.issues is false")
+	assert.NotContains(t, statusCommentStep, "github.event_name == 'issue_comment'", "status comment condition should not include issue_comment events when status-comment.issues is false")
 }
 
 func TestAddActivationInteractionPermissionsMapFallbackRespectsStatusCommentIssuesToggle(t *testing.T) {
@@ -473,9 +475,15 @@ engine: copilot
 func TestActivationPermissionsCentralizedSlashCommandText(t *testing.T) {
 	perms := map[PermissionScope]PermissionLevel{PermissionIssues: PermissionWrite}
 	ctx := &activationJobBuildContext{data: &WorkflowData{
-		CommandCentralized: true,
-		NeedsTextOutput:    true,
-		CommandEvents:      []string{"issue_comment", "pull_request_comment", "pull_request_review_comment", "discussion_comment"},
+		NeedsTextOutput: true,
+		Triggers: TriggerSummary{
+			Commands: commands.Config{
+				Slash: commands.SlashConfig{
+					Centralized: true,
+					Events:      []string{"issue_comment", "pull_request_comment", "pull_request_review_comment", "discussion_comment"},
+				},
+			},
+		},
 	}}
 	NewCompiler().addCentralizedCommandActivationPermissions(perms, ctx)
 	assert.Equal(t, PermissionWrite, perms[PermissionIssues])
@@ -517,9 +525,15 @@ ${{ steps.sanitized.outputs.text }}
 func TestActivationPermissionsCentralizedPullRequestComment(t *testing.T) {
 	perms := make(map[PermissionScope]PermissionLevel)
 	ctx := &activationJobBuildContext{data: &WorkflowData{
-		CommandCentralized: true,
-		NeedsTextOutput:    true,
-		CommandEvents:      []string{"pull_request_comment"},
+		NeedsTextOutput: true,
+		Triggers: TriggerSummary{
+			Commands: commands.Config{
+				Slash: commands.SlashConfig{
+					Centralized: true,
+					Events:      []string{"pull_request_comment"},
+				},
+			},
+		},
 	}}
 
 	NewCompiler().addCentralizedCommandActivationPermissions(perms, ctx)

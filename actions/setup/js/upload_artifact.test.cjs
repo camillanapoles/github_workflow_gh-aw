@@ -10,6 +10,7 @@ import { VERSION } from "./safe_output_authorization.cjs";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const { withSafeOutputInvocation } = createRequire(import.meta.url)("./safe_output_execution.cjs");
+const { copyFileExclusive, directoriesHaveSameContents } = createRequire(import.meta.url)("./staging_conflicts.cjs");
 
 const TEST_ROOT = path.join(fs.realpathSync(process.cwd()), `.gh-aw-upload-artifact-${process.pid}`);
 const STAGING_DIR = path.join(TEST_ROOT, "gh-aw", "safeoutputs", "upload-artifacts") + path.sep;
@@ -413,6 +414,16 @@ describe("upload_artifact.cjs", () => {
       expect(mockCore.setOutput).toHaveBeenCalledWith("slot_0_file_count", "2");
     });
 
+    it("lets a whole **/ filter segment match zero directories", async () => {
+      writeStaging("reports/summary.json", "{}");
+      writeStaging("reports/daily/summary.json", "{}");
+
+      await runHandler(buildConfig(), [{ type: "upload_artifact", filters: { include: ["reports/**/*.json"] } }]);
+
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+      expect(mockCore.setOutput).toHaveBeenCalledWith("slot_0_file_count", "2");
+    });
+
     it("handles no-files with if-no-files=ignore", async () => {
       await runHandler(buildConfig({ "default-if-no-files": "ignore" }), [{ type: "upload_artifact", filters: { include: ["nonexistent/**"] } }]);
 
@@ -454,6 +465,16 @@ describe("upload_artifact.cjs", () => {
       const [, files] = mockArtifactClient.uploadArtifact.mock.calls[0];
       expect(files).toHaveLength(1);
       expect(mockCore.setOutput).toHaveBeenCalledWith("slot_0_file_count", "1");
+    });
+
+    it("keeps requiring a directory for a whole **/ allowed-paths segment", async () => {
+      writeStaging("chart.png");
+      writeStaging("charts/chart.png");
+
+      await runHandler(buildConfig({ "allowed-paths": ["**/*.png"] }), [{ type: "upload_artifact", filters: { include: ["**/*.png"] } }]);
+
+      expect(mockCore.setFailed).not.toHaveBeenCalled();
+      expect(mockArtifactClient.uploadArtifact.mock.calls[0][1]).toEqual([path.join(STAGING_DIR, "charts/chart.png")]);
     });
   });
 
@@ -801,18 +822,202 @@ describe("upload_artifact.cjs", () => {
       expect(content).toBe("staged version");
     });
 
-    it("does not overwrite pre-staged file when auto-copying from absolute path", async () => {
+    it("rejects a conflicting pre-staged file when auto-copying from absolute path", async () => {
       writeStaging("data.json", "original staged");
       writeWorkspace("data.json", "workspace version");
       const absFile = path.join(WORKSPACE_DIR, "data.json");
 
       const results = await runHandler(buildConfig(), [{ type: "upload_artifact", path: absFile }]);
 
-      expect(results[0].success).toBe(true);
-      // The pre-staged file must not be overwritten.
+      expect(results[0].success).toBe(false);
+      expect(results[0].error).toContain("staging name conflict for data.json");
       const content = fs.readFileSync(path.join(STAGING_DIR, "data.json"), "utf8");
       expect(content).toBe("original staged");
-      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("already exists in staging"));
+      expect(mockArtifactClient.uploadArtifact).not.toHaveBeenCalled();
+    });
+
+    it("accepts identical pre-staged content when auto-copying from absolute path", async () => {
+      writeStaging("data.json", "same content");
+      writeWorkspace("data.json", "same content");
+
+      const results = await runHandler(buildConfig(), [{ type: "upload_artifact", path: path.join(WORKSPACE_DIR, "data.json") }]);
+
+      expect(results[0].success).toBe(true);
+      expect(mockArtifactClient.uploadArtifact).toHaveBeenCalledOnce();
+    });
+
+    it("rejects directory basename collisions with different contents", async () => {
+      writeStaging("output/staged.txt", "staged content");
+      writeWorkspace("output/workspace.txt", "workspace content");
+
+      const results = await runHandler(buildConfig(), [{ type: "upload_artifact", path: path.join(WORKSPACE_DIR, "output") }]);
+
+      expect(results[0].success).toBe(false);
+      expect(results[0].error).toContain("staging name conflict for output");
+      expect(fs.existsSync(path.join(STAGING_DIR, "output/workspace.txt"))).toBe(false);
+      expect(mockArtifactClient.uploadArtifact).not.toHaveBeenCalled();
+    });
+
+    it("rejects a directory that collides with a staged file", async () => {
+      writeStaging("output", "existing file");
+      writeWorkspace("output/report.txt", "new directory content");
+
+      const results = await runHandler(buildConfig(), [{ type: "upload_artifact", path: path.join(WORKSPACE_DIR, "output") }]);
+
+      expect(results[0].success).toBe(false);
+      expect(results[0].error).toContain("staging name conflict for output");
+      expect(fs.readFileSync(path.join(STAGING_DIR, "output"), "utf8")).toBe("existing file");
+    });
+
+    it("does not recopy an identical staged directory", async () => {
+      writeWorkspace("output/report.txt", "same content");
+      const sourceDir = path.join(WORKSPACE_DIR, "output");
+      const firstResult = await runHandler(buildConfig(), [{ type: "upload_artifact", path: sourceDir }]);
+      expect(firstResult[0].success).toBe(true);
+
+      const copySpy = vi.spyOn(fs, "copyFileSync");
+      const secondResult = await runHandler(buildConfig(), [{ type: "upload_artifact", path: sourceDir }]);
+
+      expect(secondResult[0].success).toBe(true);
+      expect(copySpy).not.toHaveBeenCalled();
+      expect(mockCore.info).toHaveBeenCalledWith(expect.stringContaining("(0 file(s))"));
+    });
+
+    it("removes a partial directory copy so the same source can be retried", async () => {
+      writeWorkspace("retry-output/a.txt", "first file");
+      writeWorkspace("retry-output/sub/b.txt", "second file");
+      const sourceDir = path.join(WORKSPACE_DIR, "retry-output");
+      const originalOpen = fs.openSync;
+      const copySpy = vi.spyOn(fs, "openSync").mockImplementation((filename, ...args) => {
+        if (String(filename).endsWith(`${path.sep}b.txt`)) throw new Error("disk full");
+        return originalOpen(filename, ...args);
+      });
+
+      const failedResult = await runHandler(buildConfig(), [{ type: "upload_artifact", path: sourceDir }]);
+
+      expect(failedResult[0].success).toBe(false);
+      expect(fs.existsSync(path.join(STAGING_DIR, "retry-output"))).toBe(false);
+      copySpy.mockRestore();
+
+      const retryResult = await runHandler(buildConfig(), [{ type: "upload_artifact", path: sourceDir }]);
+
+      expect(retryResult[0].success).toBe(true);
+      expect(fs.readFileSync(path.join(STAGING_DIR, "retry-output", "sub", "b.txt"), "utf8")).toBe("second file");
+    });
+
+    it.skipIf(process.platform !== "linux")("does not read through a parent replaced by a symlink during comparison", () => {
+      const sourceParent = path.join(TEST_ROOT, "pinned-source-parent");
+      const sourceDir = path.join(sourceParent, "source");
+      const replacementDir = path.join(TEST_ROOT, "replacement", "source");
+      const destDir = path.join(TEST_ROOT, "destination");
+      const originalParent = `${sourceParent}-original`;
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.mkdirSync(replacementDir, { recursive: true });
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.writeFileSync(path.join(sourceDir, "report.txt"), "source");
+      fs.writeFileSync(path.join(replacementDir, "report.txt"), "forbidden");
+      fs.writeFileSync(path.join(destDir, "report.txt"), "forbidden");
+      const originalOpen = fs.openSync;
+      let swapped = false;
+      vi.spyOn(fs, "openSync").mockImplementation((filename, ...args) => {
+        if (!swapped && String(filename).endsWith(`${path.sep}pinned-source-parent`)) {
+          swapped = true;
+          fs.renameSync(sourceParent, originalParent);
+          fs.symlinkSync(path.dirname(replacementDir), sourceParent, "dir");
+        }
+        return originalOpen(filename, ...args);
+      });
+      const readSpy = vi.spyOn(fs, "readSync");
+
+      try {
+        expect(() => directoriesHaveSameContents(sourceDir, destDir)).toThrow();
+        expect(swapped).toBe(true);
+        expect(readSpy).not.toHaveBeenCalled();
+      } finally {
+        fs.unlinkSync(sourceParent);
+        fs.renameSync(originalParent, sourceParent);
+      }
+    });
+
+    it.runIf(process.platform === "linux")("does not copy through a source ancestor swapped for a symlink after validation", () => {
+      const sourceDir = path.join(TEST_ROOT, "ancestor-swap-source");
+      const movedDir = path.join(TEST_ROOT, "ancestor-swap-moved");
+      const outsideDir = path.join(TEST_ROOT, "ancestor-swap-outside");
+      const destDir = path.join(TEST_ROOT, "ancestor-swap-destination");
+      const sourcePath = path.join(sourceDir, "nested", "report.txt");
+      fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+      fs.mkdirSync(path.join(outsideDir, "nested"), { recursive: true });
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.writeFileSync(sourcePath, "approved");
+      fs.writeFileSync(path.join(outsideDir, "nested", "report.txt"), "forbidden");
+      fs.renameSync(sourceDir, movedDir);
+      fs.symlinkSync(outsideDir, sourceDir);
+
+      expect(() => copyFileExclusive(sourcePath, path.join(destDir, "report.txt"))).toThrow();
+      expect(fs.existsSync(path.join(destDir, "report.txt"))).toBe(false);
+    });
+
+    it("fails closed when descriptor-relative source copies are unavailable", () => {
+      const sourceDir = path.join(TEST_ROOT, "non-linux-source");
+      const destDir = path.join(TEST_ROOT, "non-linux-destination");
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.writeFileSync(path.join(sourceDir, "report.txt"), "approved");
+      const platform = Object.getOwnPropertyDescriptor(process, "platform");
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      try {
+        expect(() => copyFileExclusive(path.join(sourceDir, "report.txt"), path.join(destDir, "report.txt"))).toThrow(/requires Linux/);
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+      }
+      expect(fs.existsSync(path.join(destDir, "report.txt"))).toBe(false);
+    });
+
+    it.runIf(process.platform === "linux")("does not copy through a source file swapped for a symlink after validation", () => {
+      const sourceDir = path.join(TEST_ROOT, "swap-source");
+      const destDir = path.join(TEST_ROOT, "swap-destination");
+      const secretPath = path.join(TEST_ROOT, "swap-secret.txt");
+      const sourcePath = path.join(sourceDir, "report.txt");
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.writeFileSync(sourcePath, "approved");
+      fs.writeFileSync(secretPath, "forbidden");
+      const originalOpen = fs.openSync;
+      let swapped = false;
+      vi.spyOn(fs, "openSync").mockImplementation((filename, ...args) => {
+        if (!swapped && String(filename).endsWith(`${path.sep}report.txt`)) {
+          swapped = true;
+          fs.unlinkSync(sourcePath);
+          fs.symlinkSync(secretPath, sourcePath);
+        }
+        return originalOpen(filename, ...args);
+      });
+
+      expect(() => copyFileExclusive(sourcePath, path.join(destDir, "report.txt"))).toThrow();
+      expect(swapped).toBe(true);
+      expect(fs.existsSync(path.join(destDir, "report.txt"))).toBe(false);
+    });
+
+    it("rejects directory equality when file metadata changes during comparison", () => {
+      const sourceDir = path.join(TEST_ROOT, "changing-source");
+      const destDir = path.join(TEST_ROOT, "unchanged-destination");
+      const content = "x".repeat(128 * 1024);
+      fs.mkdirSync(sourceDir);
+      fs.mkdirSync(destDir);
+      fs.writeFileSync(path.join(sourceDir, "report.txt"), content);
+      fs.writeFileSync(path.join(destDir, "report.txt"), content);
+      const originalRead = fs.readSync;
+      let changed = false;
+      vi.spyOn(fs, "readSync").mockImplementation((...args) => {
+        const count = originalRead(...args);
+        if (!changed) {
+          changed = true;
+          fs.appendFileSync(path.join(sourceDir, "report.txt"), "changed");
+        }
+        return count;
+      });
+
+      expect(() => directoriesHaveSameContents(sourceDir, destDir)).toThrow(/changed while comparing/);
     });
 
     it("rejects symlinks during auto-copy from absolute path", async () => {
@@ -944,11 +1149,15 @@ describe("upload_artifact.cjs", () => {
       fs.mkdirSync(gitDir, { recursive: true });
       fs.writeFileSync(path.join(gitDir, "config"), "[core]\n  repositoryformatversion = 0\n");
       fs.writeFileSync(path.join(srcDir, "readme.md"), "hello");
+      writeStaging("project/.git/config", "[core]\n  repositoryformatversion = 0\n");
+      writeStaging("project/readme.md", "hello");
+      const open = vi.spyOn(fs, "openSync");
 
       await runHandler(buildConfig(), [{ type: "upload_artifact", path: srcDir }]);
 
       expect(mockCore.setFailed).toHaveBeenCalledWith(expect.stringContaining("sensitive repository metadata"));
       expect(mockArtifactClient.uploadArtifact).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
     });
 
     it("allows a path within GITHUB_WORKSPACE", async () => {
