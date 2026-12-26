@@ -3587,7 +3587,7 @@ fix: Run variance (quantile dotplot) with Predict, then reveal (data-stories §8
 
 #### Summary
 
-Experimental: every agent run leaves a recorded Unified Agent Session, and built-in graders score how the agent worked, not just what it shipped: each asks one question of that record (cost, tools, recovery, policy, behaviour, dynamics, memory), none calls a model so the same session always gets the same grades, and a few run on every session while the rest are opt-in.
+Experimental: every agent run leaves a recorded Unified Agent Session, and built-in graders score how the agent worked, not just what it shipped: each asks one question of that record (cost, tools, recovery, policy, behaviour, dynamics, memory), none calls a model so the same session always gets the same grades, and most run on every session by default; only those that need reference data or workflow-specific settings are opt-in.
 
 #### Keywords
 

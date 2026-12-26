@@ -722,6 +722,8 @@ window.CracktroDeck.slide({
     const N = G.length,
       defs = G.filter(g => g[4]),
       nModel = 0;
+    // opt-in since 7 Dec 2026, when default_graders.json widened to every built-in that needs no reference data or workflow settings
+    const OPT = new Set(["skill-constraint-coverage", "tool-wise-score", "trajectory-ndtw", "code-search-recall", "code-read-precision", "code-edit-precision", "process-alignment-fitness"]);
     // geometry in chart units (chart box 1700 × 620 at stage 110, 290; the session strip fills the top 90)
     const C = 44,
       P = 52,
@@ -760,7 +762,7 @@ window.CracktroDeck.slide({
       ["Every agent run leaves a record: each model request, tool call, retry and network hit, kept as ", h("b", {}, "one Unified Agent Session"), "."],
       [h("b", {}, N, " built-in graders"), " read that record. Each asks one question about ", h("b", {}, "how the agent worked"), ", not just what it shipped."],
       [h("b", {}, nModel, " of ", N), " call a model. Every score is computed from the recorded session, so the same run always gets the same grades."],
-      [h("b", {}, defs.length, " grade every run by default"), ": cost, tool success, loops, retries and artifacts. The other ", N - defs.length, " are opt-in."],
+      [h("b", {}, defs.length, " graded every run by default"), " in this snapshot. Since 7 Dec 2026, ", h("b", {}, N - OPT.size, " do"), ": only the ", OPT.size, " that need reference data or workflow settings stay opt-in."],
       ["A pass on the answer hides how the agent got there. ", h("b", {}, "Open any cell"), " for its formula and the session records it reads."],
     ];
     const LAST = SAY.length - 1;
@@ -778,7 +780,7 @@ window.CracktroDeck.slide({
         style: "--d:" + i,
         "aria-expanded": "false",
         "aria-controls": "gcat-detail",
-        "aria-label": `${g[1]}: ${CATS[g[2]]}${g[4] ? ", runs by default" : ""}. Show details`,
+        "aria-label": `${g[1]}: ${CATS[g[2]]}${OPT.has(g[0]) ? ", opt-in" : ", runs by default"}. Show details`,
         title: g[1] + " · " + CATS[g[2]],
         onclick: e => (e.stopPropagation(), open(g[0], true)),
       });
@@ -793,8 +795,8 @@ window.CracktroDeck.slide({
     const callDef = h(
       "div",
       { class: "gcat-call def", style: `left:${colX(0)}px; top:160px; width:${colX(4) - GAP}px` },
-      h("b", {}, `${defs.length} run on every session`),
-      h("span", {}, "ringed cells grade each run unless you opt out; the rest you switch on")
+      h("b", {}, `${defs.length} ran on every session`),
+      h("span", {}, `ringed: the 6 Dec 2026 defaults. Since 7 Dec, ${N - OPT.size} of ${N} run by default`)
     );
     chart.append(strip, base, ...labels, callModel, callDef);
     const detail = h("div", { class: "gcat-d", id: "gcat-detail", role: "region", "aria-label": "Grader details" });
@@ -802,7 +804,7 @@ window.CracktroDeck.slide({
       `A schematic agent session as a strip of record ticks, above ${N} grader cells in one block.`,
       `${N} grader cells in ${CATS.length} columns by the question they ask of the session: ${Q.map((q, k) => cols[k].length + " " + q[0]).join(", ")}`,
       `All ${N} cells highlighted with a callout: ${nModel} of ${N} graders call a model.`,
-      `The ${defs.length} default graders are ringed; the other ${N - defs.length} are dimmed as opt-in.`,
+      `The ${defs.length} snapshot default graders are ringed; the other ${N - defs.length} are dimmed. Since 7 Dec 2026, ${N - OPT.size} of ${N} run by default.`,
       `All ${N} cells in question columns; select any cell to open its formula and the records it reads.`,
     ];
     function place(sortedView) {
@@ -820,11 +822,11 @@ window.CracktroDeck.slide({
       openId = "";
       manual = false;
     };
-    // Frontmatter per the graders spec: defaults opt out, the rest opt in; config only where the docs show it.
+    // Frontmatter per the graders spec and the current default_graders.json: defaults opt out, the rest opt in; config only where the docs show it.
     const yaml = g =>
       g[0] === "skill-constraint-coverage"
         ? 'graders:\n  skill-constraint-coverage:\n    config:\n      constraints:\n        - id: uses-docs-skill\n          pattern: "skill .*documentation"'
-        : g[4]
+        : !OPT.has(g[0])
           ? "graders:\n  " + g[0] + ":\n    enabled: false   # on by default; opt out"
           : "graders:\n  " + g[0] + ": {}   # opt in";
     function open(id, byUser) {
@@ -835,7 +837,7 @@ window.CracktroDeck.slide({
       const x = h("button", { type: "button", class: "gcat-x", title: "Close (Esc)", onclick: e => (e.stopPropagation(), close()) }, "Close · Esc");
       detail.replaceChildren(
         h("header", {}, h("h3", { id: "gcat-dh" }, g[1]), h("code", {}, g[0]), x),
-        h("div", { class: "gcat-tags" }, h("span", { class: "p" }, Q[g[2]][0]), h("span", {}, CATS[g[2]]), g[4] ? h("span", {}, "runs by default") : null, h("span", {}, "deterministic · no model call")),
+        h("div", { class: "gcat-tags" }, h("span", { class: "p" }, Q[g[2]][0]), h("span", {}, CATS[g[2]]), h("span", {}, OPT.has(g[0]) ? "opt-in" : "runs by default"), h("span", {}, "deterministic · no model call")),
         h(
           "dl",
           {},
@@ -866,7 +868,7 @@ window.CracktroDeck.slide({
       say,
       chart,
       detail,
-      h("p", { class: "gcat-foot" }, h("b", {}, "Measured"), ` · one cell = one built-in grader · snapshot 6 Dec 2026 · `, h("code", {}, "builtin_graders.json"), " · session strip schematic")
+      h("p", { class: "gcat-foot" }, h("b", {}, "Measured"), ` · one cell = one built-in grader · snapshot 6 Dec 2026 · defaults widened 7 Dec 2026 · `, h("code", {}, "builtin_graders.json"), " · session strip schematic")
     );
     return {
       id: "the-grader-catalog",
@@ -889,7 +891,7 @@ window.CracktroDeck.slide({
         href: "https://github.com/github/gh-aw/blob/c7f629ec268770fb3509605a9d6c69e393654b1a/docs/src/content/docs/experimental/grader-catalog.md?plain=1#L6-L10",
       },
       notes:
-        "What: An agent run leaves a recorded Unified Agent Session: model requests, tool calls, retries, network hits, trajectory steps, compaction and retrieval. Every built-in grader is one cell, sorted by the question it asks of that record: cost, tools, recovery, policy, behaviour, dynamics and memory. None calls a model, so the same session always gets the same scores. A handful run by default; the rest are opt-in. Click any cell for its unit, formula, the session records it reads, frontmatter and any research source. Counts come from the grader registry and catalog docs; the session strip is schematic.\nWhy: A pass or fail on the output hides how the agent got there. Deterministic session grades explain cost, failures and drift, and they are reproducible enough to compare experiment variants.\nWhen: Pick graders before running an experiment, and open a cell when someone asks what a number means or which records it came from.",
+        "What: An agent run leaves a recorded Unified Agent Session: model requests, tool calls, retries, network hits, trajectory steps, compaction and retrieval. Every built-in grader is one cell, sorted by the question it asks of that record: cost, tools, recovery, policy, behaviour, dynamics and memory. None calls a model, so the same session always gets the same scores. The chart rings the defaults of its registry snapshot; the default set has since grown to every built-in that needs no reference data or workflow-specific settings, and the few that do stay opt-in. Click any cell for its unit, formula, the session records it reads, its current frontmatter and any research source. Counts come from the grader registry and catalog docs; the session strip is schematic.\nWhy: A pass or fail on the output hides how the agent got there. Deterministic session grades explain cost, failures and drift, and they are reproducible enough to compare experiment variants.\nWhen: Pick graders before running an experiment, and open a cell when someone asks what a number means or which records it came from.",
       el: sec,
       enter(dir) {
         manual = false;

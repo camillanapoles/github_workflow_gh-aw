@@ -49,10 +49,12 @@ Local, read-only (evaluates only the slide's data block in a `vm` sandbox). Outp
 
 Slide snapshot (6 Dec 2026): registry 77, slide 77, defaults 10, opt-in 67, callModel 0; by question 9 / 8 / 5 / 7 / 12 / 9 / 27 (defaults 4 / 4 / 1 / 0 / 1 / 0 / 0); provenance native 12, adapted 23, inspired 30, related 11, direct 1. The historical slide and its voice track do not update automatically when the current allowlist changes; the helper reports that drift.
 
+Recheck (26 Dec 2026): registry 77, slide 77, defaults 70, opt-in 7, callModel 0; `drift.defMismatch` lists 60 ids because the allowlist widened on 7 Dec 2026 (#85588). The slide keeps the 6 Dec rings (`g[4]`) and voice; its `OPT` set (the 7 opt-in ids) drives cell tags, frontmatter, the defaults step and callout. When rolling the snapshot forward, flip `g[4]` (and the `CTX` push default), drop the dated "since 7 Dec" wording and rewrite the defaults Caption with a voice rebuild.
+
 ## 5. Update steps
 
 1. `drift.missing`: add a `G` (or `CTX`) row per new id. Pick the category by the question it asks; fill unit, formula, UAS records and provenance from the docs above. `drift.extra`: delete the row.
-2. `drift.defMismatch`: fix the row's default flag (5th field).
+2. `drift.defMismatch`: fix the row's default flag (5th field); keep `OPT` equal to the registry ids missing from `default_graders.json`.
 3. `noModelClaimFound: false`: the spec changed; recheck whether any grader calls a model, then fix the peak (`nModel`, `SAY[2]`, callout, Captions) or drop it.
 4. Update the footer snapshot, the `content-rules.md` Exception bullet and this plan's baseline.
 5. If a column outgrows the chart (tallest column `ceil(n / WIDE)` rows above `BASE`), adjust `WIDE`/`BASE` and re-preview.
