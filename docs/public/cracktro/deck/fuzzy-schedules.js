@@ -2,14 +2,14 @@ window.CracktroDeck.slide({
   id: "fuzzy-schedules",
   scope: true,
   build: ({ aw, deckChildren, endGroup, h, letters, resetIndex, sfx, startGroup, svgElement }) => {
-    // Fuzzy schedules: 111 daily workflows pinned to 0 0 * * * spike in one minute, then scatter to their measured hashed times (hours 00–01 skipped, 02–05 preferred, quarter-hour minutes avoided); All You Can Eat wakes every 30 minutes and skips while its one plate is open
+    // Fuzzy schedules: 115 daily workflows pinned to 0 0 * * * spike in one minute, then scatter to their measured hashed times (hours 00–01 skipped, 02–05 preferred, quarter-hour minutes avoided); All You Can Eat wakes every 30 minutes and skips while its one plate is open
     resetIndex();
     const VW = 1620,
       VH = 620;
     const ico = aw.icon;
-    // MEASURED: compiled UTC hour and minute of gh-aw's 111 `daily` / `daily on weekdays` workflows, snapshot 17 Nov 2026 (refresh/fuzzy-schedules.sh)
-    const HOURS = [0, 0, 7, 13, 8, 17, 4, 3, 7, 4, 3, 6, 3, 2, 4, 5, 0, 3, 5, 3, 6, 1, 3, 4];
-    const MINS = [0, 0, 0, 0, 0, 2, 4, 7, 3, 4, 0, 6, 0, 0, 0, 0, 0, 0, 0, 5, 5, 6, 1, 5, 4, 2, 8, 0, 0, 0, 0, 0, 0, 0, 1, 3, 4, 5, 5, 4, 5, 5, 0, 0, 0, 0, 0, 0, 0, 4, 3, 4, 1, 2, 3, 0, 0, 0, 0, 0];
+    // MEASURED: compiled UTC hour and minute of gh-aw's 115 `daily` / `daily on weekdays` workflows, snapshot 22 Dec 2026 (refresh/fuzzy-schedules.sh)
+    const HOURS = [0, 0, 7, 12, 8, 17, 5, 3, 7, 4, 4, 6, 4, 2, 4, 5, 0, 3, 5, 4, 6, 1, 3, 5];
+    const MINS = [0, 0, 0, 0, 0, 2, 4, 7, 3, 4, 0, 6, 0, 0, 0, 0, 0, 0, 0, 6, 5, 7, 1, 5, 5, 2, 8, 0, 0, 0, 0, 0, 0, 0, 1, 3, 4, 5, 4, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 4, 3, 4, 1, 2, 4, 0, 0, 0, 0, 0];
     const N = HOURS.reduce((a, b) => a + b, 0);
     const X0 = 30,
       CW = 34,
@@ -238,7 +238,7 @@ window.CracktroDeck.slide({
       },
       key: "schedules",
       notes:
-        "What: Left, measured on gh-aw, snapshot 17 November 2026: the compiled UTC hour and minute of the 111 workflows written as daily or daily on weekdays. The midnight spike is illustrative: the same workflows if all were pinned to 0 0 * * *. The table shows real compiled crons from gh-aw lock files. Right, an illustrative All You Can Eat loop with synthetic issues: a 30-minute schedule plus skip-if-match serves one issue at a time, Mona closes it, and the close reason steers the next one.\nWhy: Fixed crons collide, bursting APIs and rate limits. A fuzzy schedule hashes the repository and workflow path to a stable hour and minute that avoids 00 and 01 UTC, favours 02 to 05 UTC and dodges quarter-hour peaks: 45 of 111 land in 02 to 05, none at 00 or 01, 98 distinct times.\nWhen: Write daily, weekly or daily around 14:00 instead of a raw cron, unless a run must happen at an exact time.",
+        "What: Left, measured on gh-aw, snapshot 22 December 2026: the compiled UTC hour and minute of the 115 workflows written as daily or daily on weekdays. The midnight spike is illustrative: the same workflows if all were pinned to 0 0 * * *. The table shows real compiled crons from gh-aw lock files. Right, an illustrative All You Can Eat loop with synthetic issues: a 30-minute schedule plus skip-if-match serves one issue at a time, Mona closes it, and the close reason steers the next one.\nWhy: Fixed crons collide, bursting APIs and rate limits. A fuzzy schedule hashes the repository and workflow path to a stable hour and minute that avoids 00 and 01 UTC, favours 02 to 05 UTC and dodges quarter-hour peaks: 44 of 115 land in 02 to 05, none at 00 or 01, 100 distinct times.\nWhen: Write daily, weekly or daily around 14:00 instead of a raw cron, unless a run must happen at an exact time.",
       enter() {
         t0 = 0;
         cyc = -1;
@@ -328,7 +328,7 @@ window.CracktroDeck.slide({
         h("div", { class: "slide-head" }, h("div", { class: "kicker" }, "schedule: daily · hashed scatter · skip-if-match · All You Can Eat"), h("h2", {}, letters("Fuzzy "), letters("schedules", "l-grad"))),
         svg,
         h("div", { class: "aex-foot" }, h("b", {}, "Spread the load, serve on demand"), " · daily → a stable hashed time · skip-if-match → one open plate"),
-        h("div", { class: "fzs-cap" }, `MEASURED · gh-aw .github/workflows · snapshot 17 Nov 2026 · ${N} fuzzy daily workflows by compiled UTC hour and minute · spike and plates illustrative`)
+        h("div", { class: "fzs-cap" }, `MEASURED · gh-aw .github/workflows · snapshot 22 Dec 2026 · ${N} fuzzy daily workflows by compiled UTC hour and minute · spike and plates illustrative`)
       ),
     };
   },

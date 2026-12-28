@@ -24,8 +24,8 @@ Recompute with `fuzzy-schedules.sh`, then patch `deck/fuzzy-schedules.js`. Reads
   - Minute bars are `n * 6` px tall; rescale if a minute exceeds 8.
   - Fuzzy dots stack two per column, 13 px per row; columns above ~25 overflow into the bands' labels.
   - `const SYN = [[source, compiled cron, what scatters, fixed?]]`: the "more syntax → compiled" table shown in the fuzzy state (x 290–846, y 150–330). Each cron is copied from a real gh-aw lock file; rows beyond seven run into the hour stacks.
-  - Caption (`.fzs-cap`): `"MEASURED · gh-aw .github/workflows · snapshot 17 Nov 2026 · ${N} fuzzy daily workflows by compiled UTC hour and minute · spike and plates illustrative"`.
-  - `notes:` sentences "The left half is measured on gh-aw itself, snapshot …" and "Measured: 45 of 111 land in 02 to 05, none at 00 or 01, none within three minutes of a quarter hour, 98 distinct times."
+  - Caption (`.fzs-cap`): `"MEASURED · gh-aw .github/workflows · snapshot 22 Dec 2026 · ${N} fuzzy daily workflows by compiled UTC hour and minute · spike and plates illustrative"`.
+  - `notes:` sentences "The left half is measured on gh-aw itself, snapshot …" and "Measured: 44 of 115 land in 02 to 05, none at 00 or 01, none within three minutes of a quarter hour, 100 distinct times."
 
 ## 2. Window & snapshot
 
@@ -54,16 +54,16 @@ Output shape:
 
 Selection: front matter between the first two `---` lines, matching `^\s+(schedule|- cron):\s*"?daily( on weekdays)?"?\s*(#.*)?$`; then the first `cron: "m h …"` in the lock file. `on_quarter_minutes` counts minutes within three of :00/:15/:30/:45.
 
-Sanity baseline at the 2026-11-17 snapshot:
+Sanity baseline at the 2026-12-22 snapshot (previous baseline, 2026-11-17: 111 workflows, 45 in 02–05, 98 distinct times):
 
 | Item | Value |
 |---|---|
-| workflows | 111 |
-| hours 00–23 | 0,0,7,13,8,17,4,3,7,4,3,6,3,2,4,5,0,3,5,3,6,1,3,4 |
-| minutes 0–59 | 0,0,0,0,0,2,4,7,3,4,0,6,0,0,0,0,0,0,0,5,5,6,1,5,4,2,8,0,0,0,0,0,0,0,1,3,4,5,5,4,5,5,0,0,0,0,0,0,0,4,3,4,1,2,3,0,0,0,0,0 |
-| preferred 02–05 | 45 |
+| workflows | 115 |
+| hours 00–23 | 0,0,7,12,8,17,5,3,7,4,4,6,4,2,4,5,0,3,5,4,6,1,3,5 |
+| minutes 0–59 | 0,0,0,0,0,2,4,7,3,4,0,6,0,0,0,0,0,0,0,6,5,7,1,5,5,2,8,0,0,0,0,0,0,0,1,3,4,5,4,4,5,6,0,0,0,0,0,0,0,4,3,4,1,2,4,0,0,0,0,0 |
+| preferred 02–05 | 44 |
 | at 00–01 / on quarter minutes | 0 / 0 |
-| distinct times | 98 |
+| distinct times | 100 |
 
 Syntax examples (`SYN`), each from one workflow's lock file; the hashed values change only if that workflow is renamed or removed:
 
@@ -84,7 +84,7 @@ A non-zero `at_00_01` or `on_quarter_minutes` means the selection picked up a no
 ## 5. Update steps
 
 1. **Data:** replace `HOURS` and `MINS`; check the bar and dot scales above. Re-derive each `SYN` cron; if one changed, update the table and its row in the notes.
-2. **Caption and notes:** update the snapshot date and every measured number (111, 45, 98). Keep "spike and plates illustrative" in the caption and "The spike is illustrative" / "illustrative All You Can Eat loop" in the notes so they still match `/illustrative|synthetic|simulated/i`.
+2. **Caption and notes:** update the snapshot date and every measured number (115, 44, 100). Keep "spike and plates illustrative" in the caption and "The spike is illustrative" / "illustrative All You Can Eat loop" in the notes so they still match `/illustrative|synthetic|simulated/i`.
 3. **`docs/src/cracktro/content-rules.md`:** update the numbers and date in the "Fuzzy schedules slide" Exception bullet. Do not change other bullets.
 
 ## 6. Validation
@@ -107,4 +107,5 @@ cd docs && npx playwright test tests/talk.spec.ts
 - **Windows excluded:** `daily around HH:MM` and `daily between A and B` are fuzzy but constrained; they are not counted, so the histogram shows the unconstrained scatter.
 - **Fixed lookalikes:** `every 2 days` compiles to a fixed `0 0 */2 * *` (many smoke tests use it); raw cron is fixed too. `every N minutes` is not fixed: it gets a hashed start minute (`27/30 * * * *`). None are counted.
 - **First cron only:** a workflow with several schedules contributes its first compiled cron.
+- **Split-mode locks:** a workflow compiled in split mode (lock header `"compilation_mode":"split"`) keeps its cron only in the JSON metadata line (`"cron":"m h * * *"`), which the `cron: "…"` match skips, so it is not counted (one `daily` workflow at the 2026-12-22 snapshot).
 - **Hash identity:** the scatter hashes `owner/repo/<path>`; a fork or rename moves every time, so counts per hour change even when no workflow did.
